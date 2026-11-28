@@ -28,24 +28,45 @@ pub(super) fn audit_source_comparison(probe: &JobResult, built: Option<Outcome>)
     Some((built == Outcome::Pass) != as_probe)
 }
 
-fn has_parent_or_root_component(path: &Path) -> bool {
-    path.components().any(|c| {
-        matches!(
-            c,
-            std::path::Component::ParentDir
-                | std::path::Component::RootDir
-                | std::path::Component::Prefix(_)
-        )
-    })
+/// Normalizes `base.join(rel)` without allowing `..` to ascend past the root.
+/// Returns `None` if `rel` is absolute or traverses above the root.
+fn normalize_within_root(base: &Path, rel: &Path) -> Option<PathBuf> {
+    let mut parts: Vec<std::ffi::OsString> = Vec::new();
+    for component in base.components().chain(rel.components()) {
+        match component {
+            std::path::Component::Normal(name) => parts.push(name.to_os_string()),
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                parts.pop()?;
+            }
+            std::path::Component::RootDir | std::path::Component::Prefix(_) => return None,
+        }
+    }
+    let mut out = PathBuf::new();
+    for part in parts {
+        out.push(part);
+    }
+    Some(out)
+}
+
+/// Checks that `full` exists as a regular file whose canonical target remains inside `workspace_canon`.
+fn confined_regular_file(full: &Path, workspace_canon: &Path) -> Option<PathBuf> {
+    let meta = std::fs::symlink_metadata(full).ok()?;
+    if meta.is_dir() {
+        return None;
+    }
+    let canon = full.canonicalize().ok()?;
+    if !canon.starts_with(workspace_canon) {
+        return None;
+    }
+    canon.is_file().then_some(canon)
 }
 
 /// Resolves a single `--lines` selector against one package, accepting either a
-/// package-relative path (`src/lib.rs:6`) or a workspace-relative path pointing into
-/// that package (`crates/pricing/src/lib.rs:6`).
+/// package-relative path (`src/lib.rs:6` or `../shared.rs:1`) or a workspace-relative
+/// path pointing into that package (`crates/pricing/src/lib.rs:6`).
 ///
-/// Returns `Ok(Some((workspace_relative_path, range)))` when matched and in-bounds,
-/// `Ok(None)` when the selector does not match a file in this package, or `Err` when
-/// syntax is invalid or the requested line range starts past the end of the file.
+/// Rejects path traversal above `workspace_root` and symlinks resolving outside `workspace_root`.
 pub(super) fn resolve_line_spec_in_package(
     spec: &str,
     workspace_root: &Path,
@@ -56,40 +77,40 @@ pub(super) fn resolve_line_spec_in_package(
     if raw_path.is_absolute() {
         return Ok(None);
     }
+    let workspace_canon = workspace_root
+        .canonicalize()
+        .unwrap_or_else(|_| workspace_root.to_path_buf());
     let prefix = package_dir
         .strip_prefix(workspace_root)
         .unwrap_or(Path::new(""));
 
     // 1. Package-relative path (may traverse `..` into a sibling shared module
     //    like `../shared.rs`, as long as it stays inside `workspace_root`).
-    let ws_rel_from_pkg = normalize(&prefix.join(raw_path));
-    let candidate_pkg = if !has_parent_or_root_component(&ws_rel_from_pkg) {
-        let full = workspace_root.join(&ws_rel_from_pkg);
-        full.is_file().then_some((ws_rel_from_pkg, full))
-    } else {
-        None
-    };
+    let candidate_pkg = normalize_within_root(prefix, raw_path).and_then(|ws_rel| {
+        let full = workspace_root.join(&ws_rel);
+        confined_regular_file(&full, &workspace_canon).map(|canon| (ws_rel, canon))
+    });
 
     // 2. Workspace-relative path pointing inside this package.
     let candidate = candidate_pkg.or_else(|| {
         if prefix.as_os_str().is_empty() {
             return None;
         }
-        let ws_rel = normalize(raw_path);
-        if has_parent_or_root_component(&ws_rel) || !ws_rel.starts_with(prefix) {
+        let ws_rel = normalize_within_root(Path::new(""), raw_path)?;
+        if !ws_rel.starts_with(prefix) {
             return None;
         }
         let full = workspace_root.join(&ws_rel);
-        full.is_file().then_some((ws_rel, full))
+        confined_regular_file(&full, &workspace_canon).map(|canon| (ws_rel, canon))
     });
 
-    let Some((ws_rel, full)) = candidate else {
+    let Some((ws_rel, canon)) = candidate else {
         return Ok(None);
     };
 
     if range != (1, usize::MAX) {
-        let text = std::fs::read_to_string(&full)
-            .with_context(|| format!("reading `{}` for `--lines {spec}`", full.display()))?;
+        let text = std::fs::read_to_string(&canon)
+            .with_context(|| format!("reading `{}` for `--lines {spec}`", canon.display()))?;
         let total_lines = crate::scope::line_count(&text);
         if range.0 > total_lines {
             let display = ws_rel.to_string_lossy().replace('\\', "/");
@@ -135,17 +156,22 @@ pub(super) fn validate_workspace_lines(
 pub(super) fn requested_scope(
     options: &Options,
     workspace: &Path,
-    package_dir: &Path,
-    copy: &Path,
+    package_orig_dir: &Path,
     package_name: &str,
     allow_unmatched_lines: bool,
 ) -> Result<Option<Scope>> {
     if options.since.is_none() && options.lines.is_empty() {
         return Ok(None);
     }
+    let workspace_canon = workspace
+        .canonicalize()
+        .unwrap_or_else(|_| workspace.to_path_buf());
+    let package_canon = package_orig_dir
+        .canonicalize()
+        .unwrap_or_else(|_| package_orig_dir.to_path_buf());
     let mut scope = Scope::default();
     for spec in &options.lines {
-        match resolve_line_spec_in_package(spec, copy, package_dir)? {
+        match resolve_line_spec_in_package(spec, &workspace_canon, &package_canon)? {
             Some((ws_rel, range)) => scope.add(&ws_rel, range),
             None if allow_unmatched_lines => {}
             None => {
@@ -184,6 +210,37 @@ pub(super) fn git_output(workspace: &Path, args: &[&str]) -> Result<String> {
         );
     }
     Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+/// Files modified, added, deleted, renamed, or untracked in the workspace since `revision`.
+pub(super) fn since_changed_files(workspace: &Path, revision: &str) -> Result<Vec<String>> {
+    let mut files = std::collections::BTreeSet::new();
+    // `--name-status -z` reports both old and new paths for renames as well as deleted files.
+    let diff_out = git_output(
+        workspace,
+        &["diff", "--name-status", "--relative", "-z", revision, "--"],
+    )?;
+    let mut iter = diff_out.split('\0').filter(|s| !s.is_empty());
+    while let Some(status) = iter.next() {
+        if status.starts_with('R') || status.starts_with('C') {
+            if let Some(old_path) = iter.next() {
+                files.insert(old_path.replace('\\', "/"));
+            }
+            if let Some(new_path) = iter.next() {
+                files.insert(new_path.replace('\\', "/"));
+            }
+        } else if let Some(path) = iter.next() {
+            files.insert(path.replace('\\', "/"));
+        }
+    }
+    let untracked = git_output(
+        workspace,
+        &["ls-files", "--others", "--exclude-standard", "-z"],
+    )?;
+    for file in untracked.split('\0').filter(|s| !s.is_empty()) {
+        files.insert(file.replace('\\', "/"));
+    }
+    Ok(files.into_iter().collect())
 }
 
 /// What changed in the workspace since a revision, as `git diff -U0` says it.

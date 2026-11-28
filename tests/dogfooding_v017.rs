@@ -690,3 +690,105 @@ fn exact_multiple() {
     );
     assert_eq!(rep["evaluation"], "partial", "report: {rep:#}");
 }
+
+#[test]
+fn review_hardening_traversal_v1_protection_and_unscoped_baseline_merge() {
+    let ws = create_two_pkg_workspace("review_hardening");
+
+    // 1. `--lines` rejects path traversal escaping above the workspace root.
+    let (code, _, stderr) = tmt(
+        &ws,
+        &[
+            "-p",
+            "pricing",
+            "--lines",
+            "../../../../crates/pricing/src/lib.rs:5",
+            "--quiet",
+        ],
+    );
+    assert_eq!(code, 1, "stderr: {stderr}");
+    assert!(
+        stderr.contains("did not match any file"),
+        "stderr: {stderr}"
+    );
+
+    // 2. `--lines` rejects symlinks pointing outside the workspace root.
+    #[cfg(unix)]
+    {
+        let outside = temp_dir("review_hardening_outside").join("secret.rs");
+        fs::write(&outside, "pub fn secret() -> bool { true }\n").unwrap();
+        let link = ws.join("crates/pricing/src/escape.rs");
+        std::os::unix::fs::symlink(&outside, &link).unwrap();
+        let (code, _, stderr) = tmt(
+            &ws,
+            &["-p", "pricing", "--lines", "src/escape.rs:1", "--quiet"],
+        );
+        assert_eq!(code, 1, "stderr: {stderr}");
+        let _ = fs::remove_file(&link);
+    }
+
+    // 3. Partial `--write-baseline` refuses to overwrite a legacy v1 fingerprint baseline.
+    let v1_path = ws.join("legacy-v1.json");
+    let v1_content = "[\"input_gap\\tsrc/lib.rs\\tsubtotal >= 5000\\t`subtotal > 5000`\"]\n";
+    fs::write(&v1_path, v1_content).unwrap();
+    let (code, _, stderr) = tmt(
+        &ws,
+        &[
+            "-p",
+            "pricing",
+            "--lines",
+            "src/lib.rs:1",
+            "--write-baseline",
+            v1_path.to_str().unwrap(),
+            "--quiet",
+        ],
+    );
+    assert_eq!(code, 1, "stderr: {stderr}");
+    assert!(stderr.contains("legacy v1"), "stderr: {stderr}");
+    assert_eq!(fs::read_to_string(&v1_path).unwrap(), v1_content);
+
+    // 4. Partially updating a baseline containing unscoped legacy v3 entries does not lock
+    //    the file to a single package, and preserves line-less entries on narrow line scopes.
+    let shared_legacy = ws.join("shared-legacy-v3.json");
+    fs::write(
+        &shared_legacy,
+        serde_json::json!({
+            "version": 3,
+            "findings": [{
+                "id": "legacy-unscoped-id",
+                "file": "src/lib.rs",
+                "code": "other >= 1",
+                "reason": "kept for other pkg"
+            }]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let (code, _, stderr) = tmt(
+        &ws,
+        &[
+            "-p",
+            "pricing",
+            "--lines",
+            "src/discounts.rs:2",
+            "--write-baseline",
+            shared_legacy.to_str().unwrap(),
+            "--quiet",
+        ],
+    );
+    assert_eq!(code, 2, "stderr: {stderr}");
+    let updated: Value =
+        serde_json::from_str(&fs::read_to_string(&shared_legacy).unwrap()).unwrap();
+    assert!(
+        updated.get("package").is_none(),
+        "must remain shared when unscoped entries are preserved: {updated:#}"
+    );
+    assert!(
+        updated["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["id"] == "legacy-unscoped-id" && e["reason"] == "kept for other pkg"),
+        "updated: {updated:#}"
+    );
+}

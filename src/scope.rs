@@ -112,6 +112,22 @@ impl Scope {
                 .any(|(from, to)| first <= *to && *from <= last)
         })
     }
+
+    /// Whether the entire `file` (`1..=usize::MAX`) is covered by the scope.
+    pub fn covers_whole_file(&self, file: &str) -> bool {
+        let ranges = self.files.get(file).or_else(|| {
+            if file.contains('\\') {
+                self.files.get(&file.replace('\\', "/"))
+            } else {
+                None
+            }
+        });
+        ranges.is_some_and(|ranges| {
+            ranges
+                .iter()
+                .any(|&(from, to)| from <= 1 && to == usize::MAX)
+        })
+    }
 }
 
 /// One hunk of `git diff -U0`: where the new lines are, and the lines that were there.

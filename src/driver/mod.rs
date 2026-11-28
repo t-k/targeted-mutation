@@ -657,11 +657,14 @@ fn run_package(
         }
     }
     let paths = source_graph(roots, &copy, |path| state.original(path, &workspace))?;
+    let package_orig_dir = package
+        .manifest_path
+        .parent()
+        .expect("manifest has a parent");
     let scope = requested_scope(
         options,
         &workspace,
-        &package_dir,
-        &copy,
+        package_orig_dir,
         &package.name,
         batch.is_some(),
     )?;
@@ -842,6 +845,7 @@ fn run_package(
                 || !f.rebuild_sites.is_empty()
                 || f.path == root_file
                 || witness_candidates.iter().any(|c| c.file == f.path)
+                || unbuilt_witness_candidates.iter().any(|c| c.file == f.path)
                 || undo_paths.contains(&f.path)
         });
     }
@@ -888,21 +892,38 @@ fn run_package(
         .filter(|candidate| !candidate.existing)
         .count();
 
-    let unassessed_test_changes: Vec<String> = if options.since.is_some() && !options.list {
+    let unassessed_test_changes: Vec<String> = if let Some(revision) = options.since.as_deref()
+        && !options.list
+    {
         let integration_prefixes: Vec<String> = test_packages
             .iter()
             .flat_map(|pkg| {
                 let pkg_dir = pkg.manifest_path.parent().unwrap_or(&workspace);
-                let pkg_tests_dir = pkg_dir.strip_prefix(&workspace).ok().map(|rel| {
+                let pkg_rel = pkg_dir.strip_prefix(&workspace).ok();
+                let pkg_tests_dir = pkg_rel.map(|rel| {
                     let s = rel.join("tests").to_string_lossy().replace('\\', "/");
                     format!("{s}/")
                 });
-                let explicit_targets = pkg.targets.iter().filter_map(|t| {
+                let workspace_ref = &workspace;
+                let explicit_targets = pkg.targets.iter().flat_map(move |t| {
                     if !t.kind.iter().any(|k| k == "test") {
-                        return None;
+                        return vec![];
                     }
-                    let rel = t.src_path.strip_prefix(&workspace).ok()?;
-                    Some(rel.to_string_lossy().replace('\\', "/"))
+                    let Ok(rel) = t.src_path.strip_prefix(workspace_ref) else {
+                        return vec![];
+                    };
+                    let mut out = vec![rel.to_string_lossy().replace('\\', "/")];
+                    // Include helper submodules living in a dedicated custom test directory
+                    // (e.g. `[[test]] path = "checks/main.rs"` -> `checks/`), excluding
+                    // the package root itself or `src/`.
+                    if let (Some(parent), Some(pkg_r)) = (rel.parent(), pkg_rel) {
+                        let is_pkg_root = parent == pkg_r;
+                        let is_src = parent == pkg_r.join("src");
+                        if !is_pkg_root && !is_src && !parent.as_os_str().is_empty() {
+                            out.push(format!("{}/", parent.to_string_lossy().replace('\\', "/")));
+                        }
+                    }
+                    out
                 });
                 pkg_tests_dir.into_iter().chain(explicit_targets)
             })
@@ -917,19 +938,10 @@ fn run_package(
                     }
                 })
         };
-        let mut changed: BTreeSet<String> = since_hunks
-            .iter()
-            .map(|h| h.file.clone())
+        since_changed_files(&workspace, revision)?
+            .into_iter()
             .filter(|f| is_integration_test(f))
-            .collect();
-        if let Some(scope_ref) = &scope {
-            for f in scope_ref.files() {
-                if is_integration_test(f) {
-                    changed.insert(f.to_string());
-                }
-            }
-        }
-        changed.into_iter().collect()
+            .collect()
     } else {
         vec![]
     };
@@ -1134,6 +1146,11 @@ fn run_package(
         report.mutants = Some(candidates);
         return Ok(report);
     }
+    let ws_package_prefix = package_dir
+        .strip_prefix(&copy)
+        .unwrap_or(Path::new(""))
+        .to_string_lossy()
+        .replace('\\', "/");
     let all_files_excluded = excluded_any && files.is_empty();
     let is_partial_scope =
         scope.is_some() || !options.exclude_files.is_empty() || options.shard.is_some();
@@ -1156,7 +1173,7 @@ fn run_package(
             let summary = crate::baseline::write_scoped(
                 path,
                 &package.name,
-                &report.analysis.package_path,
+                &ws_package_prefix,
                 &[],
                 Some(&partial),
                 single_pkg,
@@ -3573,6 +3590,7 @@ fn run_package(
         preserve_all_existing: options.shard.is_some(),
     });
     let write_ctx = BaselineWriteContext {
+        ws_package_prefix: &ws_package_prefix,
         partial_scope: partial_scope.as_ref(),
         single_package_run: batch.is_none(),
         note: &note,
@@ -4021,6 +4039,7 @@ fn run_effects_phase(
 }
 
 struct BaselineWriteContext<'a> {
+    ws_package_prefix: &'a str,
     partial_scope: Option<&'a crate::baseline::PartialScope<'a>>,
     single_package_run: bool,
     note: &'a dyn Fn(&str),
@@ -4083,7 +4102,7 @@ fn apply_suppressions_and_finish(
         let summary = crate::baseline::write_scoped(
             path,
             &report.package,
-            &report.analysis.package_path,
+            write_ctx.ws_package_prefix,
             &unignored,
             write_ctx.partial_scope,
             single_pkg,

@@ -148,6 +148,7 @@ enum RawBaselineEntry {
 
 struct ParsedBaseline {
     baseline: Baseline,
+    is_legacy_fingerprints: bool,
     entries: Vec<BaselineEntry>,
     reasons: BTreeMap<(String, String), String>,
     legacy_reasons: BTreeMap<String, String>,
@@ -192,6 +193,7 @@ fn parse_full(text: &str) -> Result<ParsedBaseline> {
     if value.is_array() {
         return Ok(ParsedBaseline {
             baseline: Baseline::Fingerprints(serde_json::from_value(value)?),
+            is_legacy_fingerprints: true,
             entries: vec![],
             reasons: BTreeMap::new(),
             legacy_reasons: BTreeMap::new(),
@@ -234,6 +236,7 @@ fn parse_full(text: &str) -> Result<ParsedBaseline> {
                     scoped,
                     unscoped,
                 },
+                is_legacy_fingerprints: false,
                 entries,
                 reasons: BTreeMap::new(),
                 legacy_reasons: BTreeMap::new(),
@@ -281,10 +284,11 @@ fn parse_full(text: &str) -> Result<ParsedBaseline> {
                                     (entry.package.clone(), entry.id.clone()),
                                     entry.reason.clone(),
                                 );
+                            } else {
+                                legacy_reasons
+                                    .entry(entry.id.clone())
+                                    .or_insert_with(|| entry.reason.clone());
                             }
-                            legacy_reasons
-                                .entry(entry.id.clone())
-                                .or_insert_with(|| entry.reason.clone());
                         }
                         if entry.package.is_empty() {
                             unscoped.insert(entry.id.clone());
@@ -304,6 +308,7 @@ fn parse_full(text: &str) -> Result<ParsedBaseline> {
                     scoped,
                     unscoped,
                 },
+                is_legacy_fingerprints: false,
                 entries,
                 reasons,
                 legacy_reasons,
@@ -336,10 +341,80 @@ fn read_existing(path: &Path) -> Result<Option<ParsedBaseline>> {
     Ok(Some(parsed))
 }
 
+fn normalize_workspace_file(package_prefix: &str, file: &str) -> String {
+    let combined = if package_prefix.is_empty() {
+        Path::new(file).to_path_buf()
+    } else {
+        Path::new(package_prefix).join(file)
+    };
+    let mut parts: Vec<String> = Vec::new();
+    for component in combined.components() {
+        match component {
+            std::path::Component::Normal(name) => {
+                parts.push(name.to_string_lossy().into_owned());
+            }
+            std::path::Component::ParentDir => {
+                if parts.pop().is_none() {
+                    parts.push("..".to_string());
+                }
+            }
+            std::path::Component::CurDir => {}
+            std::path::Component::RootDir | std::path::Component::Prefix(_) => {}
+        }
+    }
+    parts.join("/")
+}
+
+struct BaselineWriteLock(std::path::PathBuf);
+
+impl BaselineWriteLock {
+    fn acquire(path: &Path) -> Result<Self> {
+        let parent = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let file_name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("baseline");
+        let lock_path = parent.join(format!(".{file_name}.tmt-lock"));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            match std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&lock_path)
+            {
+                Ok(_) => return Ok(Self(lock_path)),
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                    if std::time::Instant::now() >= deadline {
+                        anyhow::bail!(
+                            "timed out waiting for baseline write lock {}",
+                            lock_path.display()
+                        );
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                Err(err) => {
+                    return Err(err).with_context(|| {
+                        format!("acquiring baseline lock {}", lock_path.display())
+                    });
+                }
+            }
+        }
+    }
+}
+
+impl Drop for BaselineWriteLock {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
 fn entry_in_evaluated_scope(
     entry: &BaselineEntry,
     package: &str,
-    package_path: &str,
+    workspace_package_prefix: &str,
     partial: Option<&PartialScope<'_>>,
 ) -> bool {
     // Entries belonging to another package are always outside this package's scope.
@@ -364,11 +439,12 @@ fn entry_in_evaluated_scope(
         let ws_file = if !entry.workspace_file.is_empty() {
             entry.workspace_file.clone()
         } else {
-            format!("{package_path}{}", entry.file)
+            normalize_workspace_file(workspace_package_prefix, &entry.file)
         };
         let touches = match entry.line {
             Some(line) => scope.touches(&ws_file, line, line),
-            None => scope.touches(&ws_file, 1, usize::MAX),
+            // Legacy v3 entry without line metadata: only prune when the whole file was in scope.
+            None => scope.covers_whole_file(&ws_file),
         };
         if !touches {
             return false;
@@ -379,19 +455,32 @@ fn entry_in_evaluated_scope(
 
 /// Writes or merges findings for one package into a v3 baseline file.
 ///
+/// - `workspace_package_prefix` is the package directory relative to the Cargo workspace root
+///   (e.g. `"crates/pricing"` or `""`), used to normalize `workspace_file` consistently with `Scope`.
 /// - When `partial` is `Some`, existing entries outside the evaluated scope (and entries
-///   from other packages) are preserved along with their reasons.
-/// - When `single_package` is `Some(pkg)` and no other package's entries exist in the file,
+///   from other packages) are preserved along with their reasons. Legacy v1 fingerprint
+///   baselines cannot be partially merged and are rejected without modifying the file.
+/// - When `single_package` is `Some(pkg)` and all resulting entries belong to `pkg`,
 ///   the top-level `package` metadata is set so misdirected single-package baselines are caught.
 pub fn write_scoped(
     path: &Path,
     package: &str,
-    package_path: &str,
+    workspace_package_prefix: &str,
     findings: &[Finding],
     partial: Option<&PartialScope<'_>>,
     single_package: Option<&str>,
 ) -> Result<WriteSummary> {
+    let _lock = BaselineWriteLock::acquire(path)?;
     let existing = read_existing(path)?;
+    if let Some(parsed) = &existing
+        && parsed.is_legacy_fingerprints
+        && partial.is_some()
+    {
+        anyhow::bail!(
+            "cannot partially update legacy v1 fingerprint baseline {} (run a full package analysis without scope filters to migrate it to v3)",
+            path.display()
+        );
+    }
     let (existing_entries, reasons, legacy_reasons) = match existing {
         Some(parsed) => (parsed.entries, parsed.reasons, parsed.legacy_reasons),
         None => (vec![], BTreeMap::new(), BTreeMap::new()),
@@ -401,7 +490,7 @@ pub fn write_scoped(
     let mut preserved = 0usize;
     let mut in_scope_existing = 0usize;
     for entry in existing_entries {
-        if entry_in_evaluated_scope(&entry, package, package_path, partial) {
+        if entry_in_evaluated_scope(&entry, package, workspace_package_prefix, partial) {
             in_scope_existing += 1;
         } else {
             by_key
@@ -417,11 +506,7 @@ pub fn write_scoped(
         let pkg = package.to_string();
         let key = (pkg.clone(), at.id.clone());
         new_keys.insert(key.clone());
-        let workspace_file = if package_path.is_empty() {
-            at.file.clone()
-        } else {
-            format!("{package_path}{}", at.file)
-        };
+        let workspace_file = normalize_workspace_file(workspace_package_prefix, &at.file);
         let reason = reasons
             .get(&key)
             .or_else(|| legacy_reasons.get(&at.id))
@@ -452,10 +537,10 @@ pub fn write_scoped(
         if pkg.is_empty() {
             return None;
         }
-        let has_other_pkg = entries
+        let has_other_or_unscoped = entries
             .iter()
-            .any(|e| !e.package.is_empty() && e.package != pkg);
-        (!has_other_pkg).then(|| pkg.to_string())
+            .any(|e| e.package.is_empty() || e.package != pkg);
+        (!has_other_or_unscoped).then(|| pkg.to_string())
     });
 
     let mut text = render_entries(&entries, top_level_package.as_deref());
