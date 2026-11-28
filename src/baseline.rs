@@ -365,7 +365,11 @@ fn normalize_workspace_file(package_prefix: &str, file: &str) -> String {
     parts.join("/")
 }
 
-struct BaselineWriteLock(std::path::PathBuf);
+/// OS-enforced advisory/exclusive file lock around baseline read-merge-write cycles.
+/// Automatically released by the OS even if the holder process is forcefully terminated.
+struct BaselineWriteLock {
+    _file: std::fs::File,
+}
 
 impl BaselineWriteLock {
     fn acquire(path: &Path) -> Result<Self> {
@@ -380,13 +384,9 @@ impl BaselineWriteLock {
         let lock_path = parent.join(format!(".{file_name}.tmt-lock"));
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         loop {
-            match std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&lock_path)
-            {
-                Ok(_) => return Ok(Self(lock_path)),
-                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+            match crate::work_lock::acquire(&lock_path) {
+                Ok(file) => return Ok(Self { _file: file }),
+                Err(err) if crate::work_lock::contended(&err) => {
                     if std::time::Instant::now() >= deadline {
                         anyhow::bail!(
                             "timed out waiting for baseline write lock {}",
@@ -402,12 +402,6 @@ impl BaselineWriteLock {
                 }
             }
         }
-    }
-}
-
-impl Drop for BaselineWriteLock {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
     }
 }
 
@@ -428,8 +422,8 @@ fn entry_in_evaluated_scope(
     if partial.preserve_all_existing {
         return false;
     }
-    if entry.file.is_empty() {
-        // Legacy ID-only entry without file metadata: preserve safely on partial runs.
+    // On partial updates, never prune entries whose owning package or file is unknown.
+    if (!package.is_empty() && entry.package.is_empty()) || entry.file.is_empty() {
         return false;
     }
     if crate::scope::matches_any_glob(partial.exclude_files, &entry.file) {
@@ -441,12 +435,9 @@ fn entry_in_evaluated_scope(
         } else {
             normalize_workspace_file(workspace_package_prefix, &entry.file)
         };
-        let touches = match entry.line {
-            Some(line) => scope.touches(&ws_file, line, line),
-            // Legacy v3 entry without line metadata: only prune when the whole file was in scope.
-            None => scope.covers_whole_file(&ws_file),
-        };
-        if !touches {
+        // Only prune existing entries when the entire file was in scope; a narrow line
+        // range may miss an entry whose line number shifted after earlier edits.
+        if !scope.covers_whole_file(&ws_file) {
             return false;
         }
     }

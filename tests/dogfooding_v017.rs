@@ -791,4 +791,67 @@ fn review_hardening_traversal_v1_protection_and_unscoped_baseline_merge() {
             .any(|e| e["id"] == "legacy-unscoped-id" && e["reason"] == "kept for other pkg"),
         "updated: {updated:#}"
     );
+
+    // 5. A narrow line-range partial update preserves existing entries even if their saved line
+    //    overlaps the narrowed range (protects shifted findings and their reasons).
+    let shifted_bl = ws.join("shifted-line.json");
+    fs::write(
+        &shifted_bl,
+        serde_json::json!({
+            "version": 3,
+            "package": "pricing",
+            "findings": [{
+                "id": "shifted-entry-id",
+                "package": "pricing",
+                "workspace_file": "crates/pricing/src/lib.rs",
+                "file": "src/lib.rs",
+                "line": 1,
+                "code": "moved >= 10",
+                "reason": "do not drop on narrow line scope"
+            }]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let (code, _, stderr) = tmt(
+        &ws,
+        &[
+            "-p",
+            "pricing",
+            "--lines",
+            "src/lib.rs:1",
+            "--write-baseline",
+            shifted_bl.to_str().unwrap(),
+            "--quiet",
+        ],
+    );
+    assert_eq!(code, 0, "stderr: {stderr}");
+    let after_shifted: Value =
+        serde_json::from_str(&fs::read_to_string(&shifted_bl).unwrap()).unwrap();
+    assert!(
+        after_shifted["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["id"] == "shifted-entry-id"
+                && e["reason"] == "do not drop on narrow line scope"),
+        "after_shifted: {after_shifted:#}"
+    );
+
+    // 6. A stale lock file left behind on disk does not block subsequent baseline writes.
+    let stale_lock = ws.join(".shifted-line.json.tmt-lock");
+    fs::write(&stale_lock, b"stale").unwrap();
+    let (code, _, stderr) = tmt(
+        &ws,
+        &[
+            "-p",
+            "pricing",
+            "--lines",
+            "src/lib.rs:1",
+            "--write-baseline",
+            shifted_bl.to_str().unwrap(),
+            "--quiet",
+        ],
+    );
+    assert_eq!(code, 0, "stderr: {stderr}");
 }
