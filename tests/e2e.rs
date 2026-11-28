@@ -4388,7 +4388,7 @@ fn a_finding_is_known_by_where_it_is() {
     let baseline_arg = baseline.to_str().unwrap();
     tmt(&dir, &["--quiet", "--write-baseline", baseline_arg]);
     let written: Value = serde_json::from_str(&fs::read_to_string(&baseline).unwrap()).unwrap();
-    assert_eq!(written["version"], 2);
+    assert_eq!(written["version"], 3);
     let source = fs::read_to_string(dir.join("src/lib.rs")).unwrap();
     let moved = source.replace(
         "pub fn first(",

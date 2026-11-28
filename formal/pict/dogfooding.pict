@@ -1,0 +1,9 @@
+# Suppression, baseline reasons, and file exclusion (src/baseline.rs, src/scope.rs, src/driver/mod.rs).
+# ExcludeFile: whether the file matches --exclude-file / exclude_file.
+# InlineIgnore: // tmt:ignore directive covering the finding's line.
+# BaselineEntry: whether the finding ID is present in --baseline and in what form.
+# FindingKind: kind of the finding produced on that line.
+ExcludeFile:   none, exact, glob_star, glob_doublestar
+InlineIgnore:  none, all, matching_kind, other_kind, unknown_kind
+BaselineEntry: none, legacy_string, object_with_reason, object_empty_reason, unmatched
+FindingKind:   input_gap, assertion_gap, survivor

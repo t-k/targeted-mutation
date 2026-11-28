@@ -116,7 +116,7 @@ SURVIVOR  src/lib.rs:21:5
   add a test with `assert_eq!(fee(10080, 125), 126);`
 ```
 
-> **Security note:** `cargo tmt` builds and runs the target crate's tests and build scripts, just as `cargo test` does. Run it only on code you trust.
+> **Security note:** `cargo tmt` builds and runs the target crate's tests and build scripts, just as `cargo test` does. Run it only on code you trust. Note also that a mutation can alter endpoint-selection branches (for example turning off a test fake override and falling back to a real service URL), so keep live credentials and reachable production endpoints out of your test environment.
 
 ---
 
@@ -395,6 +395,7 @@ Options are grouped into the same six workflow sections shown by `cargo tmt --he
 | `--workspace` | Analyse all workspace members |
 | `--since <REV>` | Analyse only code changed since `REV`, plus untracked files |
 | `--lines <FILE:FROM-TO>` | Analyse only specific lines (`FILE:FROM-TO`, `FILE:LINE`, or `FILE`, relative to each package; repeatable) |
+| `--exclude-file <PATTERN>` | Exclude matching package-relative files from mutation (`*`, `?`, `**` globs; repeatable; also `exclude_file` in `tmt.toml`) |
 | `--config <FILE>` | Load configuration from `FILE` instead of auto-discovering `tmt.toml` |
 | `--no-config` | Disable automatic discovery of `tmt.toml`, `.config/tmt.toml`, and `.cargo/tmt.toml` |
 
@@ -441,8 +442,8 @@ Options are grouped into the same six workflow sections shown by `cargo tmt --he
 | `--write-baseline <FILE>` | Write this run's findings to `FILE` for future `--baseline` runs |
 
 - **JSON schema & terminal safety:** Single-package JSON, `--list --format json`, `--workspace --format json`, and every `--format jsonl` record include a top-level `"schema_version": 1`. Terminal text output and stderr diagnostics sanitize ANSI escape sequences, control characters, BiDi overrides, and embedded newlines from untrusted project strings while keeping JSON/JSONL/SARIF lossless.
-- **Inline suppressions:** Add `// tmt:ignore <reason>` on the line itself (applies to that line only) or on a standalone comment line directly above (applies to the next line).
-- **Stable baseline IDs:** Baseline v2 identifies findings by `(kind, file, item, code, occurrence)` without line numbers or mutant wording, so findings survive edits and moves (legacy fingerprint files are still read). Suppressed findings do not affect exit status.
+- **Inline suppressions:** Add `// tmt:ignore <reason>` on the line itself (applies to that line only) or on a standalone comment line directly above (applies to the next line). Narrow suppression to specific finding kinds with `// tmt:ignore[input_gap] <reason>` (comma-separated: `input_gap`, `assertion_gap`, `survivor`; hyphenated forms such as `input-gap` are also accepted).
+- **Stable baseline IDs & reasons:** Baseline v3 identifies findings by `(kind, file, item, code, occurrence)` without line numbers or mutant wording, so findings survive edits and moves. `--write-baseline` writes structured entries with context (`kind`, `file`, `item`, `code`, `survivors`) and a `reason` field, preserving existing non-empty `reason` values when regenerating the file (legacy v2 string lists and v1 fingerprint arrays are still read; if an existing baseline file is malformed or unreadable, `--write-baseline` fails without overwriting it). Suppressed findings do not affect exit status.
 - **SARIF 2.1.0:** Emits repo-root-relative URIs, `partialFingerprints`, `properties.analysis` / `properties.audit`, and rules for input gaps, assertion gaps, survivors, unstable predictions, weakened tests, and audit disagreements. With `--workspace`, emits one run per package (`executionSuccessful: false` on member errors).
 
 #### Performance & Cargo Build

@@ -44,62 +44,299 @@ impl Baseline {
 }
 
 /// The version of the file [`write`] writes.
-const VERSION: u64 = 2;
+const VERSION: u64 = 3;
+/// Earlier v2 format (list of finding ID strings).
+const LEGACY_V2: u64 = 2;
+/// Upper bound on reading an existing baseline file before rewriting it (16 MiB).
+const MAX_BASELINE_BYTES: u64 = 16 * 1024 * 1024;
+
+/// One structured entry in a v3 baseline file.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BaselineEntry {
+    pub id: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub kind: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub file: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub item: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub code: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub survivors: Vec<String>,
+    #[serde(default)]
+    pub reason: String,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(untagged)]
+enum RawBaselineEntry {
+    Id(String),
+    Detailed(BaselineEntry),
+}
+
+fn read_regular_baseline(path: &Path) -> Result<String> {
+    use std::io::Read as _;
+
+    let metadata = std::fs::symlink_metadata(path)
+        .with_context(|| format!("inspecting {}", path.display()))?;
+    if !metadata.is_file() {
+        anyhow::bail!("{} is not a regular file", path.display());
+    }
+    let file = std::fs::File::open(path).with_context(|| format!("reading {}", path.display()))?;
+    let mut text = String::new();
+    file.take(MAX_BASELINE_BYTES + 1)
+        .read_to_string(&mut text)
+        .with_context(|| format!("reading {}", path.display()))?;
+    if text.len() as u64 > MAX_BASELINE_BYTES {
+        anyhow::bail!(
+            "{} exceeds maximum baseline size of {MAX_BASELINE_BYTES} bytes",
+            path.display()
+        );
+    }
+    Ok(text)
+}
 
 /// Reads a baseline: the object [`write`] writes, or the list of fingerprints earlier
 /// versions wrote.
 pub fn load(path: &Path) -> Result<Baseline> {
-    let text =
-        std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
+    let text = read_regular_baseline(path)?;
     parse(&text).with_context(|| format!("{} is not a tmt baseline", path.display()))
 }
 
 fn parse(text: &str) -> Result<Baseline> {
+    parse_with_reasons(text).map(|(baseline, _)| baseline)
+}
+
+fn parse_with_reasons(text: &str) -> Result<(Baseline, BTreeMap<String, String>)> {
     let mut value: serde_json::Value = serde_json::from_str(text)?;
     if value.is_array() {
-        return Ok(Baseline::Fingerprints(serde_json::from_value(value)?));
+        return Ok((
+            Baseline::Fingerprints(serde_json::from_value(value)?),
+            BTreeMap::new(),
+        ));
     }
     match value["version"].as_u64() {
-        Some(VERSION) => Ok(Baseline::Ids(serde_json::from_value(
-            value["findings"].take(),
-        )?)),
+        Some(LEGACY_V2) => {
+            let ids: BTreeSet<String> = serde_json::from_value(value["findings"].take())?;
+            Ok((Baseline::Ids(ids), BTreeMap::new()))
+        }
+        Some(VERSION) => {
+            let entries: Vec<RawBaselineEntry> = serde_json::from_value(value["findings"].take())?;
+            let mut ids = BTreeSet::new();
+            let mut reasons = BTreeMap::new();
+            for entry in entries {
+                match entry {
+                    RawBaselineEntry::Id(id) => {
+                        ids.insert(id);
+                    }
+                    RawBaselineEntry::Detailed(entry) => {
+                        if !entry.reason.is_empty() {
+                            reasons.insert(entry.id.clone(), entry.reason);
+                        }
+                        ids.insert(entry.id);
+                    }
+                }
+            }
+            Ok((Baseline::Ids(ids), reasons))
+        }
         Some(other) => anyhow::bail!("version {other} of the format is not known to this tmt"),
         None => anyhow::bail!("neither a list nor an object with a version"),
     }
 }
 
-pub fn write(path: &Path, findings: &[Finding]) -> Result<()> {
-    let mut text = render(findings);
-    text.push('\n');
-    std::fs::write(path, text).with_context(|| format!("writing {}", path.display()))
+fn existing_reasons(path: &Path) -> Result<BTreeMap<String, String>> {
+    match std::fs::symlink_metadata(path) {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(BTreeMap::new()),
+        Err(err) => return Err(err).with_context(|| format!("inspecting {}", path.display())),
+        Ok(meta) if !meta.is_file() => {
+            anyhow::bail!(
+                "refusing to overwrite non-regular baseline path {}",
+                path.display()
+            );
+        }
+        Ok(_) => {}
+    }
+    let text = read_regular_baseline(path)?;
+    let (_, reasons) = parse_with_reasons(&text).with_context(|| {
+        format!(
+            "cannot preserve reasons from existing baseline {} (fix or remove it before rewriting)",
+            path.display()
+        )
+    })?;
+    Ok(reasons)
 }
 
+pub fn write(path: &Path, findings: &[Finding]) -> Result<()> {
+    let reasons = existing_reasons(path)?;
+    let mut text = render_with_reasons(findings, &reasons);
+    text.push('\n');
+    if text.len() as u64 > MAX_BASELINE_BYTES {
+        anyhow::bail!(
+            "baseline {} would exceed maximum size of {MAX_BASELINE_BYTES} bytes",
+            path.display()
+        );
+    }
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("baseline");
+    let tmp = parent.join(format!(
+        ".{file_name}.tmt-tmp-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos())
+    ));
+    if let Err(err) = std::fs::write(&tmp, &text) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err).with_context(|| format!("writing {}", path.display()));
+    }
+    if let Err(err) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err).with_context(|| format!("replacing {}", path.display()));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
 fn render(findings: &[Finding]) -> String {
+    render_with_reasons(findings, &BTreeMap::new())
+}
+
+fn render_with_reasons(
+    findings: &[Finding],
+    existing_reasons: &BTreeMap<String, String>,
+) -> String {
     #[derive(serde::Serialize)]
-    struct BaselineFile<'a> {
-        findings: BTreeSet<&'a str>,
+    struct BaselineFile {
+        findings: Vec<BaselineEntry>,
         version: u64,
     }
 
-    let ids: BTreeSet<&str> = findings
-        .iter()
-        .map(|finding| {
-            let at = finding.at();
-            at.id.as_str()
-        })
-        .collect();
+    let mut by_id: BTreeMap<String, BaselineEntry> = BTreeMap::new();
+    for finding in findings {
+        let at = finding.at();
+        by_id.entry(at.id.clone()).or_insert_with(|| BaselineEntry {
+            id: at.id.clone(),
+            kind: finding.kind().to_string(),
+            file: at.file.clone(),
+            item: at.item.clone(),
+            code: at.code.clone(),
+            survivors: finding.survivors().to_vec(),
+            reason: existing_reasons.get(&at.id).cloned().unwrap_or_default(),
+        });
+    }
     serde_json::to_string_pretty(&BaselineFile {
-        findings: ids,
+        findings: by_id.into_values().collect(),
         version: VERSION,
     })
-    .expect("strings serialise")
+    .expect("baseline entries serialise")
 }
 
-/// Lines covered by a `// tmt:ignore` comment, with the reason given after it. A
+/// Which finding kinds a `// tmt:ignore` comment suppresses on a line.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum IgnoreScope {
+    /// Suppresses all finding kinds on the line (`// tmt:ignore ...`).
+    All,
+    /// Suppresses only the named finding kinds (`// tmt:ignore[input_gap, ...] ...`).
+    Kinds(BTreeSet<String>),
+}
+
+/// Parsed `// tmt:ignore` directive(s) effective on a single source line.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LineIgnore {
+    pub scope: IgnoreScope,
+    pub reason: String,
+}
+
+impl LineIgnore {
+    pub fn matches_kind(&self, kind: &str) -> bool {
+        match &self.scope {
+            IgnoreScope::All => true,
+            IgnoreScope::Kinds(kinds) => kinds.contains(kind),
+        }
+    }
+
+    fn merge(&mut self, other: LineIgnore) {
+        match (&mut self.scope, other.scope) {
+            (IgnoreScope::All, IgnoreScope::All) => {
+                // Later (inline) unscoped comment overrides standalone line above.
+                self.reason = other.reason;
+            }
+            (IgnoreScope::All, IgnoreScope::Kinds(_)) => {}
+            (slot, IgnoreScope::All) => {
+                *slot = IgnoreScope::All;
+                // An inline unscoped directive supersedes a kind-scoped reason from above.
+                self.reason = other.reason;
+            }
+            (IgnoreScope::Kinds(existing), IgnoreScope::Kinds(extra)) => {
+                existing.extend(extra);
+                if !other.reason.is_empty() {
+                    self.reason = other.reason;
+                }
+            }
+        }
+    }
+}
+
+fn parse_ignore_comment(comment: &str) -> Option<LineIgnore> {
+    let rest = comment.trim_start().strip_prefix("tmt:ignore")?;
+    if let Some(bracketed) = rest.strip_prefix('[') {
+        let close = bracketed.find(']')?;
+        let inside = &bracketed[..close];
+        let after = &bracketed[close + 1..];
+        if !(after.is_empty() || after.starts_with(|c: char| c.is_whitespace() || c == ':')) {
+            return None;
+        }
+        let mut kinds = BTreeSet::new();
+        for token in inside.split(',') {
+            let normalized = token.trim().replace('-', "_");
+            if matches!(
+                normalized.as_str(),
+                "input_gap" | "assertion_gap" | "survivor"
+            ) {
+                kinds.insert(normalized);
+            }
+        }
+        let reason = after.trim_start_matches(':').trim().to_string();
+        return Some(LineIgnore {
+            scope: IgnoreScope::Kinds(kinds),
+            reason,
+        });
+    }
+    if rest.is_empty() || rest.starts_with(|c: char| c.is_whitespace() || c == ':') {
+        let reason = rest.trim_start_matches(':').trim().to_string();
+        return Some(LineIgnore {
+            scope: IgnoreScope::All,
+            reason,
+        });
+    }
+    None
+}
+
+/// Lines covered by an unscoped `// tmt:ignore` comment, with the reason given after it. A
 /// standalone comment line covers its own line and the next one (so it can sit above the
-/// code); an end-of-line comment covers only its own line.
+/// code); an end-of-line comment covers only its own line. For kind-scoped directives
+/// (`// tmt:ignore[input_gap]`), use [`line_ignores`].
 pub fn ignored_lines(source: &str) -> BTreeMap<usize, String> {
-    let mut ignored = BTreeMap::new();
+    line_ignores(source)
+        .into_iter()
+        .filter(|(_, ignore)| matches!(ignore.scope, IgnoreScope::All))
+        .map(|(line, ignore)| (line, ignore.reason))
+        .collect()
+}
+
+/// Lines covered by `// tmt:ignore` or `// tmt:ignore[kind, ...]` comments.
+/// A standalone comment line covers its own line and the next one; an end-of-line
+/// comment covers only its own line. Multiple directives targeting the same line are merged.
+pub fn line_ignores(source: &str) -> BTreeMap<usize, LineIgnore> {
+    let mut ignored: BTreeMap<usize, LineIgnore> = BTreeMap::new();
     let bytes = source.as_bytes();
     let mut i = 0;
     let mut line = 1usize;
@@ -135,15 +372,17 @@ pub fn ignored_lines(source: &str) -> BTreeMap<usize, String> {
                     end += 1;
                 }
                 let comment = &source[comment_start..end];
-                if let Some(rest) = comment.trim_start().strip_prefix("tmt:ignore")
-                    && (rest.is_empty()
-                        || rest.starts_with(|c: char| c.is_whitespace() || c == ':'))
-                {
-                    let reason = rest.trim_start_matches(':').trim().to_string();
+                if let Some(directive) = parse_ignore_comment(comment) {
                     let standalone = source[line_start..i].trim().is_empty();
-                    ignored.insert(line, reason.clone());
+                    ignored
+                        .entry(line)
+                        .and_modify(|existing| existing.merge(directive.clone()))
+                        .or_insert_with(|| directive.clone());
                     if standalone {
-                        ignored.entry(line + 1).or_insert(reason);
+                        ignored
+                            .entry(line + 1)
+                            .and_modify(|existing| existing.merge(directive.clone()))
+                            .or_insert(directive);
                     }
                 }
                 i = end;
@@ -301,14 +540,15 @@ mod tests {
         assert!(baseline.knows(&one) && baseline.knows(&other));
         assert!(!baseline.knows(&named("x", &["`a >= b`", "the negation"])));
         // Anything else is refused, with a later version said to be one.
-        let later = parse(r#"{"version": 3, "findings": []}"#).unwrap_err();
-        assert!(later.to_string().contains("version 3"), "{later}");
+        let later = parse(r#"{"version": 4, "findings": []}"#).unwrap_err();
+        assert!(later.to_string().contains("version 4"), "{later}");
         for bad in [
             "{}",
             "3",
             r#"{"version": 2}"#,
             r#"{"version": 2, "findings": null}"#,
             r#"{"version": 2, "findings": [1]}"#,
+            r#"{"version": 3, "findings": [1]}"#,
             r#"["a", 1]"#,
         ] {
             assert!(parse(bad).is_err(), "{bad}");
@@ -350,6 +590,7 @@ mod tests {
     fn baseline_round_trip() {
         let path =
             std::env::temp_dir().join(format!("tmt-baseline-test-{}.json", std::process::id()));
+        let _ = std::fs::remove_file(&path);
         let mut findings = vec![
             gap(1, "a > b", &["`a >= b`"]),
             gap(2, "x();", &["delete `x();`"]),
@@ -359,22 +600,155 @@ mod tests {
                 unreachable!()
             };
             at.id = format!("id-{index}-é\n");
+            at.item = format!("fn_{index}");
         }
         findings.reverse();
         findings.push(findings[0].clone());
         write(&path, &findings).unwrap();
-        assert_eq!(
-            std::fs::read_to_string(&path).unwrap(),
-            "{\n  \"findings\": [\n    \"id-0-é\\n\",\n    \"id-1-é\\n\"\n  ],\n  \"version\": 2\n}\n"
-        );
+        let written: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(written["version"], 3);
+        let entries = written["findings"].as_array().unwrap();
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0]["id"], "id-0-é\n");
+        assert_eq!(entries[0]["kind"], "assertion_gap");
+        assert_eq!(entries[0]["file"], "src/lib.rs");
+        assert_eq!(entries[0]["item"], "fn_0");
+        assert_eq!(entries[0]["code"], "a > b");
+        assert_eq!(entries[0]["survivors"], serde_json::json!(["`a >= b`"]));
+        assert_eq!(entries[0]["reason"], "");
+        assert_eq!(entries[1]["id"], "id-1-é\n");
+
+        // Adding a reason in the file is preserved on subsequent `write` calls.
+        let mut edited = written.clone();
+        edited["findings"][0]["reason"] = serde_json::json!("equivalent in domain");
+        std::fs::write(&path, serde_json::to_string_pretty(&edited).unwrap()).unwrap();
+        write(&path, &findings).unwrap();
+        let rewritten: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(rewritten["findings"][0]["reason"], "equivalent in domain");
+        assert_eq!(rewritten["findings"][1]["reason"], "");
+
         let loaded = load(&path).unwrap();
         let ids: BTreeSet<String> = ["id-0-é\n", "id-1-é\n"].map(str::to_string).into();
         assert_eq!(loaded, Baseline::Ids(ids));
         assert!(findings.iter().all(|f| loaded.knows(f)));
+
+        // Malformed existing baseline is never silently overwritten.
+        let broken = r#"{"version": 3, "findings": [{"id": "id-0", "reasons": "typo"}]}"#;
+        std::fs::write(&path, broken).unwrap();
+        assert!(write(&path, &findings).is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), broken);
+
         std::fs::write(&path, "not json").unwrap();
         assert!(load(&path).is_err());
+        assert!(write(&path, &findings).is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "not json");
         std::fs::remove_file(&path).unwrap();
         assert!(load(&path).is_err());
+    }
+
+    #[test]
+    fn baseline_accepts_legacy_strings_and_structured_entries_mixed() {
+        let v2 = r#"{"version": 2, "findings": ["v2-id"]}"#;
+        assert_eq!(
+            parse(v2).unwrap(),
+            Baseline::Ids(["v2-id"].map(str::to_string).into())
+        );
+
+        let mixed = r#"{
+  "version": 3,
+  "findings": [
+    "legacy-id",
+    {
+      "id": "structured-id",
+      "kind": "input_gap",
+      "file": "src/lib.rs",
+      "code": "x > 0",
+      "survivors": ["`x >= 0`"],
+      "reason": "zero is unreachable"
+    }
+  ]
+}"#;
+        let (baseline, reasons) = parse_with_reasons(mixed).unwrap();
+        assert_eq!(
+            baseline,
+            Baseline::Ids(["legacy-id", "structured-id"].map(str::to_string).into())
+        );
+        assert_eq!(
+            reasons.get("structured-id").map(String::as_str),
+            Some("zero is unreachable")
+        );
+        assert!(!reasons.contains_key("legacy-id"));
+
+        // Unknown fields in structured entries are rejected to catch typos like `reasons`.
+        let typo = r#"{"version": 3, "findings": [{"id": "x", "reasons": "typo"}]}"#;
+        assert!(parse(typo).is_err());
+        let missing_id = r#"{"version": 3, "findings": [{"reason": "no id"}]}"#;
+        assert!(parse(missing_id).is_err());
+    }
+
+    #[test]
+    fn selective_ignore_comments() {
+        let source = "\
+fn f() {
+    // tmt:ignore[input_gap] boundary is equivalent
+    if a >= b { a } else { b }
+    let x = 1; // tmt:ignore[assertion-gap, survivor]: intentional
+    // tmt:ignore[input_gap] above
+    let y = 2; // tmt:ignore[assertion_gap] inline
+    // tmt:ignore[unknown_kind] should not suppress anything
+    let z = 3;
+    let empty = 4; // tmt:ignore[] empty list
+    let unclosed = 5; // tmt:ignore[input_gap missing bracket
+    let attached = 6; // tmt:ignore[input_gap]extra
+}
+";
+        let ignores = line_ignores(source);
+        // Line 2 & 3: input_gap only
+        assert!(ignores[&3].matches_kind("input_gap"));
+        assert!(!ignores[&3].matches_kind("assertion_gap"));
+        assert!(!ignores[&3].matches_kind("survivor"));
+        assert_eq!(ignores[&3].reason, "boundary is equivalent");
+
+        // Line 4: hyphenated assertion-gap + survivor
+        assert!(!ignores[&4].matches_kind("input_gap"));
+        assert!(ignores[&4].matches_kind("assertion_gap"));
+        assert!(ignores[&4].matches_kind("survivor"));
+        assert_eq!(ignores[&4].reason, "intentional");
+
+        // Line 6: merged from standalone line 5 + inline line 6
+        assert!(ignores[&6].matches_kind("input_gap"));
+        assert!(ignores[&6].matches_kind("assertion_gap"));
+        assert!(!ignores[&6].matches_kind("survivor"));
+
+        // Line 8: unknown kind matches nothing (safe side)
+        assert!(!ignores[&8].matches_kind("input_gap"));
+        assert!(!ignores[&8].matches_kind("assertion_gap"));
+        assert!(!ignores[&8].matches_kind("survivor"));
+
+        // Line 9: empty brackets match nothing (safe side)
+        assert!(!ignores[&9].matches_kind("input_gap"));
+
+        // Line 10 & 11: malformed syntax is not recognized
+        assert!(!ignores.contains_key(&10));
+        assert!(!ignores.contains_key(&11));
+
+        // Legacy `ignored_lines` excludes kind-scoped directives.
+        assert!(ignored_lines(source).is_empty());
+
+        // Standalone + inline overlap: inline unscoped reason takes precedence.
+        let overlap = "\
+fn g() {
+    // tmt:ignore above
+    let a = 1; // tmt:ignore inline
+    // tmt:ignore[input_gap] scoped above
+    let b = 2; // tmt:ignore unscoped inline
+}
+";
+        let legacy = ignored_lines(overlap);
+        assert_eq!(legacy.get(&3).map(String::as_str), Some("inline"));
+        assert_eq!(legacy.get(&5).map(String::as_str), Some("unscoped inline"));
     }
 
     #[test]

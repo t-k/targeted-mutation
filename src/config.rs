@@ -51,6 +51,7 @@ pub enum TestTool {
 #[serde(deny_unknown_fields)]
 pub struct Settings {
     // ── Mutation Mode ─────────────────────────────────────────────────────────
+    pub exclude_file: Option<Vec<String>>,
     pub rebuild: Option<bool>,
     pub source_only: Option<bool>,
     pub error: Option<Vec<String>>,
@@ -532,6 +533,7 @@ impl Settings {
 
     fn validate_decoded_strings(&self, context: &str) -> Result<()> {
         for (field, list) in [
+            ("exclude_file", self.exclude_file.as_deref()),
             ("error", self.error.as_deref()),
             ("also_test", self.also_test.as_deref()),
             ("test", self.test.as_deref()),
@@ -577,6 +579,16 @@ impl Settings {
     /// Validates a single configuration layer (value ranges, syntax, and intra-layer conflicts).
     pub fn validate_layer(&self, context: &str) -> Result<()> {
         self.validate_decoded_strings(context)?;
+        if let Some(patterns) = &self.exclude_file {
+            for pattern in patterns {
+                if pattern.trim().is_empty() {
+                    bail!("{context}: `exclude_file` pattern must not be empty");
+                }
+                if pattern.len() > 4096 {
+                    bail!("{context}: `exclude_file` pattern exceeds 4096 bytes");
+                }
+            }
+        }
         if self.jobs == Some(0) {
             bail!("{context}: `jobs` must be at least 1");
         }
@@ -638,6 +650,10 @@ impl Settings {
     /// mode switches in `upper` clear mutually exclusive lower-layer settings.
     pub fn overlay(&self, upper: &Settings) -> Settings {
         let mut out = Settings {
+            exclude_file: upper
+                .exclude_file
+                .clone()
+                .or_else(|| self.exclude_file.clone()),
             rebuild: upper.rebuild.or(self.rebuild),
             source_only: upper.source_only.or(self.source_only),
             error: upper.error.clone().or_else(|| self.error.clone()),
@@ -1341,5 +1357,53 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         let _ = fs::remove_dir_all(&virt_empty);
         let _ = fs::remove_dir_all(&virt_single);
+    }
+
+    #[test]
+    fn exclude_file_config_parses_overlays_and_rejects_invalid_values() {
+        let cfg = parse_config(
+            r#"
+exclude_file = ["src/generated.rs", "src/fixtures/**"]
+
+[package.demo]
+exclude_file = ["src/sample.rs"]
+
+[package.cleared]
+exclude_file = []
+"#,
+            "tmt.toml",
+        )
+        .unwrap();
+        let loaded = LoadedConfig {
+            path: PathBuf::from("tmt.toml"),
+            base_dir: PathBuf::from("."),
+            file: cfg,
+        };
+        let top = loaded.resolve(None, &Settings::default()).unwrap();
+        assert_eq!(
+            top.exclude_file,
+            Some(vec!["src/generated.rs".into(), "src/fixtures/**".into()])
+        );
+        let demo = loaded.resolve(Some("demo"), &Settings::default()).unwrap();
+        assert_eq!(demo.exclude_file, Some(vec!["src/sample.rs".into()]));
+        let cleared = loaded
+            .resolve(Some("cleared"), &Settings::default())
+            .unwrap();
+        assert_eq!(cleared.exclude_file, Some(vec![]));
+        let cli_override = loaded
+            .resolve(
+                Some("demo"),
+                &Settings {
+                    exclude_file: Some(vec!["src/cli.rs".into()]),
+                    ..Settings::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(cli_override.exclude_file, Some(vec!["src/cli.rs".into()]));
+
+        // Empty or control-character patterns are rejected.
+        assert!(parse_config("exclude_file = [\"\"]\n", "tmt.toml").is_err());
+        assert!(parse_config("exclude_file = [\"   \"]\n", "tmt.toml").is_err());
+        assert!(parse_config("exclude_file = [\"src/\\u0000.rs\"]\n", "tmt.toml").is_err());
     }
 }

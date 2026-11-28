@@ -336,6 +336,113 @@ pub fn line_of(source: &str, offset: usize) -> usize {
         + 1
 }
 
+/// Normalizes a package-relative path or glob pattern without leading `./`.
+/// Backslashes are treated as path separators only on Windows so Unix filenames
+/// containing literal `\` are not conflated with subdirectories.
+fn normalize_glob_path(input: &str) -> String {
+    #[cfg(windows)]
+    let replaced = input.replace('\\', "/");
+    #[cfg(not(windows))]
+    let replaced = input.to_string();
+    let mut s = replaced.as_str();
+    while let Some(rest) = s.strip_prefix("./") {
+        s = rest;
+    }
+    s.to_string()
+}
+
+/// Matches a package-relative path against a simple glob pattern supporting `*` (any chars
+/// except `/`), `?` (one char except `/`), and `**` (zero or more path segments/chars).
+/// Runs in `O(pattern.len() * path.len())` time and `O(path.len())` memory.
+pub fn matches_glob(pattern: &str, path: &str) -> bool {
+    let pat_str = normalize_glob_path(pattern);
+    let path_str = normalize_glob_path(path);
+    if pat_str.is_empty() {
+        return false;
+    }
+    let pat: Vec<char> = pat_str.chars().collect();
+    let txt: Vec<char> = path_str.chars().collect();
+    let m = pat.len();
+    let n = txt.len();
+    let mut prev = vec![false; n + 1];
+    let mut curr = vec![false; n + 1];
+    // Carry-over states from `**/` that skipped the trailing `/` to match zero segments.
+    let mut carry = vec![false; n + 1];
+    let mut has_carry = false;
+    prev[0] = true;
+
+    let mut i = 0;
+    while i < m {
+        curr.fill(false);
+        if pat[i] == '*' && i + 1 < m && pat[i + 1] == '*' {
+            // Consume any run of consecutive `*` as a single `**`.
+            let mut next_i = i + 2;
+            while next_i < m && pat[next_i] == '*' {
+                next_i += 1;
+            }
+            let mut active = false;
+            for j in 0..=n {
+                if prev[j] {
+                    active = true;
+                }
+                if active {
+                    curr[j] = true;
+                }
+            }
+            if next_i < m && pat[next_i] == '/' {
+                // `**/` may match zero directory segments (bypassing the `/`).
+                carry.copy_from_slice(&prev);
+                has_carry = true;
+            }
+            std::mem::swap(&mut prev, &mut curr);
+            i = next_i;
+        } else if pat[i] == '*' {
+            let mut active = false;
+            for j in 0..=n {
+                if prev[j] {
+                    active = true;
+                }
+                if active {
+                    curr[j] = true;
+                }
+                if j < n && txt[j] == '/' {
+                    active = false;
+                }
+            }
+            std::mem::swap(&mut prev, &mut curr);
+            i += 1;
+        } else if pat[i] == '?' {
+            for j in 0..n {
+                if prev[j] && txt[j] != '/' {
+                    curr[j + 1] = true;
+                }
+            }
+            std::mem::swap(&mut prev, &mut curr);
+            i += 1;
+        } else {
+            for j in 0..n {
+                if prev[j] && txt[j] == pat[i] {
+                    curr[j + 1] = true;
+                }
+            }
+            if has_carry && pat[i] == '/' {
+                for j in 0..=n {
+                    curr[j] |= carry[j];
+                }
+                has_carry = false;
+            }
+            std::mem::swap(&mut prev, &mut curr);
+            i += 1;
+        }
+    }
+    prev[n]
+}
+
+/// Returns `true` if `path` matches any glob pattern in `patterns`.
+pub fn matches_any_glob(patterns: &[String], path: &str) -> bool {
+    patterns.iter().any(|pattern| matches_glob(pattern, path))
+}
+
 /// Appends `offset + 1` for every `b'\n'` byte in `bytes`, using NEON on `aarch64`
 /// and SSE2 on `x86_64` with a portable scalar tail/fallback.
 fn push_newline_starts(bytes: &[u8], out: &mut Vec<usize>) {
@@ -931,5 +1038,50 @@ diff --git a/src/a.rs b/src/a.rs
         assert_eq!(LineIndex::new(&all_nl).0, scalar(&all_nl));
         let mixed = "猫\r\nαβγ\n".repeat(12);
         assert_eq!(LineIndex::new(&mixed).0, scalar(&mixed));
+    }
+
+    #[test]
+    fn glob_matching_covers_wildcards_segments_and_separators() {
+        // Exact match & leading ./ normalization
+        assert!(matches_glob("src/gen.rs", "src/gen.rs"));
+        assert!(matches_glob("./src/gen.rs", "src/gen.rs"));
+        #[cfg(windows)]
+        assert!(matches_glob("src\\gen.rs", "src/gen.rs"));
+        #[cfg(not(windows))]
+        assert!(!matches_glob("src/a/b.rs", "src/a\\b.rs"));
+        assert!(!matches_glob("src/gen.rs", "src/other.rs"));
+        assert!(!matches_glob("", "src/gen.rs"));
+
+        // Single-segment `*` does not cross `/`
+        assert!(matches_glob("src/*.rs", "src/gen.rs"));
+        assert!(!matches_glob("src/*.rs", "src/sub/gen.rs"));
+
+        // `?` matches one non-`/` char
+        assert!(matches_glob("src/v?.rs", "src/v1.rs"));
+        assert!(!matches_glob("src/v?.rs", "src/v10.rs"));
+        assert!(!matches_glob("src/v?.rs", "src/v/.rs"));
+
+        // `**` matches zero or more segments
+        assert!(matches_glob("src/**/sample.rs", "src/sample.rs"));
+        assert!(matches_glob("src/**/sample.rs", "src/a/sample.rs"));
+        assert!(matches_glob("src/**/sample.rs", "src/a/b/sample.rs"));
+        assert!(!matches_glob("src/**/sample.rs", "src/xsample.rs"));
+        assert!(matches_glob("**/sample.rs", "sample.rs"));
+        assert!(matches_glob("**/sample.rs", "src/features/sample.rs"));
+        assert!(!matches_glob("**/sample.rs", "src/xsample.rs"));
+        assert!(matches_glob("src/generated/**", "src/generated/a/b.rs"));
+        assert!(!matches_glob(
+            "src/generated/**",
+            "src/generated_other/a.rs"
+        ));
+
+        assert!(matches_any_glob(
+            &["src/gen.rs".into(), "src/fixtures/**".into()],
+            "src/fixtures/data.rs"
+        ));
+        assert!(!matches_any_glob(
+            &["src/gen.rs".into(), "src/fixtures/**".into()],
+            "src/lib.rs"
+        ));
     }
 }

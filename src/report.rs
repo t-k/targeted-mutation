@@ -183,6 +183,9 @@ pub struct Analysis {
     pub since: Option<String>,
     /// Only these lines.
     pub lines: Vec<String>,
+    /// Package-relative file glob patterns excluded from mutation.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub exclude_files: Vec<String>,
     /// The packages whose tests were run.
     pub tests_of: Vec<String>,
     pub cargo: CargoConfig,
