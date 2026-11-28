@@ -498,6 +498,13 @@ pub struct Report {
     pub findings: Vec<Finding>,
     /// Findings left out because of a `// tmt:ignore` comment or the baseline.
     pub suppressed: usize,
+    /// Path to the baseline file applied during this run, if any.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub baseline: Option<PathBuf>,
+    /// Integration test files changed since `--since` whose weakening was not evaluated
+    /// because `--since` scopes mutations to changed production files.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub unassessed_test_changes: Vec<String>,
     /// Code no test executes.
     pub unreached: Vec<Location>,
     /// Survivors predicted from the trace that a re-run killed: the tests are not deterministic.
@@ -532,6 +539,8 @@ impl Default for Report {
             timeout_rechecks: TimeoutRechecks::default(),
             findings: Vec::new(),
             suppressed: 0,
+            baseline: None,
+            unassessed_test_changes: Vec::new(),
             unreached: Vec::new(),
             unstable: Vec::new(),
             weakened: Vec::new(),
@@ -2484,6 +2493,27 @@ pub fn render_text(report: &Report, show_unreached: bool) -> String {
             parts.join(", ")
         ));
     }
+    if report.suppressed > 0
+        && let Some(baseline) = &report.baseline
+    {
+        out.push_str(&format!(
+            "(baseline: {} for package `{}`)\n",
+            sanitize_inline(&baseline.display().to_string()),
+            sanitize_inline(&report.package)
+        ));
+    }
+    if !report.unassessed_test_changes.is_empty() {
+        let files: Vec<String> = report
+            .unassessed_test_changes
+            .iter()
+            .map(|f| sanitize_inline(f))
+            .collect();
+        out.push_str(&format!(
+            "(note: integration test changes in {} are not evaluated for test weakening under `--since`; run `cargo tmt -p {}` for a full package analysis)\n",
+            files.join(", "),
+            sanitize_inline(&report.package)
+        ));
+    }
     if report.evaluation == Some(Evaluation::Partial) {
         out.push_str("(partial evaluation: some mutants were not built or evaluated)\n");
     }
@@ -3743,6 +3773,8 @@ mod tests {
             },
             timeout_rechecks: TimeoutRechecks::default(),
             suppressed: 0,
+            baseline: None,
+            unassessed_test_changes: vec![],
             findings: vec![Finding::AssertionGap {
                 at: at.clone(),
                 survivors: vec!["delete `s.check()?;`".into()],

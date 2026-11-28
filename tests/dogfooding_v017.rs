@@ -1,0 +1,692 @@
+//! Integration and PICT-driven tests for v0.17.0 dogfooding fixes:
+//! - ISSUE-001: Explicit `--lines` validation and workspace-relative path resolution
+//! - ISSUE-002: Partial / empty-scope `--write-baseline` preserves out-of-scope entries & reasons
+//! - ISSUE-003: `--since` notice when only integration tests changed
+//! - ISSUE-004: Package-scoped baselines reject cross-package misapplication
+//! - ISSUE-005: Normal analysis counts rebuild-only witness candidates in `mutants_not_built`
+//! - ISSUE-006: Workspace analysis works with shared and per-package baselines
+
+mod common;
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use common::fixture_command;
+use serde_json::Value;
+use targeted_mutation::{baseline, report, scope};
+
+fn tmt(dir: &Path, args: &[&str]) -> (i32, String, String) {
+    let output = fixture_command(env!("CARGO_BIN_EXE_cargo-tmt"))
+        .arg(dir)
+        .args(args)
+        .output()
+        .unwrap();
+    (
+        output.status.code().unwrap(),
+        String::from_utf8(output.stdout).unwrap(),
+        String::from_utf8(output.stderr).unwrap(),
+    )
+}
+
+fn temp_dir(name: &str) -> PathBuf {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("dogfood-v017-{name}"));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+fn create_two_pkg_workspace(name: &str) -> PathBuf {
+    let ws = temp_dir(name);
+    fs::write(
+        ws.join("Cargo.toml"),
+        "[workspace]\nmembers = [\"crates/pricing\", \"crates/returns\"]\nresolver = \"2\"\n",
+    )
+    .unwrap();
+    for pkg in ["pricing", "returns"] {
+        let dir = ws.join("crates").join(pkg);
+        fs::create_dir_all(dir.join("src")).unwrap();
+        fs::write(
+            dir.join("Cargo.toml"),
+            format!("[package]\nname = \"{pkg}\"\nversion = \"0.1.0\"\nedition = \"2021\"\n"),
+        )
+        .unwrap();
+        fs::write(
+            dir.join("src/lib.rs"),
+            r#"// Module header comment (no mutation sites on line 1)
+pub mod discounts;
+
+pub fn free_shipping(subtotal: u32) -> bool {
+    subtotal >= 5000
+}
+
+#[test]
+fn shipping_tests() {
+    assert!(!free_shipping(1000));
+    assert!(free_shipping(8000));
+}
+"#,
+        )
+        .unwrap();
+        fs::write(
+            dir.join("src/discounts.rs"),
+            r#"pub fn vip_discount(points: u32) -> bool {
+    points >= 100
+}
+
+#[test]
+fn discount_tests() {
+    assert!(!vip_discount(10));
+    assert!(vip_discount(200));
+}
+"#,
+        )
+        .unwrap();
+    }
+    ws
+}
+
+#[test]
+fn pict_dogfooding_v017_matrix() {
+    let table = include_str!("data/dogfooding_v017.pict.tsv");
+    let mut rows = table.lines();
+    let header = rows.next().expect("header");
+    assert_eq!(
+        header,
+        "ExecutionMode\tLineScope\tBaselineMode\tAnalysisMode"
+    );
+
+    let make_finding = |id: &str, file: &str, line: usize, code: &str| report::Finding::InputGap {
+        at: report::Location {
+            file: file.into(),
+            line,
+            column: 5,
+            code: code.into(),
+            item: "f".into(),
+            id: id.into(),
+        },
+        survivors: vec!["`x > 0`".into()],
+        survivor_count: 1,
+        add_tests: vec![],
+        observed: None,
+        verified: true,
+    };
+
+    let mut count = 0usize;
+    for row in rows {
+        if row.trim().is_empty() {
+            continue;
+        }
+        count += 1;
+        let cols: Vec<&str> = row.split('\t').collect();
+        assert_eq!(cols.len(), 4, "row: {row}");
+        let (exec_mode, line_scope, baseline_mode, analysis_mode) =
+            (cols[0], cols[1], cols[2], cols[3]);
+
+        // 1. Validate line spec parsing & scope matching semantics.
+        match line_scope {
+            "none" => {}
+            "valid_pkg_rel" => {
+                let (file, range) = scope::parse_line_spec("src/lib.rs:5").unwrap();
+                assert_eq!((file.as_str(), range), ("src/lib.rs", (5, 5)));
+            }
+            "valid_ws_rel" => {
+                let (file, range) = scope::parse_line_spec("crates/pricing/src/lib.rs:5").unwrap();
+                assert_eq!(
+                    (file.as_str(), range),
+                    ("crates/pricing/src/lib.rs", (5, 5))
+                );
+            }
+            "missing_file" => {
+                let (file, _) = scope::parse_line_spec("src/missing.rs").unwrap();
+                assert_eq!(file, "src/missing.rs");
+            }
+            "out_of_range" => {
+                let (_, range) = scope::parse_line_spec("src/lib.rs:999").unwrap();
+                assert!(range.0 > scope::line_count("fn f() {}\n"));
+            }
+            "valid_no_sites" => {
+                let (_, range) = scope::parse_line_spec("src/lib.rs:1").unwrap();
+                assert!(range.0 <= scope::line_count("// comment\nfn f() {}\n"));
+            }
+            other => panic!("unexpected LineScope: {other}"),
+        }
+
+        // 2. Validate baseline loading, cross-package rejection, and partial merge invariants.
+        let tmp = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("pict-v017-bl-{count}.json"));
+        let f_lib = make_finding("id-lib", "src/lib.rs", 5, "subtotal >= 5000");
+        let f_disc = make_finding("id-disc", "src/discounts.rs", 2, "points >= 100");
+        match baseline_mode {
+            "none" => {}
+            "read_same_pkg" => {
+                baseline::write_scoped(
+                    &tmp,
+                    "pricing",
+                    "crates/pricing/",
+                    std::slice::from_ref(&f_lib),
+                    None,
+                    Some("pricing"),
+                )
+                .unwrap();
+                let loaded = baseline::load(&tmp).unwrap();
+                assert!(loaded.validate_for_package("pricing", &tmp).is_ok());
+                assert!(loaded.knows_in_package("pricing", &f_lib));
+            }
+            "read_other_pkg" => {
+                assert_eq!(exec_mode, "single_pkg");
+                baseline::write_scoped(
+                    &tmp,
+                    "pricing",
+                    "crates/pricing/",
+                    std::slice::from_ref(&f_lib),
+                    None,
+                    Some("pricing"),
+                )
+                .unwrap();
+                let loaded = baseline::load(&tmp).unwrap();
+                assert!(loaded.validate_for_package("returns", &tmp).is_err());
+                assert!(!loaded.knows_in_package("returns", &f_lib));
+            }
+            "read_shared_ws" => {
+                baseline::write_scoped(
+                    &tmp,
+                    "pricing",
+                    "crates/pricing/",
+                    std::slice::from_ref(&f_lib),
+                    None,
+                    None,
+                )
+                .unwrap();
+                let loaded = baseline::load(&tmp).unwrap();
+                assert!(loaded.validate_for_package("pricing", &tmp).is_ok());
+                assert!(loaded.validate_for_package("returns", &tmp).is_ok());
+                assert!(loaded.knows_in_package("pricing", &f_lib));
+                assert!(!loaded.knows_in_package("returns", &f_lib));
+            }
+            "write_full" => {
+                let summary = baseline::write_scoped(
+                    &tmp,
+                    "pricing",
+                    "crates/pricing/",
+                    &[f_lib.clone(), f_disc.clone()],
+                    None,
+                    (exec_mode == "single_pkg").then_some("pricing"),
+                )
+                .unwrap();
+                assert_eq!(summary.written, 2);
+            }
+            "write_partial_merge" => {
+                baseline::write_scoped(
+                    &tmp,
+                    "pricing",
+                    "crates/pricing/",
+                    &[f_lib.clone(), f_disc.clone()],
+                    None,
+                    Some("pricing"),
+                )
+                .unwrap();
+                let mut sc = scope::Scope::default();
+                sc.add("crates/pricing/src/discounts.rs", (1, usize::MAX));
+                let partial = baseline::PartialScope {
+                    scope: Some(&sc),
+                    exclude_files: &[],
+                    preserve_all_existing: false,
+                };
+                let summary = baseline::write_scoped(
+                    &tmp,
+                    "pricing",
+                    "crates/pricing/",
+                    &[],
+                    Some(&partial),
+                    Some("pricing"),
+                )
+                .unwrap();
+                assert_eq!(summary.preserved, 1, "row: {row}");
+                assert_eq!(summary.removed, 1, "row: {row}");
+                assert_eq!(summary.written, 1, "row: {row}");
+                let loaded = baseline::load(&tmp).unwrap();
+                assert!(loaded.knows_in_package("pricing", &f_lib));
+                assert!(!loaded.knows_in_package("pricing", &f_disc));
+            }
+            "write_empty_scope" => {
+                baseline::write_scoped(
+                    &tmp,
+                    "pricing",
+                    "crates/pricing/",
+                    std::slice::from_ref(&f_lib),
+                    None,
+                    Some("pricing"),
+                )
+                .unwrap();
+                let partial = baseline::PartialScope {
+                    scope: None,
+                    exclude_files: &[],
+                    preserve_all_existing: true,
+                };
+                let summary = baseline::write_scoped(
+                    &tmp,
+                    "pricing",
+                    "crates/pricing/",
+                    &[],
+                    Some(&partial),
+                    Some("pricing"),
+                )
+                .unwrap();
+                assert_eq!(summary.preserved, 1, "row: {row}");
+                assert_eq!(summary.written, 1, "row: {row}");
+            }
+            other => panic!("unexpected BaselineMode: {other}"),
+        }
+        let _ = fs::remove_file(&tmp);
+
+        // 3. Validate report rendering / evaluation invariants for AnalysisMode.
+        match analysis_mode {
+            "normal" | "rebuild" => {}
+            "normal_with_rebuild_candidates" => {
+                let mut rep = report::Report {
+                    package: "pricing".into(),
+                    sites: 1,
+                    mutants_run: 1,
+                    mutants_killed: 1,
+                    mutants_not_built: 1,
+                    ..Default::default()
+                };
+                rep.evaluation = Some(report::Evaluation::Partial);
+                let text = report::render_text(&rep, false);
+                assert!(text.contains("--rebuild runs them"), "row: {row}\n{text}");
+                assert!(text.contains("partial evaluation"), "row: {row}\n{text}");
+            }
+            "since_test_only" => {
+                let rep = report::Report {
+                    package: "checkout".into(),
+                    unassessed_test_changes: vec!["tests/checkout.rs".into()],
+                    ..Default::default()
+                };
+                let text = report::render_text(&rep, false);
+                assert!(
+                    text.contains("tests/checkout.rs") && text.contains("cargo tmt -p checkout"),
+                    "row: {row}\n{text}"
+                );
+            }
+            other => panic!("unexpected AnalysisMode: {other}"),
+        }
+    }
+    assert!(count >= 30, "expected full PICT matrix, got {count} rows");
+}
+
+#[test]
+fn e2e_issue_001_lines_validation_and_workspace_relative_paths() {
+    let ws = create_two_pkg_workspace("issue001");
+
+    // Non-existent file -> exit 1.
+    let (code, _, stderr) = tmt(&ws, &["-p", "pricing", "--lines", "src/lbi.rs", "--quiet"]);
+    assert_eq!(code, 1, "stderr: {stderr}");
+    assert!(
+        stderr.contains("did not match any file"),
+        "stderr: {stderr}"
+    );
+
+    // Out-of-range line -> exit 1.
+    let (code, _, stderr) = tmt(
+        &ws,
+        &["-p", "pricing", "--lines", "src/lib.rs:999", "--quiet"],
+    );
+    assert_eq!(code, 1, "stderr: {stderr}");
+    assert!(stderr.contains("out of range"), "stderr: {stderr}");
+
+    // Existing file & valid line with no mutation sites -> exit 0, evaluation: no_sites.
+    let (code, stdout, stderr) = tmt(
+        &ws,
+        &[
+            "-p",
+            "pricing",
+            "--lines",
+            "src/lib.rs:1",
+            "--format",
+            "json",
+            "--quiet",
+        ],
+    );
+    assert_eq!(code, 0, "stderr: {stderr}\nstdout: {stdout}");
+    let rep: Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(rep["evaluation"], "no_sites");
+
+    // Workspace-relative path works for both single-package and workspace runs.
+    let (code, stdout, stderr) = tmt(
+        &ws,
+        &[
+            "-p",
+            "pricing",
+            "--lines",
+            "crates/pricing/src/lib.rs:5",
+            "--format",
+            "json",
+            "--quiet",
+        ],
+    );
+    assert_eq!(code, 2, "stderr: {stderr}\nstdout: {stdout}");
+    let rep: Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(rep["findings"].as_array().unwrap().len(), 1);
+
+    let (code, stdout, stderr) = tmt(
+        &ws,
+        &[
+            "--workspace",
+            "--lines",
+            "crates/pricing/src/lib.rs:5",
+            "--format",
+            "json",
+            "--quiet",
+        ],
+    );
+    assert_eq!(code, 2, "stderr: {stderr}\nstdout: {stdout}");
+    let rep: Value = serde_json::from_str(&stdout).unwrap();
+    let pkgs = rep["packages"].as_array().unwrap();
+    assert_eq!(pkgs.len(), 2);
+
+    // Workspace run with unmatched selector -> exit 1 before building.
+    let (code, _, stderr) = tmt(
+        &ws,
+        &[
+            "--workspace",
+            "--lines",
+            "crates/pricing/src/does_not_exist.rs:1",
+            "--quiet",
+        ],
+    );
+    assert_eq!(code, 1, "stderr: {stderr}");
+    assert!(
+        stderr.contains("did not match any file in the selected workspace packages"),
+        "stderr: {stderr}"
+    );
+}
+
+#[test]
+fn e2e_issue_002_partial_and_empty_write_baseline_preserves_out_of_scope() {
+    let ws = create_two_pkg_workspace("issue002");
+    let bl_path = ws.join("pricing-baseline.json");
+
+    // Full run writes both `src/lib.rs` and `src/discounts.rs` findings.
+    let (code, _, stderr) = tmt(
+        &ws,
+        &[
+            "-p",
+            "pricing",
+            "--write-baseline",
+            bl_path.to_str().unwrap(),
+            "--quiet",
+        ],
+    );
+    assert_eq!(code, 2, "stderr: {stderr}");
+
+    // Annotate the `src/lib.rs` entry with a reason.
+    let mut bl: Value = serde_json::from_str(&fs::read_to_string(&bl_path).unwrap()).unwrap();
+    assert_eq!(bl["package"], "pricing");
+    let entries = bl["findings"].as_array_mut().unwrap();
+    assert_eq!(entries.len(), 2, "entries: {entries:?}");
+    for entry in entries.iter_mut() {
+        if entry["file"] == "src/lib.rs" {
+            entry["reason"] = Value::String("reviewed boundary".into());
+        }
+    }
+    fs::write(&bl_path, serde_json::to_string_pretty(&bl).unwrap()).unwrap();
+
+    // Partial run scoped only to `src/discounts.rs` preserves `src/lib.rs` and its reason.
+    let (code, _, stderr) = tmt(
+        &ws,
+        &[
+            "-p",
+            "pricing",
+            "--lines",
+            "src/discounts.rs",
+            "--write-baseline",
+            bl_path.to_str().unwrap(),
+            "--quiet",
+        ],
+    );
+    assert_eq!(code, 2, "stderr: {stderr}");
+    let after_partial: Value =
+        serde_json::from_str(&fs::read_to_string(&bl_path).unwrap()).unwrap();
+    let entries = after_partial["findings"].as_array().unwrap();
+    assert_eq!(entries.len(), 2, "entries: {entries:?}");
+    let lib_entry = entries.iter().find(|e| e["file"] == "src/lib.rs").unwrap();
+    assert_eq!(lib_entry["reason"], "reviewed boundary");
+
+    // Empty-site scope (`src/lib.rs:1` comment line) preserves all existing entries.
+    let (code, _, stderr) = tmt(
+        &ws,
+        &[
+            "-p",
+            "pricing",
+            "--lines",
+            "src/lib.rs:1",
+            "--write-baseline",
+            bl_path.to_str().unwrap(),
+            "--quiet",
+        ],
+    );
+    assert_eq!(code, 0, "stderr: {stderr}");
+    let after_empty: Value = serde_json::from_str(&fs::read_to_string(&bl_path).unwrap()).unwrap();
+    assert_eq!(after_empty["findings"].as_array().unwrap().len(), 2);
+}
+
+#[test]
+fn e2e_issue_003_since_integration_test_only_change_reports_notice() {
+    let dir = temp_dir("issue003");
+    fs::create_dir_all(dir.join("src")).unwrap();
+    fs::create_dir_all(dir.join("tests")).unwrap();
+    fs::write(
+        dir.join("Cargo.toml"),
+        "[package]\nname = \"checkout\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.join("src/lib.rs"),
+        "pub fn accepts_coupon(code: &str) -> bool {\n    code.starts_with(\"SAVE-\")\n}\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.join("tests/checkout.rs"),
+        "#[test]\nfn rejects_prefix() {\n    assert!(!checkout::accepts_coupon(\"PRE-SAVE-1\"));\n    assert!(checkout::accepts_coupon(\"SAVE-1\"));\n}\n",
+    )
+    .unwrap();
+
+    for args in [
+        &["init", "-q"][..],
+        &["config", "user.email", "test@example.com"][..],
+        &["config", "user.name", "Test"][..],
+        &["config", "commit.gpgsign", "false"][..],
+        &["add", "."][..],
+        &["commit", "-q", "-m", "initial"][..],
+    ] {
+        let status = Command::new("git")
+            .current_dir(&dir)
+            .args(args)
+            .status()
+            .unwrap();
+        assert!(status.success(), "git {args:?} failed");
+    }
+
+    // Weaken only the integration test.
+    fs::write(
+        dir.join("tests/checkout.rs"),
+        "#[test]\nfn rejects_prefix() {\n    assert!(!checkout::accepts_coupon(\"WELCOME-1\"));\n    assert!(checkout::accepts_coupon(\"SAVE-1\"));\n}\n",
+    )
+    .unwrap();
+
+    let (code, stdout, stderr) = tmt(&dir, &["--since", "HEAD", "--format", "json", "--quiet"]);
+    assert_eq!(code, 0, "stderr: {stderr}\nstdout: {stdout}");
+    let rep: Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(rep["evaluation"], "no_sites");
+    assert_eq!(
+        rep["unassessed_test_changes"],
+        serde_json::json!(["tests/checkout.rs"])
+    );
+
+    let (code, text, stderr) = tmt(&dir, &["--since", "HEAD", "--quiet"]);
+    assert_eq!(code, 0, "stderr: {stderr}\nstdout: {text}");
+    assert!(
+        text.contains("tests/checkout.rs") && text.contains("cargo tmt -p checkout"),
+        "text:\n{text}"
+    );
+}
+
+#[test]
+fn e2e_issue_004_and_006_package_scoped_and_workspace_baselines() {
+    let ws = create_two_pkg_workspace("issue004_006");
+    let pricing_bl = ws.join("pricing-only.json");
+    let ws_bl = ws.join("workspace.json");
+
+    // 1. Write single-package baseline for `pricing`.
+    let (code, _, stderr) = tmt(
+        &ws,
+        &[
+            "-p",
+            "pricing",
+            "--write-baseline",
+            pricing_bl.to_str().unwrap(),
+            "--quiet",
+        ],
+    );
+    assert_eq!(code, 2, "stderr: {stderr}");
+
+    // 2. Passing `pricing`'s single-package baseline to `returns` fails with exit 1.
+    let (code, _, stderr) = tmt(
+        &ws,
+        &[
+            "-p",
+            "returns",
+            "--baseline",
+            pricing_bl.to_str().unwrap(),
+            "--quiet",
+        ],
+    );
+    assert_eq!(code, 1, "stderr: {stderr}");
+    assert!(
+        stderr.contains("is for package `pricing`, not `returns`"),
+        "stderr: {stderr}"
+    );
+
+    // 3. Passing `pricing`'s baseline to `pricing` suppresses findings and names baseline + package.
+    let (code, text, stderr) = tmt(
+        &ws,
+        &[
+            "-p",
+            "pricing",
+            "--baseline",
+            pricing_bl.to_str().unwrap(),
+            "--quiet",
+        ],
+    );
+    assert_eq!(code, 0, "stderr: {stderr}\nstdout: {text}");
+    assert!(text.contains("2 findings suppressed"), "text:\n{text}");
+    assert!(
+        text.contains("for package `pricing`") && text.contains("pricing-only.json"),
+        "text:\n{text}"
+    );
+
+    // 4. Workspace `--write-baseline` writes both packages into a shared file.
+    let (code, _, stderr) = tmt(
+        &ws,
+        &[
+            "--workspace",
+            "--write-baseline",
+            ws_bl.to_str().unwrap(),
+            "--quiet",
+        ],
+    );
+    assert_eq!(code, 2, "stderr: {stderr}");
+    let shared: Value = serde_json::from_str(&fs::read_to_string(&ws_bl).unwrap()).unwrap();
+    assert!(shared.get("package").is_none(), "shared: {shared:#}");
+    assert_eq!(shared["findings"].as_array().unwrap().len(), 4);
+
+    // 5. Workspace `--baseline` suppresses all findings across both packages (JSONL & SARIF).
+    let (code, jsonl, stderr) = tmt(
+        &ws,
+        &[
+            "--workspace",
+            "--baseline",
+            ws_bl.to_str().unwrap(),
+            "--format",
+            "jsonl",
+            "--quiet",
+        ],
+    );
+    assert_eq!(code, 0, "stderr: {stderr}\nstdout: {jsonl}");
+    assert_eq!(jsonl.lines().count(), 2);
+
+    // 6. Per-package `baseline` in `tmt.toml` works under `--workspace`.
+    fs::write(
+        ws.join("tmt.toml"),
+        "[package.pricing]\nbaseline = \"pricing-only.json\"\n",
+    )
+    .unwrap();
+    let (code, stdout, stderr) = tmt(&ws, &["--workspace", "--format", "json", "--quiet"]);
+    assert_eq!(code, 2, "stderr: {stderr}\nstdout: {stdout}");
+    let rep: Value = serde_json::from_str(&stdout).unwrap();
+    let pkgs = rep["packages"].as_array().unwrap();
+    let pricing_rep = pkgs.iter().find(|p| p["package"] == "pricing").unwrap();
+    let returns_rep = pkgs.iter().find(|p| p["package"] == "returns").unwrap();
+    assert_eq!(pricing_rep["findings"].as_array().unwrap().len(), 0);
+    assert_eq!(pricing_rep["suppressed"], 2);
+    assert_eq!(returns_rep["findings"].as_array().unwrap().len(), 2);
+}
+
+#[test]
+fn e2e_issue_005_normal_analysis_counts_rebuild_only_witness_candidates() {
+    let dir = temp_dir("issue005");
+    fs::create_dir_all(dir.join("src")).unwrap();
+    fs::write(
+        dir.join("Cargo.toml"),
+        "[package]\nname = \"fees\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.join("src/lib.rs"),
+        r#"pub fn marketplace_fee(amount: u64, bps: u64) -> u64 {
+    (amount * bps) / 10_000
+}
+
+#[test]
+fn exact_multiple() {
+    assert_eq!(marketplace_fee(10_000, 125), 125);
+}
+"#,
+    )
+    .unwrap();
+
+    // Confirm `--list` finds a `requires_rebuild: true` candidate on line 2.
+    let (code, list_out, stderr) = tmt(
+        &dir,
+        &[
+            "--lines",
+            "src/lib.rs:2",
+            "--list",
+            "--format",
+            "json",
+            "--quiet",
+        ],
+    );
+    assert_eq!(code, 0, "stderr: {stderr}");
+    let list_json: Value = serde_json::from_str(&list_out).unwrap();
+    let rebuild_count = list_json["mutants"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|m| m["requires_rebuild"] == true)
+        .count();
+    assert!(rebuild_count >= 1, "list: {list_json:#}");
+
+    // Normal analysis on line 2 reports `mutants_not_built >= rebuild_count` and partial/incomplete evaluation.
+    let (code, stdout, stderr) = tmt(
+        &dir,
+        &["--lines", "src/lib.rs:2", "--format", "json", "--quiet"],
+    );
+    assert_eq!(code, 0, "stderr: {stderr}\nstdout: {stdout}");
+    let rep: Value = serde_json::from_str(&stdout).unwrap();
+    assert!(
+        rep["mutants_not_built"].as_u64().unwrap() as usize >= rebuild_count,
+        "report: {rep:#}"
+    );
+    assert_eq!(rep["evaluation"], "partial", "report: {rep:#}");
+}

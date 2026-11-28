@@ -421,6 +421,7 @@ fn failing_tests_stop_the_analysis() {
     );
     assert_eq!(fs::read_to_string(sentinel).unwrap(), "operator's file");
     assert_eq!(run.stdout, "");
+    fs::write(dir.join("README.md"), "# eligibility\n").unwrap();
     let no_sites = tmt(&dir, &["--json", "--quiet", "--lines", "README.md"]);
     assert_eq!(no_sites.code, 0, "{}", no_sites.stderr);
     let report: Value = serde_json::from_str(&no_sites.stdout).unwrap();

@@ -127,7 +127,7 @@ struct Cli {
 
     /// Analyse only these lines: FILE:FROM-TO, FILE:LINE, or FILE (repeatable).
     ///
-    /// Paths are relative to each analysed package.
+    /// Paths may be relative to the analysed package or the workspace root.
     #[arg(long, value_name = "FILE:FROM-TO", help_heading = HEADING_TARGET)]
     lines: Vec<String>,
 

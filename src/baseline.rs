@@ -30,15 +30,61 @@ pub enum Baseline {
     /// As written before findings had names of their own: by [`fingerprint`].
     Fingerprints(BTreeSet<String>),
     /// By the name of the finding (`report::finding_id`).
-    Ids(BTreeSet<String>),
+    Ids {
+        /// Set when the baseline file was written for a single package.
+        file_package: Option<String>,
+        /// Entries that record their owning package (`package -> finding ids`).
+        scoped: BTreeMap<String, BTreeSet<String>>,
+        /// Legacy entries (v2 or v3 without `package`) that match any package.
+        unscoped: BTreeSet<String>,
+    },
 }
 
 impl Baseline {
+    /// Verifies that a single-package baseline file is not being applied to a different package.
+    pub fn validate_for_package(&self, package: &str, path: &Path) -> Result<()> {
+        if let Baseline::Ids {
+            file_package: Some(expected),
+            ..
+        } = self
+            && !package.is_empty()
+            && expected != package
+        {
+            anyhow::bail!(
+                "baseline {} is for package `{expected}`, not `{package}`",
+                path.display()
+            );
+        }
+        Ok(())
+    }
+
+    /// Whether this baseline suppresses `finding` when analysing `package`.
+    pub fn knows_in_package(&self, package: &str, finding: &Finding) -> bool {
+        let at = finding.at();
+        match self {
+            Baseline::Fingerprints(prints) => prints.contains(&fingerprint(finding)),
+            Baseline::Ids {
+                scoped, unscoped, ..
+            } => {
+                !at.id.is_empty()
+                    && (unscoped.contains(&at.id)
+                        || (!package.is_empty()
+                            && scoped.get(package).is_some_and(|ids| ids.contains(&at.id))))
+            }
+        }
+    }
+
     pub fn knows(&self, finding: &Finding) -> bool {
         let at = finding.at();
         match self {
             Baseline::Fingerprints(prints) => prints.contains(&fingerprint(finding)),
-            Baseline::Ids(ids) => !at.id.is_empty() && ids.contains(&at.id),
+            Baseline::Ids {
+                scoped, unscoped, ..
+            } => {
+                !at.id.is_empty()
+                    && (unscoped.contains(&at.id)
+                        || scoped.values().any(|ids| ids.contains(&at.id)))
+            }
         }
     }
 }
@@ -56,9 +102,15 @@ const MAX_BASELINE_BYTES: u64 = 16 * 1024 * 1024;
 pub struct BaselineEntry {
     pub id: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub package: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub workspace_file: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub kind: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub file: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub line: Option<usize>,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub item: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -69,11 +121,36 @@ pub struct BaselineEntry {
     pub reason: String,
 }
 
+/// Scope filter describing which existing entries were evaluated by a partial run.
+pub struct PartialScope<'a> {
+    /// Workspace-relative line scope (`--lines` / `--since`), if any.
+    pub scope: Option<&'a crate::scope::Scope>,
+    /// Package-relative `--exclude-file` glob patterns.
+    pub exclude_files: &'a [String],
+    /// True for sharded runs or empty scopes where no existing entries should be pruned.
+    pub preserve_all_existing: bool,
+}
+
+/// Summary of a baseline write/merge operation.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct WriteSummary {
+    pub written: usize,
+    pub preserved: usize,
+    pub removed: usize,
+}
+
 #[derive(serde::Deserialize)]
 #[serde(untagged)]
 enum RawBaselineEntry {
     Id(String),
-    Detailed(BaselineEntry),
+    Detailed(Box<BaselineEntry>),
+}
+
+struct ParsedBaseline {
+    baseline: Baseline,
+    entries: Vec<BaselineEntry>,
+    reasons: BTreeMap<(String, String), String>,
+    legacy_reasons: BTreeMap<String, String>,
 }
 
 fn read_regular_baseline(path: &Path) -> Result<String> {
@@ -107,49 +184,139 @@ pub fn load(path: &Path) -> Result<Baseline> {
 }
 
 fn parse(text: &str) -> Result<Baseline> {
-    parse_with_reasons(text).map(|(baseline, _)| baseline)
+    parse_full(text).map(|parsed| parsed.baseline)
 }
 
-fn parse_with_reasons(text: &str) -> Result<(Baseline, BTreeMap<String, String>)> {
+fn parse_full(text: &str) -> Result<ParsedBaseline> {
     let mut value: serde_json::Value = serde_json::from_str(text)?;
     if value.is_array() {
-        return Ok((
-            Baseline::Fingerprints(serde_json::from_value(value)?),
-            BTreeMap::new(),
-        ));
+        return Ok(ParsedBaseline {
+            baseline: Baseline::Fingerprints(serde_json::from_value(value)?),
+            entries: vec![],
+            reasons: BTreeMap::new(),
+            legacy_reasons: BTreeMap::new(),
+        });
     }
+    let file_package = match value.get("package") {
+        None | Some(serde_json::Value::Null) => None,
+        Some(serde_json::Value::String(pkg)) if !pkg.is_empty() => Some(pkg.clone()),
+        Some(serde_json::Value::String(_)) => None,
+        Some(_) => anyhow::bail!("baseline `package` field must be a string"),
+    };
     match value["version"].as_u64() {
         Some(LEGACY_V2) => {
             let ids: BTreeSet<String> = serde_json::from_value(value["findings"].take())?;
-            Ok((Baseline::Ids(ids), BTreeMap::new()))
+            let entries = ids
+                .iter()
+                .map(|id| BaselineEntry {
+                    id: id.clone(),
+                    package: file_package.clone().unwrap_or_default(),
+                    workspace_file: String::new(),
+                    kind: String::new(),
+                    file: String::new(),
+                    line: None,
+                    item: String::new(),
+                    code: String::new(),
+                    survivors: vec![],
+                    reason: String::new(),
+                })
+                .collect();
+            let mut scoped = BTreeMap::new();
+            let mut unscoped = BTreeSet::new();
+            if let Some(pkg) = &file_package {
+                scoped.insert(pkg.clone(), ids);
+            } else {
+                unscoped = ids;
+            }
+            Ok(ParsedBaseline {
+                baseline: Baseline::Ids {
+                    file_package,
+                    scoped,
+                    unscoped,
+                },
+                entries,
+                reasons: BTreeMap::new(),
+                legacy_reasons: BTreeMap::new(),
+            })
         }
         Some(VERSION) => {
-            let entries: Vec<RawBaselineEntry> = serde_json::from_value(value["findings"].take())?;
-            let mut ids = BTreeSet::new();
+            let raw_entries: Vec<RawBaselineEntry> =
+                serde_json::from_value(value["findings"].take())?;
+            let mut scoped: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+            let mut unscoped = BTreeSet::new();
+            let mut entries = Vec::with_capacity(raw_entries.len());
             let mut reasons = BTreeMap::new();
-            for entry in entries {
-                match entry {
+            let mut legacy_reasons = BTreeMap::new();
+            for raw in raw_entries {
+                match raw {
                     RawBaselineEntry::Id(id) => {
-                        ids.insert(id);
+                        if let Some(pkg) = &file_package {
+                            scoped.entry(pkg.clone()).or_default().insert(id.clone());
+                        } else {
+                            unscoped.insert(id.clone());
+                        }
+                        entries.push(BaselineEntry {
+                            id,
+                            package: file_package.clone().unwrap_or_default(),
+                            workspace_file: String::new(),
+                            kind: String::new(),
+                            file: String::new(),
+                            line: None,
+                            item: String::new(),
+                            code: String::new(),
+                            survivors: vec![],
+                            reason: String::new(),
+                        });
                     }
                     RawBaselineEntry::Detailed(entry) => {
-                        if !entry.reason.is_empty() {
-                            reasons.insert(entry.id.clone(), entry.reason);
+                        let mut entry = *entry;
+                        if entry.package.is_empty()
+                            && let Some(pkg) = &file_package
+                        {
+                            entry.package = pkg.clone();
                         }
-                        ids.insert(entry.id);
+                        if !entry.reason.is_empty() {
+                            if !entry.package.is_empty() {
+                                reasons.insert(
+                                    (entry.package.clone(), entry.id.clone()),
+                                    entry.reason.clone(),
+                                );
+                            }
+                            legacy_reasons
+                                .entry(entry.id.clone())
+                                .or_insert_with(|| entry.reason.clone());
+                        }
+                        if entry.package.is_empty() {
+                            unscoped.insert(entry.id.clone());
+                        } else {
+                            scoped
+                                .entry(entry.package.clone())
+                                .or_default()
+                                .insert(entry.id.clone());
+                        }
+                        entries.push(entry);
                     }
                 }
             }
-            Ok((Baseline::Ids(ids), reasons))
+            Ok(ParsedBaseline {
+                baseline: Baseline::Ids {
+                    file_package,
+                    scoped,
+                    unscoped,
+                },
+                entries,
+                reasons,
+                legacy_reasons,
+            })
         }
         Some(other) => anyhow::bail!("version {other} of the format is not known to this tmt"),
         None => anyhow::bail!("neither a list nor an object with a version"),
     }
 }
 
-fn existing_reasons(path: &Path) -> Result<BTreeMap<String, String>> {
+fn read_existing(path: &Path) -> Result<Option<ParsedBaseline>> {
     match std::fs::symlink_metadata(path) {
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(BTreeMap::new()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(err) => return Err(err).with_context(|| format!("inspecting {}", path.display())),
         Ok(meta) if !meta.is_file() => {
             anyhow::bail!(
@@ -160,18 +327,138 @@ fn existing_reasons(path: &Path) -> Result<BTreeMap<String, String>> {
         Ok(_) => {}
     }
     let text = read_regular_baseline(path)?;
-    let (_, reasons) = parse_with_reasons(&text).with_context(|| {
+    let parsed = parse_full(&text).with_context(|| {
         format!(
             "cannot preserve reasons from existing baseline {} (fix or remove it before rewriting)",
             path.display()
         )
     })?;
-    Ok(reasons)
+    Ok(Some(parsed))
 }
 
-pub fn write(path: &Path, findings: &[Finding]) -> Result<()> {
-    let reasons = existing_reasons(path)?;
-    let mut text = render_with_reasons(findings, &reasons);
+fn entry_in_evaluated_scope(
+    entry: &BaselineEntry,
+    package: &str,
+    package_path: &str,
+    partial: Option<&PartialScope<'_>>,
+) -> bool {
+    // Entries belonging to another package are always outside this package's scope.
+    if !package.is_empty() && !entry.package.is_empty() && entry.package != package {
+        return false;
+    }
+    let Some(partial) = partial else {
+        // Full analysis of this package replaces all entries of this package.
+        return true;
+    };
+    if partial.preserve_all_existing {
+        return false;
+    }
+    if entry.file.is_empty() {
+        // Legacy ID-only entry without file metadata: preserve safely on partial runs.
+        return false;
+    }
+    if crate::scope::matches_any_glob(partial.exclude_files, &entry.file) {
+        return false;
+    }
+    if let Some(scope) = partial.scope {
+        let ws_file = if !entry.workspace_file.is_empty() {
+            entry.workspace_file.clone()
+        } else {
+            format!("{package_path}{}", entry.file)
+        };
+        let touches = match entry.line {
+            Some(line) => scope.touches(&ws_file, line, line),
+            None => scope.touches(&ws_file, 1, usize::MAX),
+        };
+        if !touches {
+            return false;
+        }
+    }
+    true
+}
+
+/// Writes or merges findings for one package into a v3 baseline file.
+///
+/// - When `partial` is `Some`, existing entries outside the evaluated scope (and entries
+///   from other packages) are preserved along with their reasons.
+/// - When `single_package` is `Some(pkg)` and no other package's entries exist in the file,
+///   the top-level `package` metadata is set so misdirected single-package baselines are caught.
+pub fn write_scoped(
+    path: &Path,
+    package: &str,
+    package_path: &str,
+    findings: &[Finding],
+    partial: Option<&PartialScope<'_>>,
+    single_package: Option<&str>,
+) -> Result<WriteSummary> {
+    let existing = read_existing(path)?;
+    let (existing_entries, reasons, legacy_reasons) = match existing {
+        Some(parsed) => (parsed.entries, parsed.reasons, parsed.legacy_reasons),
+        None => (vec![], BTreeMap::new(), BTreeMap::new()),
+    };
+
+    let mut by_key: BTreeMap<(String, String), BaselineEntry> = BTreeMap::new();
+    let mut preserved = 0usize;
+    let mut in_scope_existing = 0usize;
+    for entry in existing_entries {
+        if entry_in_evaluated_scope(&entry, package, package_path, partial) {
+            in_scope_existing += 1;
+        } else {
+            by_key
+                .entry((entry.package.clone(), entry.id.clone()))
+                .or_insert(entry);
+            preserved += 1;
+        }
+    }
+
+    let mut new_keys = BTreeSet::new();
+    for finding in findings {
+        let at = finding.at();
+        let pkg = package.to_string();
+        let key = (pkg.clone(), at.id.clone());
+        new_keys.insert(key.clone());
+        let workspace_file = if package_path.is_empty() {
+            at.file.clone()
+        } else {
+            format!("{package_path}{}", at.file)
+        };
+        let reason = reasons
+            .get(&key)
+            .or_else(|| legacy_reasons.get(&at.id))
+            .cloned()
+            .unwrap_or_default();
+        by_key.insert(
+            key,
+            BaselineEntry {
+                id: at.id.clone(),
+                package: pkg,
+                workspace_file,
+                kind: finding.kind().to_string(),
+                file: at.file.clone(),
+                line: Some(at.line),
+                item: at.item.clone(),
+                code: at.code.clone(),
+                survivors: finding.survivors().to_vec(),
+                reason,
+            },
+        );
+    }
+
+    let removed = in_scope_existing.saturating_sub(new_keys.len());
+    let entries: Vec<BaselineEntry> = by_key.into_values().collect();
+    let written = entries.len();
+
+    let top_level_package = single_package.and_then(|pkg| {
+        if pkg.is_empty() {
+            return None;
+        }
+        let has_other_pkg = entries
+            .iter()
+            .any(|e| !e.package.is_empty() && e.package != pkg);
+        (!has_other_pkg).then(|| pkg.to_string())
+    });
+
+    let mut text = render_entries(&entries, top_level_package.as_deref());
     text.push('\n');
     let text_len = text.len() as u64;
     if text_len > MAX_BASELINE_BYTES {
@@ -203,39 +490,52 @@ pub fn write(path: &Path, findings: &[Finding]) -> Result<()> {
         let _ = std::fs::remove_file(&tmp);
         return Err(err).with_context(|| format!("replacing {}", path.display()));
     }
-    Ok(())
+    Ok(WriteSummary {
+        written,
+        preserved,
+        removed,
+    })
+}
+
+pub fn write(path: &Path, findings: &[Finding]) -> Result<()> {
+    write_scoped(path, "", "", findings, None, None).map(|_| ())
 }
 
 #[cfg(test)]
 fn render(findings: &[Finding]) -> String {
-    render_with_reasons(findings, &BTreeMap::new())
+    let entries: Vec<BaselineEntry> = findings
+        .iter()
+        .map(|finding| {
+            let at = finding.at();
+            BaselineEntry {
+                id: at.id.clone(),
+                package: String::new(),
+                workspace_file: at.file.clone(),
+                kind: finding.kind().to_string(),
+                file: at.file.clone(),
+                line: Some(at.line),
+                item: at.item.clone(),
+                code: at.code.clone(),
+                survivors: finding.survivors().to_vec(),
+                reason: String::new(),
+            }
+        })
+        .collect();
+    render_entries(&entries, None)
 }
 
-fn render_with_reasons(
-    findings: &[Finding],
-    existing_reasons: &BTreeMap<String, String>,
-) -> String {
+fn render_entries(entries: &[BaselineEntry], package: Option<&str>) -> String {
     #[derive(serde::Serialize)]
-    struct BaselineFile {
-        findings: Vec<BaselineEntry>,
+    struct BaselineFile<'a> {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        package: Option<&'a str>,
+        findings: &'a [BaselineEntry],
         version: u64,
     }
 
-    let mut by_id: BTreeMap<String, BaselineEntry> = BTreeMap::new();
-    for finding in findings {
-        let at = finding.at();
-        by_id.entry(at.id.clone()).or_insert_with(|| BaselineEntry {
-            id: at.id.clone(),
-            kind: finding.kind().to_string(),
-            file: at.file.clone(),
-            item: at.item.clone(),
-            code: at.code.clone(),
-            survivors: finding.survivors().to_vec(),
-            reason: existing_reasons.get(&at.id).cloned().unwrap_or_default(),
-        });
-    }
     serde_json::to_string_pretty(&BaselineFile {
-        findings: by_id.into_values().collect(),
+        package,
+        findings: entries,
         version: VERSION,
     })
     .expect("baseline entries serialise")
@@ -633,7 +933,14 @@ mod tests {
 
         let loaded = load(&path).unwrap();
         let ids: BTreeSet<String> = ["id-0-é\n", "id-1-é\n"].map(str::to_string).into();
-        assert_eq!(loaded, Baseline::Ids(ids));
+        assert_eq!(
+            loaded,
+            Baseline::Ids {
+                file_package: None,
+                scoped: BTreeMap::new(),
+                unscoped: ids,
+            }
+        );
         assert!(findings.iter().all(|f| loaded.knows(f)));
 
         // Malformed existing baseline is never silently overwritten.
@@ -655,7 +962,11 @@ mod tests {
         let v2 = r#"{"version": 2, "findings": ["v2-id"]}"#;
         assert_eq!(
             parse(v2).unwrap(),
-            Baseline::Ids(["v2-id"].map(str::to_string).into())
+            Baseline::Ids {
+                file_package: None,
+                scoped: BTreeMap::new(),
+                unscoped: ["v2-id"].map(str::to_string).into(),
+            }
         );
 
         let mixed = r#"{
@@ -672,16 +983,23 @@ mod tests {
     }
   ]
 }"#;
-        let (baseline, reasons) = parse_with_reasons(mixed).unwrap();
+        let parsed = parse_full(mixed).unwrap();
         assert_eq!(
-            baseline,
-            Baseline::Ids(["legacy-id", "structured-id"].map(str::to_string).into())
+            parsed.baseline,
+            Baseline::Ids {
+                file_package: None,
+                scoped: BTreeMap::new(),
+                unscoped: ["legacy-id", "structured-id"].map(str::to_string).into(),
+            }
         );
         assert_eq!(
-            reasons.get("structured-id").map(String::as_str),
+            parsed
+                .legacy_reasons
+                .get("structured-id")
+                .map(String::as_str),
             Some("zero is unreachable")
         );
-        assert!(!reasons.contains_key("legacy-id"));
+        assert!(!parsed.legacy_reasons.contains_key("legacy-id"));
 
         // Unknown fields in structured entries are rejected to catch typos like `reasons`.
         let typo = r#"{"version": 3, "findings": [{"id": "x", "reasons": "typo"}]}"#;

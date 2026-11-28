@@ -10,32 +10,47 @@ pub struct Scope {
     files: BTreeMap<String, Vec<(usize, usize)>>,
 }
 
+/// Parses one `--lines` specification: `FILE`, `FILE:LINE`, or `FILE:FROM-TO` (1-based, inclusive).
+pub fn parse_line_spec(spec: &str) -> Result<(String, (usize, usize))> {
+    if spec.starts_with(':') {
+        bail!("not a line range: `{spec}` (expected FILE:FROM-TO)");
+    }
+    let (file, range) = match spec.rsplit_once(':') {
+        Some((file, lines))
+            // `file` is not empty: a spec that starts with `:` was refused above.
+            if lines.starts_with(|c: char| c.is_ascii_digit()) =>
+        {
+            let (from, to) = lines.split_once('-').unwrap_or((lines, lines));
+            let parse = |text: &str| text.parse::<usize>().ok().filter(|n| *n > 0);
+            match (parse(from), parse(to)) {
+                (Some(from), Some(to)) if from <= to => (file, (from, to)),
+                _ => bail!("not a line range: `{spec}` (expected FILE:FROM-TO)"),
+            }
+        }
+        _ => (spec, (1, usize::MAX)),
+    };
+    if file.is_empty() {
+        bail!("not a line range: `{spec}` (expected FILE:FROM-TO)");
+    }
+    Ok((file.replace('\\', "/"), range))
+}
+
+/// Number of lines in `source` (0 for an empty file).
+pub fn line_count(source: &str) -> usize {
+    if source.is_empty() {
+        0
+    } else {
+        source.lines().count()
+    }
+}
+
 impl Scope {
     /// Parses `FILE`, `FILE:LINE` or `FILE:FROM-TO` (1-based, inclusive).
     pub fn parse_lines(specs: &[String]) -> Result<Scope> {
         let mut scope = Scope::default();
         for spec in specs {
-            if spec.starts_with(':') {
-                bail!("not a line range: `{spec}` (expected FILE:FROM-TO)");
-            }
-            let (file, range) = match spec.rsplit_once(':') {
-                Some((file, lines))
-                    // `file` is not empty: a spec that starts with `:` was refused above.
-                    if lines.starts_with(|c: char| c.is_ascii_digit()) =>
-                {
-                    let (from, to) = lines.split_once('-').unwrap_or((lines, lines));
-                    let parse = |text: &str| text.parse::<usize>().ok().filter(|n| *n > 0);
-                    match (parse(from), parse(to)) {
-                        (Some(from), Some(to)) if from <= to => (file, (from, to)),
-                        _ => bail!("not a line range: `{spec}` (expected FILE:FROM-TO)"),
-                    }
-                }
-                _ => (spec.as_str(), (1, usize::MAX)),
-            };
-            if file.is_empty() {
-                bail!("not a line range: `{spec}` (expected FILE:FROM-TO)");
-            }
-            scope.add(file, range);
+            let (file, range) = parse_line_spec(spec)?;
+            scope.add(&file, range);
         }
         Ok(scope)
     }
