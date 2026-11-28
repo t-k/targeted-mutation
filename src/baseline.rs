@@ -89,7 +89,8 @@ fn read_regular_baseline(path: &Path) -> Result<String> {
     file.take(MAX_BASELINE_BYTES + 1)
         .read_to_string(&mut text)
         .with_context(|| format!("reading {}", path.display()))?;
-    if text.len() as u64 > MAX_BASELINE_BYTES {
+    let text_len = text.len() as u64;
+    if text_len > MAX_BASELINE_BYTES {
         anyhow::bail!(
             "{} exceeds maximum baseline size of {MAX_BASELINE_BYTES} bytes",
             path.display()
@@ -172,7 +173,8 @@ pub fn write(path: &Path, findings: &[Finding]) -> Result<()> {
     let reasons = existing_reasons(path)?;
     let mut text = render_with_reasons(findings, &reasons);
     text.push('\n');
-    if text.len() as u64 > MAX_BASELINE_BYTES {
+    let text_len = text.len() as u64;
+    if text_len > MAX_BASELINE_BYTES {
         anyhow::bail!(
             "baseline {} would exceed maximum size of {MAX_BASELINE_BYTES} bytes",
             path.display()
