@@ -302,9 +302,6 @@ pub fn run_packages_each_with(
     mut options_for_package: impl FnMut(&str, &Options) -> Result<Options>,
     mut completed: impl FnMut(String, Result<Report>) -> Result<()>,
 ) -> Result<()> {
-    if options.baseline.is_some() || options.write_baseline.is_some() {
-        bail!("baseline files require a single package");
-    }
     let metadata = cargo_metadata(&options.dir, &options.cargo)?;
     let all: BTreeSet<_> = metadata.packages.iter().map(|p| p.name.clone()).collect();
     let selected = if names.is_empty() {
@@ -314,6 +311,14 @@ pub fn run_packages_each_with(
     };
     if let Some(unknown) = selected.difference(&all).next() {
         bail!("no package `{unknown}` in the workspace");
+    }
+    if !options.lines.is_empty() {
+        let selected_pkgs: Vec<&Package> = metadata
+            .packages
+            .iter()
+            .filter(|p| selected.contains(&p.name))
+            .collect();
+        validate_workspace_lines(&options.lines, &metadata.workspace_root, &selected_pkgs)?;
     }
     let base = options
         .work_dir
@@ -332,9 +337,6 @@ pub fn run_packages_each_with(
     let mut used_work_dirs: Vec<(String, PathBuf)> = Vec::new();
     for name in selected {
         let mut member = options_for_package(&name, options)?;
-        if member.baseline.is_some() || member.write_baseline.is_some() {
-            bail!("baseline files require a single package (configured for `{name}`)");
-        }
         member.package = Some(name.clone());
         let custom_work = member
             .work_dir
@@ -655,14 +657,27 @@ fn run_package(
         }
     }
     let paths = source_graph(roots, &copy, |path| state.original(path, &workspace))?;
-    let scope = requested_scope(options, &workspace, &package_dir, &copy)?;
+    let package_orig_dir = package
+        .manifest_path
+        .parent()
+        .expect("manifest has a parent");
+    let scope = requested_scope(
+        options,
+        &workspace,
+        package_orig_dir,
+        &package.name,
+        batch.is_some(),
+    )?;
     let mut skipped = vec![];
     let mut files = vec![];
     let mut excluded_any = false;
     let mut next_id = 0u32;
     let want_witnesses = (options.list || options.rebuild || options.source_only)
         && root_target.test_build_arg() == Some(("--lib", None));
+    let count_rebuild_witnesses =
+        !want_witnesses && root_target.test_build_arg() == Some(("--lib", None));
     let mut witness_candidates = vec![];
+    let mut unbuilt_witness_candidates = vec![];
     for (path, owners) in paths {
         let Some(original) = state.original(&path, &workspace)? else {
             continue; // left by an earlier run; gone or rewritten before the build
@@ -684,22 +699,29 @@ fn run_package(
                 let mut found =
                     instrument::discover_parsed(&original, &parsed, next_id, &error_values);
                 // A test can be put into a file that the library alone builds.
-                if want_witnesses
+                if (want_witnesses || count_rebuild_witnesses)
                     && selected_file
                     && owners.consumers.len() == 1
                     && owners.consumers.contains(&root_file)
                 {
-                    witness_candidates.extend(
-                        witness::discover_parsed(&original, &parsed, !options.list)
-                            .into_iter()
-                            .map(|mut candidate| {
-                                candidate.file = path.clone();
-                                candidate
-                            }),
-                    );
+                    let discovered = witness::discover_parsed(
+                        &original,
+                        &parsed,
+                        want_witnesses && !options.list,
+                    )
+                    .into_iter()
+                    .map(|mut candidate| {
+                        candidate.file = path.clone();
+                        candidate
+                    });
+                    if want_witnesses {
+                        witness_candidates.extend(discovered);
+                    } else {
+                        unbuilt_witness_candidates.extend(discovered);
+                    }
                     // With `--literal-operators` the mutant that was built is not the
                     // one these candidates write.
-                    if !options.list && !options.literal_operators {
+                    if want_witnesses && !options.list && !options.literal_operators {
                         witness_candidates.extend(
                             // Also for what is mutated by building it only (the
                             // product of two literals).
@@ -823,6 +845,7 @@ fn run_package(
                 || !f.rebuild_sites.is_empty()
                 || f.path == root_file
                 || witness_candidates.iter().any(|c| c.file == f.path)
+                || unbuilt_witness_candidates.iter().any(|c| c.file == f.path)
                 || undo_paths.contains(&f.path)
         });
     }
@@ -834,7 +857,7 @@ fn run_package(
             }
         }
     }
-    witness_candidates.retain(|candidate| {
+    let witness_in_scope = |candidate: &witness::Candidate| {
         let Some(file) = files.iter().find(|file| file.path == candidate.file) else {
             return false;
         };
@@ -861,7 +884,67 @@ fn run_package(
                     .iter()
                     .any(|&line| scope.touches(&relative, line, line))
         })
-    });
+    };
+    witness_candidates.retain(&witness_in_scope);
+    unbuilt_witness_candidates.retain(&witness_in_scope);
+    let not_built_witnesses = unbuilt_witness_candidates
+        .iter()
+        .filter(|candidate| !candidate.existing)
+        .count();
+
+    let unassessed_test_changes: Vec<String> = if let Some(revision) = options.since.as_deref()
+        && !options.list
+    {
+        let integration_prefixes: Vec<String> = test_packages
+            .iter()
+            .flat_map(|pkg| {
+                let pkg_dir = pkg.manifest_path.parent().unwrap_or(&workspace);
+                let pkg_rel = pkg_dir.strip_prefix(&workspace).ok();
+                let pkg_tests_dir = pkg_rel.map(|rel| {
+                    let s = rel.join("tests").to_string_lossy().replace('\\', "/");
+                    format!("{s}/")
+                });
+                let workspace_ref = &workspace;
+                let explicit_targets = pkg.targets.iter().flat_map(move |t| {
+                    if !t.kind.iter().any(|k| k == "test") {
+                        return vec![];
+                    }
+                    let Ok(rel) = t.src_path.strip_prefix(workspace_ref) else {
+                        return vec![];
+                    };
+                    let mut out = vec![rel.to_string_lossy().replace('\\', "/")];
+                    // Include helper submodules living in a dedicated custom test directory
+                    // (e.g. `[[test]] path = "checks/main.rs"` -> `checks/`), excluding
+                    // the package root itself or `src/`.
+                    if let (Some(parent), Some(pkg_r)) = (rel.parent(), pkg_rel) {
+                        let is_pkg_root = parent == pkg_r;
+                        let is_src = parent == pkg_r.join("src");
+                        if !is_pkg_root && !is_src && !parent.as_os_str().is_empty() {
+                            out.push(format!("{}/", parent.to_string_lossy().replace('\\', "/")));
+                        }
+                    }
+                    out
+                });
+                pkg_tests_dir.into_iter().chain(explicit_targets)
+            })
+            .collect();
+        let is_integration_test = |ws_rel: &str| {
+            ws_rel.ends_with(".rs")
+                && integration_prefixes.iter().any(|prefix| {
+                    if prefix.ends_with('/') {
+                        ws_rel.starts_with(prefix)
+                    } else {
+                        ws_rel == prefix
+                    }
+                })
+        };
+        since_changed_files(&workspace, revision)?
+            .into_iter()
+            .filter(|f| is_integration_test(f))
+            .collect()
+    } else {
+        vec![]
+    };
     let total_sites: usize = files
         .iter()
         .map(|f| f.sites.len() + f.rebuild_sites.len())
@@ -996,6 +1079,12 @@ fn run_package(
                 .then(|| work.join("checkpoint.jsonl")),
         },
         skipped,
+        baseline: if options.list {
+            None
+        } else {
+            options.baseline.clone()
+        },
+        unassessed_test_changes,
         ..Report::default()
     };
     if options.list {
@@ -1057,20 +1146,48 @@ fn run_package(
         report.mutants = Some(candidates);
         return Ok(report);
     }
+    let ws_package_prefix = package_dir
+        .strip_prefix(&copy)
+        .unwrap_or(Path::new(""))
+        .to_string_lossy()
+        .replace('\\', "/");
     let all_files_excluded = excluded_any && files.is_empty();
+    let is_partial_scope =
+        scope.is_some() || !options.exclude_files.is_empty() || options.shard.is_some();
     if empty_shard
         || ((scope.is_some() || all_files_excluded) && total_sites == 0 && undo_paths.is_empty())
     {
         // Restore files changed by a previous run before reporting a selection with no work.
         state.settle(&workspace)?;
         if let Some(path) = &options.baseline {
-            crate::baseline::load(path)?;
+            let loaded = crate::baseline::load(path)?;
+            loaded.validate_for_package(&package.name, path)?;
         }
         if let Some(path) = &options.write_baseline {
-            crate::baseline::write(path, &[])?;
+            let partial = crate::baseline::PartialScope {
+                scope: scope.as_ref(),
+                exclude_files: &options.exclude_files,
+                preserve_all_existing: true,
+            };
+            let single_pkg = batch.is_none().then_some(package.name.as_str());
+            let summary = crate::baseline::write_scoped(
+                path,
+                &package.name,
+                &ws_package_prefix,
+                &[],
+                Some(&partial),
+                single_pkg,
+            )?;
+            if summary.preserved > 0 {
+                note(&format!(
+                    "baseline {}: preserved {} out-of-scope entries (no sites evaluated)",
+                    path.display(),
+                    summary.preserved
+                ));
+            }
         }
         if !empty_shard {
-            report.mutants_not_built += not_built_reverts;
+            report.mutants_not_built += not_built_reverts + not_built_witnesses;
         }
         report.record_evaluation();
         if let Some(path) = report.analysis.checkpoint.as_deref() {
@@ -2375,6 +2492,9 @@ fn run_package(
             }
         }
     }
+    if !build_regular_mutants {
+        report.mutants_not_built += not_built_witnesses;
+    }
     // An audit also builds some of the mutants that were run as probes, from the source
     // as a person would write them, to see whether a probe and the real thing agree.
     if let (Some(wanted), Some(audit)) = (options.audit, report.audit.as_mut()) {
@@ -3464,12 +3584,24 @@ fn run_package(
     name_findings(&mut report.findings, &places);
 
     // 8. Findings the user has already dealt with.
+    let partial_scope = is_partial_scope.then(|| crate::baseline::PartialScope {
+        scope: scope.as_ref(),
+        exclude_files: &options.exclude_files,
+        preserve_all_existing: options.shard.is_some(),
+    });
+    let write_ctx = BaselineWriteContext {
+        ws_package_prefix: &ws_package_prefix,
+        partial_scope: partial_scope.as_ref(),
+        single_package_run: batch.is_none(),
+        note: &note,
+    };
     apply_suppressions_and_finish(
         options,
         &files,
         &mut report,
         &finding_run_survivors,
         checkpoint.as_ref(),
+        &write_ctx,
     )?;
     debug_assert!(
         report.counts_reconcile(),
@@ -3906,12 +4038,20 @@ fn run_effects_phase(
     Ok(())
 }
 
+struct BaselineWriteContext<'a> {
+    ws_package_prefix: &'a str,
+    partial_scope: Option<&'a crate::baseline::PartialScope<'a>>,
+    single_package_run: bool,
+    note: &'a dyn Fn(&str),
+}
+
 fn apply_suppressions_and_finish(
     options: &Options,
     files: &[SourceFile],
     report: &mut Report,
     finding_run_survivors: &[usize],
     checkpoint: Option<&Checkpoint>,
+    write_ctx: &BaselineWriteContext<'_>,
 ) -> Result<()> {
     let files_with_findings: BTreeSet<&str> = report
         .findings
@@ -3929,7 +4069,11 @@ fn apply_suppressions_and_finish(
         })
         .collect();
     let known = match &options.baseline {
-        Some(path) => Some(crate::baseline::load(path)?),
+        Some(path) => {
+            let loaded = crate::baseline::load(path)?;
+            loaded.validate_for_package(&report.package, path)?;
+            Some(loaded)
+        }
         None => None,
     };
     let before = report.findings.len();
@@ -3952,10 +4096,32 @@ fn apply_suppressions_and_finish(
     }
     if let Some(path) = &options.write_baseline {
         let unignored: Vec<Finding> = after_inline.iter().map(|(f, _)| f.clone()).collect();
-        crate::baseline::write(path, &unignored)?;
+        let single_pkg = write_ctx
+            .single_package_run
+            .then_some(report.package.as_str());
+        let summary = crate::baseline::write_scoped(
+            path,
+            &report.package,
+            write_ctx.ws_package_prefix,
+            &unignored,
+            write_ctx.partial_scope,
+            single_pkg,
+        )?;
+        if summary.preserved > 0 || summary.removed > 0 {
+            (write_ctx.note)(&format!(
+                "baseline {}: {} entries written ({} preserved out of scope, {} resolved removed)",
+                path.display(),
+                summary.written,
+                summary.preserved,
+                summary.removed
+            ));
+        }
     }
     for (finding, run_survivors) in after_inline {
-        if known.as_ref().is_some_and(|known| known.knows(&finding)) {
+        if known
+            .as_ref()
+            .is_some_and(|known| known.knows_in_package(&report.package, &finding))
+        {
             report.survivor_breakdown.suppressed += run_survivors;
         } else {
             report.survivor_breakdown.reported += run_survivors;

@@ -1,0 +1,10 @@
+ExecutionMode: single_pkg, workspace
+LineScope: none, valid_pkg_rel, valid_ws_rel, missing_file, out_of_range, valid_no_sites
+BaselineMode: none, read_same_pkg, read_other_pkg, read_shared_ws, write_full, write_partial_merge, write_empty_scope
+AnalysisMode: normal, normal_with_rebuild_candidates, rebuild, since_test_only
+
+IF [LineScope] IN {"missing_file", "out_of_range"} THEN [BaselineMode] = "none" AND [AnalysisMode] = "normal";
+IF [BaselineMode] = "write_partial_merge" THEN [LineScope] IN {"valid_pkg_rel", "valid_ws_rel"};
+IF [BaselineMode] = "write_empty_scope" THEN [LineScope] = "valid_no_sites";
+IF [ExecutionMode] = "workspace" THEN [BaselineMode] <> "read_other_pkg";
+IF [AnalysisMode] = "since_test_only" THEN [LineScope] = "none";

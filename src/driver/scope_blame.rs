@@ -28,25 +28,157 @@ pub(super) fn audit_source_comparison(probe: &JobResult, built: Option<Outcome>)
     Some((built == Outcome::Pass) != as_probe)
 }
 
+/// Normalizes `base.join(rel)` without allowing `..` to ascend past the root.
+/// Returns `None` if `rel` is absolute or traverses above the root.
+fn normalize_within_root(base: &Path, rel: &Path) -> Option<PathBuf> {
+    let mut parts: Vec<std::ffi::OsString> = Vec::new();
+    for component in base.components().chain(rel.components()) {
+        match component {
+            std::path::Component::Normal(name) => parts.push(name.to_os_string()),
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                parts.pop()?;
+            }
+            std::path::Component::RootDir | std::path::Component::Prefix(_) => return None,
+        }
+    }
+    let mut out = PathBuf::new();
+    for part in parts {
+        out.push(part);
+    }
+    Some(out)
+}
+
+/// Checks that `full` exists as a regular file whose canonical target remains inside `workspace_canon`.
+fn confined_regular_file(full: &Path, workspace_canon: &Path) -> Option<PathBuf> {
+    let meta = std::fs::symlink_metadata(full).ok()?;
+    if meta.is_dir() {
+        return None;
+    }
+    let canon = full.canonicalize().ok()?;
+    if !canon.starts_with(workspace_canon) {
+        return None;
+    }
+    canon.is_file().then_some(canon)
+}
+
+/// Resolves a single `--lines` selector against one package, accepting either a
+/// package-relative path (`src/lib.rs:6` or `../shared.rs:1`) or a workspace-relative
+/// path pointing into that package (`crates/pricing/src/lib.rs:6`).
+///
+/// Rejects path traversal above `workspace_root` and symlinks resolving outside `workspace_root`.
+pub(super) fn resolve_line_spec_in_package(
+    spec: &str,
+    workspace_root: &Path,
+    package_dir: &Path,
+) -> Result<Option<(String, (usize, usize))>> {
+    let (raw_file, range) = crate::scope::parse_line_spec(spec)?;
+    let raw_path = Path::new(&raw_file);
+    if raw_path.is_absolute() {
+        return Ok(None);
+    }
+    let workspace_canon = workspace_root
+        .canonicalize()
+        .unwrap_or_else(|_| workspace_root.to_path_buf());
+    let prefix = package_dir
+        .strip_prefix(workspace_root)
+        .unwrap_or(Path::new(""));
+
+    // 1. Package-relative path (may traverse `..` into a sibling shared module
+    //    like `../shared.rs`, as long as it stays inside `workspace_root`).
+    let candidate_pkg = normalize_within_root(prefix, raw_path).and_then(|ws_rel| {
+        let full = workspace_root.join(&ws_rel);
+        confined_regular_file(&full, &workspace_canon).map(|canon| (ws_rel, canon))
+    });
+
+    // 2. Workspace-relative path pointing inside this package.
+    let candidate = candidate_pkg.or_else(|| {
+        if prefix.as_os_str().is_empty() {
+            return None;
+        }
+        let ws_rel = normalize_within_root(Path::new(""), raw_path)?;
+        if !ws_rel.starts_with(prefix) {
+            return None;
+        }
+        let full = workspace_root.join(&ws_rel);
+        confined_regular_file(&full, &workspace_canon).map(|canon| (ws_rel, canon))
+    });
+
+    let Some((ws_rel, canon)) = candidate else {
+        return Ok(None);
+    };
+
+    if range != (1, usize::MAX) {
+        let text = std::fs::read_to_string(&canon)
+            .with_context(|| format!("reading `{}` for `--lines {spec}`", canon.display()))?;
+        let total_lines = crate::scope::line_count(&text);
+        if range.0 > total_lines {
+            let display = ws_rel.to_string_lossy().replace('\\', "/");
+            bail!(
+                "`--lines {spec}` is out of range for `{display}` (file has {total_lines} {})",
+                if total_lines == 1 { "line" } else { "lines" }
+            );
+        }
+    }
+
+    Ok(Some((ws_rel.to_string_lossy().replace('\\', "/"), range)))
+}
+
+/// Validates `--lines` selectors across all selected workspace packages before building.
+pub(super) fn validate_workspace_lines(
+    specs: &[String],
+    workspace_root: &Path,
+    packages: &[&Package],
+) -> Result<()> {
+    let workspace_canon = workspace_root
+        .canonicalize()
+        .unwrap_or_else(|_| workspace_root.to_path_buf());
+    for spec in specs {
+        let mut matched_any = false;
+        for pkg in packages {
+            let pkg_dir = pkg.manifest_path.parent().unwrap_or(workspace_root);
+            let pkg_dir_canon = pkg_dir
+                .canonicalize()
+                .unwrap_or_else(|_| pkg_dir.to_path_buf());
+            if resolve_line_spec_in_package(spec, &workspace_canon, &pkg_dir_canon)?.is_some() {
+                matched_any = true;
+            }
+        }
+        if !matched_any {
+            bail!("`--lines {spec}` did not match any file in the selected workspace packages");
+        }
+    }
+    Ok(())
+}
+
 /// The lines to analyse, from `--since` and `--lines`; `None` for everything. File names
 /// are relative to the workspace root.
 pub(super) fn requested_scope(
     options: &Options,
     workspace: &Path,
-    package_dir: &Path,
-    copy: &Path,
+    package_orig_dir: &Path,
+    package_name: &str,
+    allow_unmatched_lines: bool,
 ) -> Result<Option<Scope>> {
     if options.since.is_none() && options.lines.is_empty() {
         return Ok(None);
     }
-    // `--lines` names files the way the report does: relative to the package.
-    let prefix = package_dir.strip_prefix(copy).unwrap_or(Path::new(""));
-    let lines: Vec<String> = options
-        .lines
-        .iter()
-        .map(|spec| normalize(&prefix.join(spec)).to_string_lossy().into_owned())
-        .collect();
-    let mut scope = Scope::parse_lines(&lines)?;
+    let workspace_canon = workspace
+        .canonicalize()
+        .unwrap_or_else(|_| workspace.to_path_buf());
+    let package_canon = package_orig_dir
+        .canonicalize()
+        .unwrap_or_else(|_| package_orig_dir.to_path_buf());
+    let mut scope = Scope::default();
+    for spec in &options.lines {
+        match resolve_line_spec_in_package(spec, &workspace_canon, &package_canon)? {
+            Some((ws_rel, range)) => scope.add(&ws_rel, range),
+            None if allow_unmatched_lines => {}
+            None => {
+                bail!("`--lines {spec}` did not match any file in package `{package_name}`");
+            }
+        }
+    }
     if let Some(revision) = &options.since {
         scope.merge(Scope::from_diff(&since_diff(workspace, revision)?));
         // `-z`: the names as they are, not quoted.
@@ -78,6 +210,37 @@ pub(super) fn git_output(workspace: &Path, args: &[&str]) -> Result<String> {
         );
     }
     Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+/// Files modified, added, deleted, renamed, or untracked in the workspace since `revision`.
+pub(super) fn since_changed_files(workspace: &Path, revision: &str) -> Result<Vec<String>> {
+    let mut files = std::collections::BTreeSet::new();
+    // `--name-status -z` reports both old and new paths for renames as well as deleted files.
+    let diff_out = git_output(
+        workspace,
+        &["diff", "--name-status", "--relative", "-z", revision, "--"],
+    )?;
+    let mut iter = diff_out.split('\0').filter(|s| !s.is_empty());
+    while let Some(status) = iter.next() {
+        if status.starts_with('R') || status.starts_with('C') {
+            if let Some(old_path) = iter.next() {
+                files.insert(old_path.replace('\\', "/"));
+            }
+            if let Some(new_path) = iter.next() {
+                files.insert(new_path.replace('\\', "/"));
+            }
+        } else if let Some(path) = iter.next() {
+            files.insert(path.replace('\\', "/"));
+        }
+    }
+    let untracked = git_output(
+        workspace,
+        &["ls-files", "--others", "--exclude-standard", "-z"],
+    )?;
+    for file in untracked.split('\0').filter(|s| !s.is_empty()) {
+        files.insert(file.replace('\\', "/"));
+    }
+    Ok(files.into_iter().collect())
 }
 
 /// What changed in the workspace since a revision, as `git diff -U0` says it.

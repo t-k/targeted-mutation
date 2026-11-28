@@ -193,7 +193,7 @@ pub(crate) fn inherit_lock(fd: std::os::fd::RawFd) -> io::Result<()> {
     Ok(())
 }
 
-fn acquire(path: &Path) -> io::Result<File> {
+pub(crate) fn acquire(path: &Path) -> io::Result<File> {
     let mut options = OpenOptions::new();
     options.read(true).write(true);
     #[cfg(windows)]

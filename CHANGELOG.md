@@ -5,6 +5,26 @@ All notable changes to `targeted-mutation` (`cargo tmt`) are documented in this 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.17.0] - 2026-11-29
+
+### Added
+
+- **Strict `--lines` validation and workspace-relative path resolution**:
+  - `--lines` now resolves both package-relative paths (including shared sibling modules inside the workspace such as `../shared.rs`) and workspace-relative paths pointing into the analysed package (`crates/pricing/src/lib.rs:6`), while rejecting path traversal or symlinks escaping the workspace root.
+  - Non-existent files, selectors matching no file in any selected workspace package, and line ranges starting past EOF now fail before building with exit code 1, distinguishing typos from valid files/lines with zero mutation sites (`evaluation: "no_sites"`).
+- **Package-scoped and workspace-compatible baselines**:
+  - Baseline v3 entries now record `package`, normalized `workspace_file`, and `line`, and single-package baseline files record top-level `package` metadata.
+  - Applying a single-package baseline to a different package now fails with exit code 1 instead of silently suppressing findings with matching package-relative paths.
+  - `--workspace` and multi-`-p` runs now support shared `--baseline` / `--write-baseline` files as well as per-package `[package.<name>] baseline` entries in `tmt.toml`.
+  - Text output now names the applied baseline path and package when findings are suppressed.
+- **Scope-preserving partial `--write-baseline` merges**:
+  - Updating an existing baseline during a partial (`--lines`, `--since`, `--exclude-file`, `--shard`) or zero-site run now preserves out-of-scope entries and their `reason` values (and serializes concurrent baseline writes with an OS-enforced file lock).
+  - Refuses partial updates on legacy v1 fingerprint baselines without modifying the file.
+- **Rebuild-only witness accounting in default analysis**:
+  - Default (probe) analysis now counts rebuild-only witness candidates in `mutants_not_built`, marking `evaluation: "partial"` (or `"no_mutants_executed"`) and showing the `--rebuild` hint when such candidates are present.
+- **Integration-test-only `--since` notice**:
+  - When `--since` detects changes (modified, added, deleted, renamed, or untracked) in integration test files of the selected test packages, reports record `unassessed_test_changes` and text output notes that integration test weakening is not evaluated under `--since` along with the full-package rerun command.
+
 ## [0.16.0] - 2026-11-29
 
 ### Added

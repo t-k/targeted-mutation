@@ -754,7 +754,7 @@ fn checkpoint_cannot_reuse_a_different_test_selection_and_completes_an_empty_sco
     let empty = json(
         &command(
             &path,
-            &[&args[..], &["accepts", "--lines", "src/lib.rs:99"]].concat(),
+            &[&args[..], &["accepts", "--lines", "src/lib.rs:2"]].concat(),
         )
         .output()
         .unwrap(),
