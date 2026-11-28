@@ -131,6 +131,10 @@ struct Cli {
     #[arg(long, value_name = "FILE:FROM-TO", help_heading = HEADING_TARGET)]
     lines: Vec<String>,
 
+    /// Exclude matching package-relative files from mutation (glob: *, ?, **; repeatable).
+    #[arg(long, value_name = "PATTERN", help_heading = HEADING_TARGET)]
+    exclude_file: Vec<String>,
+
     /// Configuration file to load instead of auto-discovering `tmt.toml`.
     #[arg(
         long,
@@ -549,6 +553,7 @@ impl Cli {
         let non_empty_vec = |v: &[String]| (!v.is_empty()).then(|| v.to_vec());
         let non_empty_paths = |v: &[PathBuf]| (!v.is_empty()).then(|| v.to_vec());
         config::Settings {
+            exclude_file: non_empty_vec(&self.exclude_file),
             rebuild: self.rebuild.then_some(true),
             source_only: self.source_only.then_some(true),
             error: non_empty_vec(&self.error_values),
@@ -661,6 +666,7 @@ fn build_driver_options(
         progress: !effective.quiet.unwrap_or(false),
         since: cli.since.clone(),
         lines: cli.lines.clone(),
+        exclude_files: effective.exclude_file.clone().unwrap_or_default(),
         baseline: if cli.list {
             None
         } else {

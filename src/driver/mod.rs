@@ -44,6 +44,8 @@ pub struct Options {
     pub since: Option<String>,
     /// Analyse only these lines: `FILE:FROM-TO`, with `FILE` relative to the package.
     pub lines: Vec<String>,
+    /// Package-relative glob patterns of files to exclude from mutation.
+    pub exclude_files: Vec<String>,
     /// Findings listed in this file are not reported.
     pub baseline: Option<PathBuf>,
     /// Write the findings of this run to this file, as a baseline for later runs.
@@ -656,6 +658,7 @@ fn run_package(
     let scope = requested_scope(options, &workspace, &package_dir, &copy)?;
     let mut skipped = vec![];
     let mut files = vec![];
+    let mut excluded_any = false;
     let mut next_id = 0u32;
     let want_witnesses = (options.list || options.rebuild || options.source_only)
         && root_target.test_build_arg() == Some(("--lib", None));
@@ -664,6 +667,11 @@ fn run_package(
         let Some(original) = state.original(&path, &workspace)? else {
             continue; // left by an earlier run; gone or rewritten before the build
         };
+        let display = relative_source(&path, &package_dir).display().to_string();
+        if scope::matches_any_glob(&options.exclude_files, &display) {
+            excluded_any = true;
+            continue;
+        }
         let selected_file = scope.as_ref().is_none_or(|scope| {
             let relative = path.strip_prefix(&copy).unwrap_or(&path).to_string_lossy();
             scope.touches(&relative, 1, usize::MAX)
@@ -671,7 +679,6 @@ fn run_package(
         if !selected_file && path != root_file {
             continue;
         }
-        let display = relative_source(&path, &package_dir).display().to_string();
         match instrument::parse_source(&original) {
             Ok(parsed) => {
                 let mut found =
@@ -952,6 +959,7 @@ fn run_package(
             package_path: report_path,
             since: options.since.clone(),
             lines: options.lines.clone(),
+            exclude_files: options.exclude_files.clone(),
             tests_of: test_packages.iter().map(|p| p.name.clone()).collect(),
             cargo: options.cargo.clone(),
             opt_level: options.opt_level,
@@ -1049,7 +1057,10 @@ fn run_package(
         report.mutants = Some(candidates);
         return Ok(report);
     }
-    if empty_shard || (scope.is_some() && total_sites == 0 && undo_paths.is_empty()) {
+    let all_files_excluded = excluded_any && files.is_empty();
+    if empty_shard
+        || ((scope.is_some() || all_files_excluded) && total_sites == 0 && undo_paths.is_empty())
+    {
         // Restore files changed by a previous run before reporting a selection with no work.
         state.settle(&workspace)?;
         if let Some(path) = &options.baseline {
@@ -3907,13 +3918,13 @@ fn apply_suppressions_and_finish(
         .iter()
         .map(|finding| finding.at().file.as_str())
         .collect();
-    let ignored: BTreeMap<&str, BTreeMap<usize, String>> = files
+    let ignored: BTreeMap<&str, BTreeMap<usize, crate::baseline::LineIgnore>> = files
         .iter()
         .filter(|file| files_with_findings.contains(file.display.as_str()))
         .map(|f| {
             (
                 f.display.as_str(),
-                crate::baseline::ignored_lines(&f.original),
+                crate::baseline::line_ignores(&f.original),
             )
         })
         .collect();
@@ -3931,7 +3942,8 @@ fn apply_suppressions_and_finish(
         let at = finding.at();
         if ignored
             .get(at.file.as_str())
-            .is_some_and(|lines| lines.contains_key(&at.line))
+            .and_then(|lines| lines.get(&at.line))
+            .is_some_and(|ignore| ignore.matches_kind(finding.kind()))
         {
             report.survivor_breakdown.suppressed += run_survivors;
         } else {
