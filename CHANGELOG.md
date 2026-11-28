@@ -5,6 +5,23 @@ All notable changes to `targeted-mutation` (`cargo tmt`) are documented in this 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.16.0] - 2026-11-29
+
+### Added
+
+- **Structured v3 baselines with persistent human-written reasons**:
+  - `--write-baseline` now writes baseline format v3 entries containing finding context (`id`, `kind`, `file`, `item`, `code`, `survivors`) alongside an editable `reason` field, atomically via a temporary file and rename.
+  - Regenerating an existing baseline preserves non-empty `reason` values by finding ID while refusing to overwrite malformed, unreadable, non-regular, or oversized (> 16 MiB) files.
+  - `--baseline` remains backwards-compatible with v2 string ID lists and v1 fingerprint arrays.
+- **Kind-scoped inline suppressions (`// tmt:ignore[kind, ...]`)**:
+  - Added optional bracketed finding-kind filters (`input_gap`, `assertion_gap`, `survivor`, plus hyphenated forms such as `input-gap`) so suppressing one finding kind on a line does not hide unrelated findings on the same line.
+  - Empty or unknown filter lists safely match nothing rather than suppressing the whole line; unscoped `// tmt:ignore` and the public `baseline::ignored_lines` helper retain their previous semantics.
+- **File exclusion globs (`--exclude-file` / `exclude_file`)**:
+  - Added repeatable `--exclude-file <PATTERN>` CLI flag and `exclude_file` in `tmt.toml` (top-level and per-package `[package.<name>]`) supporting `*`, `?`, and `**` globs against package-relative paths, recorded in `report.analysis.exclude_files` and checkpoint identity.
+  - Uses linear-memory matching with pattern validation (non-empty, <= 4096 bytes, no control/BiDi characters) and preserves runtime injection when `src/lib.rs` itself is excluded.
+- **Documentation**:
+  - Expanded the README Security note to warn that mutations can alter endpoint-selection branches and fall back to real external services if live credentials or reachable endpoints are present in the test environment.
+
 ## [0.15.0] - 2026-11-28
 
 ### Added
