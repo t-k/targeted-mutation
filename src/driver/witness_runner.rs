@@ -65,6 +65,7 @@ pub(super) fn observe_witness(
         traced: Duration::ZERO,
         timeout: baseline.timeout,
         wrapper_grace: baseline.wrapper_grace,
+        wrapper_grace_counter: baseline.wrapper_grace_counter.clone(),
         report_slow: false,
         filtered_timings: Default::default(),
         trace: Trace::default(),

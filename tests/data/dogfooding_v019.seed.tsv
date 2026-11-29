@@ -1,0 +1,10 @@
+Format	BaselineOutcome	CompletedBaselines	LogKind	WrapperGrace
+json	timeout	some	libtest_panic	disabled
+json	fail	some	libtest_panic	disabled
+json	unable	none	generic_lines	disabled
+jsonl	timeout	some	generic_lines	disabled
+workspace_json	fail	none	empty	disabled
+text	timeout	some	libtest_panic	disabled
+json	pass	some	empty	zero_grace
+json	pass	some	empty	grace_exited
+json	pass	some	empty	grace_expired

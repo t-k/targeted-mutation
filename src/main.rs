@@ -909,6 +909,15 @@ fn main() -> ExitCode {
             exit_interrupted(options.checkpoint)
         }
         Err(err) => {
+            if output_format == OutputFormat::Json
+                && let Some(baseline_err) = err.downcast_ref::<driver::BaselineError>()
+            {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&baseline_err.to_report())
+                        .expect("baseline error report serialises")
+                );
+            }
             eprintln!(
                 "tmt: error: {}",
                 report::sanitize_terminal(&format!("{err:#}"))
@@ -1025,14 +1034,18 @@ fn stream_reports(
                 if targeted_mutation::interrupt::is_interrupted_err(&err) {
                     return Err(err);
                 }
-                (
+                let record = if let Some(baseline_err) = err.downcast_ref::<driver::BaselineError>()
+                {
+                    serde_json::to_value(baseline_err.to_report())
+                        .expect("baseline error report serialises")
+                } else {
                     serde_json::json!({
                         "schema_version": report::SCHEMA_VERSION,
                         "package": name,
                         "error": format!("{err:#}"),
-                    }),
-                    (4, 1),
-                )
+                    })
+                };
+                (record, (4, 1))
             }
         };
         status = status.max(rank);
@@ -1084,7 +1097,19 @@ fn show_workspace(
                     report::sanitize_inline(&package),
                     report::sanitize_terminal(&message)
                 );
-                errors.push(serde_json::json!({"package": package, "error": message}));
+                let entry = if let Some(baseline_err) = err.downcast_ref::<driver::BaselineError>()
+                {
+                    let mut val = serde_json::to_value(baseline_err.to_report())
+                        .expect("baseline error report serialises");
+                    if let Some(obj) = val.as_object_mut() {
+                        obj.remove("schema_version");
+                        obj.insert("package".to_string(), serde_json::Value::String(package));
+                    }
+                    val
+                } else {
+                    serde_json::json!({"package": package, "error": message})
+                };
+                errors.push(entry);
             }
         }
     }

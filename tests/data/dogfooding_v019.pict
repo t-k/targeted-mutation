@@ -1,0 +1,8 @@
+Format: text, json, jsonl, workspace_json
+BaselineOutcome: pass, timeout, fail, unable
+CompletedBaselines: none, some
+LogKind: libtest_panic, generic_lines, empty
+WrapperGrace: disabled, zero_grace, grace_exited, grace_expired
+
+IF [BaselineOutcome] = "pass" THEN [LogKind] = "empty";
+IF [BaselineOutcome] <> "pass" THEN [WrapperGrace] = "disabled";

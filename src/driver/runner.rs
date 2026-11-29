@@ -74,6 +74,31 @@ pub(super) fn explicit_timeout_conflict(
 pub(super) type FilteredTimings =
     std::sync::Mutex<BTreeMap<(usize, Vec<String>), std::sync::Arc<std::sync::OnceLock<Duration>>>>;
 
+#[derive(Debug, Default)]
+pub(super) struct WrapperGraceCounter {
+    exited: std::sync::atomic::AtomicUsize,
+    expired: std::sync::atomic::AtomicUsize,
+}
+
+impl WrapperGraceCounter {
+    pub(super) fn record_exited(&self) {
+        self.exited
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    pub(super) fn record_expired(&self) {
+        self.expired
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    pub(super) fn snapshot(&self) -> crate::report::WrapperGraceOutcomes {
+        crate::report::WrapperGraceOutcomes {
+            exited: self.exited.load(std::sync::atomic::Ordering::Relaxed),
+            expired: self.expired.load(std::sync::atomic::Ordering::Relaxed),
+        }
+    }
+}
+
 pub(super) struct TestBinary {
     pub(super) name: String,
     /// Directory the tests run in: their package's, as under `cargo test`.
@@ -94,6 +119,7 @@ pub(super) struct TestBinary {
     pub(super) traced: Duration,
     pub(super) timeout: Option<Duration>,
     pub(super) wrapper_grace: Duration,
+    pub(super) wrapper_grace_counter: Option<Arc<WrapperGraceCounter>>,
     pub(super) report_slow: bool,
     pub(super) filtered_timings: FilteredTimings,
     pub(super) trace: Trace,
@@ -598,7 +624,12 @@ pub(super) fn run_binary(
             {
                 signal_test_group(group, 15);
                 let began = Instant::now();
-                while began.elapsed() < bin.wrapper_grace && child.try_wait().ok() == Some(None) {
+                let mut exited_in_grace = false;
+                while began.elapsed() < bin.wrapper_grace {
+                    if matches!(child.try_wait(), Ok(Some(_))) {
+                        exited_in_grace = true;
+                        break;
+                    }
                     if crate::interrupt::force_kill_requested() {
                         break;
                     }
@@ -606,6 +637,16 @@ pub(super) fn run_binary(
                         Duration::from_millis(10)
                             .min(bin.wrapper_grace.saturating_sub(began.elapsed())),
                     );
+                }
+                if !exited_in_grace && matches!(child.try_wait(), Ok(Some(_))) {
+                    exited_in_grace = true;
+                }
+                if let Some(counter) = &bin.wrapper_grace_counter {
+                    if exited_in_grace {
+                        counter.record_exited();
+                    } else {
+                        counter.record_expired();
+                    }
                 }
             }
             kill(&mut child);
@@ -1268,7 +1309,105 @@ pub(super) enum BaselineRun {
     TimedOut {
         elapsed: Duration,
         log: Option<PathBuf>,
+        log_summary: Vec<String>,
     },
+    Failed {
+        reason: &'static str,
+        elapsed: Duration,
+        log: PathBuf,
+        log_summary: Vec<String>,
+    },
+}
+
+/// Extracts high-signal failure/panic lines from a baseline test log (libtest, nextest,
+/// or generic test output), bounded by line count and total byte budget.
+pub fn summarize_baseline_log(text: &str) -> Vec<String> {
+    const MAX_LINES: usize = 20;
+    const MAX_FALLBACK_LINES: usize = 10;
+    const MAX_BYTES: usize = 2048;
+
+    let lines: Vec<&str> = text
+        .lines()
+        .map(|line| line.trim_end_matches('\r'))
+        .collect();
+
+    let mut picked: Vec<String> = Vec::new();
+    let mut bytes = 0usize;
+    let push_line = |picked: &mut Vec<String>, bytes: &mut usize, line: &str| -> bool {
+        let sanitized = crate::report::sanitize_inline(line.trim_end());
+        if sanitized.is_empty() {
+            return true;
+        }
+        if picked.len() >= MAX_LINES {
+            return false;
+        }
+        let next_bytes = *bytes + sanitized.len() + 1;
+        if next_bytes > MAX_BYTES {
+            return false;
+        }
+        *bytes = next_bytes;
+        picked.push(sanitized);
+        true
+    };
+
+    let mut include_next_panic_detail = false;
+    for line in &lines {
+        let trimmed = line.trim();
+        if include_next_panic_detail {
+            include_next_panic_detail = false;
+            if !trimmed.is_empty() && !trimmed.starts_with("note:") {
+                if !push_line(&mut picked, &mut bytes, line) {
+                    break;
+                }
+                continue;
+            }
+        }
+        let is_panic = trimmed.starts_with("thread '") && trimmed.contains("panicked at");
+        let is_signal = is_failure_line(trimmed)
+            || trimmed.starts_with("FAIL [")
+            || is_panic
+            || trimmed.starts_with("test result: FAILED")
+            || trimmed.starts_with("error:")
+            || trimmed.starts_with("fatal:")
+            || trimmed.starts_with("Error:")
+            || trimmed.starts_with("FATAL:");
+        if is_signal {
+            if !push_line(&mut picked, &mut bytes, line) {
+                break;
+            }
+            if is_panic {
+                include_next_panic_detail = true;
+            }
+        }
+    }
+
+    if !picked.is_empty() {
+        return picked;
+    }
+
+    // Fallback when no structured failure/panic line matched: last non-empty lines.
+    let non_empty: Vec<&str> = lines
+        .into_iter()
+        .filter(|line| !line.trim().is_empty())
+        .collect();
+    let start = non_empty.len().saturating_sub(MAX_FALLBACK_LINES);
+    for line in &non_empty[start..] {
+        if !push_line(&mut picked, &mut bytes, line) {
+            break;
+        }
+    }
+    picked
+}
+
+fn read_log_tail_summary(log: &mut fs::File) -> Result<Vec<String>> {
+    use std::io::{Read, Seek, SeekFrom};
+    const TAIL_LIMIT: u64 = 64 * 1024;
+    let len = log.metadata()?.len();
+    log.seek(SeekFrom::Start(len.saturating_sub(TAIL_LIMIT)))?;
+    let mut tail = Vec::new();
+    log.take(TAIL_LIMIT).read_to_end(&mut tail)?;
+    let text = String::from_utf8_lossy(&tail);
+    Ok(summarize_baseline_log(&text))
 }
 
 /// Keeps diagnostics on disk so a descendant holding stdout open cannot hold up the driver.
@@ -1279,8 +1418,6 @@ pub(super) fn run_baseline(
     path: &Path,
     timing_only: bool,
 ) -> Result<BaselineRun> {
-    use std::io::{Read, Seek, SeekFrom};
-
     let mut suffix = 0;
     let (path, mut log) = loop {
         let candidate = if suffix == 0 {
@@ -1321,11 +1458,17 @@ pub(super) fn run_baseline(
         if timing_only {
             drop(log);
             fs::remove_file(&path).with_context(|| format!("removing {}", path.display()))?;
-            return Ok(BaselineRun::TimedOut { elapsed, log: None });
+            return Ok(BaselineRun::TimedOut {
+                elapsed,
+                log: None,
+                log_summary: Vec::new(),
+            });
         }
+        let log_summary = read_log_tail_summary(&mut log).unwrap_or_default();
         return Ok(BaselineRun::TimedOut {
             elapsed,
             log: Some(path),
+            log_summary,
         });
     }
     let reason = match result {
@@ -1333,16 +1476,13 @@ pub(super) fn run_baseline(
         Outcome::Fail => "do not pass on the unmutated code",
         Outcome::Unable => "could not be evaluated on the unmutated code",
     };
-    const LIMIT: u64 = 16 * 1024;
-    log.seek(SeekFrom::Start(log.metadata()?.len().saturating_sub(LIMIT)))?;
-    let mut tail = Vec::new();
-    log.take(LIMIT).read_to_end(&mut tail)?;
-    bail!(
-        "the tests in `{}` {reason}; full output: {}\n{}",
-        bin.name,
-        path.display(),
-        String::from_utf8_lossy(&tail).trim_end()
-    );
+    let log_summary = read_log_tail_summary(&mut log)?;
+    Ok(BaselineRun::Failed {
+        reason,
+        elapsed,
+        log: path,
+        log_summary,
+    })
 }
 
 pub(super) fn run_source_tests(binaries: &[&TestBinary]) -> Result<Outcome> {
