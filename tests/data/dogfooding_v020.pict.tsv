@@ -1,0 +1,17 @@
+Stage	Format	Signal	WriteBaseline	Workspace
+BeforeMutants	Json	SIGTERM	Off	Single
+DuringProbe	Json	SIGTERM	On	Single
+DuringSourceOnly	Json	SIGINT	Off	Single
+DuringRebuild	Text	SIGTERM	Off	Single
+DuringProbe	Jsonl	SIGTERM	Off	Multi
+DuringProbe	Sarif	SIGINT	Off	Single
+DuringProbe	Text	SIGINT	On	Multi
+DuringRebuild	Json	SIGINT	On	Multi
+BeforeMutants	Sarif	SIGTERM	On	Multi
+DuringRebuild	Jsonl	SIGINT	On	Single
+DuringSourceOnly	Sarif	SIGTERM	On	Multi
+DuringRebuild	Sarif	SIGTERM	Off	Multi
+BeforeMutants	Text	SIGINT	On	Multi
+BeforeMutants	Jsonl	SIGTERM	Off	Multi
+DuringSourceOnly	Jsonl	SIGINT	Off	Multi
+DuringSourceOnly	Text	SIGINT	On	Multi

@@ -537,14 +537,20 @@ pub fn run_packages_each_with(
     };
     let Some(shard) = options.shard else {
         for (name, member) in member_options {
-            crate::interrupt::check()?;
+            if crate::interrupt::is_interrupted() {
+                return Ok(());
+            }
             let result = run_package(&member, Some(&batch), None);
             if let Err(err) = &result
                 && crate::interrupt::is_interrupted_err(err)
             {
                 return Err(crate::interrupt::Interrupted.into());
             }
+            let interrupted = result.as_ref().is_ok_and(|report| report.interrupted);
             completed(name, result)?;
+            if interrupted || crate::interrupt::is_interrupted() {
+                return Ok(());
+            }
         }
         return Ok(());
     };
@@ -553,23 +559,31 @@ pub fn run_packages_each_with(
     }
     // A shard needs the counts of preceding members. For an executing batch
     // retain counts only: the entire catalogue need not stay in memory.
-    let catalogues: Vec<_> = member_options
-        .into_iter()
-        .map(|(name, member)| {
-            let mut preview = member.clone();
-            preview.list = true;
-            preview.shard = None;
-            preview.progress = false;
-            let catalogue = run_package(&preview, Some(&batch), None).map(|mut report| {
-                let count = report.mutants.as_ref().map_or(0, Vec::len);
-                if !member.list {
-                    report.mutants = None;
-                }
-                (count, report)
-            });
-            (name, member, catalogue)
-        })
-        .collect();
+    let mut catalogues = Vec::with_capacity(member_options.len());
+    for (name, member) in member_options {
+        if crate::interrupt::is_interrupted() {
+            return Err(crate::interrupt::Interrupted.into());
+        }
+        let mut preview = member.clone();
+        preview.list = true;
+        preview.shard = None;
+        preview.progress = false;
+        let catalogue = run_package(&preview, Some(&batch), None).map(|mut report| {
+            let count = report.mutants.as_ref().map_or(0, Vec::len);
+            if !member.list {
+                report.mutants = None;
+            }
+            (count, report)
+        });
+        if catalogue
+            .as_ref()
+            .is_ok_and(|(_, report)| report.interrupted)
+            || crate::interrupt::is_interrupted()
+        {
+            return Err(crate::interrupt::Interrupted.into());
+        }
+        catalogues.push((name, member, catalogue));
+    }
     let total = catalogues
         .iter()
         .filter_map(|(_, _, catalogue)| catalogue.as_ref().ok())
@@ -577,6 +591,9 @@ pub fn run_packages_each_with(
         .sum();
     let mut offset = 0;
     for (name, member, catalogue) in catalogues {
+        if crate::interrupt::is_interrupted() {
+            return Ok(());
+        }
         let result = catalogue.and_then(|(member_total, mut report)| {
             let range = WorkspaceShard {
                 offset,
@@ -587,21 +604,23 @@ pub fn run_packages_each_with(
             if member.list {
                 report.analysis.shard = Some(shard);
                 let mut index = range.offset;
-                report
-                    .mutants
-                    .as_mut()
-                    .expect("source catalogue")
-                    .retain(|_| {
+                if let Some(mutants) = report.mutants.as_mut() {
+                    mutants.retain(|_| {
                         let keep = shard.contains(index, total);
                         index += 1;
                         keep
                     });
+                }
                 Ok(report)
             } else {
                 run_package(&member, Some(&batch), Some(range))
             }
         });
+        let interrupted = result.as_ref().is_ok_and(|report| report.interrupted);
         completed(name, result)?;
+        if interrupted || crate::interrupt::is_interrupted() {
+            return Ok(());
+        }
     }
     Ok(())
 }
@@ -643,10 +662,48 @@ pub fn run(options: &Options) -> Result<Report> {
     run_package(options, None, None)
 }
 
+fn interrupted_stub_report(options: &Options, package: Option<String>) -> Report {
+    let mut report = Report {
+        package: package
+            .or_else(|| options.package.clone())
+            .unwrap_or_default(),
+        interrupted: true,
+        wrapper_grace_outcomes: options
+            .test_selection
+            .wrapper
+            .as_ref()
+            .map(|_| report::WrapperGraceOutcomes::default()),
+        ..Report::default()
+    };
+    if crate::interrupt::is_interrupted() {
+        report.interrupted = true;
+    }
+    report.record_evaluation();
+    report
+}
+
 fn run_package(
     options: &Options,
     batch: Option<&WorkspaceBatch<'_>>,
     workspace_shard: Option<WorkspaceShard>,
+) -> Result<Report> {
+    let mut resolved_package: Option<String> = options.package.clone();
+    match run_package_inner(options, batch, workspace_shard, &mut resolved_package) {
+        Ok(report) => Ok(report),
+        Err(err)
+            if crate::interrupt::is_interrupted() || crate::interrupt::is_interrupted_err(&err) =>
+        {
+            Ok(interrupted_stub_report(options, resolved_package))
+        }
+        Err(err) => Err(err),
+    }
+}
+
+fn run_package_inner(
+    options: &Options,
+    batch: Option<&WorkspaceBatch<'_>>,
+    workspace_shard: Option<WorkspaceShard>,
+    resolved_package: &mut Option<String>,
 ) -> Result<Report> {
     let _leftovers = LeftoverNote(options.progress);
     let error_values = validate_package_options(options)?;
@@ -719,6 +776,7 @@ fn run_package(
             anyhow!("cannot tell which package to analyse; pass --package <name>")
         }
     })?;
+    *resolved_package = Some(package.name.clone());
     if options.package.is_none()
         && !dir.join("Cargo.toml").is_file()
         && package.manifest_path.parent() != Some(dir.as_path())
@@ -1339,7 +1397,12 @@ fn run_package(
             let loaded = crate::baseline::load(path)?;
             loaded.validate_for_package(&package.name, path)?;
         }
-        if let Some(path) = &options.write_baseline {
+        if crate::interrupt::is_interrupted() {
+            report.interrupted = true;
+        }
+        if !report.interrupted
+            && let Some(path) = &options.write_baseline
+        {
             let partial = crate::baseline::PartialScope {
                 scope: scope.as_ref(),
                 exclude_files: &options.exclude_files,
@@ -1364,6 +1427,9 @@ fn run_package(
         }
         if !empty_shard {
             report.mutants_not_built += not_built_reverts + not_built_witnesses;
+        }
+        if crate::interrupt::is_interrupted() {
+            report.interrupted = true;
         }
         report.record_evaluation();
         if let Some(path) = report.analysis.checkpoint.as_deref() {
@@ -2058,22 +2124,77 @@ fn run_package(
                 }
                 // No file means no probe was reached. Anything else unreadable or malformed means
                 // the evidence is incomplete, and conclusions drawn from it would be wrong.
+                let make_baseline_failure =
+                    |stage: &'static str, reason: &'static str, log: PathBuf, detail: String| {
+                        let completed =
+                            completed_baselines.load(std::sync::atomic::Ordering::Acquire);
+                        BaselinePoolError::Failed(Box::new(report::BaselineFailureDiagnostic {
+                            schema_version: report::SCHEMA_VERSION,
+                            package: package.name.clone(),
+                            stage,
+                            runner: bin.name.clone(),
+                            test: isolated_test.clone(),
+                            reason,
+                            elapsed_seconds: round_millis(bin.baseline),
+                            completed_baselines: completed,
+                            total_baselines,
+                            log,
+                            completed_timings: Vec::new(),
+                            log_summary: vec![detail],
+                        }))
+                    };
                 let text = match fs::read_to_string(&trace_path) {
                     Ok(text) => text,
                     Err(err) if err.kind() == std::io::ErrorKind::NotFound => String::new(),
-                    Err(err) => bail!("cannot read the trace of `{}`: {err}", bin.name),
+                    Err(err) => {
+                        return Err(make_baseline_failure(
+                            baseline_stage,
+                            "failed to read baseline trace",
+                            trace_path.clone(),
+                            format!("cannot read the trace of `{}`: {err}", bin.name),
+                        )
+                        .into());
+                    }
                 };
                 bin.trace = Trace::parse(&text);
                 if bin.trace.malformed_lines > 0 {
-                    bail!(
-                        "the trace of `{}` has {} malformed lines; not drawing conclusions from it",
-                        bin.name,
-                        bin.trace.malformed_lines
-                    );
+                    return Err(make_baseline_failure(
+                        baseline_stage,
+                        "produced a malformed baseline trace",
+                        trace_path.clone(),
+                        format!(
+                            "the trace of `{}` has {} malformed lines; not drawing conclusions from it",
+                            bin.name, bin.trace.malformed_lines
+                        ),
+                    )
+                    .into());
                 }
                 if let Runner::Exe(exe) = &bin.runner {
-                    bin.tests =
-                        list_tests(exe, &bin.cwd, &work, false, false, work_lock.as_deref())?;
+                    bin.tests = match list_tests(
+                        exe,
+                        &bin.cwd,
+                        &work,
+                        false,
+                        false,
+                        work_lock.as_deref(),
+                    ) {
+                        Ok(tests) => tests,
+                        Err(err)
+                            if crate::interrupt::is_interrupted()
+                                || crate::interrupt::is_interrupted_err(&err) =>
+                        {
+                            return Err(err);
+                        }
+                        Err(err) => {
+                            return Err(make_baseline_failure(
+                                baseline_stage,
+                                "failed to list baseline tests",
+                                exe.clone(),
+                                format!("{err:#}"),
+                            )
+                            .into());
+                        }
+                    };
                 }
                 if let Ok(mut timings) = completed_timings.lock() {
                     timings.push(report::BaselineTimingEntry {
@@ -2454,14 +2575,19 @@ fn run_package(
     let probe_checkpoint = probe_phase("probe", &jobs)?;
     let mut results =
         session.run_jobs(&jobs, options.jobs, "mutants", probe_checkpoint.as_ref())?;
+    if crate::interrupt::is_interrupted() {
+        report.interrupted = true;
+    }
     for result in &results {
         report.timeout_rechecks.include(result);
     }
 
     // 6b. On request, check what the run rests on: that the tests chosen for a mutant
     // are the ones that could fail with it, and that the tests do the same twice.
-    if let Some(wanted) = options.audit {
-        report.audit = Some(run_audit_phase(
+    if !report.interrupted
+        && let Some(wanted) = options.audit
+    {
+        match run_audit_phase(
             &session,
             &files,
             &jobs,
@@ -2471,7 +2597,19 @@ fn run_package(
             wanted,
             options.jobs,
             &probe_phase,
-        )?);
+        ) {
+            Ok(audit) => report.audit = Some(audit),
+            Err(err)
+                if crate::interrupt::is_interrupted()
+                    || crate::interrupt::is_interrupted_err(&err) =>
+            {
+                report.interrupted = true;
+            }
+            Err(err) => return Err(err),
+        }
+        if crate::interrupt::is_interrupted() {
+            report.interrupted = true;
+        }
     }
     // 6c. In code that did not change, a mutant that passes says something about this
     // change only if the tests as they were found it out. They are built once, with
@@ -2499,7 +2637,7 @@ fn run_package(
         })
         .filter(|job| results[*job].survived.is_some())
         .collect();
-    if !asked.is_empty() {
+    if !report.interrupted && !asked.is_empty() {
         let revision = report::short_revision(options.since.as_deref().unwrap_or_default());
         session.note(&format!(
             "running {} surviving mutants against the tests as they were at {revision}",
@@ -2569,8 +2707,22 @@ fn run_package(
                 let rendered = file.rendered.as_ref().expect("rendered before building");
                 state.write(&file.path, &format!("{}{}", rendered.text, suffix(file)))?;
             }
-            if !cargo_build()?.status.success() {
-                bail!("the crate does not build once its tests are put back as they are");
+            if !crate::interrupt::is_interrupted() {
+                match cargo_build() {
+                    Ok(output) if output.status.success() => {}
+                    Ok(_) => {
+                        bail!("the crate does not build once its tests are put back as they are");
+                    }
+                    Err(err)
+                        if crate::interrupt::is_interrupted()
+                            || crate::interrupt::is_interrupted_err(&err) =>
+                    {
+                        report.interrupted = true;
+                    }
+                    Err(err) => return Err(err),
+                }
+            } else {
+                report.interrupted = true;
             }
             attempted
         } else {
@@ -2579,23 +2731,40 @@ fn run_package(
             );
             Ok(None)
         };
-        if let Some(again) = attempted? {
-            for (job, result) in asked.iter().zip(again) {
-                let verdict = if result.unable || result.unconfirmed_timeout {
-                    EarlierVerdict::Unknown
-                } else if result.survived.is_none() {
-                    EarlierVerdict::Killed
-                } else {
-                    EarlierVerdict::Survived
-                };
-                earlier_verdict.insert(*job, verdict);
+        match attempted {
+            Ok(Some(again)) => {
+                for (job, result) in asked.iter().zip(again) {
+                    let verdict = if result.unable || result.unconfirmed_timeout {
+                        EarlierVerdict::Unknown
+                    } else if result.survived.is_none() {
+                        EarlierVerdict::Killed
+                    } else {
+                        EarlierVerdict::Survived
+                    };
+                    earlier_verdict.insert(*job, verdict);
+                }
             }
-        } else {
-            for job in &asked {
-                earlier_verdict.insert(*job, EarlierVerdict::Unknown);
+            Ok(None) => {
+                for job in &asked {
+                    earlier_verdict.insert(*job, EarlierVerdict::Unknown);
+                }
             }
+            Err(err)
+                if crate::interrupt::is_interrupted()
+                    || crate::interrupt::is_interrupted_err(&err) =>
+            {
+                report.interrupted = true;
+                for job in &asked {
+                    earlier_verdict.insert(*job, EarlierVerdict::Unknown);
+                }
+            }
+            Err(err) => return Err(err),
+        }
+        if crate::interrupt::is_interrupted() {
+            report.interrupted = true;
         }
     }
+    let pre_job_not_evaluated = not_evaluated.len();
     let unable = results
         .iter()
         .filter(|r| r.unable || r.unconfirmed_timeout)
@@ -2606,8 +2775,8 @@ fn run_package(
             .filter(|(_, result)| result.unable || result.unconfirmed_timeout)
             .map(|(job, _)| job.site),
     );
-    if !options.rebuild {
-        report.mutants_not_evaluated = not_evaluated.len();
+    if !options.rebuild || report.interrupted {
+        report.mutants_not_evaluated = pre_job_not_evaluated + unable;
     }
     report.mutants_run = results.len() - unable;
     report.mutants_killed = results.iter().filter(|r| r.survived.is_none()).count() - unable;
@@ -2620,6 +2789,8 @@ fn run_package(
     // Parallel to `report.findings`: how many executed surviving mutants each finding
     // represents (`0` for unverified predicted input gaps under `--no-verify`).
     let mut finding_run_survivors: Vec<usize> = vec![];
+    // Killed mutant counts per `(file, line, column, finding_kind)` for `// tmt:ignore` warnings.
+    let mut killed_by_loc: BTreeMap<(String, usize, usize, &'static str), usize> = BTreeMap::new();
 
     // Expressions known to be constant in the tests: comparisons with a confirmed
     // one-sided gap or that cannot differ at all, and `&&` / `||` with a single value.
@@ -2707,7 +2878,18 @@ fn run_package(
         let mut survivors = vec![];
         let mut passing_tests = BTreeSet::new();
         for (mutation, job) in &item.runs {
-            if let Some(tests) = &results[*job].survived {
+            let res = &results[*job];
+            if !res.unable && !res.unconfirmed_timeout && res.survived.is_none() {
+                *killed_by_loc
+                    .entry((
+                        item.file.to_string(),
+                        item.site.line,
+                        item.site.column,
+                        "assertion_gap",
+                    ))
+                    .or_insert(0) += 1;
+            }
+            if let Some(tests) = &res.survived {
                 if *mutation == Mutation::LogicSwap && item.redundant_logic_swap {
                     report.survivor_breakdown.redundant_constant += 1;
                     continue;
@@ -2754,8 +2936,8 @@ fn run_package(
     }
 
     // 7. What do the surviving mutants change in the tests that let them through?
-    if options.effects && !effect_jobs.is_empty() {
-        run_effects_phase(
+    if !report.interrupted && options.effects && !effect_jobs.is_empty() {
+        match run_effects_phase(
             &session,
             &files,
             &jobs,
@@ -2763,7 +2945,19 @@ fn run_package(
             &scratch,
             options.jobs,
             &mut report.findings,
-        )?;
+        ) {
+            Ok(()) => {}
+            Err(err)
+                if crate::interrupt::is_interrupted()
+                    || crate::interrupt::is_interrupted_err(&err) =>
+            {
+                report.interrupted = true;
+            }
+            Err(err) => return Err(err),
+        }
+        if crate::interrupt::is_interrupted() {
+            report.interrupted = true;
+        }
     }
 
     // 7b. What a probe cannot be put in is mutated in the source, built and run: code in
@@ -2861,7 +3055,12 @@ fn run_package(
     } else {
         ""
     };
-    if !built.is_empty() {
+    if !built.is_empty() && report.interrupted {
+        report.mutants_not_evaluated += built
+            .iter()
+            .filter(|(_, _, _, twin)| twin.is_none())
+            .count();
+    } else if !built.is_empty() {
         if options.timeout_seconds.is_some()
             && built
                 .iter()
@@ -2911,6 +3110,14 @@ fn run_package(
             built.len(),
             |progress| -> Result<()> {
                 for (index, (file, site, mutant, twin)) in built.iter().enumerate() {
+                    if crate::interrupt::is_interrupted() {
+                        report.mutants_not_evaluated += built[index..]
+                            .iter()
+                            .filter(|(_, _, _, t)| t.is_none())
+                            .count();
+                        report.interrupted = true;
+                        break;
+                    }
                     let cached = source_checkpoint
                         .as_ref()
                         .map(|phase| phase.get::<Option<Outcome>>(index))
@@ -2981,7 +3188,21 @@ fn run_package(
                             &file.path,
                             &instrumented(file, &rendered.text, &root_suffix),
                         )?;
-                        let outcome = attempted?;
+                        let outcome = match attempted {
+                            Ok(outcome) => outcome,
+                            Err(err)
+                                if crate::interrupt::is_interrupted()
+                                    || crate::interrupt::is_interrupted_err(&err) =>
+                            {
+                                report.mutants_not_evaluated += built[index..]
+                                    .iter()
+                                    .filter(|(_, _, _, t)| t.is_none())
+                                    .count();
+                                report.interrupted = true;
+                                break;
+                            }
+                            Err(err) => return Err(err),
+                        };
                         // A run that could not be judged is tried again when the campaign
                         // is taken up: only what was established is kept.
                         if let Some(phase) = &source_checkpoint
@@ -3023,7 +3244,17 @@ fn run_package(
                         Some(Outcome::Unable) => report.mutants_not_evaluated += 1,
                         Some(outcome) => {
                             report.mutants_run += 1;
-                            report.mutants_killed += (outcome != Outcome::Pass) as usize;
+                            if outcome != Outcome::Pass {
+                                report.mutants_killed += 1;
+                                *killed_by_loc
+                                    .entry((
+                                        file.display.clone(),
+                                        site.line,
+                                        site.column,
+                                        "survivor",
+                                    ))
+                                    .or_insert(0) += 1;
+                            }
                             report.mutants_timed_out += (outcome == Outcome::Timeout) as usize;
                             report.mutants_survived += (outcome == Outcome::Pass) as usize;
                         }
@@ -3059,7 +3290,9 @@ fn run_package(
                 Ok(())
             },
         )?;
-        if let Some(phase) = &source_checkpoint {
+        if !report.interrupted
+            && let Some(phase) = &source_checkpoint
+        {
             phase.finish_if_complete()?;
         }
         for (at, survivors) in survivors {
@@ -3075,10 +3308,11 @@ fn run_package(
     }
 
     // Each change since the revision, undone: do the tests tell it from what was there?
-    if let Some(revision) = options
-        .since
-        .as_deref()
-        .filter(|_| !options.list && options.shard.is_none())
+    if !report.interrupted
+        && let Some(revision) = options
+            .since
+            .as_deref()
+            .filter(|_| !options.list && options.shard.is_none())
     {
         let hunks = scope::hunks(&since_diff(&workspace, revision)?);
         let not_built_changes = std::cell::Cell::new(0usize);
@@ -3156,181 +3390,195 @@ fn run_package(
                 changes.iter().filter(|change| !change.is_subhunk()).count() > 1
             })
         {
-            // Also with nothing to try alone: several changes of code that is left out
-            // may be a change of the build together.
-            session.note(&format!(
-                "building {total} changes undone, one by one (the code as it was at {})",
-                report::short_revision(revision)
-            ));
-            let write = |file: &SourceFile, text: &str, suffix: &str| -> Result<()> {
-                let suffix = if file.path == root_file { suffix } else { "" };
-                state.write(&file.path, &format!("{text}{suffix}"))
-            };
-            // `None`: it does not build.
-            let undone = |edits: &[(&SourceFile, &str)]| -> Result<Option<Outcome>> {
-                let attempted = (|| -> Result<Option<Outcome>> {
-                    for (file, text) in edits {
-                        write(file, text, root_mutant_suffix)?;
-                    }
-                    Ok(match source_build(&cargo_build()?) {
-                        SourceBuild::Built => Some(run_source_tests(&by_speed)?),
-                        SourceBuild::Refused => None,
-                        SourceBuild::Failed(why) => {
-                            session.note(&format!(
+            let reverts_result = (|| -> Result<()> {
+                // Also with nothing to try alone: several changes of code that is left out
+                // may be a change of the build together.
+                session.note(&format!(
+                    "building {total} changes undone, one by one (the code as it was at {})",
+                    report::short_revision(revision)
+                ));
+                let write = |file: &SourceFile, text: &str, suffix: &str| -> Result<()> {
+                    let suffix = if file.path == root_file { suffix } else { "" };
+                    state.write(&file.path, &format!("{text}{suffix}"))
+                };
+                // `None`: it does not build.
+                let undone = |edits: &[(&SourceFile, &str)]| -> Result<Option<Outcome>> {
+                    let attempted = (|| -> Result<Option<Outcome>> {
+                        for (file, text) in edits {
+                            write(file, text, root_mutant_suffix)?;
+                        }
+                        Ok(match source_build(&cargo_build()?) {
+                            SourceBuild::Built => Some(run_source_tests(&by_speed)?),
+                            SourceBuild::Refused => None,
+                            SourceBuild::Failed(why) => {
+                                session.note(&format!(
                                 "a build failed without the compiler refusing the code; the change undone is not evaluated: {why}"
                             ));
-                            Some(Outcome::Unable)
+                                Some(Outcome::Unable)
+                            }
+                        })
+                    })();
+                    // The files as they were, whatever went wrong.
+                    for (file, _) in edits {
+                        let rendered = file.rendered.as_ref().expect("rendered before building");
+                        write(file, &rendered.text, &root_suffix)?;
+                    }
+                    attempted
+                };
+                let mut judged = |outcome: Option<Outcome>, at: report::Location, what: String| {
+                    match outcome {
+                        None => report.unviable_mutants += 1,
+                        Some(Outcome::Unable) => report.mutants_not_evaluated += 1,
+                        Some(outcome) => {
+                            report.mutants_run += 1;
+                            report.mutants_killed += (outcome != Outcome::Pass) as usize;
+                            report.mutants_timed_out += (outcome == Outcome::Timeout) as usize;
+                            report.mutants_survived += (outcome == Outcome::Pass) as usize;
                         }
-                    })
-                })();
-                // The files as they were, whatever went wrong.
-                for (file, _) in edits {
-                    let rendered = file.rendered.as_ref().expect("rendered before building");
-                    write(file, &rendered.text, &root_suffix)?;
-                }
-                attempted
-            };
-            let mut judged = |outcome: Option<Outcome>, at: report::Location, what: String| {
-                match outcome {
-                    None => report.unviable_mutants += 1,
-                    Some(Outcome::Unable) => report.mutants_not_evaluated += 1,
-                    Some(outcome) => {
-                        report.mutants_run += 1;
-                        report.mutants_killed += (outcome != Outcome::Pass) as usize;
-                        report.mutants_timed_out += (outcome == Outcome::Timeout) as usize;
-                        report.mutants_survived += (outcome == Outcome::Pass) as usize;
                     }
-                }
-                if outcome == Some(Outcome::Pass) {
-                    finding_run_survivors.push(1);
-                    report.findings.push(Finding::Survivor {
-                        at,
-                        survivors: vec![what],
-                        witness: None,
-                        advice: None,
-                        change_since: Some(revision.to_string()),
-                    });
-                }
-            };
-            let place = |file: &SourceFile, change: &reverts::Change| report::Location {
-                file: file.display.clone(),
-                line: change.line,
-                column: 1,
-                code: change.code.clone(),
-                ..Default::default()
-            };
-            // A change that does not build alone may be one part of several that belong
-            // together: then all of the file's are undone at once, and at last all of all.
-            let mut stuck_files = 0;
-            for (file, changes) in &changed {
-                let mut stuck = false;
-                let whole_total = changes.iter().filter(|change| !change.is_subhunk()).count();
-                let whole_alone = changes
-                    .iter()
-                    .filter(|change| !change.is_subhunk() && !change.outside)
-                    .count();
-                for change in changes.iter().filter(|change| !change.outside) {
-                    let outcome = match &change.undone {
-                        Some(text) => undone(&[(file, text.as_str())])?,
-                        None => None,
-                    };
-                    if !change.is_subhunk() {
-                        stuck |= outcome.is_none();
+                    if outcome == Some(Outcome::Pass) {
+                        finding_run_survivors.push(1);
+                        report.findings.push(Finding::Survivor {
+                            at,
+                            survivors: vec![what],
+                            witness: None,
+                            advice: None,
+                            change_since: Some(revision.to_string()),
+                        });
                     }
-                    judged(outcome, place(file, change), change.describe());
-                }
-                // All together: where one does not build alone, and where what is left
-                // out now is built once the others are undone (a `cfg` that changed
-                // along with the code under it), which shows as another program with
-                // those changes undone too than without them.
-                let whole = reverts::all_undone(&file.original, changes);
-                let same = |a: &str, b: &str| built_sources.same_program(file, a, b);
-                let tried: Vec<reverts::Change> = changes
-                    .iter()
-                    .filter(|change| !change.outside)
-                    .cloned()
-                    .collect();
-                let left_out_matter = whole_alone < whole_total
-                    && match (&whole, reverts::all_undone(&file.original, &tried)) {
-                        (Some(all), Some(without)) => !same(all, &without),
-                        _ => true,
-                    };
-                // And never a program that is the one that is there.
-                let another = whole
-                    .as_deref()
-                    .is_none_or(|all| !same(all, &file.original));
-                if whole_total > 1 && another && (stuck || left_out_matter) {
-                    let outcome = match &whole {
-                        Some(text) => undone(&[(file, text.as_str())])?,
-                        None => None,
-                    };
-                    stuck = outcome.is_none();
-                    let first_whole = changes
+                };
+                let place = |file: &SourceFile, change: &reverts::Change| report::Location {
+                    file: file.display.clone(),
+                    line: change.line,
+                    column: 1,
+                    code: change.code.clone(),
+                    ..Default::default()
+                };
+                // A change that does not build alone may be one part of several that belong
+                // together: then all of the file's are undone at once, and at last all of all.
+                let mut stuck_files = 0;
+                for (file, changes) in &changed {
+                    let mut stuck = false;
+                    let whole_total = changes.iter().filter(|change| !change.is_subhunk()).count();
+                    let whole_alone = changes
                         .iter()
-                        .find(|change| !change.is_subhunk())
-                        .unwrap_or(&changes[0]);
-                    judged(
-                        outcome,
-                        place(file, first_whole),
-                        format!("with all {whole_total} changes to this file undone"),
-                    );
-                }
-                stuck_files += usize::from(stuck);
-            }
-            // All files together: where a file's changes do not build even together,
-            // and where code that is left out changed, which may count only with the
-            // changes of another file undone.
-            let with_left_out = changed.iter().any(|(_, changes)| {
-                changes
-                    .iter()
-                    .any(|change| !change.is_subhunk() && change.outside)
-            });
-            if (stuck_files > 0 || with_left_out) && changed.len() > 1 {
-                let whole: Option<Vec<String>> = changed
-                    .iter()
-                    .map(|(file, changes)| reverts::all_undone(&file.original, changes))
-                    .collect();
-                let same =
-                    |file: &SourceFile, a: &str, b: &str| built_sources.same_program(file, a, b);
-                // Never the program that is there: in some file it has to be another.
-                let another = whole.as_ref().is_none_or(|texts| {
-                    changed
+                        .filter(|change| !change.is_subhunk() && !change.outside)
+                        .count();
+                    for change in changes.iter().filter(|change| !change.outside) {
+                        let outcome = match &change.undone {
+                            Some(text) => undone(&[(file, text.as_str())])?,
+                            None => None,
+                        };
+                        if !change.is_subhunk() {
+                            stuck |= outcome.is_none();
+                        }
+                        judged(outcome, place(file, change), change.describe());
+                    }
+                    // All together: where one does not build alone, and where what is left
+                    // out now is built once the others are undone (a `cfg` that changed
+                    // along with the code under it), which shows as another program with
+                    // those changes undone too than without them.
+                    let whole = reverts::all_undone(&file.original, changes);
+                    let same = |a: &str, b: &str| built_sources.same_program(file, a, b);
+                    let tried: Vec<reverts::Change> = changes
                         .iter()
-                        .zip(texts)
-                        .any(|((file, _), text)| !same(file, text, &file.original))
-                });
-                // And what is left out has to count: another program with it undone
-                // too than with the other changes alone.
-                let left_out_matter = whole.as_ref().is_none_or(|texts| {
-                    changed.iter().zip(texts).any(|((file, changes), text)| {
-                        let tried: Vec<reverts::Change> = changes
+                        .filter(|change| !change.outside)
+                        .cloned()
+                        .collect();
+                    let left_out_matter = whole_alone < whole_total
+                        && match (&whole, reverts::all_undone(&file.original, &tried)) {
+                            (Some(all), Some(without)) => !same(all, &without),
+                            _ => true,
+                        };
+                    // And never a program that is the one that is there.
+                    let another = whole
+                        .as_deref()
+                        .is_none_or(|all| !same(all, &file.original));
+                    if whole_total > 1 && another && (stuck || left_out_matter) {
+                        let outcome = match &whole {
+                            Some(text) => undone(&[(file, text.as_str())])?,
+                            None => None,
+                        };
+                        stuck = outcome.is_none();
+                        let first_whole = changes
                             .iter()
-                            .filter(|change| !change.outside)
-                            .cloned()
-                            .collect();
-                        reverts::all_undone(&file.original, &tried)
-                            .is_none_or(|without| !same(file, text, &without))
-                    })
-                });
-                if another && (stuck_files > 0 || (with_left_out && left_out_matter)) {
-                    let outcome = match &whole {
-                        Some(texts) => {
-                            let edits: Vec<(&SourceFile, &str)> = changed
-                                .iter()
-                                .zip(texts)
-                                .map(|((file, _), text)| (*file, text.as_str()))
-                                .collect();
-                            undone(&edits)?
-                        }
-                        None => None,
-                    };
-                    let (file, changes) = &changed[0];
-                    judged(
-                        outcome,
-                        place(file, &changes[0]),
-                        format!("with every change undone, in all {} files", changed.len()),
-                    );
+                            .find(|change| !change.is_subhunk())
+                            .unwrap_or(&changes[0]);
+                        judged(
+                            outcome,
+                            place(file, first_whole),
+                            format!("with all {whole_total} changes to this file undone"),
+                        );
+                    }
+                    stuck_files += usize::from(stuck);
                 }
+                // All files together: where a file's changes do not build even together,
+                // and where code that is left out changed, which may count only with the
+                // changes of another file undone.
+                let with_left_out = changed.iter().any(|(_, changes)| {
+                    changes
+                        .iter()
+                        .any(|change| !change.is_subhunk() && change.outside)
+                });
+                if (stuck_files > 0 || with_left_out) && changed.len() > 1 {
+                    let whole: Option<Vec<String>> = changed
+                        .iter()
+                        .map(|(file, changes)| reverts::all_undone(&file.original, changes))
+                        .collect();
+                    let same = |file: &SourceFile, a: &str, b: &str| {
+                        built_sources.same_program(file, a, b)
+                    };
+                    // Never the program that is there: in some file it has to be another.
+                    let another = whole.as_ref().is_none_or(|texts| {
+                        changed
+                            .iter()
+                            .zip(texts)
+                            .any(|((file, _), text)| !same(file, text, &file.original))
+                    });
+                    // And what is left out has to count: another program with it undone
+                    // too than with the other changes alone.
+                    let left_out_matter = whole.as_ref().is_none_or(|texts| {
+                        changed.iter().zip(texts).any(|((file, changes), text)| {
+                            let tried: Vec<reverts::Change> = changes
+                                .iter()
+                                .filter(|change| !change.outside)
+                                .cloned()
+                                .collect();
+                            reverts::all_undone(&file.original, &tried)
+                                .is_none_or(|without| !same(file, text, &without))
+                        })
+                    });
+                    if another && (stuck_files > 0 || (with_left_out && left_out_matter)) {
+                        let outcome = match &whole {
+                            Some(texts) => {
+                                let edits: Vec<(&SourceFile, &str)> = changed
+                                    .iter()
+                                    .zip(texts)
+                                    .map(|((file, _), text)| (*file, text.as_str()))
+                                    .collect();
+                                undone(&edits)?
+                            }
+                            None => None,
+                        };
+                        let (file, changes) = &changed[0];
+                        judged(
+                            outcome,
+                            place(file, &changes[0]),
+                            format!("with every change undone, in all {} files", changed.len()),
+                        );
+                    }
+                }
+                Ok(())
+            })();
+            match reverts_result {
+                Ok(()) => {}
+                Err(err)
+                    if crate::interrupt::is_interrupted()
+                        || crate::interrupt::is_interrupted_err(&err) =>
+                {
+                    report.interrupted = true;
+                }
+                Err(err) => return Err(err),
             }
         }
     }
@@ -3343,355 +3591,363 @@ fn run_package(
             witness_files.push(&candidate.file);
         }
     }
-    for witness_file in witness_files {
-        let in_root = *witness_file == root_file;
-        let witness_candidates: Vec<&witness::Candidate> = witness_candidates
-            .iter()
-            .filter(|candidate| candidate.file == *witness_file)
-            .collect();
-        let file = files
-            .iter()
-            .find(|file| file.path == *witness_file)
-            .expect("witness candidates are of files that are analysed");
-        let rendered = file.rendered.as_ref().expect("rendered before building");
-        let left_out_here = built_sources.left_out(file);
-        let restore = if in_root {
-            format!("{}{root_suffix}", rendered.text)
-        } else {
-            rendered.text.clone()
-        };
-        let library_runners: Vec<_> = session
-            .binaries
-            .iter()
-            .filter(|bin| {
-                root_exe
-                    .as_deref()
-                    .is_some_and(|exe| bin.runner.executable() == Some(exe))
-            })
-            .collect();
-        let ignored = library_runners
-            .iter()
-            .find_map(|bin| match &bin.runner {
-                Runner::Exe(exe) => Some(list_tests(
-                    exe,
-                    &bin.cwd,
-                    &bin.git_ceiling,
-                    true,
-                    false,
-                    bin.work_lock.as_deref(),
-                )),
-                _ => None,
-            })
-            .transpose()?
-            .unwrap_or_default();
-        let runner_for = |scenario: &witness::Scenario| {
-            library_runners.iter().copied().find(|bin| {
-                scenario
-                    .source_test
-                    .as_ref()
-                    .is_none_or(|required| match &bin.runner {
-                        // In a file that is a module, the test's name comes after the
-                        // module's.
-                        Runner::Exe(_) if !in_root => {
-                            let inner = format!("::{required}");
-                            bin.tests
-                                .iter()
-                                .any(|test| test.ends_with(&inner) && !ignored.contains(test))
-                        }
-                        Runner::Exe(_) => {
-                            bin.tests.contains(required) && !ignored.contains(required)
-                        }
-                        Runner::Isolated { test, .. } if !in_root => {
-                            test.ends_with(&format!("::{required}"))
-                        }
-                        Runner::Isolated { test, .. } => test == required,
-                        Runner::Doc { .. } | Runner::Nextest { .. } => false,
-                    })
-            })
-        };
-        let write_edits = |edits: &[witness::Edit]| -> Result<bool> {
-            let Some(source) = witness::render_edits(&file.original, edits, None) else {
-                return Ok(false);
-            };
-            let suffix = if in_root { root_mutant_suffix } else { "" };
-            state.write(&file.path, &format!("{source}{suffix}"))?;
-            Ok(true)
-        };
-        let suite = |edits: &[witness::Edit]| -> Result<Option<Outcome>> {
-            if !write_edits(edits)? {
-                return Ok(None);
+    let witness_result = (|| -> Result<()> {
+        for witness_file in witness_files {
+            if report.interrupted || crate::interrupt::is_interrupted() {
+                report.interrupted = true;
+                break;
             }
-            Ok(match source_build(&cargo_build()?) {
-                SourceBuild::Built => Some(run_source_tests(&by_speed)?),
-                SourceBuild::Refused => None,
-                SourceBuild::Failed(why) => {
-                    session.note(&format!(
+            let in_root = *witness_file == root_file;
+            let witness_candidates: Vec<&witness::Candidate> = witness_candidates
+                .iter()
+                .filter(|candidate| candidate.file == *witness_file)
+                .collect();
+            let file = files
+                .iter()
+                .find(|file| file.path == *witness_file)
+                .expect("witness candidates are of files that are analysed");
+            let rendered = file.rendered.as_ref().expect("rendered before building");
+            let left_out_here = built_sources.left_out(file);
+            let restore = if in_root {
+                format!("{}{root_suffix}", rendered.text)
+            } else {
+                rendered.text.clone()
+            };
+            let library_runners: Vec<_> = session
+                .binaries
+                .iter()
+                .filter(|bin| {
+                    root_exe
+                        .as_deref()
+                        .is_some_and(|exe| bin.runner.executable() == Some(exe))
+                })
+                .collect();
+            let ignored = library_runners
+                .iter()
+                .find_map(|bin| match &bin.runner {
+                    Runner::Exe(exe) => Some(list_tests(
+                        exe,
+                        &bin.cwd,
+                        &bin.git_ceiling,
+                        true,
+                        false,
+                        bin.work_lock.as_deref(),
+                    )),
+                    _ => None,
+                })
+                .transpose()?
+                .unwrap_or_default();
+            let runner_for = |scenario: &witness::Scenario| {
+                library_runners.iter().copied().find(|bin| {
+                    scenario
+                        .source_test
+                        .as_ref()
+                        .is_none_or(|required| match &bin.runner {
+                            // In a file that is a module, the test's name comes after the
+                            // module's.
+                            Runner::Exe(_) if !in_root => {
+                                let inner = format!("::{required}");
+                                bin.tests
+                                    .iter()
+                                    .any(|test| test.ends_with(&inner) && !ignored.contains(test))
+                            }
+                            Runner::Exe(_) => {
+                                bin.tests.contains(required) && !ignored.contains(required)
+                            }
+                            Runner::Isolated { test, .. } if !in_root => {
+                                test.ends_with(&format!("::{required}"))
+                            }
+                            Runner::Isolated { test, .. } => test == required,
+                            Runner::Doc { .. } | Runner::Nextest { .. } => false,
+                        })
+                })
+            };
+            let write_edits = |edits: &[witness::Edit]| -> Result<bool> {
+                let Some(source) = witness::render_edits(&file.original, edits, None) else {
+                    return Ok(false);
+                };
+                let suffix = if in_root { root_mutant_suffix } else { "" };
+                state.write(&file.path, &format!("{source}{suffix}"))?;
+                Ok(true)
+            };
+            let suite = |edits: &[witness::Edit]| -> Result<Option<Outcome>> {
+                if !write_edits(edits)? {
+                    return Ok(None);
+                }
+                Ok(match source_build(&cargo_build()?) {
+                    SourceBuild::Built => Some(run_source_tests(&by_speed)?),
+                    SourceBuild::Refused => None,
+                    SourceBuild::Failed(why) => {
+                        session.note(&format!(
                         "a build failed without the compiler refusing the code; the mutant is not evaluated: {why}"
                     ));
-                    Some(Outcome::Unable)
-                }
-            })
-        };
-        let compile_observer = |edits: &[witness::Edit]| -> Result<Option<PathBuf>> {
-            if !write_edits(edits)? {
-                return Ok(None);
-            }
-            let build = build_test_binaries(true)?;
-            if !build.status.success() {
-                return Ok(None);
-            }
-            let artifacts = parse_build_output(
-                &String::from_utf8_lossy(&build.stdout),
-                &[package.name.as_str()],
-            );
-            Ok(root_test_exe(&artifacts))
-        };
-        let observe = |scenario: &witness::Scenario,
-                       baseline: &TestBinary,
-                       edits: &[witness::Edit],
-                       field_path: Option<&str>,
-                       expected: Option<&str>|
-         -> Result<Option<witness::Observation>> {
-            let test = scenario.test_edit_with_field(
-                &file.original,
-                witness::TEST_NAME,
-                field_path,
-                expected,
-            );
-            let edits: Vec<_> = edits.iter().cloned().chain([test]).collect();
-            let Some(exe) = compile_observer(&edits)? else {
-                return Ok(None);
-            };
-            observe_witness(
-                baseline,
-                exe,
-                wrapper.as_deref(),
-                scenario,
-                witness::TEST_NAME,
-                expected.is_some(),
-                in_root,
-            )
-        };
-        let witness_checkpoint = if checkpoint.is_some() {
-            let keys = witness_candidates
-                .iter()
-                .map(|candidate| {
-                    let edits = candidate
-                        .edits
-                        .iter()
-                        .map(|edit| (&edit.span, &edit.replacement))
-                        .collect::<Vec<_>>();
-                    serde_json::to_string(&(&candidate.description, edits))
+                        Some(Outcome::Unable)
+                    }
                 })
-                .collect::<std::result::Result<Vec<_>, _>>()?;
-            let name = if in_root {
-                "witness".to_string()
-            } else {
-                format!("witness:{}", file.display)
             };
-            phase(&name, keys)?
-        } else {
-            None
-        };
-        let mut survivors = vec![];
-        let mut claimed = BTreeSet::new();
-        progress::track(
-            options.progress,
-            "source witness mutants",
-            witness_candidates.len(),
-            |progress| -> Result<()> {
-                for (index, candidate) in witness_candidates.iter().copied().enumerate() {
-                    let cached = witness_checkpoint
-                        .as_ref()
-                        .map(|phase| phase.get::<WitnessTrial>(index))
-                        .transpose()?
-                        .flatten();
-                    let at = witness_location(file, candidate);
-                    // Code this build leaves out has no mutant to run.
-                    if !built_sources.contains(file)
-                        || candidate.edits.iter().any(|edit| {
-                            left_out_here
-                                .iter()
-                                .any(|(from, to)| *from <= edit.span.start && edit.span.end <= *to)
-                        })
-                    {
-                        if let Some(phase) =
-                            witness_checkpoint.as_ref().filter(|_| cached.is_none())
-                        {
-                            phase.record(index, &WitnessTrial::Inapplicable)?;
-                        }
-                        if !candidate.existing {
-                            report.mutants_not_evaluated += 1;
-                            report.mutants_not_compiled += 1;
-                            let span = &candidate.edits[0].span;
-                            report.skipped.push(report::SkippedSite::new(
-                                at,
-                                file.lines.position(&file.original, span.end),
-                                report::SkipReason::SourceNotBuilt,
-                                Some(
-                                    "under a `cfg` that the features of this build turn off"
-                                        .to_string(),
-                                ),
-                            ));
-                        }
-                        progress.complete(progress::Outcome::Unable);
-                        continue;
-                    }
-                    let existing = candidate
-                        .existing
-                        .then(|| {
-                            report.findings.iter().position(|finding| {
-                                let location = finding.at();
-                                location.file == at.file
-                                    && location.line == at.line
-                                    && location.column == at.column
-                                    && finding.survivors().contains(&candidate.description)
-                                    && (candidate.finding_at.is_none()
-                                        || !matches!(finding, Finding::InputGap { .. }))
+            let compile_observer = |edits: &[witness::Edit]| -> Result<Option<PathBuf>> {
+                if !write_edits(edits)? {
+                    return Ok(None);
+                }
+                let build = build_test_binaries(true)?;
+                if !build.status.success() {
+                    return Ok(None);
+                }
+                let artifacts = parse_build_output(
+                    &String::from_utf8_lossy(&build.stdout),
+                    &[package.name.as_str()],
+                );
+                Ok(root_test_exe(&artifacts))
+            };
+            let observe = |scenario: &witness::Scenario,
+                           baseline: &TestBinary,
+                           edits: &[witness::Edit],
+                           field_path: Option<&str>,
+                           expected: Option<&str>|
+             -> Result<Option<witness::Observation>> {
+                let test = scenario.test_edit_with_field(
+                    &file.original,
+                    witness::TEST_NAME,
+                    field_path,
+                    expected,
+                );
+                let edits: Vec<_> = edits.iter().cloned().chain([test]).collect();
+                let Some(exe) = compile_observer(&edits)? else {
+                    return Ok(None);
+                };
+                observe_witness(
+                    baseline,
+                    exe,
+                    wrapper.as_deref(),
+                    scenario,
+                    witness::TEST_NAME,
+                    expected.is_some(),
+                    in_root,
+                )
+            };
+            let witness_checkpoint = if checkpoint.is_some() {
+                let keys = witness_candidates
+                    .iter()
+                    .map(|candidate| {
+                        let edits = candidate
+                            .edits
+                            .iter()
+                            .map(|edit| (&edit.span, &edit.replacement))
+                            .collect::<Vec<_>>();
+                        serde_json::to_string(&(&candidate.description, edits))
+                    })
+                    .collect::<std::result::Result<Vec<_>, _>>()?;
+                let name = if in_root {
+                    "witness".to_string()
+                } else {
+                    format!("witness:{}", file.display)
+                };
+                phase(&name, keys)?
+            } else {
+                None
+            };
+            let mut survivors = vec![];
+            let mut claimed = BTreeSet::new();
+            progress::track(
+                options.progress,
+                "source witness mutants",
+                witness_candidates.len(),
+                |progress| -> Result<()> {
+                    for (index, candidate) in witness_candidates.iter().copied().enumerate() {
+                        let cached = witness_checkpoint
+                            .as_ref()
+                            .map(|phase| phase.get::<WitnessTrial>(index))
+                            .transpose()?
+                            .flatten();
+                        let at = witness_location(file, candidate);
+                        // Code this build leaves out has no mutant to run.
+                        if !built_sources.contains(file)
+                            || candidate.edits.iter().any(|edit| {
+                                left_out_here.iter().any(|(from, to)| {
+                                    *from <= edit.span.start && edit.span.end <= *to
+                                })
                             })
-                        })
-                        .flatten();
-                    // One stronger assertion is enough for a finding, but wait until a
-                    // witness actually verifies before claiming it so later surviving
-                    // mutants on the same finding still get a turn if an earlier one fails.
-                    let existing = existing
-                        .filter(|index| candidate.finding_at.is_none() || !claimed.contains(index));
-                    let scenarios: Vec<_> = candidate
-                        .scenarios
-                        .iter()
-                        .filter_map(|scenario| {
-                            runner_for(scenario).map(|runner| (scenario, runner))
-                        })
-                        .take(4)
-                        .collect();
-                    let paired = candidate.edits.len() > 1;
-                    if (candidate.existing && (existing.is_none() || scenarios.is_empty()))
-                        || (paired && scenarios.is_empty())
-                    {
-                        if let Some(phase) =
-                            witness_checkpoint.as_ref().filter(|_| cached.is_none())
                         {
-                            phase.record(index, &WitnessTrial::Inapplicable)?;
+                            if let Some(phase) =
+                                witness_checkpoint.as_ref().filter(|_| cached.is_none())
+                            {
+                                phase.record(index, &WitnessTrial::Inapplicable)?;
+                            }
+                            if !candidate.existing {
+                                report.mutants_not_evaluated += 1;
+                                report.mutants_not_compiled += 1;
+                                let span = &candidate.edits[0].span;
+                                report.skipped.push(report::SkippedSite::new(
+                                    at,
+                                    file.lines.position(&file.original, span.end),
+                                    report::SkipReason::SourceNotBuilt,
+                                    Some(
+                                        "under a `cfg` that the features of this build turn off"
+                                            .to_string(),
+                                    ),
+                                ));
+                            }
+                            progress.complete(progress::Outcome::Unable);
+                            continue;
                         }
-                        progress.complete(progress::Outcome::Unable);
-                        continue;
-                    }
-                    // A compound survivor is interesting only if each component fails on
-                    // its own. Test the source edits without any generated witness tests.
-                    let trial = if let Some(cached) = cached {
-                        cached
-                    } else {
-                        let attempted = (|| -> Result<WitnessTrial> {
-                            if paired {
-                                for edit in &candidate.edits {
-                                    match suite(std::slice::from_ref(edit))? {
-                                        Some(Outcome::Fail) => {}
-                                        Some(Outcome::Unable) => {
-                                            return Ok(WitnessTrial::Evaluated(Outcome::Unable));
+                        let existing = candidate
+                            .existing
+                            .then(|| {
+                                report.findings.iter().position(|finding| {
+                                    let location = finding.at();
+                                    location.file == at.file
+                                        && location.line == at.line
+                                        && location.column == at.column
+                                        && finding.survivors().contains(&candidate.description)
+                                        && (candidate.finding_at.is_none()
+                                            || !matches!(finding, Finding::InputGap { .. }))
+                                })
+                            })
+                            .flatten();
+                        // One stronger assertion is enough for a finding, but wait until a
+                        // witness actually verifies before claiming it so later surviving
+                        // mutants on the same finding still get a turn if an earlier one fails.
+                        let existing = existing.filter(|index| {
+                            candidate.finding_at.is_none() || !claimed.contains(index)
+                        });
+                        let scenarios: Vec<_> = candidate
+                            .scenarios
+                            .iter()
+                            .filter_map(|scenario| {
+                                runner_for(scenario).map(|runner| (scenario, runner))
+                            })
+                            .take(4)
+                            .collect();
+                        let paired = candidate.edits.len() > 1;
+                        if (candidate.existing && (existing.is_none() || scenarios.is_empty()))
+                            || (paired && scenarios.is_empty())
+                        {
+                            if let Some(phase) =
+                                witness_checkpoint.as_ref().filter(|_| cached.is_none())
+                            {
+                                phase.record(index, &WitnessTrial::Inapplicable)?;
+                            }
+                            progress.complete(progress::Outcome::Unable);
+                            continue;
+                        }
+                        // A compound survivor is interesting only if each component fails on
+                        // its own. Test the source edits without any generated witness tests.
+                        let trial = if let Some(cached) = cached {
+                            cached
+                        } else {
+                            let attempted = (|| -> Result<WitnessTrial> {
+                                if paired {
+                                    for edit in &candidate.edits {
+                                        match suite(std::slice::from_ref(edit))? {
+                                            Some(Outcome::Fail) => {}
+                                            Some(Outcome::Unable) => {
+                                                return Ok(WitnessTrial::Evaluated(
+                                                    Outcome::Unable,
+                                                ));
+                                            }
+                                            _ => return Ok(WitnessTrial::Inapplicable),
                                         }
-                                        _ => return Ok(WitnessTrial::Inapplicable),
                                     }
                                 }
+                                Ok(suite(&candidate.edits)?
+                                    .map_or(WitnessTrial::Unviable, WitnessTrial::Evaluated))
+                            })();
+                            state.write(&file.path, &restore)?;
+                            let trial = attempted?;
+                            if let Some(phase) = &witness_checkpoint
+                                && !matches!(trial, WitnessTrial::Evaluated(Outcome::Unable))
+                            {
+                                phase.record(index, &trial)?;
                             }
-                            Ok(suite(&candidate.edits)?
-                                .map_or(WitnessTrial::Unviable, WitnessTrial::Evaluated))
-                        })();
-                        state.write(&file.path, &restore)?;
-                        let trial = attempted?;
-                        if let Some(phase) = &witness_checkpoint
-                            && !matches!(trial, WitnessTrial::Evaluated(Outcome::Unable))
-                        {
-                            phase.record(index, &trial)?;
+                            trial
+                        };
+                        let outcome = match trial {
+                            WitnessTrial::Inapplicable => {
+                                progress.complete(progress::Outcome::Unable);
+                                continue;
+                            }
+                            WitnessTrial::Unviable => {
+                                progress.complete(progress::Outcome::Unable);
+                                report.unviable_mutants += usize::from(!candidate.existing);
+                                continue;
+                            }
+                            WitnessTrial::Evaluated(outcome) => outcome,
+                        };
+                        progress.complete(outcome.into());
+                        if !candidate.existing {
+                            match outcome {
+                                Outcome::Unable => report.mutants_not_evaluated += 1,
+                                Outcome::Pass => {
+                                    report.mutants_run += 1;
+                                    report.mutants_survived += 1;
+                                }
+                                Outcome::Fail => {
+                                    report.mutants_run += 1;
+                                    report.mutants_killed += 1;
+                                }
+                                Outcome::Timeout => {
+                                    report.mutants_run += 1;
+                                    report.mutants_killed += 1;
+                                    report.mutants_timed_out += 1;
+                                }
+                            }
                         }
-                        trial
-                    };
-                    let outcome = match trial {
-                        WitnessTrial::Inapplicable => {
+                        if outcome == Outcome::Pass {
+                            survivors.push(WitnessSurvivor {
+                                candidate,
+                                at,
+                                existing,
+                                scenarios,
+                            });
+                        }
+                    }
+                    Ok(())
+                },
+            )?;
+
+            if let Some(phase) = &witness_checkpoint {
+                phase.finish()?;
+            }
+            let originals = shared_witnesses(
+                &file.original,
+                &survivors,
+                wrapper.as_deref(),
+                in_root,
+                compile_observer,
+                note,
+            );
+            if !survivors.is_empty() {
+                state.write(&file.path, &restore)?;
+            }
+            let originals = originals?;
+
+            progress::track(
+                options.progress,
+                "distinguishing tests",
+                survivors.len(),
+                |progress| -> Result<()> {
+                    for (survivor, original) in survivors.into_iter().zip(originals) {
+                        if survivor.existing.is_some_and(|index| {
+                            survivor.candidate.finding_at.is_some() && claimed.contains(&index)
+                        }) {
                             progress.complete(progress::Outcome::Unable);
                             continue;
                         }
-                        WitnessTrial::Unviable => {
-                            progress.complete(progress::Outcome::Unable);
-                            report.unviable_mutants += usize::from(!candidate.existing);
-                            continue;
-                        }
-                        WitnessTrial::Evaluated(outcome) => outcome,
-                    };
-                    progress.complete(outcome.into());
-                    if !candidate.existing {
-                        match outcome {
-                            Outcome::Unable => report.mutants_not_evaluated += 1,
-                            Outcome::Pass => {
-                                report.mutants_run += 1;
-                                report.mutants_survived += 1;
-                            }
-                            Outcome::Fail => {
-                                report.mutants_run += 1;
-                                report.mutants_killed += 1;
-                            }
-                            Outcome::Timeout => {
-                                report.mutants_run += 1;
-                                report.mutants_killed += 1;
-                                report.mutants_timed_out += 1;
-                            }
-                        }
-                    }
-                    if outcome == Outcome::Pass {
-                        survivors.push(WitnessSurvivor {
-                            candidate,
-                            at,
-                            existing,
-                            scenarios,
-                        });
-                    }
-                }
-                Ok(())
-            },
-        )?;
-
-        if let Some(phase) = &witness_checkpoint {
-            phase.finish()?;
-        }
-        let originals = shared_witnesses(
-            &file.original,
-            &survivors,
-            wrapper.as_deref(),
-            in_root,
-            compile_observer,
-            note,
-        );
-        if !survivors.is_empty() {
-            state.write(&file.path, &restore)?;
-        }
-        let originals = originals?;
-
-        progress::track(
-            options.progress,
-            "distinguishing tests",
-            survivors.len(),
-            |progress| -> Result<()> {
-                for (survivor, original) in survivors.into_iter().zip(originals) {
-                    if survivor.existing.is_some_and(|index| {
-                        survivor.candidate.finding_at.is_some() && claimed.contains(&index)
-                    }) {
-                        progress.complete(progress::Outcome::Unable);
-                        continue;
-                    }
-                    let mut evidence = None;
-                    let mut original = original;
-                    for (scenario, baseline) in survivor.scenarios {
-                        let shared = original.take();
-                        let distinction = (|| -> Result<_> {
-                            if let Some(shared) = shared {
-                                // Keep the harness and test name identical on both sides.
-                                let edits: Vec<_> = survivor
-                                    .candidate
-                                    .edits
-                                    .iter()
-                                    .chain(shared.tests.iter())
-                                    .cloned()
-                                    .collect();
-                                if let Some(exe) = compile_observer(&edits)?
+                        let mut evidence = None;
+                        let mut original = original;
+                        for (scenario, baseline) in survivor.scenarios {
+                            let shared = original.take();
+                            let distinction = (|| -> Result<_> {
+                                if let Some(shared) = shared {
+                                    // Keep the harness and test name identical on both sides.
+                                    let edits: Vec<_> = survivor
+                                        .candidate
+                                        .edits
+                                        .iter()
+                                        .chain(shared.tests.iter())
+                                        .cloned()
+                                        .collect();
+                                    if let Some(exe) = compile_observer(&edits)?
                                     && let Some(mutant) = observe_witness(
                                         baseline,
                                         exe,
@@ -3723,141 +3979,162 @@ fn run_package(
                                     })
                                     && let Some(verified) =
                                         scenario.verified(shared.value, mutant.value)
-                                {
-                                    return Ok(Some(verified));
+                                    {
+                                        return Ok(Some(verified));
+                                    }
+                                    // A combined build can fail or the code can depend on
+                                    // the harness. Retry the original input in isolation.
                                 }
-                                // A combined build can fail or the code can depend on
-                                // the harness. Retry the original input in isolation.
-                            }
-                            let Some(original) = observe(scenario, baseline, &[], None, None)?
-                            else {
-                                return Ok(None);
-                            };
-                            let value = original.value;
-                            if witness::is_expected_literal(&value) {
-                                let Some(mutant) = observe(
+                                let Some(original) = observe(scenario, baseline, &[], None, None)?
+                                else {
+                                    return Ok(None);
+                                };
+                                let value = original.value;
+                                if witness::is_expected_literal(&value) {
+                                    let Some(mutant) = observe(
+                                        scenario,
+                                        baseline,
+                                        &survivor.candidate.edits,
+                                        None,
+                                        Some(&value),
+                                    )?
+                                    else {
+                                        return Ok(None);
+                                    };
+                                    if mutant.equals_expected != Some(false)
+                                        || value == mutant.value
+                                    {
+                                        return Ok(None);
+                                    }
+                                    let Some(checked) =
+                                        observe(scenario, baseline, &[], None, Some(&value))?
+                                    else {
+                                        return Ok(None);
+                                    };
+                                    if checked.equals_expected != Some(true)
+                                        || checked.value != value
+                                    {
+                                        return Ok(None);
+                                    }
+                                    return Ok(scenario.verified(value, mutant.value));
+                                }
+                                // Multi-field Debug struct: narrow to a single differing public
+                                // literal field and compiler-verify `&result.<path> == &(<val>)`.
+                                if witness::parse_debug_struct(&value).is_none() {
+                                    return Ok(None);
+                                }
+                                let Some(raw_mutant) = observe(
                                     scenario,
                                     baseline,
                                     &survivor.candidate.edits,
                                     None,
-                                    Some(&value),
+                                    None,
                                 )?
                                 else {
                                     return Ok(None);
                                 };
-                                if mutant.equals_expected != Some(false) || value == mutant.value {
+                                let Some((path, field_orig, _)) =
+                                    witness::narrow_struct_field(&value, &raw_mutant.value)
+                                else {
+                                    return Ok(None);
+                                };
+                                if !witness::is_expected_literal(&field_orig) {
                                     return Ok(None);
                                 }
-                                let Some(checked) =
-                                    observe(scenario, baseline, &[], None, Some(&value))?
+                                let field_path = path.join(".");
+                                let Some(mutant) = observe(
+                                    scenario,
+                                    baseline,
+                                    &survivor.candidate.edits,
+                                    Some(&field_path),
+                                    Some(&field_orig),
+                                )?
+                                else {
+                                    return Ok(None);
+                                };
+                                if mutant.equals_expected != Some(false)
+                                    || mutant.value != raw_mutant.value
+                                    || value == mutant.value
+                                {
+                                    return Ok(None);
+                                }
+                                let Some(checked) = observe(
+                                    scenario,
+                                    baseline,
+                                    &[],
+                                    Some(&field_path),
+                                    Some(&field_orig),
+                                )?
                                 else {
                                     return Ok(None);
                                 };
                                 if checked.equals_expected != Some(true) || checked.value != value {
                                     return Ok(None);
                                 }
-                                return Ok(scenario.verified(value, mutant.value));
-                            }
-                            // Multi-field Debug struct: narrow to a single differing public
-                            // literal field and compiler-verify `&result.<path> == &(<val>)`.
-                            if witness::parse_debug_struct(&value).is_none() {
-                                return Ok(None);
-                            }
-                            let Some(raw_mutant) =
-                                observe(scenario, baseline, &survivor.candidate.edits, None, None)?
-                            else {
-                                return Ok(None);
-                            };
-                            let Some((path, field_orig, _)) =
-                                witness::narrow_struct_field(&value, &raw_mutant.value)
-                            else {
-                                return Ok(None);
-                            };
-                            if !witness::is_expected_literal(&field_orig) {
-                                return Ok(None);
-                            }
-                            let field_path = path.join(".");
-                            let Some(mutant) = observe(
-                                scenario,
-                                baseline,
-                                &survivor.candidate.edits,
-                                Some(&field_path),
-                                Some(&field_orig),
-                            )?
-                            else {
-                                return Ok(None);
-                            };
-                            if mutant.equals_expected != Some(false)
-                                || mutant.value != raw_mutant.value
-                                || value == mutant.value
-                            {
-                                return Ok(None);
-                            }
-                            let Some(checked) = observe(
-                                scenario,
-                                baseline,
-                                &[],
-                                Some(&field_path),
-                                Some(&field_orig),
-                            )?
-                            else {
-                                return Ok(None);
-                            };
-                            if checked.equals_expected != Some(true) || checked.value != value {
-                                return Ok(None);
-                            }
-                            Ok(
-                                scenario.verified_field(
+                                Ok(scenario.verified_field(
                                     value,
                                     mutant.value,
                                     field_path,
                                     field_orig,
-                                ),
-                            )
-                        })();
-                        match distinction {
-                            Ok(Some(mut verified)) => {
-                                let edits = survivor.candidate.edits.len();
-                                verified.individually_killed = (edits > 1).then_some(edits);
-                                evidence = Some(verified);
-                                break;
-                            }
-                            Ok(None) => {}
-                            Err(err) => note(&format!(
-                                "could not check a distinguishing test for {}: {err:#}",
-                                scenario.expression,
-                            )),
-                        }
-                    }
-                    state.write(&file.path, &restore)?;
-                    progress.complete(Outcome::Pass.into());
-                    if let Some(index) = survivor.existing {
-                        if let Some(evidence) = evidence {
-                            report.findings[index].set_witness(evidence);
-                            if survivor.candidate.finding_at.is_some() {
-                                claimed.insert(index);
+                                ))
+                            })();
+                            match distinction {
+                                Ok(Some(mut verified)) => {
+                                    let edits = survivor.candidate.edits.len();
+                                    verified.individually_killed = (edits > 1).then_some(edits);
+                                    evidence = Some(verified);
+                                    break;
+                                }
+                                Ok(None) => {}
+                                Err(err) => note(&format!(
+                                    "could not check a distinguishing test for {}: {err:#}",
+                                    scenario.expression,
+                                )),
                             }
                         }
-                    } else {
-                        finding_run_survivors.push(1);
-                        report.findings.push(Finding::Survivor {
-                            at: survivor.at,
-                            survivors: vec![survivor.candidate.description.clone()],
-                            advice: survivor
-                                .candidate
-                                .advice
-                                .clone()
-                                .filter(|_| evidence.is_none()),
-                            witness: evidence,
-                            change_since: None,
-                        });
+                        state.write(&file.path, &restore)?;
+                        progress.complete(Outcome::Pass.into());
+                        if let Some(index) = survivor.existing {
+                            if let Some(evidence) = evidence {
+                                report.findings[index].set_witness(evidence);
+                                if survivor.candidate.finding_at.is_some() {
+                                    claimed.insert(index);
+                                }
+                            }
+                        } else {
+                            finding_run_survivors.push(1);
+                            report.findings.push(Finding::Survivor {
+                                at: survivor.at,
+                                survivors: vec![survivor.candidate.description.clone()],
+                                advice: survivor
+                                    .candidate
+                                    .advice
+                                    .clone()
+                                    .filter(|_| evidence.is_none()),
+                                witness: evidence,
+                                change_since: None,
+                            });
+                        }
                     }
-                }
-                Ok(())
-            },
-        )?;
+                    Ok(())
+                },
+            )?;
+        }
+        Ok(())
+    })();
+    match witness_result {
+        Ok(()) => {}
+        Err(err)
+            if crate::interrupt::is_interrupted() || crate::interrupt::is_interrupted_err(&err) =>
+        {
+            report.interrupted = true;
+        }
+        Err(err) => return Err(err),
     }
 
+    if crate::interrupt::is_interrupted() {
+        report.interrupted = true;
+    }
     report.record_evaluation();
     debug_assert_eq!(report.findings.len(), finding_run_survivors.len());
     let mut paired_findings: Vec<(Finding, usize)> = report
@@ -3900,6 +4177,7 @@ fn run_package(
         &files,
         &mut report,
         &finding_run_survivors,
+        &killed_by_loc,
         checkpoint.as_ref(),
         &write_ctx,
     )?;
@@ -4351,9 +4629,14 @@ fn apply_suppressions_and_finish(
     files: &[SourceFile],
     report: &mut Report,
     finding_run_survivors: &[usize],
+    killed_by_loc: &BTreeMap<(String, usize, usize, &'static str), usize>,
     checkpoint: Option<&Checkpoint>,
     write_ctx: &BaselineWriteContext<'_>,
 ) -> Result<()> {
+    if crate::interrupt::is_interrupted() {
+        report.interrupted = true;
+        report.record_evaluation();
+    }
     let parsed_ignores: BTreeMap<&str, crate::baseline::ParsedLineIgnores> = files
         .iter()
         .map(|f| {
@@ -4392,7 +4675,7 @@ fn apply_suppressions_and_finish(
     };
     let before = report.findings.len();
     let mut after_inline: Vec<(Finding, usize)> = Vec::with_capacity(before);
-    let mut matched_entries: BTreeSet<(&str, usize)> = BTreeSet::new();
+    let mut matched_entries: BTreeMap<(&str, usize), BTreeSet<(usize, usize)>> = BTreeMap::new();
     for (finding, run_survivors) in report
         .findings
         .drain(..)
@@ -4407,7 +4690,10 @@ fn apply_suppressions_and_finish(
         {
             for entry in &parsed.entries {
                 if entry.matches(at.line, finding.kind(), at.column) {
-                    matched_entries.insert((file_key, entry.comment_line));
+                    matched_entries
+                        .entry((file_key, entry.comment_line))
+                        .or_default()
+                        .insert((at.line, at.column));
                 }
             }
             report.survivor_breakdown.suppressed += run_survivors;
@@ -4416,9 +4702,10 @@ fn apply_suppressions_and_finish(
         }
     }
     // Warn about active `// tmt:ignore` directives that matched no findings on a line where
-    // at least one site was evaluated (e.g. mutants are already killed or `@COL` missed).
-    // Skip when sharding or when the run left mutants unevaluated/unbuilt on that line.
-    if options.shard.is_none() && report.mutants_not_evaluated == 0 {
+    // at least one site was evaluated (e.g. mutants are already killed or `@COL` missed),
+    // or that matched a finding while also covering killed mutations at other columns.
+    // Skip when interrupted, sharding, or when the run left mutants unevaluated/unbuilt.
+    if !report.interrupted && options.shard.is_none() && report.mutants_not_evaluated == 0 {
         let skipped_locs: BTreeSet<(&str, usize, usize)> = report
             .skipped
             .iter()
@@ -4450,7 +4737,25 @@ fn apply_suppressions_and_finish(
                 if !entry.is_active() {
                     continue;
                 }
-                if matched_entries.contains(&(file.display.as_str(), entry.comment_line)) {
+                if let Some(matched_cols) =
+                    matched_entries.get(&(file.display.as_str(), entry.comment_line))
+                {
+                    let other_killed: usize = killed_by_loc
+                        .iter()
+                        .filter(|((f, line, col, kind), _)| {
+                            f == &file.display
+                                && entry.matches(*line, kind, *col)
+                                && !matched_cols.contains(&(*line, *col))
+                        })
+                        .map(|(_, count)| *count)
+                        .sum();
+                    if other_killed > 0 {
+                        eprintln!(
+                            "tmt: warning: {}:{}: `tmt:ignore` also covers {other_killed} killed mutation(s) at other column(s) (narrow with `// tmt:ignore[kind@COL]` to avoid hiding regressions)",
+                            crate::report::sanitize_inline(&file.display),
+                            entry.comment_line,
+                        );
+                    }
                     continue;
                 }
                 if entry
@@ -4458,16 +4763,37 @@ fn apply_suppressions_and_finish(
                     .iter()
                     .any(|line| evaluated_lines.contains(line))
                 {
-                    eprintln!(
-                        "tmt: warning: {}:{}: `tmt:ignore` matched no findings on an evaluated line (mutants may already be killed or selector/column may not match)",
-                        crate::report::sanitize_inline(&file.display),
-                        entry.comment_line,
-                    );
+                    let covered_killed: usize = killed_by_loc
+                        .iter()
+                        .filter(|((f, line, col, kind), _)| {
+                            f == &file.display && entry.matches(*line, kind, *col)
+                        })
+                        .map(|(_, count)| *count)
+                        .sum();
+                    if covered_killed > 0 {
+                        eprintln!(
+                            "tmt: warning: {}:{}: `tmt:ignore` matched no findings on an evaluated line (covers {covered_killed} killed mutation(s); remove or narrow with `// tmt:ignore[kind@COL]`)",
+                            crate::report::sanitize_inline(&file.display),
+                            entry.comment_line,
+                        );
+                    } else {
+                        eprintln!(
+                            "tmt: warning: {}:{}: `tmt:ignore` matched no findings on an evaluated line (mutants may already be killed or selector/column may not match)",
+                            crate::report::sanitize_inline(&file.display),
+                            entry.comment_line,
+                        );
+                    }
                 }
             }
         }
     }
-    if let Some(path) = &options.write_baseline {
+    if crate::interrupt::is_interrupted() {
+        report.interrupted = true;
+        report.record_evaluation();
+    }
+    if !report.interrupted
+        && let Some(path) = &options.write_baseline
+    {
         let unignored: Vec<Finding> = after_inline.iter().map(|(f, _)| f.clone()).collect();
         let single_pkg = write_ctx
             .single_package_run
@@ -4502,7 +4828,13 @@ fn apply_suppressions_and_finish(
         }
     }
     report.suppressed = before - report.findings.len();
-    if let Some(checkpoint) = checkpoint {
+    if crate::interrupt::is_interrupted() {
+        report.interrupted = true;
+        report.record_evaluation();
+    }
+    if !report.interrupted
+        && let Some(checkpoint) = checkpoint
+    {
         checkpoint.finish_if_complete()?;
     }
     Ok(())

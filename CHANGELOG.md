@@ -5,6 +5,29 @@ All notable changes to `targeted-mutation` (`cargo tmt`) are documented in this 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.20.0] - 2026-11-30
+
+### Added
+
+- **Partial reports on `SIGINT` / `SIGTERM` interruption**:
+  - When stopped early by `SIGINT` or `SIGTERM` (including under `timeout`), `cargo-tmt` now emits a partial report containing already-completed outcomes with `"interrupted": true` (omitted on normal runs for schema compatibility) and `mutants_not_evaluated` counting unevaluated mutants across probe, `--source-only`, `--rebuild`, `--workspace`, and `--format jsonl`/`sarif`/`text`, while preserving exit codes `130` (`SIGINT`) / `143` (`SIGTERM`).
+  - Interruptions skip `--write-baseline` updates and leave `--checkpoint` phases incomplete so existing baselines are never overwritten by partial runs and checkpointed runs remain resumable.
+- **Kind- and column-aware killed-mutation warnings for `// tmt:ignore`**:
+  - Broad `// tmt:ignore` directives that suppress a finding while also covering killed mutations at other columns on the same line now warn on stderr with a suggestion to narrow via `// tmt:ignore[kind@COL]` (same-column killed mutations and non-matching kind selectors are excluded to avoid false positives).
+  - Unused `// tmt:ignore` warnings on evaluated lines now report the number of covered killed mutations when present.
+- **Complete structured JSON diagnostics for baseline trace/listing failures**:
+  - Baseline trace read failures, malformed baseline traces, and baseline test-listing failures now also return `BaselineError::Failed` so `--format json` emits a structured `baseline_failed` report instead of 0-byte stdout.
+
+### Fixed
+
+- **Config-file non-applicable option resilience**:
+  - Running `--list` when `tmt.toml` sets `format = "sarif"` now warns on stderr and falls back to `text` instead of failing immediately (explicit CLI `--list --format sarif` remains an error).
+  - Passing CLI `--no-verify` when `tmt.toml` sets `source_only = true` now cleanly clears `source_only` (and `literal_operators`) during config overlay instead of failing validation.
+
+### Documentation
+
+- Documented partial report emission on `SIGINT`/`SIGTERM`, `--test-wrapper` external-state idempotency and container session-label caveats, `rustfmt`-resilient standalone `// tmt:ignore` placement, and broad-ignore killed-mutation warnings in `README.md`.
+
 ## [0.19.0] - 2026-11-29
 
 ### Added

@@ -763,11 +763,16 @@ impl Settings {
                 out.source_only = Some(false);
             }
         }
+        if upper.verify == Some(false) {
+            if upper.audit.is_none() {
+                out.audit = None;
+            }
+            if upper.source_only.is_none() {
+                out.source_only = Some(false);
+            }
+        }
         if out.source_only == Some(false) && upper.literal_operators.is_none() {
             out.literal_operators = Some(false);
-        }
-        if upper.verify == Some(false) && upper.audit.is_none() {
-            out.audit = None;
         }
         if upper.all_features == Some(true) {
             if upper.features.is_none() {
