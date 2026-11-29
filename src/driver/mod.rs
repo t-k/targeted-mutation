@@ -25,6 +25,118 @@ use crate::trace::Trace;
 use crate::work_lock::WorkLock;
 use crate::{git_index, leftovers, progress, reverts, witness};
 
+pub use runner::summarize_baseline_log;
+
+/// Structured error returned when baseline test execution fails or exceeds its timeout budget.
+#[derive(Debug)]
+pub enum BaselineError {
+    Timeout {
+        diagnostic: Box<report::BaselineTimeoutDiagnostic>,
+        wrapper_grace_outcomes: Option<report::WrapperGraceOutcomes>,
+        message: String,
+    },
+    Failed {
+        diagnostic: Box<report::BaselineFailureDiagnostic>,
+        wrapper_grace_outcomes: Option<report::WrapperGraceOutcomes>,
+        message: String,
+    },
+}
+
+impl BaselineError {
+    /// Converts this baseline error into a structured JSON-serializable report.
+    pub fn to_report(&self) -> report::BaselineErrorReport {
+        match self {
+            Self::Timeout {
+                diagnostic,
+                wrapper_grace_outcomes,
+                message,
+            } => report::BaselineErrorReport {
+                schema_version: report::SCHEMA_VERSION,
+                package: diagnostic.package.clone(),
+                evaluation: report::Evaluation::BaselineFailed,
+                error: message.clone(),
+                wrapper_grace_outcomes: *wrapper_grace_outcomes,
+                baseline_timeout: Some((**diagnostic).clone()),
+                baseline_failure: None,
+            },
+            Self::Failed {
+                diagnostic,
+                wrapper_grace_outcomes,
+                message,
+            } => report::BaselineErrorReport {
+                schema_version: report::SCHEMA_VERSION,
+                package: diagnostic.package.clone(),
+                evaluation: report::Evaluation::BaselineFailed,
+                error: message.clone(),
+                wrapper_grace_outcomes: *wrapper_grace_outcomes,
+                baseline_timeout: None,
+                baseline_failure: Some((**diagnostic).clone()),
+            },
+        }
+    }
+}
+
+impl std::fmt::Display for BaselineError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Timeout { message, .. } | Self::Failed { message, .. } => f.write_str(message),
+        }
+    }
+}
+
+impl std::error::Error for BaselineError {}
+
+fn round_millis(d: Duration) -> f64 {
+    (d.as_secs_f64() * 1000.0).round() / 1000.0
+}
+
+fn format_baseline_timings_section(
+    completed: &[report::BaselineTimingEntry],
+    failed_runner: &str,
+    failed_elapsed: f64,
+    failed_label: &str,
+    total: usize,
+) -> String {
+    if completed.is_empty() && total <= 1 {
+        return String::new();
+    }
+    const MAX_DISPLAY: usize = 10;
+    let mut out = format!(
+        "\nbaseline timings ({}/{} completed):",
+        completed.len(),
+        total
+    );
+    for entry in completed.iter().take(MAX_DISPLAY) {
+        out.push_str(&format!(
+            "\n  {}: {:.3}s",
+            entry.runner, entry.elapsed_seconds
+        ));
+    }
+    if completed.len() > MAX_DISPLAY {
+        out.push_str(&format!(
+            "\n  ... and {} more completed",
+            completed.len() - MAX_DISPLAY
+        ));
+    }
+    let prefix = if failed_label == "timed out" { ">" } else { "" };
+    out.push_str(&format!(
+        "\n  {failed_runner}: {prefix}{failed_elapsed:.3}s ({failed_label})"
+    ));
+    out
+}
+
+fn format_log_summary_section(summary: &[String]) -> String {
+    if summary.is_empty() {
+        return String::new();
+    }
+    let mut out = String::from("\nlog summary:");
+    for line in summary {
+        out.push_str("\n  ");
+        out.push_str(line);
+    }
+    out
+}
+
 #[derive(Clone)]
 pub struct Options {
     /// Directory of the package (or workspace) to analyse.
@@ -1135,6 +1247,14 @@ fn run_package(
                 .then(|| work.join("checkpoint.jsonl")),
         },
         skipped,
+        wrapper_grace_outcomes: if options.list {
+            None
+        } else {
+            selection
+                .wrapper
+                .as_ref()
+                .map(|_| report::WrapperGraceOutcomes::default())
+        },
         baseline: if options.list {
             None
         } else {
@@ -1746,22 +1866,33 @@ fn run_package(
     let diagnostic_path = work.join("baseline-timeout.json");
     let _ = fs::remove_file(&diagnostic_path);
     let completed_baselines = std::sync::atomic::AtomicUsize::new(0);
+    let completed_timings = std::sync::Mutex::new(Vec::<report::BaselineTimingEntry>::new());
     let total_baselines = runners.len();
+    let wrapper_grace_counter = selection
+        .wrapper
+        .as_ref()
+        .map(|_| Arc::new(runner::WrapperGraceCounter::default()));
 
     #[derive(Debug)]
-    struct BaselineTimeoutError(Box<report::BaselineTimeoutDiagnostic>);
+    enum BaselinePoolError {
+        Timeout(Box<report::BaselineTimeoutDiagnostic>),
+        Failed(Box<report::BaselineFailureDiagnostic>),
+    }
 
-    impl std::fmt::Display for BaselineTimeoutError {
+    impl std::fmt::Display for BaselinePoolError {
         fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-            write!(
-                f,
-                "baseline timeout in stage `{}` for `{}`",
-                self.0.stage, self.0.runner
-            )
+            match self {
+                Self::Timeout(diag) => write!(
+                    f,
+                    "baseline timeout in stage `{}` for `{}`",
+                    diag.stage, diag.runner
+                ),
+                Self::Failed(diag) => write!(f, "the tests in `{}` {}", diag.runner, diag.reason),
+            }
         }
     }
 
-    impl std::error::Error for BaselineTimeoutError {}
+    impl std::error::Error for BaselinePoolError {}
 
     let baseline_result = progress::track_baselines(options.progress, runners.len(), |progress| {
         run_pool(runners.len(), baseline_jobs, |slot| {
@@ -1784,6 +1915,7 @@ fn run_package(
                     traced: Duration::ZERO,
                     timeout: options.timeout_seconds.map(Duration::from_secs),
                     wrapper_grace: options.wrapper_grace,
+                    wrapper_grace_counter: wrapper_grace_counter.clone(),
                     report_slow: options.progress,
                     filtered_timings: Default::default(),
                     trace: Trace::default(),
@@ -1793,6 +1925,10 @@ fn run_package(
                 let started = Instant::now();
                 let trace_env = trace_path.to_string_lossy().into_owned();
                 let trace = [("TMT_TRACE", trace_env.as_str())];
+                let isolated_test = match &bin.runner {
+                    Runner::Isolated { test, .. } => Some(test.clone()),
+                    _ => None,
+                };
                 match run_baseline(
                     &bin,
                     if options.source_only { &[] } else { &trace },
@@ -1801,13 +1937,13 @@ fn run_package(
                     false,
                 )? {
                     BaselineRun::Passed => {}
-                    BaselineRun::TimedOut { elapsed, log } => {
+                    BaselineRun::TimedOut {
+                        elapsed,
+                        log,
+                        log_summary,
+                    } => {
                         let log_path =
                             log.unwrap_or_else(|| work.join(format!("baseline-{index}.log")));
-                        let isolated_test = match &bin.runner {
-                            Runner::Isolated { test, .. } => Some(test.clone()),
-                            _ => None,
-                        };
                         let (rerun_args, exclude_args) = match &bin.runner {
                             Runner::Isolated { test, .. } => (
                                 vec!["--include-test".to_string(), test.clone()],
@@ -1831,7 +1967,7 @@ fn run_package(
                             stage: baseline_stage,
                             runner: bin.name.clone(),
                             test: isolated_test,
-                            elapsed_seconds: (elapsed.as_secs_f64() * 1000.0).round() / 1000.0,
+                            elapsed_seconds: round_millis(elapsed),
                             budget_seconds: baseline_budget.as_secs(),
                             completed_baselines: completed,
                             total_baselines,
@@ -1840,8 +1976,34 @@ fn run_package(
                             lines: options.lines.clone(),
                             rerun_args,
                             exclude_args,
+                            completed_timings: Vec::new(),
+                            log_summary,
                         };
-                        return Err(BaselineTimeoutError(Box::new(diagnostic)).into());
+                        return Err(BaselinePoolError::Timeout(Box::new(diagnostic)).into());
+                    }
+                    BaselineRun::Failed {
+                        reason,
+                        elapsed,
+                        log,
+                        log_summary,
+                    } => {
+                        let completed =
+                            completed_baselines.load(std::sync::atomic::Ordering::Acquire);
+                        let diagnostic = report::BaselineFailureDiagnostic {
+                            schema_version: report::SCHEMA_VERSION,
+                            package: package.name.clone(),
+                            stage: baseline_stage,
+                            runner: bin.name.clone(),
+                            test: isolated_test,
+                            reason,
+                            elapsed_seconds: round_millis(elapsed),
+                            completed_baselines: completed,
+                            total_baselines,
+                            log,
+                            completed_timings: Vec::new(),
+                            log_summary,
+                        };
+                        return Err(BaselinePoolError::Failed(Box::new(diagnostic)).into());
                     }
                 }
                 bin.traced = started.elapsed();
@@ -1853,22 +2015,45 @@ fn run_package(
                 // is a multiple of this: where it matters, time the tests as the mutants run them.
                 if !options.source_only && bin.traced > SLOW_TRACE {
                     let started = Instant::now();
-                    let passed = matches!(
-                        run_baseline(
-                            &bin,
-                            &[],
-                            bin.traced,
-                            &work.join(format!("baseline-{index}-untraced.log")),
-                            true,
-                        )?,
-                        BaselineRun::Passed
-                    );
-                    let elapsed = started.elapsed();
-                    if passed {
-                        bin.untraced_baseline = Some(BaselineTiming::Completed(elapsed));
-                        bin.baseline = elapsed;
-                    } else {
-                        bin.untraced_baseline = Some(BaselineTiming::StillRunning(bin.traced));
+                    match run_baseline(
+                        &bin,
+                        &[],
+                        bin.traced,
+                        &work.join(format!("baseline-{index}-untraced.log")),
+                        true,
+                    )? {
+                        BaselineRun::Passed => {
+                            let elapsed = started.elapsed();
+                            bin.untraced_baseline = Some(BaselineTiming::Completed(elapsed));
+                            bin.baseline = elapsed;
+                        }
+                        BaselineRun::TimedOut { .. } => {
+                            bin.untraced_baseline = Some(BaselineTiming::StillRunning(bin.traced));
+                        }
+                        BaselineRun::Failed {
+                            reason,
+                            elapsed,
+                            log,
+                            log_summary,
+                        } => {
+                            let completed =
+                                completed_baselines.load(std::sync::atomic::Ordering::Acquire);
+                            let diagnostic = report::BaselineFailureDiagnostic {
+                                schema_version: report::SCHEMA_VERSION,
+                                package: package.name.clone(),
+                                stage: "baseline_untraced",
+                                runner: bin.name.clone(),
+                                test: isolated_test,
+                                reason,
+                                elapsed_seconds: round_millis(elapsed),
+                                completed_baselines: completed,
+                                total_baselines,
+                                log,
+                                completed_timings: Vec::new(),
+                                log_summary,
+                            };
+                            return Err(BaselinePoolError::Failed(Box::new(diagnostic)).into());
+                        }
                     }
                 }
                 // No file means no probe was reached. Anything else unreadable or malformed means
@@ -1890,6 +2075,13 @@ fn run_package(
                     bin.tests =
                         list_tests(exe, &bin.cwd, &work, false, false, work_lock.as_deref())?;
                 }
+                if let Ok(mut timings) = completed_timings.lock() {
+                    timings.push(report::BaselineTimingEntry {
+                        runner: bin.name.clone(),
+                        test: isolated_test,
+                        elapsed_seconds: round_millis(bin.baseline),
+                    });
+                }
                 completed_baselines.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
                 Ok(bin)
             })();
@@ -1901,14 +2093,27 @@ fn run_package(
             result
         })
     });
+    let collect_completed_timings = || -> Vec<report::BaselineTimingEntry> {
+        let mut timings = completed_timings
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        timings.sort_by(|a, b| {
+            b.elapsed_seconds
+                .total_cmp(&a.elapsed_seconds)
+                .then_with(|| a.runner.cmp(&b.runner))
+        });
+        timings
+    };
     session.binaries = match baseline_result {
         Ok(binaries) => binaries,
-        Err(err) => match err.downcast::<BaselineTimeoutError>() {
-            Ok(BaselineTimeoutError(mut diagnostic)) => {
-                // Record the final completed count after all parallel baseline workers joined
-                // so stderr and baseline-timeout.json always describe the exact same failure.
+        Err(err) => match err.downcast::<BaselinePoolError>() {
+            Ok(BaselinePoolError::Timeout(mut diagnostic)) => {
+                // Record the final completed count and timings after all parallel baseline workers
+                // joined so stderr, stdout JSON, and baseline-timeout.json always agree.
                 diagnostic.completed_baselines =
                     completed_baselines.load(std::sync::atomic::Ordering::Acquire);
+                diagnostic.completed_timings = collect_completed_timings();
                 let write_status = serde_json::to_string_pretty(&diagnostic)
                     .map_err(anyhow::Error::from)
                     .and_then(|json| {
@@ -1965,8 +2170,16 @@ fn run_package(
                     } else {
                         String::new()
                     };
-                bail!(
-                    "baseline timeout in stage `{}` for {subject}: elapsed {:.3}s exceeded budget {}s (increase with --baseline-timeout <SECONDS>; completed {}/{} baselines; partial baseline was not used as a complete trace); {diag_note}; log: {}{hint}",
+                let timings_section = format_baseline_timings_section(
+                    &diagnostic.completed_timings,
+                    &diagnostic.runner,
+                    diagnostic.elapsed_seconds,
+                    "timed out",
+                    diagnostic.total_baselines,
+                );
+                let summary_section = format_log_summary_section(&diagnostic.log_summary);
+                let message = format!(
+                    "baseline timeout in stage `{}` for {subject}: elapsed {:.3}s exceeded budget {}s (increase with --baseline-timeout <SECONDS>; completed {}/{} baselines; partial baseline was not used as a complete trace); {diag_note}; log: {}{hint}{timings_section}{summary_section}",
                     diagnostic.stage,
                     diagnostic.elapsed_seconds,
                     diagnostic.budget_seconds,
@@ -1974,6 +2187,37 @@ fn run_package(
                     diagnostic.total_baselines,
                     diagnostic.log.display()
                 );
+                return Err(BaselineError::Timeout {
+                    diagnostic,
+                    wrapper_grace_outcomes: wrapper_grace_counter.as_ref().map(|c| c.snapshot()),
+                    message,
+                }
+                .into());
+            }
+            Ok(BaselinePoolError::Failed(mut diagnostic)) => {
+                diagnostic.completed_baselines =
+                    completed_baselines.load(std::sync::atomic::Ordering::Acquire);
+                diagnostic.completed_timings = collect_completed_timings();
+                let timings_section = format_baseline_timings_section(
+                    &diagnostic.completed_timings,
+                    &diagnostic.runner,
+                    diagnostic.elapsed_seconds,
+                    "failed",
+                    diagnostic.total_baselines,
+                );
+                let summary_section = format_log_summary_section(&diagnostic.log_summary);
+                let message = format!(
+                    "the tests in `{}` {}; full output: {}{timings_section}{summary_section}",
+                    diagnostic.runner,
+                    diagnostic.reason,
+                    diagnostic.log.display()
+                );
+                return Err(BaselineError::Failed {
+                    diagnostic,
+                    wrapper_grace_outcomes: wrapper_grace_counter.as_ref().map(|c| c.snapshot()),
+                    message,
+                }
+                .into());
             }
             Err(other) => return Err(other),
         },
@@ -3659,6 +3903,7 @@ fn run_package(
         checkpoint.as_ref(),
         &write_ctx,
     )?;
+    report.wrapper_grace_outcomes = wrapper_grace_counter.as_ref().map(|c| c.snapshot());
     debug_assert!(
         report.counts_reconcile(),
         "report counts do not reconcile: {report:#?}"

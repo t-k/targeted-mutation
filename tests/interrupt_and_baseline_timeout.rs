@@ -257,11 +257,18 @@ fn slow_test() {
         Some(1),
         "expected exit 1 on baseline timeout"
     );
+    let stdout_json: Value = serde_json::from_slice(&out.stdout).unwrap_or_else(|e| {
+        panic!(
+            "expected structured baseline_failed JSON on --json stdout: {e}\n{}",
+            String::from_utf8_lossy(&out.stdout)
+        )
+    });
+    assert_eq!(stdout_json["evaluation"], "baseline_failed");
     assert!(
-        out.stdout.is_empty(),
-        "partial baseline must never produce a report on stdout: {}",
-        String::from_utf8_lossy(&out.stdout)
+        stdout_json.get("findings").is_none() && stdout_json.get("mutants_run").is_none(),
+        "partial baseline must never emit mutation findings: {stdout_json:#}"
     );
+    assert_eq!(stdout_json["baseline_timeout"]["test"], "slow_test");
     let stderr = String::from_utf8_lossy(&out.stderr);
     for expected in [
         "baseline timeout",
@@ -433,11 +440,14 @@ fn slow_b() {
     .output()
     .unwrap();
     assert_eq!(out.status.code(), Some(1));
-    assert!(out.stdout.is_empty());
+    let stdout_json: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(stdout_json["evaluation"], "baseline_failed");
+    assert!(stdout_json.get("findings").is_none());
     let stderr = String::from_utf8_lossy(&out.stderr);
     let diag: Value =
         serde_json::from_str(&fs::read_to_string(work.join("baseline-timeout.json")).unwrap())
             .unwrap();
+    assert_eq!(stdout_json["baseline_timeout"], diag);
     let diag_test = diag["test"].as_str().unwrap();
     let diag_log = diag["log"].as_str().unwrap();
     assert!(

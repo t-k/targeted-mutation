@@ -245,6 +245,22 @@ pub enum TestBuildScope {
     SelectedTargets,
 }
 
+fn serialize_path_lossy<S: serde::Serializer>(
+    path: &std::path::Path,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    serializer.serialize_str(&path.to_string_lossy())
+}
+
+/// Timing of one baseline runner that completed during the baseline stage.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct BaselineTimingEntry {
+    pub runner: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub test: Option<String>,
+    pub elapsed_seconds: f64,
+}
+
 /// Structured diagnostic written when a baseline run exceeds its time budget.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct BaselineTimeoutDiagnostic {
@@ -259,6 +275,7 @@ pub struct BaselineTimeoutDiagnostic {
     pub completed_baselines: usize,
     pub total_baselines: usize,
     pub partial_baseline: bool,
+    #[serde(serialize_with = "serialize_path_lossy")]
     pub log: PathBuf,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub lines: Vec<String>,
@@ -266,6 +283,59 @@ pub struct BaselineTimeoutDiagnostic {
     pub rerun_args: Vec<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub exclude_args: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub completed_timings: Vec<BaselineTimingEntry>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub log_summary: Vec<String>,
+}
+
+/// Structured diagnostic emitted when a baseline run fails on unmutated code.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct BaselineFailureDiagnostic {
+    pub schema_version: u32,
+    pub package: String,
+    pub stage: &'static str,
+    pub runner: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub test: Option<String>,
+    pub reason: &'static str,
+    pub elapsed_seconds: f64,
+    pub completed_baselines: usize,
+    pub total_baselines: usize,
+    #[serde(serialize_with = "serialize_path_lossy")]
+    pub log: PathBuf,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub completed_timings: Vec<BaselineTimingEntry>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub log_summary: Vec<String>,
+}
+
+/// Top-level JSON report emitted when `--format json` fails during the baseline stage.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct BaselineErrorReport {
+    pub schema_version: u32,
+    pub package: String,
+    pub evaluation: Evaluation,
+    pub error: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub wrapper_grace_outcomes: Option<WrapperGraceOutcomes>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub baseline_timeout: Option<BaselineTimeoutDiagnostic>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub baseline_failure: Option<BaselineFailureDiagnostic>,
+}
+
+/// Unix timeout `--wrapper-grace` outcomes when `--test-wrapper` is configured.
+///
+/// Both counters are always serialized (including `0`) whenever `--test-wrapper` is
+/// configured so callers can distinguish "no timeout used the grace period" from
+/// older versions that did not record grace outcomes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct WrapperGraceOutcomes {
+    /// Wrapper processes observed to exit after SIGTERM before SIGKILL escalation.
+    pub exited: usize,
+    /// Wrapper processes still running when `--wrapper-grace` elapsed (escalated to SIGKILL).
+    pub expired: usize,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -276,6 +346,8 @@ pub enum Evaluation {
     /// At least one mutant ran, but other mutants were left unbuilt (`--rebuild`),
     /// could not be evaluated, had skipped probes, or had unconfirmed timeouts.
     Partial,
+    /// Baseline tests failed or timed out before mutation evaluation could begin.
+    BaselineFailed,
 }
 
 /// Partition of [`Report::mutants_survived`] by what happened to each surviving mutant.
@@ -495,6 +567,9 @@ pub struct Report {
     pub survivor_breakdown: SurvivorBreakdown,
     #[serde(skip_serializing_if = "TimeoutRechecks::is_empty")]
     pub timeout_rechecks: TimeoutRechecks,
+    /// Unix `--wrapper-grace` timeout outcomes when `--test-wrapper` is configured.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub wrapper_grace_outcomes: Option<WrapperGraceOutcomes>,
     pub findings: Vec<Finding>,
     /// Findings left out because of a `// tmt:ignore` comment or the baseline.
     pub suppressed: usize,
@@ -537,6 +612,7 @@ impl Default for Report {
             mutants_survived: 0,
             survivor_breakdown: SurvivorBreakdown::default(),
             timeout_rechecks: TimeoutRechecks::default(),
+            wrapper_grace_outcomes: None,
             findings: Vec::new(),
             suppressed: 0,
             baseline: None,
@@ -3772,6 +3848,7 @@ mod tests {
                 ..SurvivorBreakdown::default()
             },
             timeout_rechecks: TimeoutRechecks::default(),
+            wrapper_grace_outcomes: None,
             suppressed: 0,
             baseline: None,
             unassessed_test_changes: vec![],

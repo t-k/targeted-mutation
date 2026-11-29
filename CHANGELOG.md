@@ -5,6 +5,19 @@ All notable changes to `targeted-mutation` (`cargo tmt`) are documented in this 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.19.0] - 2026-11-29
+
+### Added
+
+- **Always-present `--wrapper-grace` timeout outcomes**:
+  - Added `wrapper_grace_outcomes: {"exited": N, "expired": M}` to JSON reports (and baseline error reports) whenever `--test-wrapper` is configured, always emitting both counters even when `0` so callers can distinguish zero grace timeouts from older tool versions.
+- **Completed baseline timings and concise log summaries on baseline failure/timeout**:
+  - Records elapsed seconds for every baseline runner that finishes during the baseline stage (`completed_timings`, sorted slowest-first) and prints a concise summary on stderr alongside the timed-out or failing runner.
+  - Summarizes baseline failure and timeout logs (`log_summary`) by extracting failing tests (`test ... FAILED`, `FAIL [`), panic headers/messages, and error lines with UTF-8-safe per-line truncation and total byte caps, while pointing to the full log file on disk.
+- **Structured JSON output on baseline failure/timeout**:
+  - Single-package `--format json` (`--json`) now emits a valid JSON `BaselineErrorReport` (`"evaluation": "baseline_failed"` with `baseline_timeout` or `baseline_failure`) alongside exit code `1` instead of 0-byte stdout.
+  - `--format jsonl` and `--workspace --format json` error entries now also include `"evaluation": "baseline_failed"` and the structured `baseline_timeout` / `baseline_failure` payload while preserving existing `package` and `error` fields.
+
 ## [0.18.0] - 2026-11-29
 
 ### Added
