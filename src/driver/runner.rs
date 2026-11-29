@@ -1319,11 +1319,32 @@ pub(super) enum BaselineRun {
     },
 }
 
+fn truncate_utf8_line(line: &str, max_bytes: usize) -> String {
+    if line.len() <= max_bytes {
+        return line.to_string();
+    }
+    const ELLIPSIS: &str = "...";
+    let budget = max_bytes.saturating_sub(ELLIPSIS.len());
+    let mut end = 0usize;
+    for (idx, ch) in line.char_indices() {
+        let next = idx + ch.len_utf8();
+        if next > budget {
+            break;
+        }
+        end = next;
+    }
+    let mut out = String::with_capacity(end + ELLIPSIS.len());
+    out.push_str(&line[..end]);
+    out.push_str(ELLIPSIS);
+    out
+}
+
 /// Extracts high-signal failure/panic lines from a baseline test log (libtest, nextest,
-/// or generic test output), bounded by line count and total byte budget.
+/// or generic test output), bounded by line count, per-line byte limit, and total byte budget.
 pub fn summarize_baseline_log(text: &str) -> Vec<String> {
     const MAX_LINES: usize = 20;
     const MAX_FALLBACK_LINES: usize = 10;
+    const MAX_LINE_BYTES: usize = 256;
     const MAX_BYTES: usize = 2048;
 
     let lines: Vec<&str> = text
@@ -1338,15 +1359,16 @@ pub fn summarize_baseline_log(text: &str) -> Vec<String> {
         if sanitized.is_empty() {
             return true;
         }
+        let clipped = truncate_utf8_line(&sanitized, MAX_LINE_BYTES);
         if picked.len() >= MAX_LINES {
             return false;
         }
-        let next_bytes = *bytes + sanitized.len() + 1;
+        let next_bytes = *bytes + clipped.len() + 1;
         if next_bytes > MAX_BYTES {
             return false;
         }
         *bytes = next_bytes;
-        picked.push(sanitized);
+        picked.push(clipped);
         true
     };
 

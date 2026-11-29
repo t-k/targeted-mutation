@@ -245,7 +245,14 @@ pub enum TestBuildScope {
     SelectedTargets,
 }
 
-/// Timing of one baseline runner that finished before a baseline timeout or failure.
+fn serialize_path_lossy<S: serde::Serializer>(
+    path: &std::path::Path,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    serializer.serialize_str(&path.to_string_lossy())
+}
+
+/// Timing of one baseline runner that completed during the baseline stage.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct BaselineTimingEntry {
     pub runner: String,
@@ -268,6 +275,7 @@ pub struct BaselineTimeoutDiagnostic {
     pub completed_baselines: usize,
     pub total_baselines: usize,
     pub partial_baseline: bool,
+    #[serde(serialize_with = "serialize_path_lossy")]
     pub log: PathBuf,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub lines: Vec<String>,
@@ -294,6 +302,7 @@ pub struct BaselineFailureDiagnostic {
     pub elapsed_seconds: f64,
     pub completed_baselines: usize,
     pub total_baselines: usize,
+    #[serde(serialize_with = "serialize_path_lossy")]
     pub log: PathBuf,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub completed_timings: Vec<BaselineTimingEntry>,
@@ -309,6 +318,8 @@ pub struct BaselineErrorReport {
     pub evaluation: Evaluation,
     pub error: String,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub wrapper_grace_outcomes: Option<WrapperGraceOutcomes>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub baseline_timeout: Option<BaselineTimeoutDiagnostic>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub baseline_failure: Option<BaselineFailureDiagnostic>,
@@ -321,9 +332,9 @@ pub struct BaselineErrorReport {
 /// older versions that did not record grace outcomes.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
 pub struct WrapperGraceOutcomes {
-    /// Wrapper processes that exited cleanly during `--wrapper-grace` after SIGTERM.
+    /// Wrapper processes observed to exit after SIGTERM before SIGKILL escalation.
     pub exited: usize,
-    /// Wrapper processes still running when `--wrapper-grace` expired (escalated to SIGKILL).
+    /// Wrapper processes still running when `--wrapper-grace` elapsed (escalated to SIGKILL).
     pub expired: usize,
 }
 

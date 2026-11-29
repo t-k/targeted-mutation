@@ -420,7 +420,12 @@ fn failing_tests_stop_the_analysis() {
         run.stderr
     );
     assert_eq!(fs::read_to_string(sentinel).unwrap(), "operator's file");
-    assert_eq!(run.stdout, "");
+    let baseline_err: Value = serde_json::from_str(&run.stdout).unwrap();
+    assert_eq!(baseline_err["evaluation"], "baseline_failed");
+    assert_eq!(
+        baseline_err["baseline_failure"]["reason"],
+        "do not pass on the unmutated code"
+    );
     fs::write(dir.join("README.md"), "# eligibility\n").unwrap();
     let no_sites = tmt(&dir, &["--json", "--quiet", "--lines", "README.md"]);
     assert_eq!(no_sites.code, 0, "{}", no_sites.stderr);

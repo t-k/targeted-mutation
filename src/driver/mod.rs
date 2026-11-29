@@ -32,10 +32,12 @@ pub use runner::summarize_baseline_log;
 pub enum BaselineError {
     Timeout {
         diagnostic: Box<report::BaselineTimeoutDiagnostic>,
+        wrapper_grace_outcomes: Option<report::WrapperGraceOutcomes>,
         message: String,
     },
     Failed {
         diagnostic: Box<report::BaselineFailureDiagnostic>,
+        wrapper_grace_outcomes: Option<report::WrapperGraceOutcomes>,
         message: String,
     },
 }
@@ -46,23 +48,27 @@ impl BaselineError {
         match self {
             Self::Timeout {
                 diagnostic,
+                wrapper_grace_outcomes,
                 message,
             } => report::BaselineErrorReport {
                 schema_version: report::SCHEMA_VERSION,
                 package: diagnostic.package.clone(),
                 evaluation: report::Evaluation::BaselineFailed,
                 error: message.clone(),
+                wrapper_grace_outcomes: *wrapper_grace_outcomes,
                 baseline_timeout: Some((**diagnostic).clone()),
                 baseline_failure: None,
             },
             Self::Failed {
                 diagnostic,
+                wrapper_grace_outcomes,
                 message,
             } => report::BaselineErrorReport {
                 schema_version: report::SCHEMA_VERSION,
                 package: diagnostic.package.clone(),
                 evaluation: report::Evaluation::BaselineFailed,
                 error: message.clone(),
+                wrapper_grace_outcomes: *wrapper_grace_outcomes,
                 baseline_timeout: None,
                 baseline_failure: Some((**diagnostic).clone()),
             },
@@ -2183,6 +2189,7 @@ fn run_package(
                 );
                 return Err(BaselineError::Timeout {
                     diagnostic,
+                    wrapper_grace_outcomes: wrapper_grace_counter.as_ref().map(|c| c.snapshot()),
                     message,
                 }
                 .into());
@@ -2207,6 +2214,7 @@ fn run_package(
                 );
                 return Err(BaselineError::Failed {
                     diagnostic,
+                    wrapper_grace_outcomes: wrapper_grace_counter.as_ref().map(|c| c.snapshot()),
                     message,
                 }
                 .into());

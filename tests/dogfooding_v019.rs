@@ -155,6 +155,7 @@ fn pict_dogfooding_v019_matrix() {
                         completed_timings: completed_timings.clone(),
                         log_summary: summary.clone(),
                     }),
+                    wrapper_grace_outcomes: None,
                     message: "baseline timeout".into(),
                 },
                 "fail" | "unable" => BaselineError::Failed {
@@ -176,6 +177,7 @@ fn pict_dogfooding_v019_matrix() {
                         completed_timings: completed_timings.clone(),
                         log_summary: summary.clone(),
                     }),
+                    wrapper_grace_outcomes: None,
                     message: "baseline failed".into(),
                 },
                 other => panic!("unexpected BaselineOutcome: {other}"),
@@ -209,6 +211,59 @@ fn summarize_baseline_log_caps_line_count_and_bytes() {
     assert!(summary.len() <= 20, "summary should cap at 20 lines");
     let total_bytes: usize = summary.iter().map(|l| l.len() + 1).sum();
     assert!(total_bytes <= 2048, "summary should cap at 2048 bytes");
+
+    // A single huge multibyte UTF-8 line must be truncated on a char boundary and never
+    // starve subsequent failure lines.
+    let huge_utf8 = format!("error: {}\ntest broken ... FAILED\n", "あ".repeat(700));
+    let utf8_summary = driver::summarize_baseline_log(&huge_utf8);
+    assert_eq!(utf8_summary.len(), 2, "got: {utf8_summary:?}");
+    assert!(utf8_summary[0].ends_with("..."));
+    assert!(utf8_summary[0].len() <= 256);
+    assert_eq!(utf8_summary[1], "test broken ... FAILED");
+}
+
+#[cfg(unix)]
+#[test]
+fn baseline_error_report_serializes_non_utf8_log_path_and_wrapper_grace_outcomes() {
+    use std::ffi::OsString;
+    use std::os::unix::ffi::OsStringExt;
+
+    let non_utf8 = PathBuf::from(OsString::from_vec(b"/tmp/baseline-\xff.log".to_vec()));
+    let err = BaselineError::Timeout {
+        diagnostic: Box::new(BaselineTimeoutDiagnostic {
+            schema_version: report::SCHEMA_VERSION,
+            package: "demo".into(),
+            stage: "baseline_trace",
+            runner: "demo::slow".into(),
+            test: Some("slow".into()),
+            elapsed_seconds: 1.0,
+            budget_seconds: 1,
+            completed_baselines: 0,
+            total_baselines: 1,
+            partial_baseline: true,
+            log: non_utf8,
+            lines: vec![],
+            rerun_args: vec![],
+            exclude_args: vec![],
+            completed_timings: vec![],
+            log_summary: vec![],
+        }),
+        wrapper_grace_outcomes: Some(WrapperGraceOutcomes {
+            exited: 1,
+            expired: 0,
+        }),
+        message: "baseline timeout".into(),
+    };
+    let json: Value = serde_json::to_value(err.to_report()).expect("lossy path serializes");
+    assert_eq!(json["evaluation"], "baseline_failed");
+    assert_eq!(json["wrapper_grace_outcomes"]["exited"], 1);
+    assert_eq!(json["wrapper_grace_outcomes"]["expired"], 0);
+    assert!(
+        json["baseline_timeout"]["log"]
+            .as_str()
+            .unwrap()
+            .contains("baseline-")
+    );
 }
 
 #[test]
