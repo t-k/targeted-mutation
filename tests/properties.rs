@@ -35,11 +35,16 @@ fn sites_are_stretches_of_the_source(source: &str, found: &Discovery) -> Result<
         if site.start > site.end || source.get(site.start..site.end).is_none() {
             return Err(format!("{at} is not a stretch of the source"));
         }
-        // A site is reported where its item or expression starts, which for a body is the
-        // function and not the block.
-        match offset_of(source, site.line, site.column) {
-            Some(offset) if offset <= site.start => {}
-            reported => return Err(format!("{at} is reported at {reported:?}")),
+        // A site is reported where its item or expression starts (for a body, the function
+        // and not the block), except `Logic` which is reported at its `&&`/`||` operator
+        // inside `gap` so multiline chains report each operator on its own line.
+        match (&site.kind, offset_of(source, site.line, site.column)) {
+            (
+                targeted_mutation::instrument::SiteKind::Logic { gap: (lo, hi), .. },
+                Some(offset),
+            ) if *lo <= offset && offset < *hi => {}
+            (_, Some(offset)) if offset <= site.start => {}
+            (_, reported) => return Err(format!("{at} is reported at {reported:?}")),
         }
     }
     Ok(())

@@ -5,6 +5,30 @@ All notable changes to `targeted-mutation` (`cargo tmt`) are documented in this 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.18.0] - 2026-11-29
+
+### Added
+
+- **Cooperative `SIGTERM` shutdown and worker reaping**:
+  - Extended the Unix signal handler (`src/interrupt.rs`) to catch `SIGTERM` alongside `SIGINT`, waking active test runners, `cargo metadata`, and test listing subprocesses via the self-pipe, stopping and reaping owned process groups before exiting with code `143` (or `130` for `SIGINT`), and escalating immediately to `SIGKILL` on a second `SIGINT`/`SIGTERM`.
+  - Prints the interrupting signal name on stderr and reminds users to re-run with the same `--checkpoint` and work dir when checkpointing is active (including per-package workspace configs).
+  - Updated TLA+ model `formal/tla/InterruptReap.tla` (`FirstSignalRecorded`) and verified 908 distinct states with 0 errors.
+- **Column-scoped `// tmt:ignore` selectors and directive diagnostics**:
+  - Added 1-based column selectors (`// tmt:ignore[@COL]`, `// tmt:ignore[kind@COL]`, and comma-separated combinations) so a single finding on a line can be suppressed without hiding other findings on the same line (replaces `IgnoreScope::Kinds` with `IgnoreScope::Filters` in the library API while preserving `LineIgnore::matches_kind`).
+  - Emits stderr warnings for empty `// tmt:ignore[]` lists, unknown/invalid scope tokens, and active `// tmt:ignore` directives on evaluated lines (in both probe and `--source-only` modes) that match no findings.
+- **Target argument, config version, and baseline-timeout diagnostics**:
+  - Rejects file paths passed as `[DIR]` / `--dir` with a single-line sanitized error instructing users to pass the package/workspace directory and `--lines <path-relative-to-package-or-workspace>`.
+  - Detects non-package subdirectories (no `Cargo.toml`): workspace member subdirectories fail with `--package <innermost-member>` and `--lines` hints; single-package subdirectories emit a stderr note that the whole package is being analysed.
+  - Config parse errors (`tmt.toml` top-level and `[package.<name>]`, including unknown keys) now include `cargo-tmt v<version>` to surface binary version mismatches immediately.
+  - Baseline timeout errors now name `--baseline-timeout <SECONDS>` directly in the message.
+
+### Changed
+
+- **Logical operator (`&&` / `||`) mutation locations**:
+  - `SiteKind::Logic` now reports the line and column of the `&&` / `||` operator token itself rather than the start of the left-hand expression, so multiline `a\n || b\n || c` chains report each operator on its own line and single-line chains have distinct columns for `// tmt:ignore[@COL]`.
+- **Documentation**:
+  - Documented `--baseline-timeout <SECONDS>`, `--checkpoint` resume behaviour after `SIGINT`/`SIGTERM` or unevaluated outcomes, `--wrapper-grace` Rust `SIGTERM`/`Drop` caveats, and `// tmt:ignore` placement/column rules in `README.md`.
+
 ## [0.17.0] - 2026-11-29
 
 ### Added

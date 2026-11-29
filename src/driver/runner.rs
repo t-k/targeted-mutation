@@ -243,6 +243,61 @@ pub(super) fn parse_test_list(stdout: &str) -> BTreeSet<String> {
         .collect()
 }
 
+/// Runs `command` in its own process group (on Unix), collecting stdout and stderr while
+/// remaining responsive to `SIGINT` / `SIGTERM`. If interrupted, stops and reaps the child
+/// process group before returning [`crate::interrupt::Interrupted`].
+pub(super) fn output_interruptible(command: &mut Command) -> Result<std::process::Output> {
+    use std::io::Read as _;
+
+    crate::interrupt::check()?;
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    #[cfg(unix)]
+    std::os::unix::process::CommandExt::process_group(command, 0);
+
+    let mut child = command.spawn()?;
+    let group = child.id();
+    let mut exit_waiter = ExitWaiter::new(group);
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+    let stdout_handle = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut pipe) = stdout_pipe {
+            let _ = pipe.read_to_end(&mut buf);
+        }
+        buf
+    });
+    let stderr_handle = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut pipe) = stderr_pipe {
+            let _ = pipe.read_to_end(&mut buf);
+        }
+        buf
+    });
+
+    let status = loop {
+        if crate::interrupt::is_interrupted() {
+            stop_for_interrupt(&mut child, group, false, crate::interrupt::INTERRUPT_GRACE);
+            let _ = stdout_handle.join();
+            let _ = stderr_handle.join();
+            return Err(crate::interrupt::Interrupted.into());
+        }
+        if let Some(status) = child.try_wait()? {
+            break status;
+        }
+        exit_waiter.wait(Duration::from_millis(50));
+    };
+    let stdout = stdout_handle.join().unwrap_or_default();
+    let stderr = stderr_handle.join().unwrap_or_default();
+    Ok(std::process::Output {
+        status,
+        stdout,
+        stderr,
+    })
+}
+
 /// What makes cargo build the tests (and what they depend on) at an optimisation level.
 pub(super) fn list_tests(
     exe: &Path,
@@ -261,10 +316,8 @@ pub(super) fn list_tests(
     if ignored {
         command.arg("--ignored");
     }
-    let listing = command
-        .current_dir(cwd)
-        .stdin(Stdio::null())
-        .output()
+    command.current_dir(cwd);
+    let listing = output_interruptible(&mut command)
         .with_context(|| format!("listing tests of {}", exe.display()))?;
     if !listing.status.success() {
         if !strict {

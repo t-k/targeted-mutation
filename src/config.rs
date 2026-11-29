@@ -440,8 +440,12 @@ pub fn parse_config(text: &str, source: &str) -> Result<ConfigFile> {
             for (k, v) in sub_table.iter() {
                 sub_doc.insert(k, v.clone());
             }
-            let settings: Settings = toml_edit::de::from_document(sub_doc)
-                .with_context(|| format!("parsing [package.{name}] in {source}"))?;
+            let settings: Settings = toml_edit::de::from_document(sub_doc).with_context(|| {
+                format!(
+                    "parsing [package.{name}] in {source} (cargo-tmt v{})",
+                    env!("CARGO_PKG_VERSION")
+                )
+            })?;
             if settings.format.is_some() {
                 bail!(
                     "{source} [package.{name}]: `format` is only supported at the top level of tmt.toml"
@@ -457,8 +461,12 @@ pub fn parse_config(text: &str, source: &str) -> Result<ConfigFile> {
         }
     }
 
-    let defaults: Settings = toml_edit::de::from_document(doc)
-        .with_context(|| format!("parsing top-level settings in {source}"))?;
+    let defaults: Settings = toml_edit::de::from_document(doc).with_context(|| {
+        format!(
+            "parsing top-level settings in {source} (cargo-tmt v{})",
+            env!("CARGO_PKG_VERSION")
+        )
+    })?;
     defaults.validate_layer(source)?;
 
     Ok(ConfigFile { defaults, package })

@@ -617,13 +617,29 @@ fn render_entries(entries: &[BaselineEntry], package: Option<&str>) -> String {
     .expect("baseline entries serialise")
 }
 
-/// Which finding kinds a `// tmt:ignore` comment suppresses on a line.
+/// A single selector inside `// tmt:ignore[...]`: a finding kind, a 1-based column (`@COL`),
+/// or both (`kind@COL`).
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct IgnoreFilter {
+    /// `None` matches any finding kind; `Some(kind)` matches only that kind.
+    pub kind: Option<String>,
+    /// `None` matches any column on the line; `Some(col)` matches only that 1-based column.
+    pub column: Option<usize>,
+}
+
+impl IgnoreFilter {
+    pub fn matches(&self, kind: &str, column: usize) -> bool {
+        self.kind.as_deref().is_none_or(|k| k == kind) && self.column.is_none_or(|c| c == column)
+    }
+}
+
+/// Which findings a `// tmt:ignore` comment suppresses on a line.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum IgnoreScope {
-    /// Suppresses all finding kinds on the line (`// tmt:ignore ...`).
+    /// Suppresses all finding kinds and columns on the line (`// tmt:ignore ...`).
     All,
-    /// Suppresses only the named finding kinds (`// tmt:ignore[input_gap, ...] ...`).
-    Kinds(BTreeSet<String>),
+    /// Suppresses only findings matching at least one filter (`// tmt:ignore[input_gap, @18, survivor@32] ...`).
+    Filters(BTreeSet<IgnoreFilter>),
 }
 
 /// Parsed `// tmt:ignore` directive(s) effective on a single source line.
@@ -634,10 +650,22 @@ pub struct LineIgnore {
 }
 
 impl LineIgnore {
+    /// Returns true if this directive matches `kind` without column restriction (for backwards
+    /// compatibility with callers that only check finding kinds).
     pub fn matches_kind(&self, kind: &str) -> bool {
         match &self.scope {
             IgnoreScope::All => true,
-            IgnoreScope::Kinds(kinds) => kinds.contains(kind),
+            IgnoreScope::Filters(filters) => filters
+                .iter()
+                .any(|f| f.column.is_none() && f.kind.as_deref().is_none_or(|k| k == kind)),
+        }
+    }
+
+    /// Returns true if this directive matches a finding with `kind` at 1-based `column`.
+    pub fn matches(&self, kind: &str, column: usize) -> bool {
+        match &self.scope {
+            IgnoreScope::All => true,
+            IgnoreScope::Filters(filters) => filters.iter().any(|f| f.matches(kind, column)),
         }
     }
 
@@ -647,13 +675,13 @@ impl LineIgnore {
                 // Later (inline) unscoped comment overrides standalone line above.
                 self.reason = other.reason;
             }
-            (IgnoreScope::All, IgnoreScope::Kinds(_)) => {}
+            (IgnoreScope::All, IgnoreScope::Filters(_)) => {}
             (slot, IgnoreScope::All) => {
                 *slot = IgnoreScope::All;
-                // An inline unscoped directive supersedes a kind-scoped reason from above.
+                // An inline unscoped directive supersedes a scoped reason from above.
                 self.reason = other.reason;
             }
-            (IgnoreScope::Kinds(existing), IgnoreScope::Kinds(extra)) => {
+            (IgnoreScope::Filters(existing), IgnoreScope::Filters(extra)) => {
                 existing.extend(extra);
                 if !other.reason.is_empty() {
                     self.reason = other.reason;
@@ -663,7 +691,91 @@ impl LineIgnore {
     }
 }
 
-fn parse_ignore_comment(comment: &str) -> Option<LineIgnore> {
+/// Diagnostic produced while parsing a `// tmt:ignore[...]` directive.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum IgnoreWarning {
+    /// `// tmt:ignore[]` with an empty selector list.
+    EmptyScope { line: usize },
+    /// An unrecognised kind or invalid `@COL` selector inside `// tmt:ignore[...]`.
+    InvalidToken { line: usize, token: String },
+}
+
+/// Individual `// tmt:ignore` comment entry for unused-directive diagnostics.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IgnoreDirectiveEntry {
+    pub comment_line: usize,
+    pub target_lines: Vec<usize>,
+    pub scope: IgnoreScope,
+}
+
+impl IgnoreDirectiveEntry {
+    pub fn is_active(&self) -> bool {
+        match &self.scope {
+            IgnoreScope::All => true,
+            IgnoreScope::Filters(filters) => !filters.is_empty(),
+        }
+    }
+
+    pub fn matches(&self, line: usize, kind: &str, column: usize) -> bool {
+        if !self.target_lines.contains(&line) {
+            return false;
+        }
+        match &self.scope {
+            IgnoreScope::All => true,
+            IgnoreScope::Filters(filters) => filters.iter().any(|f| f.matches(kind, column)),
+        }
+    }
+}
+
+/// Full result of scanning a source file for `// tmt:ignore` comments.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ParsedLineIgnores {
+    pub directives: BTreeMap<usize, LineIgnore>,
+    pub entries: Vec<IgnoreDirectiveEntry>,
+    pub warnings: Vec<IgnoreWarning>,
+}
+
+fn parse_ignore_filter(raw: &str) -> Option<IgnoreFilter> {
+    let token = raw.trim();
+    if token.is_empty() {
+        return None;
+    }
+    let (kind_part, col_part) = match token.split_once('@') {
+        Some((k, c)) => (k.trim(), Some(c.trim())),
+        None => (token, None),
+    };
+    let column = match col_part {
+        Some(c) => {
+            let parsed = c.parse::<usize>().ok()?;
+            if parsed == 0 {
+                return None;
+            }
+            Some(parsed)
+        }
+        None => None,
+    };
+    let kind = if kind_part.is_empty() {
+        column?;
+        None
+    } else {
+        let normalized = kind_part.replace('-', "_");
+        if matches!(
+            normalized.as_str(),
+            "input_gap" | "assertion_gap" | "survivor"
+        ) {
+            Some(normalized)
+        } else {
+            return None;
+        }
+    };
+    Some(IgnoreFilter { kind, column })
+}
+
+fn parse_ignore_comment(
+    comment: &str,
+    line: usize,
+    warnings: &mut Vec<IgnoreWarning>,
+) -> Option<LineIgnore> {
     let rest = comment.trim_start().strip_prefix("tmt:ignore")?;
     if let Some(bracketed) = rest.strip_prefix('[') {
         let close = bracketed.find(']')?;
@@ -672,19 +784,24 @@ fn parse_ignore_comment(comment: &str) -> Option<LineIgnore> {
         if !(after.is_empty() || after.starts_with(|c: char| c.is_whitespace() || c == ':')) {
             return None;
         }
-        let mut kinds = BTreeSet::new();
-        for token in inside.split(',') {
-            let normalized = token.trim().replace('-', "_");
-            if matches!(
-                normalized.as_str(),
-                "input_gap" | "assertion_gap" | "survivor"
-            ) {
-                kinds.insert(normalized);
+        let mut filters = BTreeSet::new();
+        if inside.trim().is_empty() {
+            warnings.push(IgnoreWarning::EmptyScope { line });
+        } else {
+            for token in inside.split(',') {
+                if let Some(filter) = parse_ignore_filter(token) {
+                    filters.insert(filter);
+                } else {
+                    warnings.push(IgnoreWarning::InvalidToken {
+                        line,
+                        token: token.trim().to_string(),
+                    });
+                }
             }
         }
         let reason = after.trim_start_matches(':').trim().to_string();
         return Some(LineIgnore {
-            scope: IgnoreScope::Kinds(kinds),
+            scope: IgnoreScope::Filters(filters),
             reason,
         });
     }
@@ -700,8 +817,8 @@ fn parse_ignore_comment(comment: &str) -> Option<LineIgnore> {
 
 /// Lines covered by an unscoped `// tmt:ignore` comment, with the reason given after it. A
 /// standalone comment line covers its own line and the next one (so it can sit above the
-/// code); an end-of-line comment covers only its own line. For kind-scoped directives
-/// (`// tmt:ignore[input_gap]`), use [`line_ignores`].
+/// code); an end-of-line comment covers only its own line. For scoped directives
+/// (`// tmt:ignore[input_gap]` or `// tmt:ignore[@18]`), use [`line_ignores`] or [`parse_line_ignores`].
 pub fn ignored_lines(source: &str) -> BTreeMap<usize, String> {
     line_ignores(source)
         .into_iter()
@@ -710,11 +827,17 @@ pub fn ignored_lines(source: &str) -> BTreeMap<usize, String> {
         .collect()
 }
 
-/// Lines covered by `// tmt:ignore` or `// tmt:ignore[kind, ...]` comments.
+/// Lines covered by `// tmt:ignore` or `// tmt:ignore[scope, ...]` comments.
 /// A standalone comment line covers its own line and the next one; an end-of-line
 /// comment covers only its own line. Multiple directives targeting the same line are merged.
 pub fn line_ignores(source: &str) -> BTreeMap<usize, LineIgnore> {
-    let mut ignored: BTreeMap<usize, LineIgnore> = BTreeMap::new();
+    parse_line_ignores(source).directives
+}
+
+/// Scans `source` for `// tmt:ignore` directives, returning merged per-line rules,
+/// individual comment entries (for unused-directive detection), and syntax/scope warnings.
+pub fn parse_line_ignores(source: &str) -> ParsedLineIgnores {
+    let mut parsed = ParsedLineIgnores::default();
     let bytes = source.as_bytes();
     let mut i = 0;
     let mut line = 1usize;
@@ -750,14 +873,26 @@ pub fn line_ignores(source: &str) -> BTreeMap<usize, LineIgnore> {
                     end += 1;
                 }
                 let comment = &source[comment_start..end];
-                if let Some(directive) = parse_ignore_comment(comment) {
+                if let Some(directive) = parse_ignore_comment(comment, line, &mut parsed.warnings) {
                     let standalone = source[line_start..i].trim().is_empty();
-                    ignored
+                    let target_lines = if standalone {
+                        vec![line, line + 1]
+                    } else {
+                        vec![line]
+                    };
+                    parsed.entries.push(IgnoreDirectiveEntry {
+                        comment_line: line,
+                        target_lines,
+                        scope: directive.scope.clone(),
+                    });
+                    parsed
+                        .directives
                         .entry(line)
                         .and_modify(|existing| existing.merge(directive.clone()))
                         .or_insert_with(|| directive.clone());
                     if standalone {
-                        ignored
+                        parsed
+                            .directives
                             .entry(line + 1)
                             .and_modify(|existing| existing.merge(directive.clone()))
                             .or_insert(directive);
@@ -837,7 +972,7 @@ pub fn line_ignores(source: &str) -> BTreeMap<usize, LineIgnore> {
             _ => i += 1,
         }
     }
-    ignored
+    parsed
 }
 
 fn raw_string_hashes(bytes: &[u8], r_pos: usize) -> Option<usize> {

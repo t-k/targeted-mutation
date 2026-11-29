@@ -1015,12 +1015,11 @@ pub(super) fn run_cargo_with_progress_interval(
 }
 
 pub(super) fn cargo_metadata(dir: &Path, cargo: &CargoConfig) -> Result<Metadata> {
-    let output = Command::new("cargo")
-        .args(["metadata", "--no-deps", "--format-version", "1"])
+    let mut cmd = Command::new("cargo");
+    cmd.args(["metadata", "--no-deps", "--format-version", "1"])
         .args(cargo.flags())
-        .current_dir(dir)
-        .output()
-        .context("running cargo metadata")?;
+        .current_dir(dir);
+    let output = super::runner::output_interruptible(&mut cmd).context("running cargo metadata")?;
     if !output.status.success() {
         bail!(
             "cargo metadata failed:\n{}",
