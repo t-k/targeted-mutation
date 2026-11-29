@@ -889,9 +889,11 @@ exec "$@"
         }
         std::thread::sleep(Duration::from_millis(20));
     }
+    // Force-kill the parent CLI (SIGKILL) so it cannot run its cooperative SIGTERM/SIGINT
+    // reaping handler, simulating an abrupt parent crash that leaves the test child alive.
     assert!(
         Command::new("kill")
-            .args(["-TERM", &child.id().to_string()])
+            .args(["-KILL", &child.id().to_string()])
             .status()
             .unwrap()
             .success()
