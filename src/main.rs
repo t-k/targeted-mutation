@@ -777,7 +777,19 @@ fn parse_cli(given: impl IntoIterator<Item = std::ffi::OsString>) -> Result<Cli,
     Ok(cli)
 }
 
-/// Exit codes: 0 no gaps, 1 analysis/CLI error, 2 gaps found, 3 incomplete evaluation, 130 SIGINT.
+/// Exit codes: 0 no gaps, 1 analysis/CLI error, 2 gaps found, 3 incomplete evaluation,
+/// 130 SIGINT, 143 SIGTERM.
+fn exit_interrupted(checkpoint: bool) -> ExitCode {
+    eprintln!(
+        "tmt: interrupted ({})",
+        targeted_mutation::interrupt::signal_name()
+    );
+    if checkpoint {
+        eprintln!("tmt: rerun with the same --checkpoint and work dir to reuse completed outcomes");
+    }
+    ExitCode::from(targeted_mutation::interrupt::exit_code())
+}
+
 fn main() -> ExitCode {
     targeted_mutation::interrupt::install();
     let cli = match parse_cli(std::env::args_os()) {
@@ -858,16 +870,14 @@ fn main() -> ExitCode {
     if is_workspace {
         let members = match driver::run_packages_with(&options, &cli.package, per_package) {
             Ok(_) if targeted_mutation::interrupt::is_interrupted() => {
-                eprintln!("tmt: interrupted");
-                return ExitCode::from(130);
+                return exit_interrupted(options.checkpoint);
             }
             Ok(members) => members,
             Err(err)
                 if targeted_mutation::interrupt::is_interrupted()
                     || targeted_mutation::interrupt::is_interrupted_err(&err) =>
             {
-                eprintln!("tmt: interrupted");
-                return ExitCode::from(130);
+                return exit_interrupted(options.checkpoint);
             }
             Err(err) => {
                 eprintln!(
@@ -881,8 +891,7 @@ fn main() -> ExitCode {
     }
     match driver::run(&options) {
         Ok(_) if targeted_mutation::interrupt::is_interrupted() => {
-            eprintln!("tmt: interrupted");
-            ExitCode::from(130)
+            exit_interrupted(options.checkpoint)
         }
         Ok(result) => {
             show_report(&result, output_format, show_unreached);
@@ -892,8 +901,7 @@ fn main() -> ExitCode {
             if targeted_mutation::interrupt::is_interrupted()
                 || targeted_mutation::interrupt::is_interrupted_err(&err) =>
         {
-            eprintln!("tmt: interrupted");
-            ExitCode::from(130)
+            exit_interrupted(options.checkpoint)
         }
         Err(err) => {
             eprintln!(
@@ -1040,8 +1048,7 @@ fn stream_reports(
         if targeted_mutation::interrupt::is_interrupted()
             || targeted_mutation::interrupt::is_interrupted_err(&err)
         {
-            eprintln!("tmt: interrupted");
-            return ExitCode::from(130);
+            return exit_interrupted(options.checkpoint);
         }
         eprintln!(
             "tmt: error: {}",
@@ -1050,8 +1057,7 @@ fn stream_reports(
         return ExitCode::FAILURE;
     }
     if targeted_mutation::interrupt::is_interrupted() {
-        eprintln!("tmt: interrupted");
-        return ExitCode::from(130);
+        return exit_interrupted(options.checkpoint);
     }
     ExitCode::from(status.1)
 }

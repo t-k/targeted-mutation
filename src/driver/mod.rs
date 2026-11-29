@@ -302,7 +302,17 @@ pub fn run_packages_each_with(
     mut options_for_package: impl FnMut(&str, &Options) -> Result<Options>,
     mut completed: impl FnMut(String, Result<Report>) -> Result<()>,
 ) -> Result<()> {
-    let metadata = cargo_metadata(&options.dir, &options.cargo)?;
+    let dir = options
+        .dir
+        .canonicalize()
+        .with_context(|| format!("no such directory: {}", options.dir.display()))?;
+    if dir.is_file() {
+        let given = options.dir.display();
+        bail!(
+            "{given} is a file, not a Cargo package directory; pass the workspace/package directory and `--lines {given}` to analyse a single file"
+        );
+    }
+    let metadata = cargo_metadata(&dir, &options.cargo)?;
     let all: BTreeSet<_> = metadata.packages.iter().map(|p| p.name.clone()).collect();
     let selected = if names.is_empty() {
         all.clone()
@@ -539,6 +549,12 @@ fn run_package(
         .dir
         .canonicalize()
         .with_context(|| format!("no such directory: {}", options.dir.display()))?;
+    if dir.is_file() {
+        let given = options.dir.display();
+        bail!(
+            "{given} is a file, not a Cargo package directory; pass the package directory and `--lines {given}` to analyse a single file"
+        );
+    }
 
     let local_metadata;
     let metadata = if let Some(batch) = batch {
@@ -550,6 +566,11 @@ fn run_package(
     let catalogue = batch
         .and_then(|batch| batch.catalogue.as_ref())
         .filter(|_| options.list);
+    let enclosing_package = metadata.packages.iter().find(|p| {
+        p.manifest_path
+            .parent()
+            .is_some_and(|root| dir != root && dir.starts_with(root))
+    });
     let package = match &options.package {
         Some(name) => metadata.packages.iter().find(|p| &p.name == name),
         None => metadata
@@ -561,7 +582,29 @@ fn run_package(
                 _ => None,
             }),
     }
-    .ok_or_else(|| anyhow!("cannot tell which package to analyse; pass --package <name>"))?;
+    .ok_or_else(|| {
+        if let Some(owner) = enclosing_package {
+            anyhow!(
+                "{} is a subdirectory of package `{}` (no Cargo.toml); pass `--package {}` from the workspace/package root (and `--lines <file>` to narrow files)",
+                options.dir.display(),
+                owner.name,
+                owner.name,
+            )
+        } else {
+            anyhow!("cannot tell which package to analyse; pass --package <name>")
+        }
+    })?;
+    if options.package.is_none()
+        && !dir.join("Cargo.toml").is_file()
+        && package.manifest_path.parent() != Some(dir.as_path())
+        && options.progress
+    {
+        eprintln!(
+            "tmt: note: `{}` has no Cargo.toml; analysing package `{}` (use `--lines <file>` to scope to specific files)",
+            crate::report::sanitize_inline(&options.dir.display().to_string()),
+            crate::report::sanitize_inline(&package.name),
+        );
+    }
     // The packages whose tests are built and run: the analysed one, and on request others
     // of the workspace that use it.
     let mut test_packages: Vec<&Package> = vec![package];
@@ -1910,7 +1953,7 @@ fn run_package(
                         String::new()
                     };
                 bail!(
-                    "baseline timeout in stage `{}` for {subject}: elapsed {:.3}s exceeded budget {}s (completed {}/{} baselines; partial baseline was not used as a complete trace); {diag_note}; log: {}{hint}",
+                    "baseline timeout in stage `{}` for {subject}: elapsed {:.3}s exceeded budget {}s (increase with --baseline-timeout <SECONDS>; completed {}/{} baselines; partial baseline was not used as a complete trace); {diag_note}; log: {}{hint}",
                     diagnostic.stage,
                     diagnostic.elapsed_seconds,
                     diagnostic.budget_seconds,
@@ -4053,21 +4096,34 @@ fn apply_suppressions_and_finish(
     checkpoint: Option<&Checkpoint>,
     write_ctx: &BaselineWriteContext<'_>,
 ) -> Result<()> {
-    let files_with_findings: BTreeSet<&str> = report
-        .findings
+    let parsed_ignores: BTreeMap<&str, crate::baseline::ParsedLineIgnores> = files
         .iter()
-        .map(|finding| finding.at().file.as_str())
-        .collect();
-    let ignored: BTreeMap<&str, BTreeMap<usize, crate::baseline::LineIgnore>> = files
-        .iter()
-        .filter(|file| files_with_findings.contains(file.display.as_str()))
         .map(|f| {
             (
                 f.display.as_str(),
-                crate::baseline::line_ignores(&f.original),
+                crate::baseline::parse_line_ignores(&f.original),
             )
         })
         .collect();
+    for (file, parsed) in &parsed_ignores {
+        for warning in &parsed.warnings {
+            match warning {
+                crate::baseline::IgnoreWarning::EmptyScope { line } => {
+                    eprintln!(
+                        "tmt: warning: {}:{line}: empty `tmt:ignore[]` scope suppresses nothing (supported: input_gap, assertion_gap, survivor, @COL, or kind@COL)",
+                        crate::report::sanitize_inline(file),
+                    );
+                }
+                crate::baseline::IgnoreWarning::InvalidToken { line, token } => {
+                    eprintln!(
+                        "tmt: warning: {}:{line}: unknown `tmt:ignore` scope `{}` (supported: input_gap, assertion_gap, survivor, @COL, or kind@COL)",
+                        crate::report::sanitize_inline(file),
+                        crate::report::sanitize_inline(token),
+                    );
+                }
+            }
+        }
+    }
     let known = match &options.baseline {
         Some(path) => {
             let loaded = crate::baseline::load(path)?;
@@ -4078,20 +4134,78 @@ fn apply_suppressions_and_finish(
     };
     let before = report.findings.len();
     let mut after_inline: Vec<(Finding, usize)> = Vec::with_capacity(before);
+    let mut matched_entries: BTreeSet<(&str, usize)> = BTreeSet::new();
     for (finding, run_survivors) in report
         .findings
         .drain(..)
         .zip(finding_run_survivors.iter().copied())
     {
         let at = finding.at();
-        if ignored
-            .get(at.file.as_str())
-            .and_then(|lines| lines.get(&at.line))
-            .is_some_and(|ignore| ignore.matches_kind(finding.kind()))
+        if let Some((&file_key, parsed)) = parsed_ignores.get_key_value(at.file.as_str())
+            && parsed
+                .directives
+                .get(&at.line)
+                .is_some_and(|ignore| ignore.matches(finding.kind(), at.column))
         {
+            for entry in &parsed.entries {
+                if entry.matches(at.line, finding.kind(), at.column) {
+                    matched_entries.insert((file_key, entry.comment_line));
+                }
+            }
             report.survivor_breakdown.suppressed += run_survivors;
         } else {
             after_inline.push((finding, run_survivors));
+        }
+    }
+    // Warn about active `// tmt:ignore` directives that matched no findings on a line where
+    // at least one site was evaluated (e.g. mutants are already killed or `@COL` missed).
+    // Skip when sharding or when the run left mutants unevaluated/unbuilt on that line.
+    if options.shard.is_none() && report.mutants_not_evaluated == 0 {
+        let skipped_locs: BTreeSet<(&str, usize, usize)> = report
+            .skipped
+            .iter()
+            .map(|s| (s.at.file.as_str(), s.at.line, s.at.column))
+            .collect();
+        let unreached_locs: BTreeSet<(&str, usize, usize)> = report
+            .unreached
+            .iter()
+            .map(|u| (u.file.as_str(), u.line, u.column))
+            .collect();
+        for file in files {
+            let Some(parsed) = parsed_ignores.get(file.display.as_str()) else {
+                continue;
+            };
+            if parsed.entries.is_empty() {
+                continue;
+            }
+            let evaluated_lines: BTreeSet<usize> = file
+                .sites
+                .iter()
+                .filter(|site| {
+                    let key = (file.display.as_str(), site.line, site.column);
+                    !skipped_locs.contains(&key) && !unreached_locs.contains(&key)
+                })
+                .map(|site| site.line)
+                .collect();
+            for entry in &parsed.entries {
+                if !entry.is_active() {
+                    continue;
+                }
+                if matched_entries.contains(&(file.display.as_str(), entry.comment_line)) {
+                    continue;
+                }
+                if entry
+                    .target_lines
+                    .iter()
+                    .any(|line| evaluated_lines.contains(line))
+                {
+                    eprintln!(
+                        "tmt: warning: {}:{}: `tmt:ignore` matched no findings on an evaluated line (mutants may already be killed or selector/column may not match)",
+                        crate::report::sanitize_inline(&file.display),
+                        entry.comment_line,
+                    );
+                }
+            }
         }
     }
     if let Some(path) = &options.write_baseline {

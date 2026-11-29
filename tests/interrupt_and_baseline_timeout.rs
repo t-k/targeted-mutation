@@ -445,7 +445,109 @@ fn slow_b() {
         "stderr and diagnostic JSON disagreed on test `{diag_test}`:\n{stderr}"
     );
     assert!(
+        stderr.contains("--baseline-timeout"),
+        "expected --baseline-timeout hint in stderr:\n{stderr}"
+    );
+    assert!(
         stderr.contains(diag_log),
         "stderr and diagnostic JSON disagreed on log `{diag_log}`:\n{stderr}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn sigterm_stops_worker_reaps_lock_and_exits_143_with_checkpoint_hint() {
+    let marker = Path::new(env!("CARGO_TARGET_TMPDIR")).join("sigterm-reap-worker.pid");
+    let _ = fs::remove_file(&marker);
+    let lib_rs = format!(
+        r#"
+pub fn positive(x: i32) -> bool {{
+    x > 0
+}}
+
+#[test]
+fn blocks_under_mutant_only() {{
+    if positive(1) {{
+        return;
+    }}
+    let tmp = "{marker}.tmp";
+    std::fs::write(tmp, format!("{{}}\n", std::process::id())).unwrap();
+    std::fs::rename(tmp, "{marker}").unwrap();
+    std::thread::sleep(std::time::Duration::from_secs(60));
+}}
+"#,
+        marker = marker.display(),
+    );
+    let pkg = temp_crate("sigterm-reap", &lib_rs);
+    let work = pkg.join("work");
+    let work_str = work.to_str().unwrap();
+
+    let child = tmt_command(
+        &pkg,
+        &[
+            "--no-config",
+            "--lib",
+            "--checkpoint",
+            "--no-effects",
+            "--work-dir",
+            work_str,
+            "--timeout",
+            "60",
+            "--json",
+        ],
+    )
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped())
+    .spawn()
+    .unwrap();
+
+    let worker_pid = wait_for_pid_file(&marker, Duration::from_secs(45));
+    assert!(
+        process_alive(worker_pid),
+        "expected mutant test worker {worker_pid} to be alive before SIGTERM"
+    );
+
+    let sigterm_sent = Instant::now();
+    assert_eq!(
+        send_signal(child.id(), 15),
+        0,
+        "sending SIGTERM to cargo-tmt"
+    );
+
+    let output = child.wait_with_output().unwrap();
+    let elapsed = sigterm_sent.elapsed();
+    assert_eq!(
+        output.status.code(),
+        Some(143),
+        "expected exit code 143 on SIGTERM, got {:?}; stderr={}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        elapsed < Duration::from_millis(2500),
+        "SIGTERM should stop cleanly within grace (took {elapsed:?})"
+    );
+    assert!(
+        !process_alive(worker_pid),
+        "mutant worker {worker_pid} survived after SIGTERM exit"
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("interrupted (SIGTERM)"),
+        "expected SIGTERM notice in stderr:\n{stderr}"
+    );
+    assert!(
+        stderr.contains("--checkpoint"),
+        "expected checkpoint resume hint in stderr:\n{stderr}"
+    );
+
+    // Follow-on run must acquire the work directory lock cleanly.
+    let follow_on = tmt_command(&pkg, &["--no-config", "--work-dir", work_str, "--list"])
+        .output()
+        .unwrap();
+    assert!(
+        follow_on.status.success(),
+        "follow-on run should acquire work dir after SIGTERM; stderr={}",
+        String::from_utf8_lossy(&follow_on.stderr)
     );
 }

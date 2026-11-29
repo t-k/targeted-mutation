@@ -1,0 +1,4 @@
+placement: standalone, inline, both
+scope: all, kind_match, kind_other, col_match, col_other, kind_col_match, kind_col_mismatch, unknown_token, empty_list
+finding_kind: input_gap, assertion_gap, survivor
+multiple_on_line: false, true

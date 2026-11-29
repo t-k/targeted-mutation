@@ -429,7 +429,7 @@ Options are grouped into the same six workflow sections shown by `cargo tmt --he
 | `--include-test <NAME>` / `--exclude-test <NAME>` | Include/exclude exact libtest names (repeatable; enables isolation) |
 | `--include-ignored` | Also allow `#[ignore]` tests |
 | `--test-wrapper <PATH>` | Workspace-relative wrapper executable invoked with each test binary and its args (preserves status and `TMT_*` env) |
-| `--wrapper-grace <SECONDS>` | Unix timeout SIGTERM grace period for `--test-wrapper` (default: `2`, `0` kills immediately) |
+| `--wrapper-grace <SECONDS>` | Unix timeout SIGTERM grace period for `--test-wrapper` (default: `2`, `0` kills immediately; note that Rust test binaries exit immediately on SIGTERM without running `Drop`, so handle container/resource cleanup in the wrapper or a signal handler) |
 
 #### Output & Baselines
 
@@ -442,7 +442,7 @@ Options are grouped into the same six workflow sections shown by `cargo tmt --he
 | `--write-baseline <FILE>` | Write this run's findings to `FILE` for future `--baseline` runs |
 
 - **JSON schema & terminal safety:** Single-package JSON, `--list --format json`, `--workspace --format json`, and every `--format jsonl` record include a top-level `"schema_version": 1`. Terminal text output and stderr diagnostics sanitize ANSI escape sequences, control characters, BiDi overrides, and embedded newlines from untrusted project strings while keeping JSON/JSONL/SARIF lossless.
-- **Inline suppressions:** Add `// tmt:ignore <reason>` on the line itself (applies to that line only) or on a standalone comment line directly above (applies to the next line). Narrow suppression to specific finding kinds with `// tmt:ignore[input_gap] <reason>` (comma-separated: `input_gap`, `assertion_gap`, `survivor`; hyphenated forms such as `input-gap` are also accepted).
+- **Inline suppressions:** Add `// tmt:ignore <reason>` on the line itself (applies to that line only) or on a standalone comment line directly above (applies to the next line; block comments `/* ... */` are not directives). Narrow suppression by finding kind and/or 1-based column with `// tmt:ignore[input_gap] <reason>`, `// tmt:ignore[@18] <reason>`, or `// tmt:ignore[input_gap@18, survivor@32] <reason>` (supported kinds: `input_gap`, `assertion_gap`, `survivor`; hyphenated forms such as `input-gap` are also accepted). For multiline `&&` / `||` chains, each operator is reported at its own line and column so suppressions can target a single operator. Unknown/empty scopes and active `// tmt:ignore` directives on evaluated lines that match no findings emit a warning on stderr.
 - **Stable baseline IDs, package scoping, partial merges & workspace support:** Baseline v3 identifies findings by `(kind, file, item, code, occurrence)` without line numbers or mutant wording, so findings survive edits and moves. `--write-baseline` writes structured entries with context (`package`, `workspace_file`, `kind`, `file`, `line`, `item`, `code`, `survivors`) and a `reason` field, preserving existing non-empty `reason` values and out-of-scope entries during partial (`--lines`, `--since`, `--exclude-file`, `--shard`) or zero-site updates. Single-package baselines record top-level `package` metadata and fail with exit 1 if passed to a different package; `--workspace` runs support both shared baselines and per-package `[package.<name>] baseline` entries in `tmt.toml` (legacy v2 string lists and v1 fingerprint arrays are still read; malformed or unreadable files are never overwritten). Suppressed findings do not affect exit status.
 - **SARIF 2.1.0:** Emits repo-root-relative URIs, `partialFingerprints`, `properties.analysis` / `properties.audit`, and rules for input gaps, assertion gaps, survivors, unstable predictions, weakened tests, and audit disagreements. With `--workspace`, emits one run per package (`executionSuccessful: false` on member errors).
 
@@ -452,9 +452,10 @@ Options are grouped into the same six workflow sections shown by `cargo tmt --he
 |---|---|
 | `-j, --jobs <N>` | Mutants to run concurrently (default: `1`; raise only if tests use no fixed ports or shared files) |
 | `--baseline-jobs <N>` | Concurrent isolated baseline tests (default: `1`) |
+| `--baseline-timeout <SECONDS>` | Time budget per baseline trace invocation, in seconds (default: `3600`) |
 | `--timeout <SECONDS>` | Per-runner timeout under a mutant (default: `5s + 5x` measured baseline; warns on stderr if baseline meets/exceeds an explicit limit) |
 | `--timeout-recheck <serial\|none>` | Recheck parallel worker timeouts serially (`serial`, default) or leave unconfirmed (`none`, exits `3`) |
-| `--checkpoint` | Append and resume completed outcomes via `checkpoint.jsonl` in the work dir (reuses results only when source, selection, tools, and environment match) |
+| `--checkpoint` | Append and resume completed outcomes via `checkpoint.jsonl` in the work dir (reuses results only when source, selection, tools, and environment match; after `SIGINT`/`SIGTERM` or unevaluated outcomes, re-running with the same `--checkpoint` and work dir reuses completed outcomes and evaluates only the remaining ones) |
 | `--opt-level <0..=3>` | Override optimisation level for test builds (greatly reduces probe overhead in tight loops) |
 | `-F, --features <FEATURES>` / `--all-features` / `--no-default-features` / `--locked` | Forwarded to every Cargo command in the run |
 

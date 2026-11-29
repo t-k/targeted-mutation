@@ -2680,7 +2680,7 @@ impl<'ast> Visit<'ast> for Finder<'_> {
                         SiteKind::Logic { and, lhs, rhs, gap },
                         start,
                         end,
-                        node.left.span(),
+                        node.op.span(),
                     );
                 }
             } else if let Some((op, assign)) = arith_op(&node.op) {
