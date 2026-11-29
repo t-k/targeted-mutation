@@ -540,6 +540,10 @@ pub struct Report {
     pub audit: Option<Audit>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub evaluation: Option<Evaluation>,
+    /// True when the run was stopped early by `SIGINT` or `SIGTERM` and only
+    /// already-completed outcomes are included.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub interrupted: bool,
     pub sites: usize,
     /// Sites that could not be instrumented (the probe did not compile there).
     pub skipped_sites: usize,
@@ -599,6 +603,7 @@ impl Default for Report {
             analysis: Analysis::default(),
             audit: None,
             evaluation: None,
+            interrupted: false,
             sites: 0,
             skipped_sites: 0,
             skipped: Vec::new(),
@@ -627,7 +632,8 @@ impl Default for Report {
 impl Report {
     pub(crate) fn record_evaluation(&mut self) {
         self.evaluation = if self.mutants_run == 0 {
-            if self.sites == 0
+            if !self.interrupted
+                && self.sites == 0
                 && self.skipped.is_empty()
                 && self.mutants_not_built == 0
                 && self.mutants_not_evaluated == 0
@@ -636,7 +642,8 @@ impl Report {
             } else {
                 Some(Evaluation::NoMutantsExecuted)
             }
-        } else if self.mutants_not_built > 0
+        } else if self.interrupted
+            || self.mutants_not_built > 0
             || self.mutants_not_evaluated > 0
             || self.skipped_sites > 0
             || self.timeout_rechecks.unconfirmed > 0
@@ -1805,7 +1812,8 @@ pub fn workspace_sarif(reports: &[Report], failed: &[(String, String)]) -> impl 
             let mut run = sarif_run(report);
             run["properties"]["package"] = serde_json::json!(report.package);
             run["automationDetails"] = category(&report.package);
-            run["invocations"] = serde_json::json!([{ "executionSuccessful": true }]);
+            run["invocations"] =
+                serde_json::json!([{ "executionSuccessful": !report.interrupted }]);
             run
         })
         .collect();
@@ -2007,6 +2015,9 @@ fn sarif_run(report: &Report) -> serde_json::Value {
     });
     if let Some(audit) = &report.audit {
         properties["audit"] = serde_json::json!(audit);
+    }
+    if report.interrupted {
+        properties["interrupted"] = serde_json::json!(true);
     }
     let mut run = serde_json::json!({
         "tool": sarif_tool(),
@@ -2520,9 +2531,17 @@ pub fn render_text(report: &Report, show_unreached: bool) -> String {
         .mutants_not_evaluated
         .saturating_sub(report.mutants_not_compiled);
     if not_evaluated > 0 {
-        out.push_str(&format!(
-            "({not_evaluated} mutants not evaluated: a range that ends at the largest value of its type cannot be made to include it, or a run that could not be judged)\n"
-        ));
+        if report.interrupted {
+            out.push_str(&format!(
+                "({not_evaluated} mutants not evaluated: interrupted before completion)\n"
+            ));
+        } else {
+            out.push_str(&format!(
+                "({not_evaluated} mutants not evaluated: a range that ends at the largest value of its type cannot be made to include it, or a run that could not be judged)\n"
+            ));
+        }
+    } else if report.interrupted {
+        out.push_str("(interrupted before completion: results above are partial)\n");
     }
     if report.mutants_not_built > 0 {
         out.push_str(&format!(
@@ -3832,6 +3851,7 @@ mod tests {
             analysis: Analysis::default(),
             audit: None,
             evaluation: None,
+            interrupted: false,
             sites: 4,
             skipped_sites: 1,
             skipped: vec![],

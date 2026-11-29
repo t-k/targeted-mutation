@@ -643,7 +643,12 @@ fn build_driver_options(
     }
     let output_format: OutputFormat = effective.format.unwrap_or_default().into();
     if cli.list && output_format == OutputFormat::Sarif {
-        bail!("the argument '--list' cannot be used with '--format sarif'");
+        // Explicit CLI `--list --format sarif` is already rejected in `Cli::validate()`.
+        // When `format = "sarif"` comes from `tmt.toml`, fall back to text with a warning
+        // so `--list` works without needing `--no-config`.
+        if cli.output_format() == OutputFormat::Sarif {
+            bail!("the argument '--list' cannot be used with '--format sarif'");
+        }
     }
     let nextest = matches!(effective.test_tool, Some(config::TestTool::Nextest));
     let output_fixtures = if !cli.copy_output_fixture.is_empty() {
@@ -848,7 +853,16 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let output_format: OutputFormat = effective.format.unwrap_or_default().into();
+    let mut output_format: OutputFormat = effective.format.unwrap_or_default().into();
+    if cli.list
+        && output_format == OutputFormat::Sarif
+        && cli.output_format() != OutputFormat::Sarif
+    {
+        eprintln!(
+            "tmt: warning: ignoring config `format = \"sarif\"` for `--list` (using `text` instead)"
+        );
+        output_format = OutputFormat::Text;
+    }
     let show_unreached = effective.show_unreached.unwrap_or(false);
     let options = match build_driver_options(&cli, &effective, !is_workspace) {
         Ok(options) => options,
@@ -874,9 +888,6 @@ fn main() -> ExitCode {
     }
     if is_workspace {
         let members = match driver::run_packages_with(&options, &cli.package, per_package) {
-            Ok(_) if targeted_mutation::interrupt::is_interrupted() => {
-                return exit_interrupted(checkpoint_used.get());
-            }
             Ok(members) => members,
             Err(err)
                 if targeted_mutation::interrupt::is_interrupted()
@@ -892,15 +903,24 @@ fn main() -> ExitCode {
                 return ExitCode::FAILURE;
             }
         };
-        return show_workspace(members, output_format, show_unreached);
+        let interrupted = targeted_mutation::interrupt::is_interrupted()
+            || members
+                .iter()
+                .any(|(_, res)| res.as_ref().is_ok_and(|r| r.interrupted));
+        let code = show_workspace(members, output_format, show_unreached);
+        if interrupted {
+            return exit_interrupted(checkpoint_used.get());
+        }
+        return code;
     }
     match driver::run(&options) {
-        Ok(_) if targeted_mutation::interrupt::is_interrupted() => {
-            exit_interrupted(options.checkpoint)
-        }
         Ok(result) => {
             show_report(&result, output_format, show_unreached);
-            ExitCode::from(report_exit(&result))
+            if result.interrupted || targeted_mutation::interrupt::is_interrupted() {
+                exit_interrupted(options.checkpoint)
+            } else {
+                ExitCode::from(report_exit(&result))
+            }
         }
         Err(err)
             if targeted_mutation::interrupt::is_interrupted()
@@ -1008,11 +1028,10 @@ fn stream_reports(
     let mut stdout = std::io::stdout().lock();
     let mut status = (0, 0);
     let mut emit = |name: String, result: anyhow::Result<report::Report>| -> anyhow::Result<()> {
-        if targeted_mutation::interrupt::is_interrupted() {
-            return Err(targeted_mutation::interrupt::Interrupted.into());
-        }
+        let mut interrupted = false;
         let (record, rank) = match result {
             Ok(result) => {
+                interrupted = result.interrupted;
                 let code = report_exit(&result);
                 let priority = if incomplete_source_run(&result) {
                     3
@@ -1031,8 +1050,10 @@ fn stream_reports(
                 (record, (priority, code))
             }
             Err(err) => {
-                if targeted_mutation::interrupt::is_interrupted_err(&err) {
-                    return Err(err);
+                if targeted_mutation::interrupt::is_interrupted()
+                    || targeted_mutation::interrupt::is_interrupted_err(&err)
+                {
+                    return Err(targeted_mutation::interrupt::Interrupted.into());
                 }
                 let record = if let Some(baseline_err) = err.downcast_ref::<driver::BaselineError>()
                 {
@@ -1052,6 +1073,9 @@ fn stream_reports(
         serde_json::to_writer(&mut stdout, &record)?;
         writeln!(stdout)?;
         stdout.flush()?;
+        if interrupted || targeted_mutation::interrupt::is_interrupted() {
+            return Err(targeted_mutation::interrupt::Interrupted.into());
+        }
         Ok(())
     };
     let result = if workspace {

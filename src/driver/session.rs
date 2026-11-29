@@ -92,6 +92,16 @@ impl report::TimeoutRechecks {
 }
 
 impl JobResult {
+    pub(super) fn not_evaluated() -> Self {
+        Self {
+            first_pass_timeout: false,
+            unconfirmed_timeout: false,
+            survived: None,
+            timed_out: false,
+            unable: true,
+        }
+    }
+
     pub(super) fn progress_outcome(&self) -> progress::Outcome {
         if self.unable {
             progress::Outcome::Unable
@@ -1010,10 +1020,25 @@ impl Session {
                 .collect();
             if pending.len() > 1 {
                 let parallel_sharing = workers.clamp(1, jobs.len().max(1));
+                let interrupted_partial = || -> Result<Vec<JobResult>> {
+                    (0..jobs.len())
+                        .map(|i| {
+                            Ok(checkpoint
+                                .map(|phase| phase.get::<JobResult>(i))
+                                .transpose()?
+                                .flatten()
+                                .unwrap_or_else(JobResult::not_evaluated))
+                        })
+                        .collect()
+                };
                 for index in pending {
-                    crate::interrupt::check()?;
+                    if crate::interrupt::is_interrupted() {
+                        return interrupted_partial();
+                    }
                     for (bin_index, filter) in &jobs[index].tests {
-                        crate::interrupt::check()?;
+                        if crate::interrupt::is_interrupted() {
+                            return interrupted_partial();
+                        }
                         self.binaries[*bin_index].filtered_limit(
                             filter.as_deref(),
                             false,
@@ -1047,7 +1072,7 @@ pub(super) fn evaluate_jobs(
 ) -> Result<Vec<JobResult>> {
     let sharing = workers.clamp(1, count.max(1));
     let mut results = progress::track(progress_enabled, label, count, |progress| {
-        run_pool(count, workers, |index| {
+        run_pool_partial(count, workers, |index| {
             if let Some(cached) = checkpoint
                 .map(|phase| phase.get::<JobResult>(index))
                 .transpose()?
@@ -1071,10 +1096,22 @@ pub(super) fn evaluate_jobs(
             Ok((result, pending))
         })
     })?;
+    if crate::interrupt::is_interrupted() {
+        return Ok(results
+            .into_iter()
+            .map(|slot| match slot {
+                Some((result, false)) => result,
+                _ => JobResult::not_evaluated(),
+            })
+            .collect());
+    }
     let pending: Vec<_> = results
         .iter()
         .enumerate()
-        .filter_map(|(index, (_, pending))| pending.then_some(index))
+        .filter_map(|(index, slot)| {
+            slot.as_ref()
+                .and_then(|(_, pending)| pending.then_some(index))
+        })
         .collect();
     if !pending.is_empty() && progress_enabled {
         eprintln!(
@@ -1084,10 +1121,21 @@ pub(super) fn evaluate_jobs(
         );
     }
     if serial_rechecks {
+        let mut interrupted = false;
         progress::track_timeout_rechecks(progress_enabled, pending.len(), |progress| {
             for index in pending {
-                crate::interrupt::check()?;
-                let mut confirmed = run(index, 1)?;
+                if crate::interrupt::is_interrupted() {
+                    interrupted = true;
+                    break;
+                }
+                let mut confirmed = match run(index, 1) {
+                    Ok(confirmed) => confirmed,
+                    Err(err) if crate::interrupt::is_interrupted_err(&err) => {
+                        interrupted = true;
+                        break;
+                    }
+                    Err(err) => return Err(err),
+                };
                 confirmed.first_pass_timeout = true;
                 let outcome = if confirmed.timed_out {
                     progress::Outcome::TimedOut
@@ -1099,16 +1147,31 @@ pub(super) fn evaluate_jobs(
                 if let Some(phase) = checkpoint {
                     phase.record(index, &confirmed)?;
                 }
-                results[index] = (confirmed, false);
+                results[index] = Some((confirmed, false));
                 progress.complete(outcome);
             }
             Ok::<_, anyhow::Error>(())
         })?;
+        if interrupted || crate::interrupt::is_interrupted() {
+            return Ok(results
+                .into_iter()
+                .map(|slot| match slot {
+                    Some((result, false)) => result,
+                    _ => JobResult::not_evaluated(),
+                })
+                .collect());
+        }
     }
     if let Some(phase) = checkpoint {
         phase.finish()?;
     }
-    Ok(results.into_iter().map(|(result, _)| result).collect())
+    Ok(results
+        .into_iter()
+        .map(|slot| match slot {
+            Some((result, _)) => result,
+            None => JobResult::not_evaluated(),
+        })
+        .collect())
 }
 
 /// Tests that reached a `match` guard (either returning a bool or exiting early).

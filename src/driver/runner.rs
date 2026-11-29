@@ -1537,6 +1537,22 @@ pub(super) fn run_pool<T: Send>(
     workers: usize,
     work: impl Fn(usize) -> Result<T> + Sync,
 ) -> Result<Vec<T>> {
+    let partial = run_pool_partial(count, workers, work)?;
+    if crate::interrupt::is_interrupted() {
+        return Err(crate::interrupt::Interrupted.into());
+    }
+    Ok(partial.into_iter().flatten().collect())
+}
+
+/// Calls `work(i)` on up to `workers` threads, returning completed items in index order.
+/// When interrupted by `SIGINT` / `SIGTERM`, stops scheduling new items and returns `Ok`
+/// with `Some(T)` for completed items and `None` for interrupted or unstarted items.
+/// Non-interrupt errors still fail the pool (first error in index order wins).
+pub(super) fn run_pool_partial<T: Send>(
+    count: usize,
+    workers: usize,
+    work: impl Fn(usize) -> Result<T> + Sync,
+) -> Result<Vec<Option<T>>> {
     if count == 0 {
         return Ok(vec![]);
     }
@@ -1572,8 +1588,14 @@ pub(super) fn run_pool<T: Send>(
     for (index, result) in done.into_iter().flatten() {
         ordered[index] = Some(result);
     }
-    if crate::interrupt::is_interrupted() {
-        return Err(crate::interrupt::Interrupted.into());
+    let mut out = Vec::with_capacity(count);
+    for slot in ordered {
+        match slot {
+            Some(Ok(value)) => out.push(Some(value)),
+            Some(Err(err)) if crate::interrupt::is_interrupted_err(&err) => out.push(None),
+            Some(Err(err)) => return Err(err),
+            None => out.push(None),
+        }
     }
-    ordered.into_iter().flatten().collect()
+    Ok(out)
 }
