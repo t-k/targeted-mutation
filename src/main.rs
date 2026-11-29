@@ -860,9 +860,14 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    let checkpoint_used = std::cell::Cell::new(options.checkpoint);
     let per_package = |name: &str, _base: &driver::Options| -> Result<driver::Options> {
         let member_effective = resolve_settings(loaded.as_ref(), Some(name), &cli_settings)?;
-        build_driver_options(&cli, &member_effective, true)
+        let member_options = build_driver_options(&cli, &member_effective, true)?;
+        if member_options.checkpoint {
+            checkpoint_used.set(true);
+        }
+        Ok(member_options)
     };
     if output_format == OutputFormat::Jsonl {
         return stream_reports(&options, &cli.package, is_workspace, per_package);
@@ -870,14 +875,14 @@ fn main() -> ExitCode {
     if is_workspace {
         let members = match driver::run_packages_with(&options, &cli.package, per_package) {
             Ok(_) if targeted_mutation::interrupt::is_interrupted() => {
-                return exit_interrupted(options.checkpoint);
+                return exit_interrupted(checkpoint_used.get());
             }
             Ok(members) => members,
             Err(err)
                 if targeted_mutation::interrupt::is_interrupted()
                     || targeted_mutation::interrupt::is_interrupted_err(&err) =>
             {
-                return exit_interrupted(options.checkpoint);
+                return exit_interrupted(checkpoint_used.get());
             }
             Err(err) => {
                 eprintln!(

@@ -287,11 +287,19 @@ fn tests() {
         !stderr_scoped.contains("src/lib.rs:2: `tmt:ignore` matched no findings"),
         "out-of-scope line 2 must not trigger unused-ignore warning:\n{stderr_scoped}"
     );
+
+    // `--source-only` (which evaluates `rebuild_sites`) must also emit the unused-ignore warning.
+    let (_code_so, _stdout_so, stderr_so) = tmt(&pkg, &["--no-config", "--source-only", "--json"]);
+    assert!(
+        stderr_so.contains("src/lib.rs:2: `tmt:ignore` matched no findings on an evaluated line"),
+        "expected unused ignore warning under --source-only, got:\n{stderr_so}"
+    );
 }
 
 #[test]
 fn file_argument_and_subdirectory_diagnostics() {
-    // 1. Single-package crate: file arg fails with `--lines` hint; subdir emits note.
+    // 1. Single-package crate: file arg fails with relative `--lines` hint (not raw abs path);
+    //    subdir emits note.
     let single = temp_dir("single-subdir");
     fs::create_dir_all(single.join("src/nested")).unwrap();
     fs::write(
@@ -305,13 +313,17 @@ fn file_argument_and_subdirectory_diagnostics() {
     )
     .unwrap();
 
-    let (file_code, _file_out, file_err) =
-        tmt(&single.join("src/lib.rs"), &["--no-config", "--list"]);
+    let abs_file = single.join("src/lib.rs");
+    let (file_code, _file_out, file_err) = tmt(&abs_file, &["--no-config", "--list"]);
     assert_eq!(file_code, 1, "file path should fail; stderr={file_err}");
     assert!(
         file_err.contains("is a file, not a Cargo package directory")
-            && file_err.contains("--lines"),
-        "expected file diagnostic with --lines hint, got:\n{file_err}"
+            && file_err.contains("--lines <path-relative-to-package-or-workspace>"),
+        "expected file diagnostic with relative --lines hint, got:\n{file_err}"
+    );
+    assert!(
+        !file_err.contains(&format!("--lines {}", abs_file.display())),
+        "must not suggest passing an absolute path to --lines:\n{file_err}"
     );
 
     let (sub_code, _sub_out, sub_err) = tmt(&single.join("src/nested"), &["--no-config", "--list"]);
@@ -324,39 +336,58 @@ fn file_argument_and_subdirectory_diagnostics() {
         "expected subdir note with --lines hint, got:\n{sub_err}"
     );
 
-    // 2. Multi-package workspace: subdir of a member fails with `--package` & `--lines` hint.
+    // 2. Root-package + nested workspace member: subdir of nested member must suggest the
+    //    innermost package (`nested_member`), not the root package.
     let ws = temp_dir("ws-subdir");
+    fs::create_dir_all(ws.join("src")).unwrap();
     fs::write(
         ws.join("Cargo.toml"),
-        "[workspace]\nmembers = [\"crates/a\", \"crates/b\"]\nresolver = \"2\"\n",
+        "[package]\nname = \"root_pkg\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[workspace]\nmembers = [\"crates/nested_member\"]\nresolver = \"2\"\n",
     )
     .unwrap();
-    for name in ["a", "b"] {
-        let dir = ws.join("crates").join(name);
-        fs::create_dir_all(dir.join("src")).unwrap();
-        fs::write(
-            dir.join("Cargo.toml"),
-            format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2021\"\n"),
-        )
-        .unwrap();
-        fs::write(
-            dir.join("src/lib.rs"),
-            "pub fn f(x: i32) -> bool { x > 0 }\n",
-        )
-        .unwrap();
-    }
+    fs::write(
+        ws.join("src/lib.rs"),
+        "pub fn r(x: i32) -> bool { x > 0 }\n",
+    )
+    .unwrap();
+    let member = ws.join("crates/nested_member");
+    fs::create_dir_all(member.join("src")).unwrap();
+    fs::write(
+        member.join("Cargo.toml"),
+        "[package]\nname = \"nested_member\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    fs::write(
+        member.join("src/lib.rs"),
+        "pub fn f(x: i32) -> bool { x > 0 }\n",
+    )
+    .unwrap();
 
-    let (ws_code, _ws_out, ws_err) = tmt(&ws.join("crates/a/src"), &["--no-config", "--list"]);
+    let (ws_code, _ws_out, ws_err) = tmt(&member.join("src"), &["--no-config", "--list"]);
     assert_eq!(
         ws_code, 1,
         "workspace member subdir should fail; stderr={ws_err}"
     );
     assert!(
-        ws_err.contains("subdirectory of package `a`")
-            && ws_err.contains("--package a")
+        ws_err.contains("subdirectory of package `nested_member`")
+            && ws_err.contains("--package nested_member")
             && ws_err.contains("--lines"),
-        "expected workspace subdir hint, got:\n{ws_err}"
+        "expected innermost member hint, got:\n{ws_err}"
     );
+
+    // 3. Newline in file name must be sanitized to a single line in diagnostics.
+    #[cfg(unix)]
+    {
+        let tricky = single.join("dir\nfake-line.rs");
+        fs::write(&tricky, "// file\n").unwrap();
+        let (tricky_code, _tricky_out, tricky_err) = tmt(&tricky, &["--no-config", "--list"]);
+        assert_eq!(tricky_code, 1);
+        assert_eq!(
+            tricky_err.trim().lines().count(),
+            1,
+            "newline in path must be sanitized to one line:\n{tricky_err}"
+        );
+    }
 }
 
 #[test]
@@ -381,5 +412,21 @@ fn unknown_config_key_includes_cargo_tmt_version() {
     assert!(
         err.contains("unknown field") && err.contains(&expected_ver),
         "expected unknown field error with `{expected_ver}`, got:\n{err}"
+    );
+
+    // Also verify `[package.<name>]` unknown key includes the version.
+    fs::write(
+        pkg.join("tmt.toml"),
+        "[package.cfg_ver]\nfuture_member_key = true\n",
+    )
+    .unwrap();
+    let (pkg_code, _pkg_out, pkg_err) = tmt(&pkg, &["--list"]);
+    assert_eq!(
+        pkg_code, 1,
+        "unknown package key must fail; stderr={pkg_err}"
+    );
+    assert!(
+        pkg_err.contains("unknown field") && pkg_err.contains(&expected_ver),
+        "expected package unknown field error with `{expected_ver}`, got:\n{pkg_err}"
     );
 }

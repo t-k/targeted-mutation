@@ -307,9 +307,9 @@ pub fn run_packages_each_with(
         .canonicalize()
         .with_context(|| format!("no such directory: {}", options.dir.display()))?;
     if dir.is_file() {
-        let given = options.dir.display();
+        let given = crate::report::sanitize_inline(&options.dir.display().to_string());
         bail!(
-            "{given} is a file, not a Cargo package directory; pass the workspace/package directory and `--lines {given}` to analyse a single file"
+            "`{given}` is a file, not a Cargo package directory; pass the workspace/package directory and `--lines <path-relative-to-package-or-workspace>` to analyse a single file"
         );
     }
     let metadata = cargo_metadata(&dir, &options.cargo)?;
@@ -550,9 +550,9 @@ fn run_package(
         .canonicalize()
         .with_context(|| format!("no such directory: {}", options.dir.display()))?;
     if dir.is_file() {
-        let given = options.dir.display();
+        let given = crate::report::sanitize_inline(&options.dir.display().to_string());
         bail!(
-            "{given} is a file, not a Cargo package directory; pass the package directory and `--lines {given}` to analyse a single file"
+            "`{given}` is a file, not a Cargo package directory; pass the package directory and `--lines <path-relative-to-package-or-workspace>` to analyse a single file"
         );
     }
 
@@ -566,11 +566,19 @@ fn run_package(
     let catalogue = batch
         .and_then(|batch| batch.catalogue.as_ref())
         .filter(|_| options.list);
-    let enclosing_package = metadata.packages.iter().find(|p| {
-        p.manifest_path
-            .parent()
-            .is_some_and(|root| dir != root && dir.starts_with(root))
-    });
+    let enclosing_package = metadata
+        .packages
+        .iter()
+        .filter(|p| {
+            p.manifest_path
+                .parent()
+                .is_some_and(|root| dir != root && dir.starts_with(root))
+        })
+        .max_by_key(|p| {
+            p.manifest_path
+                .parent()
+                .map_or(0, |root| root.as_os_str().len())
+        });
     let package = match &options.package {
         Some(name) => metadata.packages.iter().find(|p| &p.name == name),
         None => metadata
@@ -583,12 +591,17 @@ fn run_package(
             }),
     }
     .ok_or_else(|| {
-        if let Some(owner) = enclosing_package {
+        if let Some(name) = &options.package {
             anyhow!(
-                "{} is a subdirectory of package `{}` (no Cargo.toml); pass `--package {}` from the workspace/package root (and `--lines <file>` to narrow files)",
-                options.dir.display(),
-                owner.name,
-                owner.name,
+                "no package `{}` in workspace",
+                crate::report::sanitize_inline(name)
+            )
+        } else if let Some(owner) = enclosing_package {
+            anyhow!(
+                "`{}` is a subdirectory of package `{}` (no Cargo.toml); pass `--package {}` from the workspace/package root (and `--lines <path-relative-to-package-or-workspace>` to narrow files)",
+                crate::report::sanitize_inline(&options.dir.display().to_string()),
+                crate::report::sanitize_inline(&owner.name),
+                crate::report::sanitize_inline(&owner.name),
             )
         } else {
             anyhow!("cannot tell which package to analyse; pass --package <name>")
@@ -4181,6 +4194,7 @@ fn apply_suppressions_and_finish(
             let evaluated_lines: BTreeSet<usize> = file
                 .sites
                 .iter()
+                .chain(&file.rebuild_sites)
                 .filter(|site| {
                     let key = (file.display.as_str(), site.line, site.column);
                     !skipped_locs.contains(&key) && !unreached_locs.contains(&key)
