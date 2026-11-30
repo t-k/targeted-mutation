@@ -5,6 +5,18 @@ All notable changes to `targeted-mutation` (`cargo tmt`) are documented in this 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.20.2] - 2026-11-30
+
+### Fixed
+
+- **Prevent `proptest` regression seed accumulation in isolated working copies**:
+  - When no existing `proptest-regressions/` or `*.proptest-regressions` files are present in the post-build workspace copy (and neither `PROPTEST_DISABLE_FAILURE_PERSISTENCE` nor a non-empty `TMT_KEEP_PROPTEST_PERSISTENCE` is set), `cargo-tmt` now sets `PROPTEST_DISABLE_FAILURE_PERSISTENCE=1` for test runs so failing mutant trials do not accumulate regression seeds, inflate subsequent replay times, or race under parallel `--jobs`.
+  - Workspaces with committed or build-generated `proptest-regressions` files (including workspace-root `proptest-regressions/` for root-level `[lib] path = "lib.rs"` members) keep persistence enabled so existing regression cases continue to run; set `TMT_KEEP_PROPTEST_PERSISTENCE=1` to opt out when using a custom persistence path.
+
+### Documentation
+
+- Documented invoking `cargo-tmt` directly (rather than through shims or wrappers such as `asdf`, `mise`, or `cargo run`) when combining `timeout -s TERM` with redirected output so callers wait for partial reports to finish flushing, and documented the `proptest` failure-persistence policy in `README.md`.
+
 ## [0.20.1] - 2026-11-30
 
 ### Fixed

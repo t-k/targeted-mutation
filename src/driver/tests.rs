@@ -230,6 +230,7 @@ fn mutant_timeout_uses_the_measured_filter_and_an_explicit_override_wins() {
         wrapper_grace: Duration::ZERO,
         wrapper_grace_counter: None,
         report_slow: false,
+        disable_proptest_persistence: false,
         filtered_timings: Default::default(),
         trace: Trace::default(),
         effects_baseline: std::sync::OnceLock::new(),
@@ -1115,6 +1116,7 @@ fn a_descendant_cannot_keep_the_completed_runner_output_open() {
         wrapper_grace: Duration::ZERO,
         wrapper_grace_counter: None,
         report_slow: false,
+        disable_proptest_persistence: false,
         filtered_timings: Default::default(),
         trace: Trace::default(),
         effects_baseline: std::sync::OnceLock::new(),
@@ -1184,6 +1186,7 @@ fn main() {
         wrapper_grace: Duration::ZERO,
         wrapper_grace_counter: None,
         report_slow: false,
+        disable_proptest_persistence: false,
         filtered_timings: Default::default(),
         trace: Trace::default(),
         effects_baseline: std::sync::OnceLock::new(),
@@ -2201,6 +2204,7 @@ fn script_binary(dir: &Path, body: &str) -> TestBinary {
         wrapper_grace: Duration::ZERO,
         wrapper_grace_counter: None,
         report_slow: false,
+        disable_proptest_persistence: false,
         filtered_timings: Default::default(),
         trace: Trace::default(),
         effects_baseline: std::sync::OnceLock::new(),
@@ -3639,6 +3643,7 @@ fn shared_witness_preserves_original_binary_across_mutant_overwrite() {
         wrapper_grace: Duration::from_millis(100),
         wrapper_grace_counter: None,
         report_slow: false,
+        disable_proptest_persistence: false,
         filtered_timings: Default::default(),
         trace: Trace::default(),
         effects_baseline: std::sync::OnceLock::new(),
@@ -3831,4 +3836,133 @@ fn describe_effects_skips_unknown_test_marker_in_multi_test_list() {
         describe_effects(&only_unknown, &sites),
         ["with the mutant, a test no longer runs `s.count > 1` (src/lib.rs:1)"]
     );
+}
+
+#[test]
+fn proptest_persistence_policy_matches_pict_table() {
+    let copy = PathBuf::from("/work/src");
+    let pkg = copy.join("crates/alpha");
+    let other_pkg = copy.join("crates/beta");
+
+    let mut rows = 0usize;
+    for line in include_str!("../../tests/data/proptest_persistence.pict.tsv")
+        .lines()
+        .skip(1)
+        .filter(|line| !line.trim().is_empty())
+    {
+        rows += 1;
+        let cols: Vec<&str> = line.split('\t').collect();
+        assert_eq!(cols.len(), 3, "unexpected PICT row: {line}");
+        let (existing, parent_disable, keep_opt_out) = (cols[0], cols[1], cols[2]);
+
+        let mut kept_files = HashSet::new();
+        kept_files.insert(pkg.join("src/lib.rs"));
+        kept_files.insert(other_pkg.join("src/lib.rs"));
+        match existing {
+            "none" => {}
+            "dir_in_pkg" => {
+                kept_files.insert(pkg.join("proptest-regressions/lib.txt"));
+            }
+            "ext_in_pkg" => {
+                kept_files.insert(pkg.join("tests/props.proptest-regressions"));
+            }
+            "workspace_root" => {
+                kept_files.insert(copy.join("proptest-regressions/lib.txt"));
+            }
+            "other_pkg" => {
+                kept_files.insert(other_pkg.join("proptest-regressions/lib.txt"));
+            }
+            other => panic!("unknown existing_regressions: {other}"),
+        }
+
+        let parent_env_set = match parent_disable {
+            "unset" => false,
+            "set" => true,
+            other => panic!("unknown parent_disable_env: {other}"),
+        };
+        let keep_setting = match keep_opt_out {
+            "unset" => None,
+            "empty" => Some(std::ffi::OsString::new()),
+            "set" => Some(std::ffi::OsString::from("1")),
+            other => panic!("unknown keep_opt_out_env: {other}"),
+        };
+        let keep_requested = keep_proptest_persistence_requested(keep_setting);
+
+        let expected = existing == "none" && !parent_env_set && !keep_requested;
+
+        assert_eq!(
+            should_disable_proptest_persistence(
+                scope_has_proptest_regressions(&copy, &kept_files),
+                parent_env_set,
+                keep_requested,
+            ),
+            expected,
+            "mismatch for PICT row: {line}"
+        );
+    }
+    assert_eq!(rows, 30, "expected full 3-way PICT table");
+}
+
+#[test]
+fn proptest_regressions_detection_ignores_ancestor_names_and_empty_dirs() {
+    // An ancestor directory named `proptest-regressions` above `scope_root` must not
+    // trigger a false positive for files inside `scope_root`.
+    let scope = PathBuf::from("/tmp/proptest-regressions/work/src/pkg");
+    let mut kept_files = HashSet::new();
+    kept_files.insert(scope.join("src/lib.rs"));
+    assert!(!scope_has_proptest_regressions(&scope, &kept_files));
+
+    // A nested `proptest-regressions` file inside the scope must be detected.
+    kept_files.insert(scope.join("proptest-regressions/nested/mod.txt"));
+    assert!(scope_has_proptest_regressions(&scope, &kept_files));
+}
+
+#[cfg(unix)]
+#[test]
+fn run_binary_applies_proptest_persistence_env_policy() {
+    let dir = scratch("proptest-env-policy");
+    let seen = dir.join("seen.txt");
+    let body = format!(
+        "#!/bin/sh\nprintf '%s' \"${{{}:-<unset>}}\" > \"{}\"\n",
+        PROPTEST_DISABLE_ENV,
+        seen.display()
+    );
+
+    // When disabled=true and parent env is unset, run_binary injects `=1`.
+    let mut disabled = script_binary(&dir, &body);
+    disabled.disable_proptest_persistence = true;
+    let outcome = run_binary(
+        &disabled,
+        None,
+        &[],
+        Duration::from_secs(10),
+        RunOutput::Quiet,
+        1,
+    )
+    .unwrap();
+    assert_eq!(outcome, Outcome::Pass);
+    if std::env::var_os(PROPTEST_DISABLE_ENV).is_none()
+        && !keep_proptest_persistence_requested(std::env::var_os(TMT_KEEP_PROPTEST_PERSISTENCE_ENV))
+    {
+        assert_eq!(fs::read_to_string(&seen).unwrap(), "1");
+    }
+
+    // When disabled=false and parent env is unset, run_binary does not inject it.
+    let mut enabled = script_binary(&dir, &body);
+    enabled.disable_proptest_persistence = false;
+    let outcome = run_binary(
+        &enabled,
+        None,
+        &[],
+        Duration::from_secs(10),
+        RunOutput::Quiet,
+        1,
+    )
+    .unwrap();
+    assert_eq!(outcome, Outcome::Pass);
+    if std::env::var_os(PROPTEST_DISABLE_ENV).is_none()
+        && !keep_proptest_persistence_requested(std::env::var_os(TMT_KEEP_PROPTEST_PERSISTENCE_ENV))
+    {
+        assert_eq!(fs::read_to_string(&seen).unwrap(), "<unset>");
+    }
 }

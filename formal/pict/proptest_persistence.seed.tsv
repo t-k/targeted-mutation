@@ -1,0 +1,10 @@
+existing_regressions	parent_disable_env	keep_opt_out_env
+none	unset	unset
+none	unset	empty
+none	unset	set
+dir_in_pkg	unset	unset
+ext_in_pkg	unset	unset
+workspace_root	unset	unset
+other_pkg	unset	unset
+none	set	unset
+dir_in_pkg	set	set
