@@ -893,6 +893,7 @@ fn main() -> ExitCode {
                 if targeted_mutation::interrupt::is_interrupted()
                     || targeted_mutation::interrupt::is_interrupted_err(&err) =>
             {
+                let _ = show_workspace(vec![], output_format, show_unreached, true);
                 return exit_interrupted(checkpoint_used.get());
             }
             Err(err) => {
@@ -907,7 +908,7 @@ fn main() -> ExitCode {
             || members
                 .iter()
                 .any(|(_, res)| res.as_ref().is_ok_and(|r| r.interrupted));
-        let code = show_workspace(members, output_format, show_unreached);
+        let code = show_workspace(members, output_format, show_unreached, interrupted);
         if interrupted {
             return exit_interrupted(checkpoint_used.get());
         }
@@ -1108,6 +1109,7 @@ fn show_workspace(
     members: Vec<(String, anyhow::Result<report::Report>)>,
     format: OutputFormat,
     show_unreached: bool,
+    interrupted: bool,
 ) -> ExitCode {
     let mut reports = vec![];
     let mut errors = vec![];
@@ -1143,6 +1145,9 @@ fn show_workspace(
             let mut combined = serde_json::json!({
                 "schema_version": report::SCHEMA_VERSION,
             });
+            if interrupted {
+                combined["interrupted"] = serde_json::Value::Bool(true);
+            }
             combined["packages"] =
                 serde_json::Value::Array(reports.iter().map(report_json).collect());
             combined["errors"] = serde_json::Value::Array(errors);
@@ -1156,7 +1161,10 @@ fn show_workspace(
                     (text("package"), text("error"))
                 })
                 .collect();
-            println!("{:#}", report::workspace_sarif(&reports, &failed));
+            println!(
+                "{:#}",
+                report::workspace_sarif_interrupted(&reports, &failed, interrupted)
+            );
         }
         OutputFormat::Text => {
             for result in &reports {
@@ -1507,6 +1515,7 @@ mod tests {
                 records: 0,
                 rerun_failed: true,
             }],
+            trace_rerun_incomplete: false,
         });
         assert_eq!(report_exit(&rep), 2);
         rep.timeout_rechecks.unconfirmed = 1;

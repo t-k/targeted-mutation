@@ -2991,7 +2991,9 @@ fn run_package_inner(
     }
     // An audit also builds some of the mutants that were run as probes, from the source
     // as a person would write them, to see whether a probe and the real thing agree.
-    if let (Some(wanted), Some(audit)) = (options.audit, report.audit.as_mut()) {
+    if !report.interrupted
+        && let (Some(wanted), Some(audit)) = (options.audit, report.audit.as_mut())
+    {
         let mut twins = vec![];
         for file in &files {
             for site in file.sites.iter().filter(|s| !disabled.contains(&s.id)) {
@@ -3060,6 +3062,12 @@ fn run_package_inner(
             .iter()
             .filter(|(_, _, _, twin)| twin.is_none())
             .count();
+        if let Some(audit) = report.audit.as_mut() {
+            audit.not_compared += built
+                .iter()
+                .filter(|(_, _, _, twin)| twin.is_some())
+                .count();
+        }
     } else if !built.is_empty() {
         if options.timeout_seconds.is_some()
             && built
@@ -3115,6 +3123,12 @@ fn run_package_inner(
                             .iter()
                             .filter(|(_, _, _, t)| t.is_none())
                             .count();
+                        if let Some(audit) = report.audit.as_mut() {
+                            audit.not_compared += built[index..]
+                                .iter()
+                                .filter(|(_, _, _, t)| t.is_some())
+                                .count();
+                        }
                         report.interrupted = true;
                         break;
                     }
@@ -3198,6 +3212,12 @@ fn run_package_inner(
                                     .iter()
                                     .filter(|(_, _, _, t)| t.is_none())
                                     .count();
+                                if let Some(audit) = report.audit.as_mut() {
+                                    audit.not_compared += built[index..]
+                                        .iter()
+                                        .filter(|(_, _, _, t)| t.is_some())
+                                        .count();
+                                }
                                 report.interrupted = true;
                                 break;
                             }
@@ -3592,19 +3612,23 @@ fn run_package_inner(
         }
     }
     let witness_result = (|| -> Result<()> {
-        for witness_file in witness_files {
+        for (file_idx, witness_file) in witness_files.iter().enumerate() {
             if report.interrupted || crate::interrupt::is_interrupted() {
                 report.interrupted = true;
+                for remaining_file in &witness_files[file_idx..] {
+                    report.mutants_not_evaluated += witness_candidates
+                        .iter()
+                        .filter(|candidate| {
+                            candidate.file == **remaining_file && !candidate.existing
+                        })
+                        .count();
+                }
                 break;
             }
-            let in_root = *witness_file == root_file;
-            let witness_candidates: Vec<&witness::Candidate> = witness_candidates
-                .iter()
-                .filter(|candidate| candidate.file == *witness_file)
-                .collect();
+            let in_root = **witness_file == root_file;
             let file = files
                 .iter()
-                .find(|file| file.path == *witness_file)
+                .find(|file| file.path == **witness_file)
                 .expect("witness candidates are of files that are analysed");
             let rendered = file.rendered.as_ref().expect("rendered before building");
             let left_out_here = built_sources.left_out(file);
@@ -3622,7 +3646,7 @@ fn run_package_inner(
                         .is_some_and(|exe| bin.runner.executable() == Some(exe))
                 })
                 .collect();
-            let ignored = library_runners
+            let ignored = match library_runners
                 .iter()
                 .find_map(|bin| match &bin.runner {
                     Runner::Exe(exe) => Some(list_tests(
@@ -3635,8 +3659,30 @@ fn run_package_inner(
                     )),
                     _ => None,
                 })
-                .transpose()?
-                .unwrap_or_default();
+                .transpose()
+            {
+                Ok(ignored) => ignored.unwrap_or_default(),
+                Err(err)
+                    if crate::interrupt::is_interrupted()
+                        || crate::interrupt::is_interrupted_err(&err) =>
+                {
+                    report.interrupted = true;
+                    for remaining_file in &witness_files[file_idx..] {
+                        report.mutants_not_evaluated += witness_candidates
+                            .iter()
+                            .filter(|candidate| {
+                                candidate.file == **remaining_file && !candidate.existing
+                            })
+                            .count();
+                    }
+                    break;
+                }
+                Err(err) => return Err(err),
+            };
+            let witness_candidates: Vec<&witness::Candidate> = witness_candidates
+                .iter()
+                .filter(|candidate| candidate.file == **witness_file)
+                .collect();
             let runner_for = |scenario: &witness::Scenario| {
                 library_runners.iter().copied().find(|bin| {
                     scenario
@@ -3748,12 +3794,22 @@ fn run_package_inner(
             };
             let mut survivors = vec![];
             let mut claimed = BTreeSet::new();
+            let mut witness_loop_interrupted = false;
             progress::track(
                 options.progress,
                 "source witness mutants",
                 witness_candidates.len(),
                 |progress| -> Result<()> {
                     for (index, candidate) in witness_candidates.iter().copied().enumerate() {
+                        if crate::interrupt::is_interrupted() {
+                            report.mutants_not_evaluated += witness_candidates[index..]
+                                .iter()
+                                .filter(|c| !c.existing)
+                                .count();
+                            report.interrupted = true;
+                            witness_loop_interrupted = true;
+                            break;
+                        }
                         let cached = witness_checkpoint
                             .as_ref()
                             .map(|phase| phase.get::<WitnessTrial>(index))
@@ -3853,7 +3909,22 @@ fn run_package_inner(
                                     .map_or(WitnessTrial::Unviable, WitnessTrial::Evaluated))
                             })();
                             state.write(&file.path, &restore)?;
-                            let trial = attempted?;
+                            let trial = match attempted {
+                                Ok(trial) => trial,
+                                Err(err)
+                                    if crate::interrupt::is_interrupted()
+                                        || crate::interrupt::is_interrupted_err(&err) =>
+                                {
+                                    report.mutants_not_evaluated += witness_candidates[index..]
+                                        .iter()
+                                        .filter(|c| !c.existing)
+                                        .count();
+                                    report.interrupted = true;
+                                    witness_loop_interrupted = true;
+                                    break;
+                                }
+                                Err(err) => return Err(err),
+                            };
                             if let Some(phase) = &witness_checkpoint
                                 && !matches!(trial, WitnessTrial::Evaluated(Outcome::Unable))
                             {
@@ -3905,8 +3976,33 @@ fn run_package_inner(
                 },
             )?;
 
-            if let Some(phase) = &witness_checkpoint {
-                phase.finish()?;
+            if !witness_loop_interrupted
+                && !crate::interrupt::is_interrupted()
+                && let Some(phase) = &witness_checkpoint
+            {
+                phase.finish_if_complete()?;
+            }
+            let record_unwitnessed_survivors =
+                |survivors: Vec<WitnessSurvivor<'_>>,
+                 report: &mut Report,
+                 finding_run_survivors: &mut Vec<usize>| {
+                    for survivor in survivors {
+                        if survivor.existing.is_none() {
+                            finding_run_survivors.push(1);
+                            report.findings.push(Finding::Survivor {
+                                at: survivor.at,
+                                survivors: vec![survivor.candidate.description.clone()],
+                                advice: survivor.candidate.advice.clone(),
+                                witness: None,
+                                change_since: None,
+                            });
+                        }
+                    }
+                };
+            if witness_loop_interrupted || crate::interrupt::is_interrupted() {
+                report.interrupted = true;
+                record_unwitnessed_survivors(survivors, &mut report, &mut finding_run_survivors);
+                continue;
             }
             let originals = shared_witnesses(
                 &file.original,
@@ -3919,7 +4015,22 @@ fn run_package_inner(
             if !survivors.is_empty() {
                 state.write(&file.path, &restore)?;
             }
-            let originals = originals?;
+            let originals = match originals {
+                Ok(originals) => originals,
+                Err(err)
+                    if crate::interrupt::is_interrupted()
+                        || crate::interrupt::is_interrupted_err(&err) =>
+                {
+                    report.interrupted = true;
+                    record_unwitnessed_survivors(
+                        survivors,
+                        &mut report,
+                        &mut finding_run_survivors,
+                    );
+                    continue;
+                }
+                Err(err) => return Err(err),
+            };
 
             progress::track(
                 options.progress,
@@ -3927,6 +4038,20 @@ fn run_package_inner(
                 survivors.len(),
                 |progress| -> Result<()> {
                     for (survivor, original) in survivors.into_iter().zip(originals) {
+                        if report.interrupted || crate::interrupt::is_interrupted() {
+                            report.interrupted = true;
+                            if survivor.existing.is_none() {
+                                finding_run_survivors.push(1);
+                                report.findings.push(Finding::Survivor {
+                                    at: survivor.at,
+                                    survivors: vec![survivor.candidate.description.clone()],
+                                    advice: survivor.candidate.advice.clone(),
+                                    witness: None,
+                                    change_since: None,
+                                });
+                            }
+                            continue;
+                        }
                         if survivor.existing.is_some_and(|index| {
                             survivor.candidate.finding_at.is_some() && claimed.contains(&index)
                         }) {
@@ -3936,6 +4061,10 @@ fn run_package_inner(
                         let mut evidence = None;
                         let mut original = original;
                         for (scenario, baseline) in survivor.scenarios {
+                            if report.interrupted || crate::interrupt::is_interrupted() {
+                                report.interrupted = true;
+                                break;
+                            }
                             let shared = original.take();
                             let distinction = (|| -> Result<_> {
                                 if let Some(shared) = shared {
@@ -3947,40 +4076,61 @@ fn run_package_inner(
                                         .chain(shared.tests.iter())
                                         .cloned()
                                         .collect();
-                                    if let Some(exe) = compile_observer(&edits)?
-                                    && let Some(mutant) = observe_witness(
-                                        baseline,
-                                        exe,
-                                        wrapper.as_deref(),
-                                        scenario,
-                                        &shared.name,
-                                        true,
-                                        in_root,
-                                    )
-                                    .ok()
-                                    .flatten()
-                                    && mutant.equals_expected == Some(false)
-                                    // Re-check the preserved original binary after the mutant
-                                    // run to reject monotonic external-state drift without rebuilding.
-                                    && observe_witness(
-                                        baseline,
-                                        shared.original_exe.path.clone(),
-                                        wrapper.as_deref(),
-                                        scenario,
-                                        &shared.name,
-                                        true,
-                                        in_root,
-                                    )
-                                    .ok()
-                                    .flatten()
-                                    .is_some_and(|rechecked| {
-                                        rechecked.equals_expected == Some(true)
-                                            && rechecked.value == shared.value
-                                    })
-                                    && let Some(verified) =
-                                        scenario.verified(shared.value, mutant.value)
-                                    {
-                                        return Ok(Some(verified));
+                                    if let Some(exe) = compile_observer(&edits)? {
+                                        let mutant = match observe_witness(
+                                            baseline,
+                                            exe,
+                                            wrapper.as_deref(),
+                                            scenario,
+                                            &shared.name,
+                                            true,
+                                            in_root,
+                                        ) {
+                                            Ok(obs) => obs,
+                                            Err(err)
+                                                if crate::interrupt::is_interrupted()
+                                                    || crate::interrupt::is_interrupted_err(
+                                                        &err,
+                                                    ) =>
+                                            {
+                                                return Err(err);
+                                            }
+                                            Err(_) => None,
+                                        };
+                                        if let Some(mutant) = mutant
+                                            && mutant.equals_expected == Some(false)
+                                        {
+                                            // Re-check the preserved original binary after the mutant
+                                            // run to reject monotonic external-state drift without rebuilding.
+                                            let rechecked = match observe_witness(
+                                                baseline,
+                                                shared.original_exe.path.clone(),
+                                                wrapper.as_deref(),
+                                                scenario,
+                                                &shared.name,
+                                                true,
+                                                in_root,
+                                            ) {
+                                                Ok(obs) => obs,
+                                                Err(err)
+                                                    if crate::interrupt::is_interrupted()
+                                                        || crate::interrupt::is_interrupted_err(
+                                                            &err,
+                                                        ) =>
+                                                {
+                                                    return Err(err);
+                                                }
+                                                Err(_) => None,
+                                            };
+                                            if rechecked.is_some_and(|rechecked| {
+                                                rechecked.equals_expected == Some(true)
+                                                    && rechecked.value == shared.value
+                                            }) && let Some(verified) =
+                                                scenario.verified(shared.value, mutant.value)
+                                            {
+                                                return Ok(Some(verified));
+                                            }
+                                        }
                                     }
                                     // A combined build can fail or the code can depend on
                                     // the harness. Retry the original input in isolation.
@@ -4086,6 +4236,13 @@ fn run_package_inner(
                                     break;
                                 }
                                 Ok(None) => {}
+                                Err(err)
+                                    if crate::interrupt::is_interrupted()
+                                        || crate::interrupt::is_interrupted_err(&err) =>
+                                {
+                                    report.interrupted = true;
+                                    break;
+                                }
                                 Err(err) => note(&format!(
                                     "could not check a distinguishing test for {}: {err:#}",
                                     scenario.expression,
@@ -4538,20 +4695,39 @@ fn run_audit_phase<'a>(
             }
         }
     }
+    if crate::interrupt::is_interrupted() {
+        audit.trace_rerun_incomplete = true;
+        return Ok(audit);
+    }
     session.note("audit: recording the tests once more");
     for (index, bin) in session.binaries.iter().enumerate() {
+        if crate::interrupt::is_interrupted() {
+            audit.trace_rerun_incomplete = true;
+            break;
+        }
         let path = scratch.join(format!("trace-{index}-audit.tsv"));
         let _ = fs::remove_file(&path);
         let trace_env = path.to_string_lossy().into_owned();
         let limit = Duration::from_secs(3600);
-        let outcome = run_binary(
+        let outcome = match run_binary(
             bin,
             None,
             &[("TMT_TRACE", &trace_env)],
             limit,
             RunOutput::Quiet,
             1,
-        )?;
+        ) {
+            Ok(outcome) => outcome,
+            Err(err)
+                if crate::interrupt::is_interrupted()
+                    || crate::interrupt::is_interrupted_err(&err) =>
+            {
+                let _ = fs::remove_file(&path);
+                audit.trace_rerun_incomplete = true;
+                break;
+            }
+            Err(err) => return Err(err),
+        };
         let again = Trace::parse(&fs::read_to_string(&path).unwrap_or_default());
         let _ = fs::remove_file(&path);
         let records = bin.trace.differences(&again);
