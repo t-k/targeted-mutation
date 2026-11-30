@@ -478,6 +478,9 @@ pub struct Audit {
     /// Test binaries whose second recorded run was not like the first, with the number
     /// of records (what one test saw at one site) that differ.
     pub trace_differences: Vec<TraceDifference>,
+    /// True when the second trace recording pass did not finish (e.g. interrupted).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub trace_rerun_incomplete: bool,
     /// Mutants that were run as probes and chosen to be built from the source as well.
     pub rebuilt: usize,
     /// Of those, the ones that built and whose two results could be compared.
@@ -1805,6 +1808,17 @@ pub fn render_sarif(report: &Report) -> String {
 /// that takes several runs of one tool keeps them apart.
 #[doc(hidden)]
 pub fn workspace_sarif(reports: &[Report], failed: &[(String, String)]) -> impl std::fmt::Display {
+    workspace_sarif_interrupted(reports, failed, false)
+}
+
+/// Workspace SARIF helper that also emits an unsuccessful interrupted run when
+/// the workspace run stopped before any member produced a report or error.
+#[doc(hidden)]
+pub fn workspace_sarif_interrupted(
+    reports: &[Report],
+    failed: &[(String, String)],
+    interrupted: bool,
+) -> impl std::fmt::Display {
     let category = |package: &str| serde_json::json!({ "id": format!("tmt/{package}/") });
     let mut runs: Vec<serde_json::Value> = reports
         .iter()
@@ -1829,6 +1843,14 @@ pub fn workspace_sarif(reports: &[Report], failed: &[(String, String)]) -> impl 
                 }],
             }],
             "properties": { "package": package },
+            "results": [],
+        }));
+    }
+    if interrupted && !reports.iter().any(|report| report.interrupted) {
+        runs.push(serde_json::json!({
+            "tool": sarif_tool(),
+            "invocations": [{ "executionSuccessful": false }],
+            "properties": { "interrupted": true },
             "results": [],
         }));
     }
@@ -2499,7 +2521,9 @@ pub fn render_text(report: &Report, show_unreached: bool) -> String {
                 sanitize_inline(&differs.built)
             ));
         }
-        if audit.trace_differences.is_empty() {
+        if audit.trace_rerun_incomplete {
+            out.push_str("audit: trace rerun interrupted before completion\n");
+        } else if audit.trace_differences.is_empty() {
             out.push_str("audit: recorded once more, the tests did the same\n");
         }
         for binary in &audit.trace_differences {
@@ -4439,6 +4463,7 @@ mod tests {
                     as_probe: "passes".into(),
                     built: "fails".into(),
                 }],
+                trace_rerun_incomplete: false,
                 trace_differences: vec![
                     TraceDifference {
                         binary: "unit".into(),
