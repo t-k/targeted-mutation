@@ -5,6 +5,18 @@ All notable changes to `targeted-mutation` (`cargo tmt`) are documented in this 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.20.1] - 2026-11-30
+
+### Fixed
+
+- **Witness phase `SIGINT` / `SIGTERM` interruption accounting and prompt shutdown**:
+  - Interruption during witness test listing, candidate evaluation, or distinguishing-test verification now stops promptly without swallowing `Interrupted`, records unevaluated non-existing witness candidates (across the current and remaining files) in `mutants_not_evaluated`, preserves already-counted surviving witness findings in `findings` for count reconciliation, and skips finalizing the witness checkpoint phase so incremental checkpoint records remain resumable.
+- **Audit phase interruption reporting**:
+  - Interrupting `--audit` before or during the second trace recording pass now preserves partial audit results, sets `audit.trace_rerun_incomplete: true` (omitted when complete) so text output does not falsely claim identical trace reruns, and reconciles `audit.rebuilt` / `audit.not_compared` when source comparison is skipped or cut short by interruption.
+- **Workspace interruption JSON and SARIF consistency**:
+  - `--workspace --format json` now emits a top-level `"interrupted": true` flag on partial/early interruption (omitted on normal runs) and emits valid JSON/SARIF instead of 0-byte stdout when interrupted before any member finishes.
+  - `--workspace --format sarif` now appends an unsuccessful interrupted run when a workspace run stops before any member or between completed members, rather than reporting only completed members as successful.
+
 ## [0.20.0] - 2026-11-30
 
 ### Added
