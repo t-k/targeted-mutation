@@ -99,6 +99,81 @@ impl WrapperGraceCounter {
     }
 }
 
+pub(super) const PROPTEST_DISABLE_ENV: &str = "PROPTEST_DISABLE_FAILURE_PERSISTENCE";
+pub(super) const TMT_KEEP_PROPTEST_PERSISTENCE_ENV: &str = "TMT_KEEP_PROPTEST_PERSISTENCE";
+
+pub(super) fn keep_proptest_persistence_requested(setting: Option<std::ffi::OsString>) -> bool {
+    setting.is_some_and(|value| !value.is_empty())
+}
+
+/// Returns true if a workspace-copy-relative path is a `proptest` regression file:
+/// either under a `proptest-regressions` directory (`FileFailurePersistence::SourceParallel`)
+/// or with the `.proptest-regressions` extension (`FileFailurePersistence::WithSource`).
+pub(super) fn is_proptest_regression_rel(rel: &Path) -> bool {
+    rel.components()
+        .any(|part| part.as_os_str() == "proptest-regressions")
+        || rel
+            .extension()
+            .is_some_and(|ext| ext == "proptest-regressions")
+}
+
+/// Returns true if any regular file under `copy_root` (without following symlinks)
+/// is a `proptest` regression file.
+pub(super) fn copy_has_proptest_regressions(copy_root: &Path) -> bool {
+    let mut stack = vec![copy_root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Ok(meta) = fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if meta.is_dir() {
+                stack.push(path);
+            } else if meta.is_file()
+                && path
+                    .strip_prefix(copy_root)
+                    .is_ok_and(is_proptest_regression_rel)
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Returns true if any kept file under `copy_root` is a `proptest` regression file.
+#[cfg(test)]
+pub(super) fn scope_has_proptest_regressions(
+    copy_root: &Path,
+    kept_files: &HashSet<PathBuf>,
+) -> bool {
+    kept_files.iter().any(|path| {
+        path.strip_prefix(copy_root)
+            .is_ok_and(is_proptest_regression_rel)
+    })
+}
+
+/// Whether `run_binary` should set `PROPTEST_DISABLE_FAILURE_PERSISTENCE=1` to avoid
+/// accumulating mutant failure seeds in the isolated working copy.
+///
+/// Checks the entire workspace copy after build (not only the package directory) because
+/// `FileFailurePersistence::SourceParallel` resolves above the package directory for
+/// root-level `[lib] path = "lib.rs"` members and `build.rs` may generate regression files.
+/// Disabled automatically when any existing regression file is present, when the parent
+/// environment already sets `PROPTEST_DISABLE_FAILURE_PERSISTENCE`, or when
+/// `TMT_KEEP_PROPTEST_PERSISTENCE` is set to a non-empty value (e.g. for custom
+/// `FileFailurePersistence` paths).
+pub(super) fn should_disable_proptest_persistence(
+    has_existing_regressions: bool,
+    parent_env_set: bool,
+    keep_opt_out: bool,
+) -> bool {
+    !has_existing_regressions && !parent_env_set && !keep_opt_out
+}
+
 pub(super) struct TestBinary {
     pub(super) name: String,
     /// Directory the tests run in: their package's, as under `cargo test`.
@@ -121,6 +196,7 @@ pub(super) struct TestBinary {
     pub(super) wrapper_grace: Duration,
     pub(super) wrapper_grace_counter: Option<Arc<WrapperGraceCounter>>,
     pub(super) report_slow: bool,
+    pub(super) disable_proptest_persistence: bool,
     pub(super) filtered_timings: FilteredTimings,
     pub(super) trace: Trace,
     pub(super) effects_baseline: std::sync::OnceLock<propagation::BaselineIndex>,
@@ -500,9 +576,14 @@ pub(super) fn run_binary(
         .env_remove("TMT_MUTANT")
         .env_remove("TMT_TEST")
         .env_remove(witness::OUTPUT_ENV)
-        .env("TMT_UNABLE", &unable_mark)
-        .envs(env.iter().copied())
-        .stdin(Stdio::null());
+        .env("TMT_UNABLE", &unable_mark);
+    if bin.disable_proptest_persistence
+        && std::env::var_os(PROPTEST_DISABLE_ENV).is_none()
+        && !keep_proptest_persistence_requested(std::env::var_os(TMT_KEEP_PROPTEST_PERSISTENCE_ENV))
+    {
+        cmd.env(PROPTEST_DISABLE_ENV, "1");
+    }
+    cmd.envs(env.iter().copied()).stdin(Stdio::null());
     if let Runner::Isolated { test, .. } = &bin.runner {
         cmd.env("TMT_TEST", test);
     }

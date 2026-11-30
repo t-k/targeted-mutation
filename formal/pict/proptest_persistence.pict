@@ -1,0 +1,3 @@
+existing_regressions: none, dir_in_pkg, ext_in_pkg, workspace_root, other_pkg
+parent_disable_env: unset, set
+keep_opt_out_env: unset, empty, set

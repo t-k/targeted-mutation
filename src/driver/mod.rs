@@ -1960,6 +1960,12 @@ fn run_package_inner(
 
     impl std::error::Error for BaselinePoolError {}
 
+    let disable_proptest_persistence = should_disable_proptest_persistence(
+        copy_has_proptest_regressions(&copy),
+        std::env::var_os(PROPTEST_DISABLE_ENV).is_some(),
+        keep_proptest_persistence_requested(std::env::var_os(TMT_KEEP_PROPTEST_PERSISTENCE_ENV)),
+    );
+
     let baseline_result = progress::track_baselines(options.progress, runners.len(), |progress| {
         run_pool(runners.len(), baseline_jobs, |slot| {
             let index = slot;
@@ -1983,6 +1989,7 @@ fn run_package_inner(
                     wrapper_grace: options.wrapper_grace,
                     wrapper_grace_counter: wrapper_grace_counter.clone(),
                     report_slow: options.progress,
+                    disable_proptest_persistence,
                     filtered_timings: Default::default(),
                     trace: Trace::default(),
                     effects_baseline: std::sync::OnceLock::new(),
