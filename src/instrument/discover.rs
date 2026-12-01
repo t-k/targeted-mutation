@@ -80,6 +80,13 @@ pub(crate) fn discover_parsed(
     finder.found
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StaticFloatKind {
+    Other,
+    Float,
+    NonNegativeFloat,
+}
+
 struct Finder<'s> {
     error_values: &'s [&'s str],
     /// Names of the macros this file defines at its top level.
@@ -105,9 +112,9 @@ struct Finder<'s> {
     /// `Some(ty)` records a known primitive/slice type; `None` records a shadowing
     /// binding whose type is unknown so outer bindings of the same name are hidden.
     type_scopes: Vec<HashMap<String, Option<LocalBitType>>>,
-    /// Lexical stack of static non-negative value bindings for rounding-gap hints
-    /// and `likely_equivalent` annotations. `false` explicitly shadows outer bindings.
-    non_negative_scopes: Vec<HashMap<String, bool>>,
+    /// Lexical stack of static float / non-negative value bindings for rounding-gap hints
+    /// and `likely_equivalent` annotations. `Other` explicitly shadows outer bindings.
+    non_negative_scopes: Vec<HashMap<String, StaticFloatKind>>,
     /// Primitive type names shadowed anywhere in this file by type aliases, structs,
     /// enums, unions, traits, or explicit `use` imports.
     shadowed_prims: Vec<String>,
@@ -341,26 +348,86 @@ impl Finder<'_> {
 
     fn bind_type(&mut self, name: String, ty: Option<LocalBitType>) {
         if let Some(scope) = self.non_negative_scopes.last_mut() {
-            scope.insert(name.clone(), false);
+            scope.insert(name.clone(), StaticFloatKind::Other);
         }
         if let Some(scope) = self.type_scopes.last_mut() {
             scope.insert(name, ty);
         }
     }
 
-    fn bind_non_negative(&mut self, name: String, non_negative: bool) {
+    fn bind_float_kind(&mut self, name: String, kind: StaticFloatKind) {
         if let Some(scope) = self.non_negative_scopes.last_mut() {
-            scope.insert(name, non_negative);
+            scope.insert(name, kind);
         }
     }
 
-    fn lookup_non_negative(&self, name: &str) -> bool {
+    fn lookup_float_kind(&self, name: &str) -> StaticFloatKind {
         for scope in self.non_negative_scopes.iter().rev() {
             if let Some(&entry) = scope.get(name) {
                 return entry;
             }
         }
-        false
+        StaticFloatKind::Other
+    }
+
+    fn is_primitive_float_type(&self, ty: &syn::Type) -> bool {
+        let syn::Type::Path(tp) = strip_type_wrappers(ty) else {
+            return false;
+        };
+        if tp.qself.is_some() {
+            return false;
+        }
+        let Some(ident) = tp.path.get_ident() else {
+            return false;
+        };
+        let name = ident.to_string();
+        !self.shadowed_prims.contains(&name) && matches!(name.as_str(), "f32" | "f64")
+    }
+
+    fn is_known_primitive_float(&self, expr: &syn::Expr) -> bool {
+        match expr {
+            syn::Expr::Paren(p) => self.is_known_primitive_float(&p.expr),
+            syn::Expr::Group(g) => self.is_known_primitive_float(&g.expr),
+            syn::Expr::Lit(syn::ExprLit {
+                lit: syn::Lit::Float(_),
+                ..
+            }) => true,
+            syn::Expr::Path(path) if path.qself.is_none() => {
+                path.path.get_ident().is_some_and(|ident| {
+                    matches!(
+                        self.lookup_float_kind(&ident.to_string()),
+                        StaticFloatKind::Float | StaticFloatKind::NonNegativeFloat
+                    )
+                })
+            }
+            syn::Expr::Cast(cast) => self.is_primitive_float_type(&cast.ty),
+            syn::Expr::Unary(syn::ExprUnary {
+                op: syn::UnOp::Neg(_),
+                expr,
+                ..
+            }) => self.is_known_primitive_float(expr),
+            syn::Expr::Binary(bin) => {
+                matches!(
+                    bin.op,
+                    syn::BinOp::Add(_)
+                        | syn::BinOp::Sub(_)
+                        | syn::BinOp::Mul(_)
+                        | syn::BinOp::Div(_)
+                        | syn::BinOp::Rem(_)
+                ) && self.is_known_primitive_float(&bin.left)
+                    && self.is_known_primitive_float(&bin.right)
+            }
+            syn::Expr::MethodCall(call) => {
+                let name = call.method.to_string();
+                ((matches!(
+                    name.as_str(),
+                    "abs" | "sqrt" | "floor" | "ceil" | "round" | "trunc"
+                ) && call.args.is_empty())
+                    || (name == "hypot" && call.args.len() == 1))
+                    && self.is_known_primitive_float(&call.receiver)
+            }
+            _ => false,
+        }
     }
 
     fn is_statically_non_negative(&self, expr: &syn::Expr) -> bool {
@@ -370,14 +437,16 @@ impl Finder<'_> {
             syn::Expr::Lit(syn::ExprLit { lit, .. }) => {
                 matches!(lit, syn::Lit::Float(_) | syn::Lit::Int(_))
             }
-            syn::Expr::Path(path) if path.qself.is_none() => path
-                .path
-                .get_ident()
-                .is_some_and(|ident| self.lookup_non_negative(&ident.to_string())),
+            syn::Expr::Path(path) if path.qself.is_none() => {
+                path.path.get_ident().is_some_and(|ident| {
+                    self.lookup_float_kind(&ident.to_string()) == StaticFloatKind::NonNegativeFloat
+                })
+            }
             syn::Expr::MethodCall(call) => {
                 let name = call.method.to_string();
-                if (matches!(name.as_str(), "abs" | "sqrt") && call.args.is_empty())
-                    || (name == "hypot" && call.args.len() == 1)
+                if ((matches!(name.as_str(), "abs" | "sqrt") && call.args.is_empty())
+                    || (name == "hypot" && call.args.len() == 1))
+                    && self.is_known_primitive_float(&call.receiver)
                 {
                     true
                 } else if matches!(name.as_str(), "floor" | "ceil" | "round" | "trunc")
@@ -464,7 +533,11 @@ impl Finder<'_> {
         match pat {
             syn::Pat::Ident(ident) => {
                 let parsed = parse_local_bit_type(ty, &self.shadowed_prims);
-                self.bind_type(ident.ident.to_string(), parsed);
+                let name = ident.ident.to_string();
+                self.bind_type(name.clone(), parsed);
+                if self.is_primitive_float_type(ty) {
+                    self.bind_float_kind(name, StaticFloatKind::Float);
+                }
                 if let Some((_, subpat)) = &ident.subpat {
                     self.bind_pat_with_type(subpat, ty);
                 }
@@ -1346,12 +1419,17 @@ impl<'ast> Visit<'ast> for Finder<'_> {
                 self.bind_pat_unknown(&node.pat);
                 return;
             }
-            // Evaluate initializer non-negativity BEFORE binding `node.pat` so
+            // Evaluate initializer float/non-negativity BEFORE binding `node.pat` so
             // same-name rebindings like `let x = x;` still see the outer binding.
-            let init_non_negative = node
-                .init
-                .as_ref()
-                .is_some_and(|init| self.is_statically_non_negative(&init.expr));
+            let init_float_kind = node.init.as_ref().map_or(StaticFloatKind::Other, |init| {
+                if self.is_statically_non_negative(&init.expr) {
+                    StaticFloatKind::NonNegativeFloat
+                } else if self.is_known_primitive_float(&init.expr) {
+                    StaticFloatKind::Float
+                } else {
+                    StaticFloatKind::Other
+                }
+            });
             match &node.pat {
                 syn::Pat::Type(typed) => self.bind_pat_with_type(&typed.pat, &typed.ty),
                 syn::Pat::Ident(ident) => {
@@ -1412,9 +1490,9 @@ impl<'ast> Visit<'ast> for Finder<'_> {
                 _ => None,
             };
             if let Some(name) = simple_immut_ident
-                && init_non_negative
+                && init_float_kind != StaticFloatKind::Other
             {
-                self.bind_non_negative(name, true);
+                self.bind_float_kind(name, init_float_kind);
             }
         }
     }

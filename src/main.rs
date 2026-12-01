@@ -930,11 +930,30 @@ fn emit_todos_if_requested(
     Ok(())
 }
 
+fn is_explain_subcommand(raw_args: &[std::ffi::OsString]) -> bool {
+    if !raw_args.get(1).is_some_and(|first| first == "explain") {
+        return false;
+    }
+    if !std::path::Path::new("explain").is_dir() {
+        return true;
+    }
+    // When a directory named `explain/` exists in cwd, preserve legacy `cargo tmt explain [ANALYSIS_FLAGS]`
+    // while still routing explicit `explain` subcommand invocations (positional ID, `--from`, `--format`, `-h`).
+    let Some(next) = raw_args.get(2).and_then(|s| s.to_str()) else {
+        return false;
+    };
+    !next.starts_with('-')
+        || matches!(
+            next,
+            "--from" | "--format" | "-h" | "--help" | "-V" | "--version"
+        )
+        || next.starts_with("--from=")
+        || next.starts_with("--format=")
+}
+
 fn main() -> ExitCode {
     let raw_args = arguments(std::env::args_os());
-    if raw_args.get(1).is_some_and(|first| first == "explain")
-        && !std::path::Path::new("explain").is_dir()
-    {
+    if is_explain_subcommand(&raw_args) {
         let mut explain_args = raw_args;
         explain_args.remove(1);
         return run_explain(explain_args);

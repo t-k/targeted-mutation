@@ -616,13 +616,18 @@ mod tests {
 #[test]
 fn non_negative_analysis_handles_same_name_rebind_and_signed_cast() {
     let src = r#"
-pub fn f(x: f64) -> f64 {
+pub struct Custom;
+impl Custom {
+    pub fn abs(&self) -> f64 { -1.25 }
+}
+pub fn f(x: f64, c: Custom) -> f64 {
     let v = x.abs();
     let v = v;
     let keep = v.floor();
+    let custom_abs = c.abs().floor();
     let signed_cast = ((255_u8 as i8) as f64 / 2.0).floor();
     let unsigned_cast = ((255_u8 as u16) as f64 / 2.0).floor();
-    keep + signed_cast + unsigned_cast
+    keep + custom_abs + signed_cast + unsigned_cast
 }
 "#;
     let found = instrument::discover(src, 0).unwrap();
@@ -642,6 +647,7 @@ pub fn f(x: f64) -> f64 {
         flags,
         vec![
             ("v".to_string(), true),
+            ("c.abs()".to_string(), false),
             ("((255_u8 as i8) as f64 / 2.0)".to_string(), false),
             ("((255_u8 as u16) as f64 / 2.0)".to_string(), true),
         ]
@@ -738,4 +744,26 @@ fn explain_stdin_wait_terminates_promptly_on_sigterm() {
         );
         std::thread::sleep(Duration::from_millis(25));
     }
+}
+
+#[test]
+fn mutation_filter_matches_replacement_suffix_and_emit_todos_escapes_braces() {
+    let parsed = targeted_mutation::baseline::parse_line_ignores(
+        "// tmt:ignore[input_gap@5:trunc] only trunc\nx.trunc().floor()\n",
+    );
+    let dir = parsed.directives.get(&2).unwrap();
+    assert!(dir.matches_finding("input_gap", 5, &["x.trunc().trunc()".to_string()]));
+    assert!(
+        !dir.matches_finding("input_gap", 5, &["x.trunc().ceil()".to_string()]),
+        ":trunc must not suppress replacement to .ceil() when receiver contains .trunc()"
+    );
+
+    let mut rep = sample_report("normal_gaps", false);
+    rep.findings[0].at_mut().file = "src/check{old}.rs".into();
+    let stubs = explain::render_todo_stubs(&[rep]).unwrap();
+    assert!(
+        stubs.contains("todo!(\"{}\", \"tmt: input_gap at src/check{old}.rs:10:12\");"),
+        "braces in file paths must not be interpolated by todo! format string:\n{stubs}"
+    );
+    syn::parse_file(&stubs).expect("stub with braces in filename must parse cleanly");
 }

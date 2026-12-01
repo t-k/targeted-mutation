@@ -4885,7 +4885,9 @@ fn apply_suppressions_and_finish(
                 }
                 crate::baseline::IgnoreWarning::InvalidToken { line, token } => {
                     let hint = crate::baseline::suggest_ignore_scope(token)
-                        .map(|s| format!("; did you mean `{s}`?"))
+                        .map(|s| {
+                            format!("; did you mean `{}`?", crate::report::sanitize_inline(&s))
+                        })
                         .unwrap_or_default();
                     eprintln!(
                         "tmt: warning: {}:{line}: unknown `tmt:ignore` scope `{}`{hint} (supported: input_gap, assertion_gap, survivor, @COL, or kind@COL)",

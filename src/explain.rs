@@ -107,9 +107,15 @@ pub fn read_report_input(from: Option<&Path>) -> Result<String> {
             ))]
             const O_NOFOLLOW: i32 = 0x0100;
 
-            #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "x86")))]
+            #[cfg(all(
+                target_os = "linux",
+                any(target_arch = "x86_64", target_arch = "x86", target_arch = "riscv64")
+            ))]
             const O_NONBLOCK: i32 = 0o4000;
-            #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "x86")))]
+            #[cfg(all(
+                target_os = "linux",
+                any(target_arch = "x86_64", target_arch = "x86", target_arch = "riscv64")
+            ))]
             const O_NOFOLLOW: i32 = 0o400000;
 
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -126,7 +132,12 @@ pub fn read_report_input(from: Option<&Path>) -> Result<String> {
                 target_os = "dragonfly",
                 all(
                     target_os = "linux",
-                    any(target_arch = "x86_64", target_arch = "x86", target_arch = "aarch64")
+                    any(
+                        target_arch = "x86_64",
+                        target_arch = "x86",
+                        target_arch = "aarch64",
+                        target_arch = "riscv64"
+                    )
                 )
             )))]
             const O_NONBLOCK: i32 = 0;
@@ -139,7 +150,12 @@ pub fn read_report_input(from: Option<&Path>) -> Result<String> {
                 target_os = "dragonfly",
                 all(
                     target_os = "linux",
-                    any(target_arch = "x86_64", target_arch = "x86", target_arch = "aarch64")
+                    any(
+                        target_arch = "x86_64",
+                        target_arch = "x86",
+                        target_arch = "aarch64",
+                        target_arch = "riscv64"
+                    )
                 )
             )))]
             const O_NOFOLLOW: i32 = 0;
@@ -147,6 +163,20 @@ pub fn read_report_input(from: Option<&Path>) -> Result<String> {
             let flags = O_NONBLOCK | O_NOFOLLOW;
             if flags != 0 {
                 options.custom_flags(flags);
+            } else {
+                let meta = fs::symlink_metadata(path)
+                    .with_context(|| format!("inspecting {}", path.display()))?;
+                if !meta.is_file() {
+                    bail!("{} is not a regular file", path.display());
+                }
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let meta = fs::symlink_metadata(path)
+                .with_context(|| format!("inspecting {}", path.display()))?;
+            if !meta.is_file() {
+                bail!("{} is not a regular file", path.display());
             }
         }
         let file = options
@@ -592,7 +622,7 @@ pub fn render_todo_stubs(reports: &[Report]) -> Option<String> {
             out.push_str("#[test]\n");
             out.push_str(&format!("#[ignore = {:?}]\n", summary));
             out.push_str(&format!("fn {fn_name}() {{\n"));
-            out.push_str(&format!("    todo!({:?});\n", summary));
+            out.push_str(&format!("    todo!(\"{{}}\", {:?});\n", summary));
             out.push_str("}\n\n");
         }
     }

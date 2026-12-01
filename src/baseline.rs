@@ -631,8 +631,9 @@ pub struct IgnoreFilter {
 }
 
 fn survivor_matches_mutation(survivor: &str, mutation: &str) -> bool {
+    let trimmed = survivor.trim().trim_matches('`');
     match mutation {
-        "floor" | "ceil" | "round" | "trunc" => survivor.contains(&format!(".{mutation}()")),
+        "floor" | "ceil" | "round" | "trunc" => trimmed.ends_with(&format!(".{mutation}()")),
         other => survivor.contains(other),
     }
 }
