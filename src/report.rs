@@ -2776,11 +2776,7 @@ fn finding_counts(report: &Report) -> (usize, usize, usize) {
 
 fn md_code(text: &str) -> String {
     let clean = sanitize_inline(text);
-    let max_run = clean
-        .split(|c| c != '`')
-        .map(str::len)
-        .max()
-        .unwrap_or(0);
+    let max_run = clean.split(|c| c != '`').map(str::len).max().unwrap_or(0);
     let fence = "`".repeat(max_run + 1);
     if clean.starts_with('`') || clean.ends_with('`') {
         format!("{fence} {clean} {fence}")
@@ -2806,7 +2802,9 @@ pub fn render_markdown(report: &Report, show_unreached: bool) -> String {
     ));
 
     if report.interrupted {
-        out.push_str("> **Interrupted**: stopped early before completion; results below are partial.\n\n");
+        out.push_str(
+            "> **Interrupted**: stopped early before completion; results below are partial.\n\n",
+        );
     }
     if report.evaluation == Some(Evaluation::Partial) {
         out.push_str("> **Partial evaluation**: some mutants were not built or evaluated.\n\n");
@@ -2842,10 +2840,7 @@ pub fn render_markdown(report: &Report, show_unreached: bool) -> String {
             out.push('\n');
         }
         if !report.skipped.is_empty() {
-            out.push_str(&format!(
-                "## Skipped ({})\n\n",
-                report.skipped.len()
-            ));
+            out.push_str(&format!("## Skipped ({})\n\n", report.skipped.len()));
             for skip in &report.skipped {
                 let loc = format!("{}:{}:{}", skip.at.file, skip.at.line, skip.at.column);
                 let detail = skip
@@ -2981,7 +2976,10 @@ pub fn render_markdown(report: &Report, show_unreached: bool) -> String {
     }
 
     if show_unreached && !report.unreached.is_empty() {
-        out.push_str(&format!("## Unreached Sites ({})\n\n", report.unreached.len()));
+        out.push_str(&format!(
+            "## Unreached Sites ({})\n\n",
+            report.unreached.len()
+        ));
         for at in &report.unreached {
             let loc = format!("{}:{}:{}", at.file, at.line, at.column);
             out.push_str(&format!("- {} — {}\n", md_code(&loc), md_code(&at.code)));
@@ -2990,7 +2988,10 @@ pub fn render_markdown(report: &Report, show_unreached: bool) -> String {
     }
 
     if !report.unstable.is_empty() {
-        out.push_str(&format!("## Unstable Sites ({})\n\n", report.unstable.len()));
+        out.push_str(&format!(
+            "## Unstable Sites ({})\n\n",
+            report.unstable.len()
+        ));
         for at in &report.unstable {
             let loc = format!("{}:{}:{}", at.file, at.line, at.column);
             out.push_str(&format!(
@@ -3114,11 +3115,7 @@ pub fn render_workspace_markdown(
         }
         out.push_str("## Package Errors\n\n");
         for (pkg, err) in errors {
-            out.push_str(&format!(
-                "- {}: {}\n",
-                md_code(pkg),
-                sanitize_inline(err)
-            ));
+            out.push_str(&format!("- {}: {}\n", md_code(pkg), sanitize_inline(err)));
         }
     }
     sanitize_terminal(&out)

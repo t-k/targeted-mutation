@@ -253,7 +253,10 @@ fn pict_dogfooding_v021_matrix() {
                     assert_eq!(by_id, by_site);
                     assert_eq!(by_id, by_prefix);
                     let rendered = explain::render_explanation_text(by_id);
-                    assert!(rendered.contains("// tmt:ignore[input_gap@12]"), "{rendered}");
+                    assert!(
+                        rendered.contains("// tmt:ignore[input_gap@12]"),
+                        "{rendered}"
+                    );
                 }
             }
             "emit_todos" => {
@@ -320,8 +323,7 @@ fn explain_prefers_exact_id_over_site_and_reports_ambiguity() {
     .to_string();
     let parsed = explain::parse_findings(&payload).unwrap();
     // Exact ID resolves unambiguously even when two findings share the same site.
-    let exact =
-        explain::resolve_finding(&parsed, "assertion_gap|src/lib.rs|f|a && b|0").unwrap();
+    let exact = explain::resolve_finding(&parsed, "assertion_gap|src/lib.rs|f|a && b|0").unwrap();
     assert_eq!(exact.kind(), "assertion_gap");
     // Shared site is reported as ambiguous.
     let err = explain::resolve_finding(&parsed, "src/lib.rs:10:5").unwrap_err();
@@ -338,10 +340,14 @@ fn emit_todos_refuses_symlink_target() {
     let rep = sample_report("normal_gaps", false);
     let err = explain::write_todo_stubs(&link, std::slice::from_ref(&rep)).unwrap_err();
     assert!(
-        err.to_string().contains("refusing to overwrite existing path"),
+        err.to_string()
+            .contains("refusing to overwrite existing path"),
         "{err}"
     );
-    assert!(!real.exists(), "dangling symlink target must not be created");
+    assert!(
+        !real.exists(),
+        "dangling symlink target must not be created"
+    );
 }
 
 #[test]
@@ -367,7 +373,10 @@ fn likely_equivalent_hides_generic_assertion_advice_and_formats_markdown() {
         }),
     });
     let text = report::render_text(&rep, false);
-    assert!(text.contains("likely equivalent: clamped boundary"), "{text}");
+    assert!(
+        text.contains("likely equivalent: clamped boundary"),
+        "{text}"
+    );
     assert!(
         text.contains("suppress with: // tmt:ignore[assertion_gap@7] clamped boundary"),
         "{text}"
@@ -399,7 +408,10 @@ fn non_negative_rounding_hints_omit_negative_examples() {
         false,
     );
     assert!(text.contains("1.5"), "{text}");
-    assert!(!text.contains("-1.4"), "negative example should be omitted:\n{text}");
+    assert!(
+        !text.contains("-1.4"),
+        "negative example should be omitted:\n{text}"
+    );
 }
 
 #[test]
@@ -501,7 +513,10 @@ pub fn never_called(n: i32) -> bool {
     );
     let explain_text = String::from_utf8(explain_out.stdout).unwrap();
     assert!(explain_text.contains(&finding_id), "{explain_text}");
-    assert!(explain_text.contains("likely equivalent:"), "{explain_text}");
+    assert!(
+        explain_text.contains("likely equivalent:"),
+        "{explain_text}"
+    );
     assert!(
         explain_text.contains("suppress: // tmt:ignore[input_gap@"),
         "{explain_text}"
@@ -519,7 +534,10 @@ pub fn never_called(n: i32) -> bool {
         ],
     );
     assert_eq!(md_code, 2, "stderr:\n{md_err}");
-    assert!(md_out.contains("# Targeted Mutation Report: `v021_e2e`"), "{md_out}");
+    assert!(
+        md_out.contains("# Targeted Mutation Report: `v021_e2e`"),
+        "{md_out}"
+    );
     assert!(md_out.contains("## Summary by File"), "{md_out}");
     assert!(md_out.contains("## Unreached Files"), "{md_out}");
     assert!(md_out.contains("`src/dead.rs`"), "{md_out}");
@@ -528,10 +546,7 @@ pub fn never_called(n: i32) -> bool {
     syn::parse_file(&todo_src).expect("emitted Rust todo file must parse cleanly");
 
     // 4. Re-running `--emit-todos` against the existing file must fail without overwriting.
-    let (dup_code, _, dup_err) = tmt(
-        &dir,
-        &["--emit-todos", todo_file.to_str().unwrap()],
-    );
+    let (dup_code, _, dup_err) = tmt(&dir, &["--emit-todos", todo_file.to_str().unwrap()]);
     assert_eq!(dup_code, 1, "expected refusal exit 1, stderr:\n{dup_err}");
     assert!(
         dup_err.contains("refusing to overwrite existing path"),

@@ -376,9 +376,9 @@ impl Finder<'_> {
                 .is_some_and(|ident| self.lookup_non_negative(&ident.to_string())),
             syn::Expr::MethodCall(call) => {
                 let name = call.method.to_string();
-                if matches!(name.as_str(), "abs" | "sqrt") && call.args.is_empty() {
-                    true
-                } else if name == "hypot" && call.args.len() == 1 {
+                if (matches!(name.as_str(), "abs" | "sqrt") && call.args.is_empty())
+                    || (name == "hypot" && call.args.len() == 1)
+                {
                     true
                 } else if matches!(name.as_str(), "floor" | "ceil" | "round" | "trunc")
                     && call.args.is_empty()

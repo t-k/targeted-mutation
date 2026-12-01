@@ -908,7 +908,10 @@ fn exit_interrupted(checkpoint: bool) -> ExitCode {
     ExitCode::from(targeted_mutation::interrupt::exit_code())
 }
 
-fn emit_todos_if_requested(path: Option<&std::path::Path>, reports: &[report::Report]) -> Result<()> {
+fn emit_todos_if_requested(
+    path: Option<&std::path::Path>,
+    reports: &[report::Report],
+) -> Result<()> {
     let Some(path) = path else {
         return Ok(());
     };
@@ -1057,7 +1060,9 @@ fn main() -> ExitCode {
             output_format,
             show_unreached,
             interrupted,
-            (!interrupted).then_some(cli.emit_todos.as_deref()).flatten(),
+            (!interrupted)
+                .then_some(cli.emit_todos.as_deref())
+                .flatten(),
         );
         if interrupted {
             return exit_interrupted(checkpoint_used.get());
@@ -1070,9 +1075,10 @@ fn main() -> ExitCode {
             if result.interrupted || targeted_mutation::interrupt::is_interrupted() {
                 exit_interrupted(options.checkpoint)
             } else {
-                if let Err(err) =
-                    emit_todos_if_requested(cli.emit_todos.as_deref(), std::slice::from_ref(&result))
-                {
+                if let Err(err) = emit_todos_if_requested(
+                    cli.emit_todos.as_deref(),
+                    std::slice::from_ref(&result),
+                ) {
                     eprintln!(
                         "tmt: error: {}",
                         report::sanitize_terminal(&format!("{err:#}"))
@@ -1361,9 +1367,7 @@ fn show_workspace(
         }
         OutputFormat::Jsonl => unreachable!("jsonl output is streamed by stream_reports"),
     }
-    if !interrupted
-        && let Err(err) = emit_todos_if_requested(emit_todos, &reports)
-    {
+    if !interrupted && let Err(err) = emit_todos_if_requested(emit_todos, &reports) {
         eprintln!(
             "tmt: error: {}",
             report::sanitize_terminal(&format!("{err:#}"))
