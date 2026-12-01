@@ -5,6 +5,34 @@ All notable changes to `targeted-mutation` (`cargo tmt`) are documented in this 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.22.0] - 2026-12-01
+
+### Added
+
+- **Compact PR summary (`--markdown-summary` / `--format markdown-summary` / `format = "markdown-summary"`)**:
+  - Renders the package summary, per-file table, and unreached-file list up front while folding detailed findings (and `--show-unreached` sites) inside `<details>` blocks, escaping raw HTML tags outside CommonMark code spans so source literals cannot break out of folded sections.
+- **Opt-in `likely_equivalent` gate flag (`--ignore-likely-equivalent` / `ignore_likely_equivalent = true`) and distinct summary tally**:
+  - Keeps the strict default (exit `2`) while showing a distinct `(N likely-equivalent)` tally in text and Markdown summaries.
+  - `--ignore-likely-equivalent` acts only on the exit-code gate, excluding single-edit, non-weakened `likely_equivalent` findings while never ignoring weakened tests or bundled multi-edit findings (and preserving exit parity for suppressed weakened findings).
+- **Stable Finding IDs in text reports and `file:line` lookup in `cargo tmt explain`**:
+  - Default text output now prints `  id: <finding-id>` for every finding so users can copy-paste directly into `cargo tmt explain`.
+  - `cargo tmt explain` now resolves `file:line` (in addition to exact `id`, `file:line:column`, and unique `id` prefix) and disambiguates multiple findings on the same line (including ID-less findings at different columns) with site, kind, and ID candidates.
+- **SARIF `untested-change` rule**:
+  - Added a dedicated `untested-change` SARIF rule for `UNTESTED CHANGE` findings from `--since` instead of collapsing them into `survivor`.
+- **Checkpoint reuse visibility**:
+  - Reports actually-applied cached outcomes in `Report.checkpoint_reused` (omitted when `0`), text/Markdown summaries (`N reused from checkpoint`), and stderr progress notices on resume.
+
+### Fixed
+
+- **SARIF relative URI validation and dot-segment normalization**:
+  - `sarif_uri_for` now normalizes `.` and `..` segments, joins prefixes without trailing `/` safely, and rejects absolute POSIX paths, Windows drive letters, UNC paths, Windows root-relative paths, and root-escaping `..` segments instead of emitting invalid relative URIs.
+- **Progress ETA accuracy on `--checkpoint` resume**:
+  - Excluded instantaneously-replayed cached checkpoint outcomes from the execution rate used to estimate remaining time (`Progress::complete_cached`), preventing artificially low ETAs before real mutant runs complete.
+
+### Documentation
+
+- Documented exact exit-code precedence (`130`/`143` > `1` > `3` incomplete source/recheck run > `2` gaps > `3` no mutants executed > `0`) along with `--markdown-summary`, `--ignore-likely-equivalent`, and `explain file:line` in `README.md`.
+
 ## [0.21.0] - 2026-12-01
 
 ### Added
