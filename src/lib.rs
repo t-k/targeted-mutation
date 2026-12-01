@@ -5,6 +5,7 @@ mod campaign_identity;
 mod checkpoint;
 pub mod config;
 pub mod driver;
+pub mod explain;
 mod git_index;
 pub mod instrument;
 pub mod interrupt;

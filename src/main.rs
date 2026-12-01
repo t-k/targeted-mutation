@@ -3,7 +3,7 @@ use std::process::ExitCode;
 
 use anyhow::{Result, bail};
 use clap::Parser;
-use targeted_mutation::{config, driver, report};
+use targeted_mutation::{config, driver, explain, report};
 
 const HEADING_TARGET: &str = "Target & Scope";
 const HEADING_MUTATION: &str = "Mutation Mode";
@@ -80,6 +80,83 @@ enum TestTool {
     #[default]
     Cargo,
     Nextest,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, clap::ValueEnum)]
+enum ExplainFormat {
+    #[default]
+    Text,
+    Json,
+}
+
+/// Inspect a single finding from a JSON or JSONL report in detail.
+#[derive(Parser)]
+#[command(
+    name = "cargo-tmt explain",
+    bin_name = "cargo tmt explain",
+    version,
+    about = "Inspect a single finding from a JSON or JSONL report (or piped stdin)"
+)]
+struct ExplainCli {
+    /// Finding ID, `file:line:column` site, or unique ID prefix.
+    id: String,
+
+    /// Read the JSON or JSONL report from FILE instead of stdin.
+    #[arg(long, value_name = "FILE")]
+    from: Option<PathBuf>,
+
+    /// Output format (default: text).
+    #[arg(long, value_enum, default_value_t = ExplainFormat::Text)]
+    format: ExplainFormat,
+}
+
+fn run_explain(args: Vec<std::ffi::OsString>) -> ExitCode {
+    let cli = match ExplainCli::try_parse_from(args) {
+        Ok(cli) => cli,
+        Err(err) => {
+            if err.use_stderr() {
+                eprint!("{}", report::sanitize_terminal(&err.render().to_string()));
+                return ExitCode::FAILURE;
+            }
+            let _ = err.print();
+            return ExitCode::SUCCESS;
+        }
+    };
+    let text = match explain::read_report_input(cli.from.as_deref()) {
+        Ok(text) => text,
+        Err(err) => {
+            eprintln!(
+                "tmt: error: {}",
+                report::sanitize_terminal(&format!("{err:#}"))
+            );
+            return ExitCode::FAILURE;
+        }
+    };
+    let findings = match explain::parse_findings(&text) {
+        Ok(findings) => findings,
+        Err(err) => {
+            eprintln!(
+                "tmt: error: {}",
+                report::sanitize_terminal(&format!("{err:#}"))
+            );
+            return ExitCode::FAILURE;
+        }
+    };
+    let found = match explain::resolve_finding(&findings, &cli.id) {
+        Ok(found) => found,
+        Err(err) => {
+            eprintln!(
+                "tmt: error: {}",
+                report::sanitize_terminal(&format!("{err:#}"))
+            );
+            return ExitCode::FAILURE;
+        }
+    };
+    match cli.format {
+        ExplainFormat::Text => print!("{}", explain::render_explanation_text(found)),
+        ExplainFormat::Json => println!("{}", explain::render_explanation_json(found)),
+    }
+    ExitCode::SUCCESS
 }
 
 /// Targeted mutation testing: finds the wrong implementations your tests would let
@@ -334,6 +411,15 @@ struct Cli {
     /// Save this run's findings to a baseline file for future `--baseline` runs.
     #[arg(long, value_name = "FILE", help_heading = HEADING_OUTPUT)]
     write_baseline: Option<PathBuf>,
+
+    /// Write Rust `#[test] #[ignore]` stubs for findings to a new file (refuses to overwrite).
+    #[arg(
+        long,
+        value_name = "FILE",
+        conflicts_with = "list",
+        help_heading = HEADING_OUTPUT
+    )]
+    emit_todos: Option<PathBuf>,
 
     /// Shorthand for `--format json`.
     #[arg(
@@ -799,8 +885,33 @@ fn exit_interrupted(checkpoint: bool) -> ExitCode {
     ExitCode::from(targeted_mutation::interrupt::exit_code())
 }
 
+fn emit_todos_if_requested(path: Option<&std::path::Path>, reports: &[report::Report]) -> Result<()> {
+    let Some(path) = path else {
+        return Ok(());
+    };
+    let written = explain::write_todo_stubs(path, reports)?;
+    if written == 0 {
+        eprintln!(
+            "tmt: no findings; skipped writing {}",
+            report::sanitize_inline(&path.display().to_string())
+        );
+    } else {
+        eprintln!(
+            "tmt: wrote {written} test stub(s) to {}",
+            report::sanitize_inline(&path.display().to_string())
+        );
+    }
+    Ok(())
+}
+
 fn main() -> ExitCode {
     targeted_mutation::interrupt::install();
+    let raw_args = arguments(std::env::args_os());
+    if raw_args.get(1).is_some_and(|first| first == "explain") {
+        let mut explain_args = raw_args;
+        explain_args.remove(1);
+        return run_explain(explain_args);
+    }
     let cli = match parse_cli(std::env::args_os()) {
         Ok(cli) => cli,
         Err(code) => return code,
@@ -888,7 +999,13 @@ fn main() -> ExitCode {
         Ok(member_options)
     };
     if output_format == OutputFormat::Jsonl {
-        return stream_reports(&options, &cli.package, is_workspace, per_package);
+        return stream_reports(
+            &options,
+            &cli.package,
+            is_workspace,
+            cli.emit_todos.as_deref(),
+            per_package,
+        );
     }
     if is_workspace {
         let members = match driver::run_packages_with(&options, &cli.package, per_package) {
@@ -897,7 +1014,7 @@ fn main() -> ExitCode {
                 if targeted_mutation::interrupt::is_interrupted()
                     || targeted_mutation::interrupt::is_interrupted_err(&err) =>
             {
-                let _ = show_workspace(vec![], output_format, show_unreached, true);
+                let _ = show_workspace(vec![], output_format, show_unreached, true, None);
                 return exit_interrupted(checkpoint_used.get());
             }
             Err(err) => {
@@ -912,7 +1029,13 @@ fn main() -> ExitCode {
             || members
                 .iter()
                 .any(|(_, res)| res.as_ref().is_ok_and(|r| r.interrupted));
-        let code = show_workspace(members, output_format, show_unreached, interrupted);
+        let code = show_workspace(
+            members,
+            output_format,
+            show_unreached,
+            interrupted,
+            (!interrupted).then_some(cli.emit_todos.as_deref()).flatten(),
+        );
         if interrupted {
             return exit_interrupted(checkpoint_used.get());
         }
@@ -924,6 +1047,15 @@ fn main() -> ExitCode {
             if result.interrupted || targeted_mutation::interrupt::is_interrupted() {
                 exit_interrupted(options.checkpoint)
             } else {
+                if let Err(err) =
+                    emit_todos_if_requested(cli.emit_todos.as_deref(), std::slice::from_ref(&result))
+                {
+                    eprintln!(
+                        "tmt: error: {}",
+                        report::sanitize_terminal(&format!("{err:#}"))
+                    );
+                    return ExitCode::FAILURE;
+                }
                 ExitCode::from(report_exit(&result))
             }
         }
@@ -1030,11 +1162,13 @@ fn stream_reports(
     options: &driver::Options,
     packages: &[String],
     workspace: bool,
+    emit_todos: Option<&std::path::Path>,
     options_for_package: impl FnMut(&str, &driver::Options) -> Result<driver::Options>,
 ) -> ExitCode {
     use std::io::Write as _;
     let mut stdout = std::io::stdout().lock();
     let mut status = (0, 0);
+    let mut collected = Vec::new();
     let mut emit = |name: String, result: anyhow::Result<report::Report>| -> anyhow::Result<()> {
         let mut interrupted = false;
         let (record, rank) = match result {
@@ -1055,6 +1189,9 @@ fn stream_reports(
                     "package": result.package,
                 });
                 record["report"] = report_json(&result);
+                if emit_todos.is_some() {
+                    collected.push(result);
+                }
                 (record, (priority, code))
             }
             Err(err) => {
@@ -1109,6 +1246,13 @@ fn stream_reports(
     if targeted_mutation::interrupt::is_interrupted() {
         return exit_interrupted(options.checkpoint);
     }
+    if let Err(err) = emit_todos_if_requested(emit_todos, &collected) {
+        eprintln!(
+            "tmt: error: {}",
+            report::sanitize_terminal(&format!("{err:#}"))
+        );
+        return ExitCode::FAILURE;
+    }
     ExitCode::from(status.1)
 }
 
@@ -1117,6 +1261,7 @@ fn show_workspace(
     format: OutputFormat,
     show_unreached: bool,
     interrupted: bool,
+    emit_todos: Option<&std::path::Path>,
 ) -> ExitCode {
     let mut reports = vec![];
     let mut errors = vec![];
@@ -1192,6 +1337,15 @@ fn show_workspace(
             );
         }
         OutputFormat::Jsonl => unreachable!("jsonl output is streamed by stream_reports"),
+    }
+    if !interrupted
+        && let Err(err) = emit_todos_if_requested(emit_todos, &reports)
+    {
+        eprintln!(
+            "tmt: error: {}",
+            report::sanitize_terminal(&format!("{err:#}"))
+        );
+        return ExitCode::FAILURE;
     }
     ExitCode::from(if has_errors {
         1
