@@ -1,8 +1,27 @@
 use std::sync::{Mutex, mpsc};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const UPDATE_INTERVAL: Duration = Duration::from_secs(5);
+
+fn format_eta(completed: usize, total: usize, elapsed: Duration) -> String {
+    if completed == 0 || completed >= total {
+        return String::new();
+    }
+    let elapsed_secs = elapsed.as_secs_f64();
+    if elapsed_secs < 0.01 {
+        return String::new();
+    }
+    let remaining = (total - completed) as f64 * (elapsed_secs / completed as f64);
+    let secs = remaining.round() as u64;
+    if secs < 60 {
+        format!(", ~{secs}s remaining")
+    } else if secs < 3600 {
+        format!(", ~{}m{}s remaining", secs / 60, secs % 60)
+    } else {
+        format!(", ~{}h{}m remaining", secs / 3600, (secs % 3600) / 60)
+    }
+}
 
 pub(crate) enum Outcome {
     Failed,
@@ -48,9 +67,11 @@ pub(crate) fn track<T>(
     total: usize,
     run: impl FnOnce(&Progress) -> T,
 ) -> T {
+    let started = Instant::now();
     track_with_reporter(enabled, total, UPDATE_INTERVAL, run, |counts| {
+        let eta = format_eta(counts.completed(), total, started.elapsed());
         eprintln!(
-            "tmt: {label}: {}/{total} completed ({} failed, {} timed out, {} survived, {} unevaluated)",
+            "tmt: {label}: {}/{total} completed ({} failed, {} timed out, {} survived, {} unevaluated{eta})",
             counts.completed(),
             counts.failed,
             counts.timed_out,
@@ -65,9 +86,11 @@ pub(crate) fn track_baselines<T>(
     total: usize,
     run: impl FnOnce(&Progress) -> T,
 ) -> T {
+    let started = Instant::now();
     track_with_reporter(enabled, total, UPDATE_INTERVAL, run, |counts| {
+        let eta = format_eta(counts.completed(), total, started.elapsed());
         eprintln!(
-            "tmt: baselines: {}/{total} completed ({} failed)",
+            "tmt: baselines: {}/{total} completed ({} failed{eta})",
             counts.completed(),
             counts.failed
         );
@@ -79,9 +102,11 @@ pub(crate) fn track_timeout_rechecks<T>(
     total: usize,
     run: impl FnOnce(&Progress) -> T,
 ) -> T {
+    let started = Instant::now();
     track_with_reporter(enabled, total, UPDATE_INTERVAL, run, |counts| {
+        let eta = format_eta(counts.completed(), total, started.elapsed());
         eprintln!(
-            "tmt: serial timeout rechecks: {}/{} completed ({} pending, {} confirmed, {} recovered, {} unevaluated)",
+            "tmt: serial timeout rechecks: {}/{} completed ({} pending, {} confirmed, {} recovered, {} unevaluated{eta})",
             counts.completed(),
             total,
             total - counts.completed(),
@@ -215,5 +240,24 @@ mod tests {
         });
         assert!(result.is_err());
         assert_eq!(seen.try_iter().last().unwrap().failed, 1);
+    }
+
+    #[test]
+    fn format_eta_handles_boundaries_and_units() {
+        assert_eq!(format_eta(0, 10, Duration::from_secs(5)), "");
+        assert_eq!(format_eta(10, 10, Duration::from_secs(5)), "");
+        assert_eq!(format_eta(1, 10, Duration::from_millis(1)), "");
+        assert_eq!(
+            format_eta(2, 10, Duration::from_secs(4)),
+            ", ~16s remaining"
+        );
+        assert_eq!(
+            format_eta(1, 10, Duration::from_secs(10)),
+            ", ~1m30s remaining"
+        );
+        assert_eq!(
+            format_eta(1, 100, Duration::from_secs(60)),
+            ", ~1h39m remaining"
+        );
     }
 }

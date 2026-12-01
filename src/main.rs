@@ -142,7 +142,7 @@ fn run_explain(args: Vec<std::ffi::OsString>) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let found = match explain::resolve_finding(&findings, &cli.id) {
+    let found = match explain::resolve_findings(&findings, &cli.id) {
         Ok(found) => found,
         Err(err) => {
             eprintln!(
@@ -153,8 +153,31 @@ fn run_explain(args: Vec<std::ffi::OsString>) -> ExitCode {
         }
     };
     match cli.format {
-        ExplainFormat::Text => print!("{}", explain::render_explanation_text(found)),
-        ExplainFormat::Json => println!("{}", explain::render_explanation_json(found)),
+        ExplainFormat::Text => {
+            for (idx, item) in found.iter().enumerate() {
+                if idx > 0 {
+                    println!();
+                }
+                print!("{}", explain::render_explanation_text(item));
+            }
+        }
+        ExplainFormat::Json => {
+            if found.len() == 1 {
+                println!("{}", explain::render_explanation_json(found[0]));
+            } else {
+                let items: Vec<serde_json::Value> = found
+                    .iter()
+                    .map(|f| {
+                        serde_json::from_str(&explain::render_explanation_json(f))
+                            .expect("finding explanation parses")
+                    })
+                    .collect();
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&items).expect("finding list serialises")
+                );
+            }
+        }
     }
     ExitCode::SUCCESS
 }

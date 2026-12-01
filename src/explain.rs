@@ -186,32 +186,31 @@ pub fn parse_findings(text: &str) -> Result<Vec<ExplainedFinding>> {
 }
 
 /// Resolves `query` against `findings` with strict precedence:
-/// 1. Exact `finding.id` match
-/// 2. Exact `file:line:column` site match
-/// 3. Unique `finding.id` prefix match
-pub fn resolve_finding<'a>(
+/// 1. Exact `finding.id` match (returns all findings sharing that ID, e.g. multi-variant rounding/clamp sites)
+/// 2. Exact `file:line:column` site match (ambiguous if multiple distinct IDs share the site)
+/// 3. Unique `finding.id` prefix match (ambiguous if multiple distinct IDs match)
+pub fn resolve_findings<'a>(
     findings: &'a [ExplainedFinding],
     query: &str,
-) -> Result<&'a ExplainedFinding> {
+) -> Result<Vec<&'a ExplainedFinding>> {
     let query = query.trim();
     if query.is_empty() {
         bail!("finding id or site must not be empty");
     }
 
     let exact_id: Vec<&ExplainedFinding> = findings.iter().filter(|f| f.id() == query).collect();
-    if exact_id.len() == 1 {
-        return Ok(exact_id[0]);
-    }
-    if exact_id.len() > 1 {
-        return Err(ambiguous_error(query, &exact_id));
+    if !exact_id.is_empty() {
+        return Ok(exact_id);
     }
 
     let exact_site: Vec<&ExplainedFinding> =
         findings.iter().filter(|f| f.site() == query).collect();
-    if exact_site.len() == 1 {
-        return Ok(exact_site[0]);
-    }
-    if exact_site.len() > 1 {
+    if !exact_site.is_empty() {
+        let distinct_ids: std::collections::BTreeSet<&str> =
+            exact_site.iter().map(|f| f.id()).collect();
+        if distinct_ids.len() == 1 {
+            return Ok(exact_site);
+        }
         return Err(ambiguous_error(query, &exact_site));
     }
 
@@ -219,10 +218,12 @@ pub fn resolve_finding<'a>(
         .iter()
         .filter(|f| !f.id().is_empty() && f.id().starts_with(query))
         .collect();
-    if prefix_id.len() == 1 {
-        return Ok(prefix_id[0]);
-    }
-    if prefix_id.len() > 1 {
+    if !prefix_id.is_empty() {
+        let distinct_ids: std::collections::BTreeSet<&str> =
+            prefix_id.iter().map(|f| f.id()).collect();
+        if distinct_ids.len() == 1 {
+            return Ok(prefix_id);
+        }
         return Err(ambiguous_error(query, &prefix_id));
     }
 
@@ -231,6 +232,15 @@ pub fn resolve_finding<'a>(
         report::sanitize_inline(query),
         findings.len()
     )
+}
+
+/// Convenience wrapper returning a single resolved finding (first when multiple findings
+/// share the same ID).
+pub fn resolve_finding<'a>(
+    findings: &'a [ExplainedFinding],
+    query: &str,
+) -> Result<&'a ExplainedFinding> {
+    resolve_findings(findings, query).map(|mut list| list.remove(0))
 }
 
 fn ambiguous_error(query: &str, matches: &[&ExplainedFinding]) -> anyhow::Error {
