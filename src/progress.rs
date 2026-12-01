@@ -4,15 +4,16 @@ use std::time::{Duration, Instant};
 
 const UPDATE_INTERVAL: Duration = Duration::from_secs(5);
 
-fn format_eta(completed: usize, total: usize, elapsed: Duration) -> String {
-    if completed == 0 || completed >= total {
+fn format_eta(completed: usize, cached: usize, total: usize, elapsed: Duration) -> String {
+    let executed = completed.saturating_sub(cached);
+    if executed == 0 || completed >= total {
         return String::new();
     }
     let elapsed_secs = elapsed.as_secs_f64();
     if elapsed_secs < 0.01 {
         return String::new();
     }
-    let remaining = (total - completed) as f64 * (elapsed_secs / completed as f64);
+    let remaining = (total - completed) as f64 * (elapsed_secs / executed as f64);
     let secs = remaining.round() as u64;
     if secs < 60 {
         format!(", ~{secs}s remaining")
@@ -36,6 +37,7 @@ struct Counts {
     timed_out: usize,
     survived: usize,
     unable: usize,
+    cached: usize,
 }
 
 impl Counts {
@@ -48,6 +50,14 @@ pub(crate) struct Progress(Option<Mutex<Counts>>);
 
 impl Progress {
     pub(crate) fn complete(&self, outcome: Outcome) {
+        self.record(outcome, false);
+    }
+
+    pub(crate) fn complete_cached(&self, outcome: Outcome) {
+        self.record(outcome, true);
+    }
+
+    fn record(&self, outcome: Outcome, cached: bool) {
         if let Some(counts) = &self.0 {
             let mut counts = counts.lock().unwrap();
             let counter = match outcome {
@@ -57,6 +67,9 @@ impl Progress {
                 Outcome::Unable => &mut counts.unable,
             };
             *counter += 1;
+            if cached {
+                counts.cached += 1;
+            }
         }
     }
 }
@@ -69,7 +82,7 @@ pub(crate) fn track<T>(
 ) -> T {
     let started = Instant::now();
     track_with_reporter(enabled, total, UPDATE_INTERVAL, run, |counts| {
-        let eta = format_eta(counts.completed(), total, started.elapsed());
+        let eta = format_eta(counts.completed(), counts.cached, total, started.elapsed());
         eprintln!(
             "tmt: {label}: {}/{total} completed ({} failed, {} timed out, {} survived, {} unevaluated{eta})",
             counts.completed(),
@@ -88,7 +101,7 @@ pub(crate) fn track_baselines<T>(
 ) -> T {
     let started = Instant::now();
     track_with_reporter(enabled, total, UPDATE_INTERVAL, run, |counts| {
-        let eta = format_eta(counts.completed(), total, started.elapsed());
+        let eta = format_eta(counts.completed(), counts.cached, total, started.elapsed());
         eprintln!(
             "tmt: baselines: {}/{total} completed ({} failed{eta})",
             counts.completed(),
@@ -104,7 +117,7 @@ pub(crate) fn track_timeout_rechecks<T>(
 ) -> T {
     let started = Instant::now();
     track_with_reporter(enabled, total, UPDATE_INTERVAL, run, |counts| {
-        let eta = format_eta(counts.completed(), total, started.elapsed());
+        let eta = format_eta(counts.completed(), counts.cached, total, started.elapsed());
         eprintln!(
             "tmt: serial timeout rechecks: {}/{} completed ({} pending, {} confirmed, {} recovered, {} unevaluated{eta})",
             counts.completed(),
@@ -244,19 +257,26 @@ mod tests {
 
     #[test]
     fn format_eta_handles_boundaries_and_units() {
-        assert_eq!(format_eta(0, 10, Duration::from_secs(5)), "");
-        assert_eq!(format_eta(10, 10, Duration::from_secs(5)), "");
-        assert_eq!(format_eta(1, 10, Duration::from_millis(1)), "");
+        assert_eq!(format_eta(0, 0, 10, Duration::from_secs(5)), "");
+        assert_eq!(format_eta(10, 0, 10, Duration::from_secs(5)), "");
+        assert_eq!(format_eta(1, 0, 10, Duration::from_millis(1)), "");
+        // Cached checkpoint replays must not fabricate a near-zero ETA before any real run completes.
+        assert_eq!(format_eta(8, 8, 10, Duration::from_secs(1)), "");
+        // 8 cached + 1 executed in 5s => 1 remaining takes ~5s (not 1 * 5/9 ~= 1s).
         assert_eq!(
-            format_eta(2, 10, Duration::from_secs(4)),
+            format_eta(9, 8, 10, Duration::from_secs(5)),
+            ", ~5s remaining"
+        );
+        assert_eq!(
+            format_eta(2, 0, 10, Duration::from_secs(4)),
             ", ~16s remaining"
         );
         assert_eq!(
-            format_eta(1, 10, Duration::from_secs(10)),
+            format_eta(1, 0, 10, Duration::from_secs(10)),
             ", ~1m30s remaining"
         );
         assert_eq!(
-            format_eta(1, 100, Duration::from_secs(60)),
+            format_eta(1, 0, 100, Duration::from_secs(60)),
             ", ~1h39m remaining"
         );
     }

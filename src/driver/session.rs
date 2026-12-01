@@ -1024,7 +1024,13 @@ impl Session {
                     (0..jobs.len())
                         .map(|i| {
                             Ok(checkpoint
-                                .map(|phase| phase.get::<JobResult>(i))
+                                .map(|phase| {
+                                    let res = phase.get::<JobResult>(i)?;
+                                    if res.is_some() {
+                                        phase.mark_reused();
+                                    }
+                                    Ok::<_, anyhow::Error>(res)
+                                })
                                 .transpose()?
                                 .flatten()
                                 .unwrap_or_else(JobResult::not_evaluated))
@@ -1078,7 +1084,10 @@ pub(super) fn evaluate_jobs(
                 .transpose()?
                 .flatten()
             {
-                progress.complete(cached.progress_outcome());
+                if let Some(phase) = checkpoint {
+                    phase.mark_reused();
+                }
+                progress.complete_cached(cached.progress_outcome());
                 return Ok((cached, false));
             }
             let mut result = run(index, sharing)?;

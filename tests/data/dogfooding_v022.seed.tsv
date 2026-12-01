@@ -1,0 +1,13 @@
+SarifPath	FindingCategory	IgnoreLikelyEq	OutputFormat	ExplainQuery
+relative_plain	input_gap	false	text	exact_id
+relative_special_chars	untested_change	false	sarif	file_line_unique
+relative_dot_norm	assertion_gap	false	sarif	file_line_col
+abs_posix	survivor	false	sarif	id_prefix
+win_drive	input_gap	false	sarif	exact_id
+win_unc	assertion_gap	false	sarif	file_line_col
+escaping_dotdot	untested_change	false	sarif	file_line_ambiguous
+relative_plain	likely_eq_single	false	text	file_line_unique
+relative_plain	likely_eq_single	true	markdown_summary	file_line_unique
+relative_plain	likely_eq_weakened	true	markdown	file_line_col
+relative_plain	likely_eq_bundled	true	text	file_line_ambiguous
+relative_plain	survivor	false	markdown_summary	exact_id

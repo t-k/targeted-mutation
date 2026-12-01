@@ -1,0 +1,5 @@
+SarifPath: relative_plain, relative_special_chars, relative_dot_norm, abs_posix, win_drive, win_unc, escaping_dotdot
+FindingCategory: input_gap, assertion_gap, survivor, untested_change, likely_eq_single, likely_eq_weakened, likely_eq_bundled
+IgnoreLikelyEq: false, true
+OutputFormat: text, markdown, markdown_summary, sarif
+ExplainQuery: exact_id, file_line_col, file_line_unique, file_line_ambiguous, id_prefix

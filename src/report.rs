@@ -180,6 +180,19 @@ impl Finding {
         }) = self;
         likely_equivalent.as_ref()
     }
+
+    pub fn survivor_count(&self) -> u128 {
+        match self {
+            Finding::InputGap {
+                survivor_count,
+                survivors,
+                ..
+            } => (*survivor_count).max(survivors.len() as u128),
+            Finding::AssertionGap { survivors, .. } | Finding::Survivor { survivors, .. } => {
+                survivors.len() as u128
+            }
+        }
+    }
 }
 
 /// What decides which code cargo compiles, as given on the command line.
@@ -561,6 +574,10 @@ pub struct Candidate {
     pub edits: Vec<CandidateEdit>,
 }
 
+fn is_zero(n: &usize) -> bool {
+    *n == 0
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct Report {
     pub schema_version: u32,
@@ -610,6 +627,9 @@ pub struct Report {
     pub findings: Vec<Finding>,
     /// Findings left out because of a `// tmt:ignore` comment or the baseline.
     pub suppressed: usize,
+    /// Number of candidate outcomes reused from a `--checkpoint` file during this run.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub checkpoint_reused: usize,
     /// Path to the baseline file applied during this run, if any.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub baseline: Option<PathBuf>,
@@ -656,6 +676,7 @@ impl Default for Report {
             wrapper_grace_outcomes: None,
             findings: Vec::new(),
             suppressed: 0,
+            checkpoint_reused: 0,
             baseline: None,
             unassessed_test_changes: Vec::new(),
             unreached: Vec::new(),
@@ -716,10 +737,48 @@ impl Report {
         });
     }
 
+    /// Whether `at` matches a weakened-test location from `--since`.
+    pub fn is_weakened(&self, at: &Location) -> bool {
+        self.weakened.iter().any(|before| {
+            (before.file.as_str(), before.line, before.column)
+                == (at.file.as_str(), at.line, at.column)
+        })
+    }
+
+    /// Number of findings annotated as statically `likely_equivalent`.
+    pub fn likely_equivalent_count(&self) -> usize {
+        self.findings
+            .iter()
+            .filter(|f| f.likely_equivalent().is_some())
+            .count()
+    }
+
+    /// Whether a finding may be excluded from the exit-code gate under
+    /// `--ignore-likely-equivalent`. Weakened tests and bundled multi-edit findings
+    /// are never ignorable.
+    pub fn is_likely_equivalent_ignorable(&self, finding: &Finding) -> bool {
+        finding.likely_equivalent().is_some()
+            && !self.is_weakened(finding.at())
+            && finding.survivor_count() <= 1
+    }
+
     /// Whether the run found something to act on: a gap, an unstable prediction, or an
     /// audit discrepancy (which means the report cannot be trusted as it stands).
     pub fn has_gaps(&self) -> bool {
-        !self.findings.is_empty()
+        self.has_gaps_with_options(false)
+    }
+
+    /// Like [`Report::has_gaps`], optionally excluding single-edit non-weakened
+    /// `likely_equivalent` findings from the exit-code gate.
+    pub fn has_gaps_with_options(&self, ignore_likely_equivalent: bool) -> bool {
+        let has_findings = if ignore_likely_equivalent {
+            self.findings
+                .iter()
+                .any(|f| !self.is_likely_equivalent_ignorable(f))
+        } else {
+            !self.findings.is_empty()
+        };
+        has_findings
             || !self.unstable.is_empty()
             || self.audit.as_ref().is_some_and(|audit| {
                 !audit.disagreements.is_empty()
@@ -1946,21 +2005,28 @@ pub fn workspace_sarif_interrupted(
 
 /// A path as the URI reference SARIF wants: `/` between its parts, and in the parts
 /// every byte that is not plainly allowed in one (a space, `#`, `%`, what is not ASCII)
-/// written as `%XX`.
-fn sarif_uri(prefix: &str, file: &str) -> String {
+/// written as `%XX`. Rejects absolute paths, Windows drive letters, UNC paths, Windows
+/// root-relative paths, and `..` segments that escape the repository root.
+fn sarif_uri(prefix: &str, file: &str) -> Option<String> {
     sarif_uri_for(prefix, file, cfg!(windows))
 }
 
-fn sarif_uri_for(prefix: &str, file: &str, backslash_is_separator: bool) -> String {
-    let mut uri = String::new();
-    for byte in prefix.bytes().chain(file.bytes()) {
-        let byte = if backslash_is_separator && byte == b'\\' {
-            b'/'
-        } else {
-            byte
-        };
+fn is_non_relative_sarif_path(raw: &str, backslash_is_separator: bool) -> bool {
+    if raw.starts_with('/') || raw.starts_with("\\\\") {
+        return true;
+    }
+    if backslash_is_separator && raw.starts_with('\\') {
+        return true;
+    }
+    let bytes = raw.as_bytes();
+    bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':'
+}
+
+fn encode_sarif_segment(segment: &str) -> String {
+    let mut uri = String::with_capacity(segment.len());
+    for byte in segment.bytes() {
         match byte {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' | b'/' => {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => {
                 uri.push(byte as char)
             }
             _ => uri.push_str(&format!("%{byte:02X}")),
@@ -1969,12 +2035,75 @@ fn sarif_uri_for(prefix: &str, file: &str, backslash_is_separator: bool) -> Stri
     uri
 }
 
+fn sarif_uri_for(prefix: &str, file: &str, backslash_is_separator: bool) -> Option<String> {
+    if file.is_empty()
+        || is_non_relative_sarif_path(prefix, backslash_is_separator)
+        || is_non_relative_sarif_path(file, backslash_is_separator)
+    {
+        return None;
+    }
+    let combined = if prefix.is_empty() {
+        std::borrow::Cow::Borrowed(file)
+    } else {
+        let sep = if prefix.ends_with('/') || (backslash_is_separator && prefix.ends_with('\\')) {
+            ""
+        } else {
+            "/"
+        };
+        std::borrow::Cow::Owned(format!("{prefix}{sep}{file}"))
+    };
+    let mut segments: Vec<String> = Vec::new();
+    for raw_seg in combined.split(|c| c == '/' || (backslash_is_separator && c == '\\')) {
+        if raw_seg.is_empty() || raw_seg == "." {
+            continue;
+        }
+        if raw_seg == ".." {
+            segments.pop()?;
+            continue;
+        }
+        segments.push(encode_sarif_segment(raw_seg));
+    }
+    if segments.is_empty() {
+        return None;
+    }
+    Some(segments.join("/"))
+}
+
+fn sarif_result(
+    rule_id: &str,
+    level: &str,
+    text: String,
+    fingerprint: Option<&str>,
+    prefix: &str,
+    at: &Location,
+) -> serde_json::Value {
+    let mut result = serde_json::json!({
+        "ruleId": rule_id,
+        "level": level,
+        "message": { "text": text },
+    });
+    if let Some(id) = fingerprint {
+        // What the service tells a finding of one run from that of another by.
+        result["partialFingerprints"] = serde_json::json!({ "tmtFindingId/v2": id });
+    }
+    if let Some(uri) = sarif_uri(prefix, &at.file) {
+        result["locations"] = serde_json::json!([{
+            "physicalLocation": {
+                "artifactLocation": { "uri": uri },
+                "region": { "startLine": at.line, "startColumn": at.column }
+            }
+        }]);
+    }
+    result
+}
+
 fn sarif_tool() -> serde_json::Value {
     serde_json::json!({ "driver": {
         "name": "tmt",
         "rules": [
             { "id": "input-gap", "shortDescription": { "text": "No test input tells this mutant from the original" } },
             { "id": "assertion-gap", "shortDescription": { "text": "Tests run the mutated code and still pass" } },
+            { "id": "untested-change", "shortDescription": { "text": "Changed code since the base revision has surviving mutants" } },
             { "id": "survivor", "shortDescription": { "text": "A mutant built on its own passes every test; why is not known" } },
             { "id": "unstable-prediction", "shortDescription": { "text": "A predicted survivor failed when re-run; tests may be non-deterministic" } },
             { "id": "weakened-test", "shortDescription": { "text": "Tests since the base revision stopped catching a mutant in unchanged code" } },
@@ -2002,96 +2131,65 @@ fn sarif_run(report: &Report) -> serde_json::Value {
             let rule = match kind {
                 "INPUT GAP" => "input-gap",
                 "ASSERTION GAP" => "assertion-gap",
+                "UNTESTED CHANGE" => "untested-change",
                 _ => "survivor",
             };
             let text = format!("`{}`: {}", at.code, finding_body(finding, false).join("; "));
-            serde_json::json!({
-                "ruleId": rule,
-                "level": "warning",
-                "message": { "text": text },
-                // What the service tells a finding of one run from that of another by.
-                "partialFingerprints": { "tmtFindingId/v2": at.id },
-                "locations": [{
-                    "physicalLocation": {
-                        "artifactLocation": { "uri": sarif_uri(prefix, &at.file) },
-                        "region": { "startLine": at.line, "startColumn": at.column }
-                    }
-                }]
-            })
+            sarif_result(rule, "warning", text, Some(&at.id), prefix, at)
         })
         .collect();
     for at in &report.unstable {
-        results.push(serde_json::json!({
-            "ruleId": "unstable-prediction",
-            "level": "error",
-            "message": {
-                "text": format!(
-                    "`{}`: trace predicted a survivor, but the re-run failed (tests may not be deterministic)",
-                    at.code
-                )
-            },
-            "locations": [{
-                "physicalLocation": {
-                    "artifactLocation": { "uri": sarif_uri(prefix, &at.file) },
-                    "region": { "startLine": at.line, "startColumn": at.column }
-                }
-            }]
-        }));
+        results.push(sarif_result(
+            "unstable-prediction",
+            "error",
+            format!(
+                "`{}`: trace predicted a survivor, but the re-run failed (tests may not be deterministic)",
+                at.code
+            ),
+            None,
+            prefix,
+            at,
+        ));
     }
     for at in &report.weakened {
-        results.push(serde_json::json!({
-            "ruleId": "weakened-test",
-            "level": "warning",
-            "message": {
-                "text": format!(
-                    "`{}`: mutant in unchanged code now survives after test changes",
-                    at.code
-                )
-            },
-            "locations": [{
-                "physicalLocation": {
-                    "artifactLocation": { "uri": sarif_uri(prefix, &at.file) },
-                    "region": { "startLine": at.line, "startColumn": at.column }
-                }
-            }]
-        }));
+        results.push(sarif_result(
+            "weakened-test",
+            "warning",
+            format!(
+                "`{}`: mutant in unchanged code now survives after test changes",
+                at.code
+            ),
+            None,
+            prefix,
+            at,
+        ));
     }
     if let Some(audit) = &report.audit {
         for at in &audit.disagreements {
-            results.push(serde_json::json!({
-                "ruleId": "audit-disagreement",
-                "level": "error",
-                "message": {
-                    "text": format!(
-                        "`{}`: survived selective tests, but failed when audited against all tests",
-                        at.code
-                    )
-                },
-                "locations": [{
-                    "physicalLocation": {
-                        "artifactLocation": { "uri": sarif_uri(prefix, &at.file) },
-                        "region": { "startLine": at.line, "startColumn": at.column }
-                    }
-                }]
-            }));
+            results.push(sarif_result(
+                "audit-disagreement",
+                "error",
+                format!(
+                    "`{}`: survived selective tests, but failed when audited against all tests",
+                    at.code
+                ),
+                None,
+                prefix,
+                at,
+            ));
         }
         for diff in &audit.source_disagreements {
-            results.push(serde_json::json!({
-                "ruleId": "audit-disagreement",
-                "level": "error",
-                "message": {
-                    "text": format!(
-                        "`{}` ({}): {} as a probe, {} built from source",
-                        diff.at.code, diff.mutant, diff.as_probe, diff.built
-                    )
-                },
-                "locations": [{
-                    "physicalLocation": {
-                        "artifactLocation": { "uri": sarif_uri(prefix, &diff.at.file) },
-                        "region": { "startLine": diff.at.line, "startColumn": diff.at.column }
-                    }
-                }]
-            }));
+            results.push(sarif_result(
+                "audit-disagreement",
+                "error",
+                format!(
+                    "`{}` ({}): {} as a probe, {} built from source",
+                    diff.at.code, diff.mutant, diff.as_probe, diff.built
+                ),
+                None,
+                prefix,
+                &diff.at,
+            ));
         }
         for diff in &audit.trace_differences {
             let text = if diff.rerun_failed && diff.records == 0 {
@@ -2490,10 +2588,10 @@ pub fn render_text(report: &Report, show_unreached: bool) -> String {
         for line in finding_body(finding, true) {
             out.push_str(&format!("  {line}\n"));
         }
-        if report.weakened.iter().any(|before| {
-            (before.file.as_str(), before.line, before.column)
-                == (at.file.as_str(), at.line, at.column)
-        }) {
+        if !at.id.is_empty() {
+            out.push_str(&format!("  id: {}\n", sanitize_inline(&at.id)));
+        }
+        if report.is_weakened(at) {
             out.push_str(&format!(
                 "  the tests as they were at {} found this out: a change to the tests lets it through\n",
                 sanitize_inline(short_revision(
@@ -2558,6 +2656,10 @@ pub fn render_text(report: &Report, show_unreached: bool) -> String {
             ", {unexplained} survivors of mutants built on their own"
         ));
     }
+    let likely_equivalent = report.likely_equivalent_count();
+    if likely_equivalent > 0 {
+        out.push_str(&format!(" ({likely_equivalent} likely-equivalent)"));
+    }
     if !report.timeout_rechecks.is_empty() {
         let rechecks = &report.timeout_rechecks;
         out.push_str(&format!(
@@ -2567,6 +2669,12 @@ pub fn render_text(report: &Report, show_unreached: bool) -> String {
     }
     if report.suppressed > 0 {
         out.push_str(&format!(", {} findings suppressed", report.suppressed));
+    }
+    if report.checkpoint_reused > 0 {
+        out.push_str(&format!(
+            ", {} reused from checkpoint",
+            report.checkpoint_reused
+        ));
     }
     if report.skipped_sites > 0 {
         out.push_str(&format!(
@@ -2800,7 +2908,73 @@ fn md_table_cell(text: &str) -> String {
 /// Covers normal runs, `--list`, `--show-unreached`, `partial`/`no_sites`/`no_mutants_executed`,
 /// `interrupted`, `unstable`, `audit`, `skipped`, and `unreached_files`, keeping every count
 /// identical to [`render_text`] and JSON output.
+fn md_escape_html_tags(text: &str) -> String {
+    // Neutralize raw HTML tags (such as `</details>` in source literals) inside folded
+    // Markdown `<details>` blocks while preserving properly closed CommonMark code spans.
+    let mut out = String::with_capacity(text.len());
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'`' {
+            let start = i;
+            while i < bytes.len() && bytes[i] == b'`' {
+                i += 1;
+            }
+            let tick_len = i - start;
+            // Find a matching closing run of exact length `tick_len`.
+            let mut j = i;
+            let mut matched_end = None;
+            while j < bytes.len() {
+                if bytes[j] == b'`' {
+                    let close_start = j;
+                    while j < bytes.len() && bytes[j] == b'`' {
+                        j += 1;
+                    }
+                    if j - close_start == tick_len {
+                        matched_end = Some(j);
+                        break;
+                    }
+                } else {
+                    j += 1;
+                }
+            }
+            if let Some(end) = matched_end {
+                out.push_str(&text[start..end]);
+                i = end;
+            } else {
+                // Unmatched backticks are literal text, not a code span.
+                out.push_str(&text[start..i]);
+            }
+            continue;
+        }
+        if bytes[i] == b'<' {
+            out.push_str("&lt;");
+            i += 1;
+            continue;
+        }
+        if bytes[i] == b'>' {
+            out.push_str("&gt;");
+            i += 1;
+            continue;
+        }
+        let ch = text[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
 pub fn render_markdown(report: &Report, show_unreached: bool) -> String {
+    render_markdown_impl(report, show_unreached, false)
+}
+
+/// Renders a compact GitHub-flavored Markdown PR summary with detailed findings folded
+/// inside `<details>` blocks.
+pub fn render_markdown_summary(report: &Report, show_unreached: bool) -> String {
+    render_markdown_impl(report, show_unreached, true)
+}
+
+fn render_markdown_impl(report: &Report, show_unreached: bool, compact: bool) -> String {
     let mut out = String::new();
     out.push_str(&format!(
         "# Targeted Mutation Report: {}\n\n",
@@ -2876,8 +3050,14 @@ pub fn render_markdown(report: &Report, show_unreached: bool) -> String {
         report.sites,
         report.unreached.len()
     ));
+    let likely_equivalent = report.likely_equivalent_count();
+    let likely_suffix = if likely_equivalent > 0 {
+        format!(", {likely_equivalent} likely-equivalent")
+    } else {
+        String::new()
+    };
     out.push_str(&format!(
-        "- **Findings**: {} total ({} input gaps, {} assertion gaps, {} survivors)\n",
+        "- **Findings**: {} total ({} input gaps, {} assertion gaps, {} survivors{likely_suffix})\n",
         report.findings.len(),
         input,
         assertion,
@@ -2889,6 +3069,12 @@ pub fn render_markdown(report: &Report, show_unreached: bool) -> String {
     ));
     if report.suppressed > 0 {
         out.push_str(&format!("- **Suppressed**: {}\n", report.suppressed));
+    }
+    if report.checkpoint_reused > 0 {
+        out.push_str(&format!(
+            "- **Checkpoint reused**: {}\n",
+            report.checkpoint_reused
+        ));
     }
     if !report.timeout_rechecks.is_empty() {
         let r = &report.timeout_rechecks;
@@ -2954,7 +3140,14 @@ pub fn render_markdown(report: &Report, show_unreached: bool) -> String {
     }
 
     if !report.findings.is_empty() {
-        out.push_str(&format!("## Findings ({})\n\n", report.findings.len()));
+        if compact {
+            out.push_str(&format!(
+                "<details>\n<summary>Findings ({})</summary>\n\n",
+                report.findings.len()
+            ));
+        } else {
+            out.push_str(&format!("## Findings ({})\n\n", report.findings.len()));
+        }
         for finding in &report.findings {
             let (kind, at) = finding_parts(finding);
             let loc = format!("{}:{}:{}", at.file, at.line, at.column);
@@ -2964,12 +3157,14 @@ pub fn render_markdown(report: &Report, show_unreached: bool) -> String {
             }
             out.push_str(&format!("- **Code**: {}\n", md_code(&at.code)));
             for line in finding_body(finding, true) {
-                out.push_str(&format!("- {line}\n"));
+                let rendered_line = if compact {
+                    md_escape_html_tags(&line)
+                } else {
+                    line
+                };
+                out.push_str(&format!("- {rendered_line}\n"));
             }
-            if report.weakened.iter().any(|before| {
-                (before.file.as_str(), before.line, before.column)
-                    == (at.file.as_str(), at.line, at.column)
-            }) {
+            if report.is_weakened(at) {
                 out.push_str(&format!(
                     "- **Weakened**: tests at {} caught this; a test change lets it through\n",
                     md_code(short_revision(
@@ -2979,18 +3174,31 @@ pub fn render_markdown(report: &Report, show_unreached: bool) -> String {
             }
             out.push('\n');
         }
+        if compact {
+            out.push_str("</details>\n\n");
+        }
     }
 
     if show_unreached && !report.unreached.is_empty() {
-        out.push_str(&format!(
-            "## Unreached Sites ({})\n\n",
-            report.unreached.len()
-        ));
+        if compact {
+            out.push_str(&format!(
+                "<details>\n<summary>Unreached Sites ({})</summary>\n\n",
+                report.unreached.len()
+            ));
+        } else {
+            out.push_str(&format!(
+                "## Unreached Sites ({})\n\n",
+                report.unreached.len()
+            ));
+        }
         for at in &report.unreached {
             let loc = format!("{}:{}:{}", at.file, at.line, at.column);
             out.push_str(&format!("- {} — {}\n", md_code(&loc), md_code(&at.code)));
         }
         out.push('\n');
+        if compact {
+            out.push_str("</details>\n\n");
+        }
     }
 
     if !report.unstable.is_empty() {
@@ -3103,6 +3311,26 @@ pub fn render_workspace_markdown(
     show_unreached: bool,
     interrupted: bool,
 ) -> String {
+    render_workspace_markdown_impl(reports, errors, show_unreached, interrupted, false)
+}
+
+/// Renders a workspace run as a compact Markdown PR summary with folded `<details>` blocks.
+pub fn render_workspace_markdown_summary(
+    reports: &[Report],
+    errors: &[(String, String)],
+    show_unreached: bool,
+    interrupted: bool,
+) -> String {
+    render_workspace_markdown_impl(reports, errors, show_unreached, interrupted, true)
+}
+
+fn render_workspace_markdown_impl(
+    reports: &[Report],
+    errors: &[(String, String)],
+    show_unreached: bool,
+    interrupted: bool,
+    compact: bool,
+) -> String {
     let mut out = String::new();
     if interrupted {
         if reports.is_empty() && errors.is_empty() {
@@ -3120,7 +3348,7 @@ pub fn render_workspace_markdown(
         if idx > 0 {
             out.push_str("---\n\n");
         }
-        out.push_str(&render_markdown(report, show_unreached));
+        out.push_str(&render_markdown_impl(report, show_unreached, compact));
     }
     if !errors.is_empty() {
         if !reports.is_empty() {
@@ -3968,18 +4196,49 @@ mod tests {
 
     #[test]
     fn a_path_is_written_as_a_uri() {
-        assert_eq!(sarif_uri("", "src/lib.rs"), "src/lib.rs");
+        assert_eq!(sarif_uri("", "src/lib.rs").as_deref(), Some("src/lib.rs"));
         assert_eq!(
-            sarif_uri("crates/a-b_c/", "src/x~1.rs"),
-            "crates/a-b_c/src/x~1.rs"
+            sarif_uri("crates/a-b_c/", "src/x~1.rs").as_deref(),
+            Some("crates/a-b_c/src/x~1.rs")
+        );
+        assert_eq!(
+            sarif_uri("crates/a-b_c", "src/x~1.rs").as_deref(),
+            Some("crates/a-b_c/src/x~1.rs")
         );
         // What a URI gives a meaning of its own, or does not allow, is written as bytes.
         assert_eq!(
-            sarif_uri("my crate/", "a#b%c?.rs"),
-            "my%20crate/a%23b%25c%3F.rs"
+            sarif_uri("my crate/", "a#b%c?.rs").as_deref(),
+            Some("my%20crate/a%23b%25c%3F.rs")
         );
-        assert_eq!(sarif_uri("", "src/é.rs"), "src/%C3%A9.rs");
-        assert_eq!(sarif_uri("", r#"a\b"c.rs"#), "a%5Cb%22c.rs");
+        assert_eq!(sarif_uri("", "src/é.rs").as_deref(), Some("src/%C3%A9.rs"));
+        assert_eq!(
+            sarif_uri_for("", r#"a\b"c.rs"#, false).as_deref(),
+            Some("a%5Cb%22c.rs")
+        );
+        assert_eq!(
+            sarif_uri_for("", r#"a\b"c.rs"#, true).as_deref(),
+            Some("a/b%22c.rs")
+        );
+        // Safe dot segments normalize; escaping or non-relative paths are rejected.
+        assert_eq!(
+            sarif_uri_for("", "src/./sub/../lib.rs", false).as_deref(),
+            Some("src/lib.rs")
+        );
+        assert_eq!(sarif_uri_for("", "/etc/passwd", false), None);
+        assert_eq!(sarif_uri_for("", r"C:\foo\bar.rs", true), None);
+        assert_eq!(sarif_uri_for("", "C:/foo/bar.rs", false), None);
+        assert_eq!(sarif_uri_for("", r"\\server\share\foo.rs", true), None);
+        assert_eq!(sarif_uri_for("", r"\\server\share\foo.rs", false), None);
+        assert_eq!(sarif_uri_for("", r"\foo\bar.rs", true), None);
+        assert_eq!(sarif_uri_for("", "../outside.rs", false), None);
+        assert_eq!(
+            sarif_uri_for("crates/a/", "../../../outside.rs", false),
+            None
+        );
+        assert_eq!(
+            sarif_uri_for("crates/a/", "../b/lib.rs", false).as_deref(),
+            Some("crates/b/lib.rs")
+        );
         let report = Report {
             analysis: Analysis {
                 package_path: "my crate/".into(),
@@ -4006,10 +4265,13 @@ mod tests {
                 ["uri"],
             "my%20crate/src/a%20b.rs"
         );
-        assert_eq!(sarif_uri_for("", r#"a\b"c.rs"#, false), "a%5Cb%22c.rs");
         assert_eq!(
-            sarif_uri_for(r"crates\core\", r"src\lib.rs", true),
-            "crates/core/src/lib.rs"
+            sarif_uri_for("", r#"a\b"c.rs"#, false).as_deref(),
+            Some("a%5Cb%22c.rs")
+        );
+        assert_eq!(
+            sarif_uri_for(r"crates\core\", r"src\lib.rs", true).as_deref(),
+            Some("crates/core/src/lib.rs")
         );
     }
 
@@ -4292,7 +4554,7 @@ mod tests {
         let rules = sarif["runs"][0]["tool"]["driver"]["rules"]
             .as_array()
             .unwrap();
-        assert_eq!(rules.len(), 6);
+        assert_eq!(rules.len(), 7);
     }
 
     #[test]
@@ -4384,6 +4646,7 @@ mod tests {
             timeout_rechecks: TimeoutRechecks::default(),
             wrapper_grace_outcomes: None,
             suppressed: 0,
+            checkpoint_reused: 0,
             baseline: None,
             unassessed_test_changes: vec![],
             unreached_files: vec![],

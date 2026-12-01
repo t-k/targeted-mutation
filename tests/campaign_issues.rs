@@ -90,7 +90,10 @@ fn checkpoint_reuses_only_the_same_campaign_context() {
     incomplete.truncate(last);
     incomplete.push_str("{\"event\":\"campaign_com");
     fs::write(checkpoint_path, incomplete).unwrap();
-    assert_eq!(json(&run(), 0), first);
+    let mut resumed = json(&run(), 0);
+    assert_eq!(resumed["checkpoint_reused"], 2);
+    resumed.as_object_mut().unwrap().remove("checkpoint_reused");
+    assert_eq!(resumed, first);
     assert!(events().iter().any(|row| row["event"] == "phase_resumed"
         && row["phase"] == "source"
         && row["reused"].as_u64().unwrap() == 2));

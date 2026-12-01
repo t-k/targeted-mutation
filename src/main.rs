@@ -61,6 +61,8 @@ enum OutputFormat {
     Sarif,
     /// GitHub-flavored Markdown report with per-file summary table.
     Markdown,
+    /// Compact GitHub-flavored Markdown PR summary with folded `<details>` findings.
+    MarkdownSummary,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
@@ -444,10 +446,17 @@ struct Cli {
     )]
     emit_todos: Option<PathBuf>,
 
+    /// Exclude single-edit, non-weakened `likely_equivalent` findings from the exit-code gate.
+    ///
+    /// Findings are still reported and tallied in the summary; weakened tests and bundled
+    /// multi-edit findings are never ignored.
+    #[arg(long, help_heading = HEADING_OUTPUT)]
+    ignore_likely_equivalent: bool,
+
     /// Shorthand for `--format json`.
     #[arg(
         long,
-        conflicts_with_all = ["format", "jsonl", "sarif"],
+        conflicts_with_all = ["format", "jsonl", "sarif", "markdown_summary"],
         help_heading = HEADING_OUTPUT
     )]
     json: bool,
@@ -455,7 +464,7 @@ struct Cli {
     /// Shorthand for `--format jsonl`.
     #[arg(
         long,
-        conflicts_with_all = ["format", "json", "sarif"],
+        conflicts_with_all = ["format", "json", "sarif", "markdown_summary"],
         help_heading = HEADING_OUTPUT
     )]
     jsonl: bool,
@@ -463,10 +472,18 @@ struct Cli {
     /// Shorthand for `--format sarif`.
     #[arg(
         long,
-        conflicts_with_all = ["format", "json", "jsonl"],
+        conflicts_with_all = ["format", "json", "jsonl", "markdown_summary"],
         help_heading = HEADING_OUTPUT
     )]
     sarif: bool,
+
+    /// Shorthand for `--format markdown-summary`.
+    #[arg(
+        long,
+        conflicts_with_all = ["format", "json", "jsonl", "sarif"],
+        help_heading = HEADING_OUTPUT
+    )]
+    markdown_summary: bool,
 
     // ── Performance & Cargo Build ─────────────────────────────────────────────
     /// Mutants to run in parallel (default: 1).
@@ -605,6 +622,7 @@ impl From<OutputFormat> for config::OutputFormat {
             OutputFormat::Jsonl => Self::Jsonl,
             OutputFormat::Sarif => Self::Sarif,
             OutputFormat::Markdown => Self::Markdown,
+            OutputFormat::MarkdownSummary => Self::MarkdownSummary,
         }
     }
 }
@@ -617,6 +635,7 @@ impl From<config::OutputFormat> for OutputFormat {
             config::OutputFormat::Jsonl => Self::Jsonl,
             config::OutputFormat::Sarif => Self::Sarif,
             config::OutputFormat::Markdown => Self::Markdown,
+            config::OutputFormat::MarkdownSummary => Self::MarkdownSummary,
         }
     }
 }
@@ -649,6 +668,8 @@ impl Cli {
             Some(OutputFormat::Jsonl)
         } else if self.sarif {
             Some(OutputFormat::Sarif)
+        } else if self.markdown_summary {
+            Some(OutputFormat::MarkdownSummary)
         } else {
             None
         }
@@ -695,6 +716,7 @@ impl Cli {
             show_unreached: self.show_unreached.then_some(true),
             quiet: self.quiet.then_some(true),
             baseline: self.baseline.clone(),
+            ignore_likely_equivalent: self.ignore_likely_equivalent.then_some(true),
             jobs: self.jobs,
             baseline_jobs: self.baseline_jobs,
             baseline_timeout: self.baseline_timeout,
@@ -1026,6 +1048,7 @@ fn main() -> ExitCode {
         output_format = OutputFormat::Text;
     }
     let show_unreached = effective.show_unreached.unwrap_or(false);
+    let default_ignore_likely_equivalent = effective.ignore_likely_equivalent.unwrap_or(false);
     let options = match build_driver_options(&cli, &effective, !is_workspace) {
         Ok(options) => options,
         Err(err) => {
@@ -1037,8 +1060,14 @@ fn main() -> ExitCode {
         }
     };
     let checkpoint_used = std::cell::Cell::new(options.checkpoint);
+    let member_ignore_likely_eq =
+        std::cell::RefCell::new(std::collections::BTreeMap::<String, bool>::new());
     let per_package = |name: &str, _base: &driver::Options| -> Result<driver::Options> {
         let member_effective = resolve_settings(loaded.as_ref(), Some(name), &cli_settings)?;
+        member_ignore_likely_eq.borrow_mut().insert(
+            name.to_owned(),
+            member_effective.ignore_likely_equivalent.unwrap_or(false),
+        );
         let member_options = build_driver_options(&cli, &member_effective, true)?;
         if member_options.checkpoint {
             checkpoint_used.set(true);
@@ -1051,6 +1080,8 @@ fn main() -> ExitCode {
             &cli.package,
             is_workspace,
             cli.emit_todos.as_deref(),
+            default_ignore_likely_equivalent,
+            &member_ignore_likely_eq,
             per_package,
         );
     }
@@ -1061,7 +1092,15 @@ fn main() -> ExitCode {
                 if targeted_mutation::interrupt::is_interrupted()
                     || targeted_mutation::interrupt::is_interrupted_err(&err) =>
             {
-                let _ = show_workspace(vec![], output_format, show_unreached, true, None);
+                let _ = show_workspace(
+                    vec![],
+                    output_format,
+                    show_unreached,
+                    true,
+                    None,
+                    default_ignore_likely_equivalent,
+                    &member_ignore_likely_eq.borrow(),
+                );
                 return exit_interrupted(checkpoint_used.get());
             }
             Err(err) => {
@@ -1084,6 +1123,8 @@ fn main() -> ExitCode {
             (!interrupted)
                 .then_some(cli.emit_todos.as_deref())
                 .flatten(),
+            default_ignore_likely_equivalent,
+            &member_ignore_likely_eq.borrow(),
         );
         if interrupted {
             return exit_interrupted(checkpoint_used.get());
@@ -1106,7 +1147,7 @@ fn main() -> ExitCode {
                     );
                     return ExitCode::FAILURE;
                 }
-                ExitCode::from(report_exit(&result))
+                ExitCode::from(report_exit(&result, default_ignore_likely_equivalent))
             }
         }
         Err(err)
@@ -1140,10 +1181,10 @@ fn incomplete_source_run(result: &report::Report) -> bool {
             && (result.mutants_timed_out > 0 || result.mutants_not_evaluated > 0))
 }
 
-fn report_exit(result: &report::Report) -> u8 {
+fn report_exit(result: &report::Report, ignore_likely_equivalent: bool) -> u8 {
     if incomplete_source_run(result) {
         3
-    } else if result.has_gaps() {
+    } else if result.has_gaps_with_options(ignore_likely_equivalent) {
         2
     } else if result.evaluation == Some(report::Evaluation::NoMutantsExecuted) {
         3
@@ -1204,6 +1245,12 @@ fn show_report(result: &report::Report, format: OutputFormat, show_unreached: bo
         OutputFormat::Markdown => {
             print!("{}", report::render_markdown(result, show_unreached));
         }
+        OutputFormat::MarkdownSummary => {
+            print!(
+                "{}",
+                report::render_markdown_summary(result, show_unreached)
+            );
+        }
         OutputFormat::Jsonl => unreachable!("jsonl output is streamed by stream_reports"),
     }
 }
@@ -1213,6 +1260,8 @@ fn stream_reports(
     packages: &[String],
     workspace: bool,
     emit_todos: Option<&std::path::Path>,
+    default_ignore_likely_equivalent: bool,
+    member_ignore_likely_eq: &std::cell::RefCell<std::collections::BTreeMap<String, bool>>,
     options_for_package: impl FnMut(&str, &driver::Options) -> Result<driver::Options>,
 ) -> ExitCode {
     use std::io::Write as _;
@@ -1224,7 +1273,12 @@ fn stream_reports(
         let (record, rank) = match result {
             Ok(result) => {
                 interrupted = result.interrupted;
-                let code = report_exit(&result);
+                let ignore_le = member_ignore_likely_eq
+                    .borrow()
+                    .get(&result.package)
+                    .copied()
+                    .unwrap_or(default_ignore_likely_equivalent);
+                let code = report_exit(&result, ignore_le);
                 let priority = if incomplete_source_run(&result) {
                     3
                 } else {
@@ -1312,6 +1366,8 @@ fn show_workspace(
     show_unreached: bool,
     interrupted: bool,
     emit_todos: Option<&std::path::Path>,
+    default_ignore_likely_equivalent: bool,
+    member_ignore_likely_eq: &std::collections::BTreeMap<String, bool>,
 ) -> ExitCode {
     let mut reports = vec![];
     let mut errors = vec![];
@@ -1373,7 +1429,7 @@ fn show_workspace(
                 show_report(result, OutputFormat::Text, show_unreached);
             }
         }
-        OutputFormat::Markdown => {
+        OutputFormat::Markdown | OutputFormat::MarkdownSummary => {
             let failed: Vec<(String, String)> = errors
                 .iter()
                 .map(|error| {
@@ -1381,10 +1437,17 @@ fn show_workspace(
                     (text("package"), text("error"))
                 })
                 .collect();
-            print!(
-                "{}",
+            let rendered = if format == OutputFormat::MarkdownSummary {
+                report::render_workspace_markdown_summary(
+                    &reports,
+                    &failed,
+                    show_unreached,
+                    interrupted,
+                )
+            } else {
                 report::render_workspace_markdown(&reports, &failed, show_unreached, interrupted)
-            );
+            };
+            print!("{rendered}");
         }
         OutputFormat::Jsonl => unreachable!("jsonl output is streamed by stream_reports"),
     }
@@ -1395,13 +1458,20 @@ fn show_workspace(
         );
         return ExitCode::FAILURE;
     }
+    let exit_for = |report: &report::Report| {
+        let ignore_le = member_ignore_likely_eq
+            .get(&report.package)
+            .copied()
+            .unwrap_or(default_ignore_likely_equivalent);
+        report_exit(report, ignore_le)
+    };
     ExitCode::from(if has_errors {
         1
     } else if reports.iter().any(incomplete_source_run) {
         3
-    } else if reports.iter().any(|report| report_exit(report) == 2) {
+    } else if reports.iter().any(|report| exit_for(report) == 2) {
         2
-    } else if reports.iter().any(|report| report_exit(report) == 3) {
+    } else if reports.iter().any(|report| exit_for(report) == 3) {
         3
     } else {
         0
@@ -1722,7 +1792,7 @@ mod tests {
             package: "demo".to_string(),
             ..Default::default()
         };
-        assert_eq!(report_exit(&rep), 0);
+        assert_eq!(report_exit(&rep, false), 0);
         rep.audit = Some(report::Audit {
             sampled: 1,
             survivors: 1,
@@ -1739,9 +1809,9 @@ mod tests {
             }],
             trace_rerun_incomplete: false,
         });
-        assert_eq!(report_exit(&rep), 2);
+        assert_eq!(report_exit(&rep, false), 2);
         rep.timeout_rechecks.unconfirmed = 1;
-        assert_eq!(report_exit(&rep), 3);
+        assert_eq!(report_exit(&rep, false), 3);
     }
 
     #[test]
@@ -1842,7 +1912,7 @@ mod tests {
             } else {
                 0
             };
-            assert_eq!(report_exit(&rep), expected, "row: {line}");
+            assert_eq!(report_exit(&rep, false), expected, "row: {line}");
         }
     }
 }

@@ -2396,12 +2396,24 @@ fn run_package_inner(
             }),
         )?;
     }
-    let phase = |name: &str, keys: Vec<String>| {
-        checkpoint
+    let phase = |name: &str, keys: Vec<String>| -> Result<Option<Phase<'_>>> {
+        let total = keys.len();
+        let started = checkpoint
             .as_ref()
             .zip(identity.as_deref())
             .map(|(checkpoint, identity)| checkpoint.begin(name, identity, keys))
-            .transpose()
+            .transpose()?;
+        if let Some(phase) = &started
+            && phase.reused() > 0
+            && options.progress
+        {
+            eprintln!(
+                "tmt: checkpoint: reused {}/{total} cached results for {name} ({} remaining)",
+                phase.reused(),
+                phase.pending()
+            );
+        }
+        Ok(started)
     };
     let probe_phase = |name: &str, jobs: &[Job]| -> Result<Option<Phase<'_>>> {
         if checkpoint.is_none() {
@@ -3145,6 +3157,10 @@ fn run_package_inner(
                         .map(|phase| phase.get::<Option<Outcome>>(index))
                         .transpose()?
                         .flatten();
+                    let was_cached = cached.is_some();
+                    if was_cached && let Some(phase) = source_checkpoint.as_ref() {
+                        phase.mark_reused();
+                    }
                     let left_out = left_out
                         .entry(&file.path)
                         .or_insert_with(|| built_sources.left_out(file))
@@ -3172,7 +3188,11 @@ fn run_package_inner(
                         } else if let Some(audit) = report.audit.as_mut() {
                             audit.not_compared += 1;
                         }
-                        progress.complete(progress::Outcome::Unable);
+                        if was_cached {
+                            progress.complete_cached(progress::Outcome::Unable);
+                        } else {
+                            progress.complete(progress::Outcome::Unable);
+                        }
                         continue;
                     }
                     let outcome = if let Some(cached) = cached {
@@ -3240,7 +3260,12 @@ fn run_package_inner(
                         }
                         outcome
                     };
-                    progress.complete(outcome.map_or(progress::Outcome::Unable, Into::into));
+                    let progress_outcome = outcome.map_or(progress::Outcome::Unable, Into::into);
+                    if was_cached {
+                        progress.complete_cached(progress_outcome);
+                    } else {
+                        progress.complete(progress_outcome);
+                    }
                     if let Some(job) = twin {
                         // Only compared: the probe's run is the one that is counted and reported.
                         let as_probe = results[*job].survived.is_some();
@@ -3825,6 +3850,10 @@ fn run_package_inner(
                             .map(|phase| phase.get::<WitnessTrial>(index))
                             .transpose()?
                             .flatten();
+                        let was_cached = cached.is_some();
+                        if was_cached && let Some(phase) = witness_checkpoint.as_ref() {
+                            phase.mark_reused();
+                        }
                         let at = witness_location(file, candidate);
                         // Code this build leaves out has no mutant to run.
                         if !built_sources.contains(file)
@@ -3853,7 +3882,11 @@ fn run_package_inner(
                                     ),
                                 ));
                             }
-                            progress.complete(progress::Outcome::Unable);
+                            if was_cached {
+                                progress.complete_cached(progress::Outcome::Unable);
+                            } else {
+                                progress.complete(progress::Outcome::Unable);
+                            }
                             continue;
                         }
                         let existing = candidate
@@ -3893,7 +3926,11 @@ fn run_package_inner(
                             {
                                 phase.record(index, &WitnessTrial::Inapplicable)?;
                             }
-                            progress.complete(progress::Outcome::Unable);
+                            if was_cached {
+                                progress.complete_cached(progress::Outcome::Unable);
+                            } else {
+                                progress.complete(progress::Outcome::Unable);
+                            }
                             continue;
                         }
                         // A compound survivor is interesting only if each component fails on
@@ -3944,17 +3981,29 @@ fn run_package_inner(
                         };
                         let outcome = match trial {
                             WitnessTrial::Inapplicable => {
-                                progress.complete(progress::Outcome::Unable);
+                                if was_cached {
+                                    progress.complete_cached(progress::Outcome::Unable);
+                                } else {
+                                    progress.complete(progress::Outcome::Unable);
+                                }
                                 continue;
                             }
                             WitnessTrial::Unviable => {
-                                progress.complete(progress::Outcome::Unable);
+                                if was_cached {
+                                    progress.complete_cached(progress::Outcome::Unable);
+                                } else {
+                                    progress.complete(progress::Outcome::Unable);
+                                }
                                 report.unviable_mutants += usize::from(!candidate.existing);
                                 continue;
                             }
                             WitnessTrial::Evaluated(outcome) => outcome,
                         };
-                        progress.complete(outcome.into());
+                        if was_cached {
+                            progress.complete_cached(outcome.into());
+                        } else {
+                            progress.complete(outcome.into());
+                        }
                         if !candidate.existing {
                             match outcome {
                                 Outcome::Unable => report.mutants_not_evaluated += 1,
@@ -4351,6 +4400,7 @@ fn run_package_inner(
         checkpoint.as_ref(),
         &write_ctx,
     )?;
+    report.checkpoint_reused = checkpoint.as_ref().map_or(0, Checkpoint::applied);
     report.wrapper_grace_outcomes = wrapper_grace_counter.as_ref().map(|c| c.snapshot());
     debug_assert!(
         report.counts_reconcile(),

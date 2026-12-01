@@ -28,6 +28,7 @@ pub enum OutputFormat {
     Jsonl,
     Sarif,
     Markdown,
+    MarkdownSummary,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
@@ -85,6 +86,7 @@ pub struct Settings {
     pub show_unreached: Option<bool>,
     pub quiet: Option<bool>,
     pub baseline: Option<PathBuf>,
+    pub ignore_likely_equivalent: Option<bool>,
 
     // ── Performance & Cargo Build ─────────────────────────────────────────────
     pub jobs: Option<u32>,
@@ -709,6 +711,9 @@ impl Settings {
             show_unreached: upper.show_unreached.or(self.show_unreached),
             quiet: upper.quiet.or(self.quiet),
             baseline: upper.baseline.clone().or_else(|| self.baseline.clone()),
+            ignore_likely_equivalent: upper
+                .ignore_likely_equivalent
+                .or(self.ignore_likely_equivalent),
             jobs: upper.jobs.or(self.jobs),
             baseline_jobs: upper.baseline_jobs.or(self.baseline_jobs),
             baseline_timeout: upper.baseline_timeout.or(self.baseline_timeout),

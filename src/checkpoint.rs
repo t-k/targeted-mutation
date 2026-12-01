@@ -4,6 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Seek, SeekFrom, Write};
 use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, MutexGuard};
 
 use anyhow::{Context, Result, bail, ensure};
@@ -227,12 +228,17 @@ impl Log {
 
 /// Serializes progress from all worker threads. The caller holds the work-directory
 /// lock for this file's entire lifetime, including recovery on open.
-pub(crate) struct Checkpoint(Mutex<Log>);
+pub(crate) struct Checkpoint {
+    log: Mutex<Log>,
+    applied: AtomicUsize,
+}
 
 pub(crate) struct Phase<'a> {
     checkpoint: &'a Checkpoint,
     phase: String,
     epoch: usize,
+    reused: usize,
+    pending: usize,
 }
 
 impl Checkpoint {
@@ -255,18 +261,25 @@ impl Checkpoint {
             // tmt:ignore as above: differs from the first check only if the path is replaced while it is opened
             check_file(&fs::symlink_metadata(path)?)?;
             let state = recover(&file)?;
-            Ok(Self(Mutex::new(Log {
-                state,
-                file,
-                write_failed: false,
-            })))
+            Ok(Self {
+                log: Mutex::new(Log {
+                    state,
+                    file,
+                    write_failed: false,
+                }),
+                applied: AtomicUsize::new(0),
+            })
         };
         load().with_context(|| format!("opening checkpoint {}", path.display()))
     }
 
+    pub(crate) fn applied(&self) -> usize {
+        self.applied.load(Ordering::Relaxed)
+    }
+
     fn lock(&self) -> Result<MutexGuard<'_, Log>> {
         let log = self
-            .0
+            .log
             .lock()
             .map_err(|_| anyhow::anyhow!("checkpoint writer panicked"))?;
         ensure!(!log.write_failed, "a previous checkpoint write failed");
@@ -286,25 +299,37 @@ impl Checkpoint {
         let previous = log.state.phases.get(phase).filter(|previous| {
             previous.campaign == campaign && previous.context == context && previous.keys == keys
         });
-        let event = if let Some(previous) = previous {
+        let (event, reused, pending) = if let Some(previous) = previous {
             let pending = previous.pending();
-            Event::PhaseResumed {
-                phase: phase.to_owned(),
-                reused: keys.len() - pending,
+            let reused = keys.len() - pending;
+            (
+                Event::PhaseResumed {
+                    phase: phase.to_owned(),
+                    reused,
+                    pending,
+                },
+                reused,
                 pending,
-            }
+            )
         } else {
-            Event::PhaseStarted {
-                phase: phase.to_owned(),
-                context: context.to_owned(),
-                candidates: keys,
-            }
+            let pending = keys.len();
+            (
+                Event::PhaseStarted {
+                    phase: phase.to_owned(),
+                    context: context.to_owned(),
+                    candidates: keys,
+                },
+                0,
+                pending,
+            )
         };
         log.append(event)?;
         Ok(Phase {
             checkpoint: self,
             phase: phase.to_owned(),
             epoch: log.state.epoch,
+            reused,
+            pending,
         })
     }
 
@@ -329,6 +354,18 @@ impl Checkpoint {
 }
 
 impl Phase<'_> {
+    pub(crate) fn reused(&self) -> usize {
+        self.reused
+    }
+
+    pub(crate) fn pending(&self) -> usize {
+        self.pending
+    }
+
+    pub(crate) fn mark_reused(&self) {
+        self.checkpoint.applied.fetch_add(1, Ordering::Relaxed);
+    }
+
     fn lock(&self) -> Result<MutexGuard<'_, Log>> {
         let log = self.checkpoint.lock()?;
         ensure!(
@@ -783,7 +820,7 @@ mod tests {
         let persisted = fs::read(&path).unwrap();
 
         // A handle that cannot write stands in for a full disk.
-        log.0.lock().unwrap().file = File::open(&path).unwrap();
+        log.log.lock().unwrap().file = File::open(&path).unwrap();
         let error = phase.record(1, &2).unwrap_err();
         assert!(
             error.to_string().contains("persisting checkpoint record"),

@@ -46,6 +46,10 @@ impl ExplainedFinding {
         format!("{}:{}:{}", self.file(), self.line(), self.column())
     }
 
+    pub fn line_site(&self) -> String {
+        format!("{}:{}", self.file(), self.line())
+    }
+
     pub fn item(&self) -> &str {
         self.raw.get("item").and_then(Value::as_str).unwrap_or("")
     }
@@ -286,10 +290,20 @@ pub fn parse_findings(text: &str) -> Result<Vec<ExplainedFinding>> {
     Ok(out)
 }
 
+fn distinct_finding_key(f: &ExplainedFinding) -> (&str, Option<&str>, &str, usize, usize) {
+    let id = f.id();
+    if id.is_empty() {
+        (f.package.as_ref(), None, f.kind(), f.line(), f.column())
+    } else {
+        (f.package.as_ref(), Some(id), "", 0, 0)
+    }
+}
+
 /// Resolves `query` against `findings` with strict precedence:
 /// 1. Exact `finding.id` match (returns all findings sharing that ID, e.g. multi-variant rounding/clamp sites)
-/// 2. Exact `file:line:column` site match (ambiguous if multiple distinct IDs share the site)
-/// 3. Unique `finding.id` prefix match (ambiguous if multiple distinct IDs match)
+/// 2. Exact `file:line:column` site match (ambiguous if multiple distinct findings share the site)
+/// 3. Exact `file:line` match (ambiguous if multiple distinct findings share the line)
+/// 4. Unique `finding.id` prefix match (ambiguous if multiple distinct findings match)
 pub fn resolve_findings<'a>(
     findings: &'a [ExplainedFinding],
     query: &str,
@@ -307,12 +321,23 @@ pub fn resolve_findings<'a>(
     let exact_site: Vec<&ExplainedFinding> =
         findings.iter().filter(|f| f.site() == query).collect();
     if !exact_site.is_empty() {
-        let distinct_ids: std::collections::BTreeSet<&str> =
-            exact_site.iter().map(|f| f.id()).collect();
-        if distinct_ids.len() == 1 {
+        let distinct_keys: std::collections::BTreeSet<_> =
+            exact_site.iter().map(|f| distinct_finding_key(f)).collect();
+        if distinct_keys.len() == 1 {
             return Ok(exact_site);
         }
         return Err(ambiguous_error(query, &exact_site));
+    }
+
+    let exact_line: Vec<&ExplainedFinding> =
+        findings.iter().filter(|f| f.line_site() == query).collect();
+    if !exact_line.is_empty() {
+        let distinct_keys: std::collections::BTreeSet<_> =
+            exact_line.iter().map(|f| distinct_finding_key(f)).collect();
+        if distinct_keys.len() == 1 {
+            return Ok(exact_line);
+        }
+        return Err(ambiguous_error(query, &exact_line));
     }
 
     let prefix_id: Vec<&ExplainedFinding> = findings
@@ -320,9 +345,9 @@ pub fn resolve_findings<'a>(
         .filter(|f| !f.id().is_empty() && f.id().starts_with(query))
         .collect();
     if !prefix_id.is_empty() {
-        let distinct_ids: std::collections::BTreeSet<&str> =
-            prefix_id.iter().map(|f| f.id()).collect();
-        if distinct_ids.len() == 1 {
+        let distinct_keys: std::collections::BTreeSet<_> =
+            prefix_id.iter().map(|f| distinct_finding_key(f)).collect();
+        if distinct_keys.len() == 1 {
             return Ok(prefix_id);
         }
         return Err(ambiguous_error(query, &prefix_id));
@@ -357,8 +382,9 @@ fn ambiguous_error(query: &str, matches: &[&ExplainedFinding]) -> anyhow::Error 
             format!("[{}] ", report::sanitize_inline(&item.package))
         };
         msg.push_str(&format!(
-            "  - {pkg}{}  {}\n",
+            "  - {pkg}{} [{}]  {}\n",
             report::sanitize_inline(&item.site()),
+            report::sanitize_inline(item.kind()),
             report::sanitize_inline(item.id())
         ));
     }
