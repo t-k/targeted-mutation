@@ -411,8 +411,16 @@ fn ensure_package_dir(given: &Path, canonical: &Path, workspace_mode: bool) -> R
         return Ok(());
     }
     let given_text = crate::report::sanitize_inline(&given.display().to_string());
-    if canonical.file_name() == Some(std::ffi::OsStr::new("Cargo.toml")) {
-        let parent = given
+    let manifest_name = std::ffi::OsStr::new("Cargo.toml");
+    let manifest_path = if given.file_name() == Some(manifest_name) {
+        Some(given)
+    } else if canonical.file_name() == Some(manifest_name) {
+        Some(canonical)
+    } else {
+        None
+    };
+    if let Some(manifest) = manifest_path {
+        let parent = manifest
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
             .map(|p| p.display().to_string())

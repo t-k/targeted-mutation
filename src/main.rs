@@ -1222,7 +1222,8 @@ fn show_report(result: &report::Report, format: OutputFormat, show_unreached: bo
         }
         OutputFormat::Text => {
             if result.mutants.is_some() {
-                print!("{}", report::render_list_text(result));
+                let mut stdout = std::io::BufWriter::new(std::io::stdout().lock());
+                let _ = report::write_list_text(result, &mut stdout);
             } else {
                 print!("{}", report::render_text(result, show_unreached));
             }

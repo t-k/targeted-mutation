@@ -2585,13 +2585,20 @@ pub fn empty_sites_note(report: &Report, list_mode: bool) -> String {
         "mutation sites"
     };
     let filters = active_scope_filters(&report.analysis);
-    if !filters.is_empty() {
+    if !report.skipped.is_empty() {
+        if !filters.is_empty() {
+            format!(
+                "(no {subject} found under active scope ({}); some files or sites were skipped, see skipped entries in --json)",
+                filters.join(", ")
+            )
+        } else {
+            format!("(no {subject} found; see skipped entries in --json)")
+        }
+    } else if !filters.is_empty() {
         format!(
             "(no {subject} matched the active scope: {})",
             filters.join(", ")
         )
-    } else if !report.skipped.is_empty() {
-        format!("(no {subject} found; see skipped entries in --json)")
     } else if list_mode {
         "(no mutable Rust source candidates found in this package's targets)".to_string()
     } else {
@@ -2599,33 +2606,41 @@ pub fn empty_sites_note(report: &Report, list_mode: bool) -> String {
     }
 }
 
-/// Renders `--list` output in human-readable text format.
-pub fn render_list_text(report: &Report) -> String {
+/// Streams `--list` output in human-readable text format to `out`.
+pub fn write_list_text(report: &Report, mut out: impl std::io::Write) -> std::io::Result<()> {
     let Some(mutants) = &report.mutants else {
-        return String::new();
+        return Ok(());
     };
-    let mut out = format!(
-        "{}: {} source candidates\n",
+    writeln!(
+        out,
+        "{}: {} source candidates",
         sanitize_inline(&report.package),
         mutants.len()
-    );
+    )?;
     if mutants.is_empty() {
-        out.push_str(&empty_sites_note(report, true));
-        out.push('\n');
-        return out;
+        writeln!(out, "{}", empty_sites_note(report, true))?;
+        return Ok(());
     }
     for candidate in mutants {
         let edit = &candidate.edits[0];
-        out.push_str(&format!(
-            "{}:{}:{}: {} -> {}\n",
+        writeln!(
+            out,
+            "{}:{}:{}: {} -> {}",
             sanitize_inline(&edit.file),
             edit.line,
             edit.column,
             sanitize_inline(&candidate.what),
             sanitize_inline(&candidate.into)
-        ));
+        )?;
     }
-    out
+    Ok(())
+}
+
+/// Renders `--list` output in human-readable text format.
+pub fn render_list_text(report: &Report) -> String {
+    let mut buf = Vec::new();
+    let _ = write_list_text(report, &mut buf);
+    String::from_utf8(buf).expect("render_list_text writes valid UTF-8")
 }
 
 pub fn render_text(report: &Report, show_unreached: bool) -> String {
@@ -3083,14 +3098,24 @@ fn render_markdown_impl(report: &Report, show_unreached: bool, compact: bool) ->
         ));
         if mutants.is_empty() {
             let filters = active_scope_filters(&report.analysis);
-            if !filters.is_empty() {
+            if !report.skipped.is_empty() {
+                if !filters.is_empty() {
+                    let rendered: Vec<String> = filters.iter().map(|f| md_code(f)).collect();
+                    out.push_str(&format!(
+                        "> No source candidates found under active scope ({}); some files or sites were skipped (see skipped entries in `--json`).\n\n",
+                        rendered.join(", ")
+                    ));
+                } else {
+                    out.push_str(
+                        "> No source candidates found; see skipped entries in `--json`.\n\n",
+                    );
+                }
+            } else if !filters.is_empty() {
                 let rendered: Vec<String> = filters.iter().map(|f| md_code(f)).collect();
                 out.push_str(&format!(
                     "> No source candidates matched the active scope ({}).\n\n",
                     rendered.join(", ")
                 ));
-            } else if !report.skipped.is_empty() {
-                out.push_str("> No source candidates found; see skipped entries in `--json`.\n\n");
             } else {
                 out.push_str(
                     "> No mutable Rust source candidates were found in this package's targets.\n\n",

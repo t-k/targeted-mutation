@@ -205,15 +205,21 @@ fn pict_v022_1_empty_scope_diagnostics_matrix() {
                 }
             }
             "list_empty" => {
-                if scope_filters != "none" {
-                    assert!(
-                        rendered.contains("matched the active scope"),
-                        "expected active-scope list diagnostic (row: {line}):\n{rendered}"
-                    );
-                } else if skipped_mode == "nonempty" {
+                if skipped_mode == "nonempty" {
                     assert!(
                         rendered.contains("see skipped entries"),
                         "expected skipped-entries list diagnostic (row: {line}):\n{rendered}"
+                    );
+                    if scope_filters != "none" {
+                        assert!(
+                            rendered.contains("active scope"),
+                            "expected active-scope mention alongside skipped entries (row: {line}):\n{rendered}"
+                        );
+                    }
+                } else if scope_filters != "none" {
+                    assert!(
+                        rendered.contains("matched the active scope"),
+                        "expected active-scope list diagnostic (row: {line}):\n{rendered}"
                     );
                 } else {
                     assert!(
@@ -384,4 +390,153 @@ fn cli_zero_sites_and_zero_list_candidates_emit_actionable_notes() {
         md_run_out.contains("> **No mutation sites** matched the active scope (`--lines`)."),
         "expected active-scope NoSites note in markdown output, got:\n{md_run_out}"
     );
+
+    // Contrast: parseable crate that DOES have mutable sites on line 2, while `--lines src/lib.rs:1-1`
+    // selects only a comment line (must report active scope, not skipped entries).
+    let non_empty = temp_dir("scoped-empty-lines");
+    write_crate(
+        &non_empty,
+        "scoped_demo",
+        &[(
+            "src/lib.rs",
+            "// comment line\npub fn ok(x: i32) -> bool { x > 0 }\n",
+        )],
+    );
+    let (sc_code, sc_out, sc_err) = tmt(
+        &non_empty,
+        &["--no-config", "--list", "--lines", "src/lib.rs:1-1"],
+    );
+    assert_eq!(sc_code, 0, "stderr={sc_err}");
+    assert!(
+        sc_out.contains("(no source candidates matched the active scope: --lines)")
+            && !sc_out.contains("skipped"),
+        "expected pure scope-empty diagnostic, got:\n{sc_out}"
+    );
+}
+
+#[test]
+fn list_with_unparseable_source_and_lines_preserves_skipped_notice() {
+    let dir = temp_dir("unparseable-list");
+    write_crate(
+        &dir,
+        "broken_demo",
+        &[("src/lib.rs", "pub fn broken( { not valid rust\n")],
+    );
+
+    let (text_code, text_out, text_err) = tmt(
+        &dir,
+        &[
+            "--no-config",
+            "--list",
+            "--quiet",
+            "--lines",
+            "src/lib.rs:1-1",
+        ],
+    );
+    assert_eq!(text_code, 0, "stderr={text_err}");
+    assert!(
+        text_out.contains("broken_demo: 0 source candidates")
+            && text_out.contains("--lines")
+            && text_out.contains("see skipped entries in --json"),
+        "expected skipped-entries + active-scope note in text output, got:\n{text_out}"
+    );
+
+    for format in ["markdown", "markdown-summary"] {
+        let (md_code, md_out, md_err) = tmt(
+            &dir,
+            &[
+                "--no-config",
+                "--list",
+                "--quiet",
+                "--lines",
+                "src/lib.rs:1-1",
+                "--format",
+                format,
+            ],
+        );
+        assert_eq!(md_code, 0, "format={format}, stderr={md_err}");
+        assert!(
+            md_out.contains("`--lines`") && md_out.contains("see skipped entries in `--json`"),
+            "expected skipped-entries + active-scope note in {format} output, got:\n{md_out}"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn symlink_manifest_arguments_point_to_actual_manifest_directory() {
+    use std::os::unix::fs::symlink;
+
+    let root = temp_dir("manifest-symlinks");
+    let shared = root.join("shared");
+    let pkg_a = root.join("pkg_a");
+    let pkg_b = root.join("pkg_b");
+    let links = root.join("links");
+    fs::create_dir_all(&shared).unwrap();
+    fs::create_dir_all(pkg_a.join("src")).unwrap();
+    fs::create_dir_all(pkg_b.join("src")).unwrap();
+    fs::create_dir_all(&links).unwrap();
+
+    // Direction 1: `pkg_a/Cargo.toml` -> `../shared/manifest.toml` (manifest name on symlink).
+    fs::write(
+        shared.join("manifest.toml"),
+        "[package]\nname = \"pkg_a\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[workspace]\n",
+    )
+    .unwrap();
+    fs::write(
+        pkg_a.join("src/lib.rs"),
+        "pub fn a(x: i32) -> bool { x > 0 }\n",
+    )
+    .unwrap();
+    let link_named_manifest = pkg_a.join("Cargo.toml");
+    symlink(shared.join("manifest.toml"), &link_named_manifest).unwrap();
+
+    for extra in [
+        &["--no-config", "--list"][..],
+        &["--no-config", "--workspace", "--list"][..],
+    ] {
+        let (code, _out, err) = tmt(&link_named_manifest, extra);
+        assert_eq!(code, 1, "args={extra:?}, stderr={err}");
+        assert!(
+            err.contains("is a Cargo manifest file, not a directory")
+                && err.contains(&format!(
+                    "pass its parent directory `{}` instead",
+                    pkg_a.display()
+                )),
+            "expected pkg_a parent hint (args={extra:?}), got:\n{err}"
+        );
+        assert!(pkg_a.join("Cargo.toml").exists());
+    }
+
+    // Direction 2: `links/manifest` -> `../pkg_b/Cargo.toml` (manifest name on target).
+    fs::write(
+        pkg_b.join("Cargo.toml"),
+        "[package]\nname = \"pkg_b\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[workspace]\n",
+    )
+    .unwrap();
+    fs::write(
+        pkg_b.join("src/lib.rs"),
+        "pub fn b(x: i32) -> bool { x > 0 }\n",
+    )
+    .unwrap();
+    let link_to_manifest = links.join("manifest");
+    symlink(pkg_b.join("Cargo.toml"), &link_to_manifest).unwrap();
+    let canonical_pkg_b = pkg_b.canonicalize().unwrap();
+
+    for extra in [
+        &["--no-config", "--list"][..],
+        &["--no-config", "--workspace", "--list"][..],
+    ] {
+        let (code, _out, err) = tmt(&link_to_manifest, extra);
+        assert_eq!(code, 1, "args={extra:?}, stderr={err}");
+        assert!(
+            err.contains("is a Cargo manifest file, not a directory")
+                && err.contains(&format!(
+                    "pass its parent directory `{}` instead",
+                    canonical_pkg_b.display()
+                )),
+            "expected canonical pkg_b parent hint (args={extra:?}), got:\n{err}"
+        );
+        assert!(canonical_pkg_b.join("Cargo.toml").exists());
+    }
 }
