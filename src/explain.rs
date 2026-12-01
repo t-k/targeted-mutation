@@ -206,7 +206,8 @@ fn read_bounded<R: io::Read>(reader: R, label: &str) -> Result<String> {
         .take(MAX_EXPLAIN_BYTES + 1)
         .read_to_string(&mut text)
         .with_context(|| format!("reading {label}"))?;
-    if text.len() as u64 > MAX_EXPLAIN_BYTES {
+    let text_len = text.len() as u64;
+    if text_len > MAX_EXPLAIN_BYTES {
         bail!("{label} exceeds maximum report size of {MAX_EXPLAIN_BYTES} bytes");
     }
     Ok(text)
