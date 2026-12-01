@@ -5,6 +5,17 @@ All notable changes to `targeted-mutation` (`cargo tmt`) are documented in this 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.22.1] - 2026-12-01
+
+### Fixed
+
+- **Cargo manifest (`Cargo.toml`) file-argument diagnostic**:
+  - Passing a `Cargo.toml` file (including symlinked manifests) as the target path in single-package or `--workspace` mode now reports that it is a Cargo manifest file and suggests passing its parent directory instead of advising `--lines`. Regular `.rs` files continue to suggest `--lines`.
+- **Actionable `0 sites` / `0 source candidates` empty-scope diagnostics**:
+  - `Evaluation::NoSites` and `--list` with zero candidates now explain in text, Markdown, and compact Markdown summary outputs whether active scope filters (`--since`, `--lines`, `--exclude-file`, `--shard`), skipped/unparseable sources (pointing to `--json`), or an absence of mutable Rust sites in the package's targets caused the empty result.
+- **Streamed `--list` text output with stdout error propagation**:
+  - Streams `--list` text output through `Write` instead of buffering the full listing in memory, and propagates write/flush failures to exit code `1` with an error message on stderr.
+
 ## [0.22.0] - 2026-12-01
 
 ### Added
