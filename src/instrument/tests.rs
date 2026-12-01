@@ -4291,3 +4291,53 @@ fn probe_v14_matches_pict_table() {
     }
     assert!(rows >= 20, "expected full PICT table, got {rows} rows");
 }
+
+#[test]
+fn non_negative_rounding_respects_lexical_bindings_and_shadowing() {
+    let src = r#"
+pub fn f(x: f64, y: f64) -> f64 {
+    let direct = x.abs().floor();
+    let a = x.abs();
+    let via_let = (a / 100.0).trunc();
+    let mut mutable = x.abs();
+    mutable = y;
+    let via_mut = mutable.floor();
+    let shadowed_outer = x.abs();
+    let inside_block = {
+        let shadowed_outer = y;
+        shadowed_outer.trunc()
+    };
+    let inside_match = match y {
+        shadowed_outer => shadowed_outer.floor(),
+    };
+    let still_outer = shadowed_outer.floor();
+    let plain = x.floor();
+    direct + via_let + via_mut + inside_block + inside_match + still_outer + plain
+}
+"#;
+    let found = discover(src, 0).unwrap();
+    let flags: Vec<(String, bool)> = found
+        .sites
+        .iter()
+        .filter_map(|s| match &s.kind {
+            SiteKind::Rounding {
+                receiver,
+                non_negative,
+                ..
+            } => Some((receiver.clone(), *non_negative)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        flags,
+        vec![
+            ("x.abs()".to_string(), true),
+            ("(a / 100.0)".to_string(), true),
+            ("mutable".to_string(), false),
+            ("shadowed_outer".to_string(), false),
+            ("shadowed_outer".to_string(), false),
+            ("shadowed_outer".to_string(), true),
+            ("x".to_string(), false),
+        ]
+    );
+}

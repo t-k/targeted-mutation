@@ -158,6 +158,8 @@ pub enum SiteKind {
         call: (usize, usize),
         /// Byte range of the method name.
         method: (usize, usize),
+        /// True when the receiver expression is statically known to be non-negative.
+        non_negative: bool,
     },
     /// `receiver.all(pred)` <-> `receiver.any(pred)` on an iterator with a closure predicate.
     Quantifier {
@@ -407,6 +409,23 @@ impl RoundingOp {
                 "a number that rounds away from zero (e.g. 1.5 or -1.6)"
             }
             _ => "not a whole number (e.g. 0.5)",
+        }
+    }
+
+    /// Concrete input description distinguishing `self` from `other` when the receiver
+    /// is statically non-negative (omits negative examples).
+    pub fn differs_for_non_negative(self, other: RoundingOp) -> &'static str {
+        match (self, other) {
+            (RoundingOp::Floor, RoundingOp::Round) | (RoundingOp::Round, RoundingOp::Floor) => {
+                "a non-negative number that rounds up (e.g. 1.5)"
+            }
+            (RoundingOp::Ceil, RoundingOp::Round) | (RoundingOp::Round, RoundingOp::Ceil) => {
+                "a non-negative number that rounds down (e.g. 1.4)"
+            }
+            (RoundingOp::Round, RoundingOp::Trunc) | (RoundingOp::Trunc, RoundingOp::Round) => {
+                "a non-negative number that rounds away from zero (e.g. 1.5)"
+            }
+            _ => self.differs_for(other),
         }
     }
 }

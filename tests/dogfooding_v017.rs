@@ -110,6 +110,7 @@ fn pict_dogfooding_v017_matrix() {
         add_tests: vec![],
         observed: None,
         verified: true,
+        likely_equivalent: None,
     };
 
     let mut count = 0usize;

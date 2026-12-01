@@ -1,0 +1,13 @@
+Feature: ignore_diag, likely_eq, markdown, explain, emit_todos
+ReportState: normal_gaps, no_gaps, partial, interrupted, list_mode
+InputSource: live_run, single_json, workspace_json, jsonl, stdin_pipe
+EdgeCase: default, unreached_file, typo_or_ambiguous, existing_file_or_symlink
+
+IF [Feature] = "explain" THEN [InputSource] <> "live_run";
+IF [Feature] <> "explain" THEN [InputSource] = "live_run";
+IF [EdgeCase] = "existing_file_or_symlink" THEN [Feature] = "emit_todos";
+IF [EdgeCase] = "typo_or_ambiguous" THEN [Feature] IN {"ignore_diag", "explain"};
+IF [ReportState] = "list_mode" THEN [Feature] = "markdown";
+IF [Feature] = "ignore_diag" THEN [ReportState] IN {"normal_gaps", "no_gaps"};
+IF [Feature] = "likely_eq" THEN [ReportState] = "normal_gaps";
+IF [Feature] = "explain" THEN [ReportState] IN {"normal_gaps", "no_gaps"};

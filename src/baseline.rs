@@ -735,6 +735,70 @@ pub struct ParsedLineIgnores {
     pub warnings: Vec<IgnoreWarning>,
 }
 
+/// Known finding-kind names accepted inside `// tmt:ignore[...]`.
+const IGNORE_KINDS: &[&str] = &["input_gap", "assertion_gap", "survivor"];
+
+fn levenshtein(a: &str, b: &str) -> usize {
+    let a: Vec<char> = a.chars().collect();
+    let b: Vec<char> = b.chars().collect();
+    let mut prev: Vec<usize> = (0..=b.len()).collect();
+    let mut curr = vec![0; b.len() + 1];
+    for (i, &ca) in a.iter().enumerate() {
+        curr[0] = i + 1;
+        for (j, &cb) in b.iter().enumerate() {
+            let cost = usize::from(ca != cb);
+            curr[j + 1] = (prev[j + 1] + 1).min(curr[j] + 1).min(prev[j] + cost);
+        }
+        std::mem::swap(&mut prev, &mut curr);
+    }
+    prev[b.len()]
+}
+
+/// Suggests the closest valid `// tmt:ignore[...]` selector for a mistyped token, if any.
+pub fn suggest_ignore_scope(raw: &str) -> Option<String> {
+    let token = raw.trim();
+    if token.is_empty() {
+        return None;
+    }
+    let (kind_part, col_part) = match token.split_once('@') {
+        Some((k, c)) => (k.trim(), Some(c.trim())),
+        None => (token, None),
+    };
+    let valid_col = match col_part {
+        Some(c) => {
+            let parsed = c.parse::<usize>().ok()?;
+            if parsed == 0 {
+                return None;
+            }
+            Some(parsed)
+        }
+        None => None,
+    };
+    if kind_part.is_empty() {
+        return None;
+    }
+    let normalized = kind_part.to_ascii_lowercase().replace('-', "_");
+    let best = IGNORE_KINDS
+        .iter()
+        .copied()
+        .filter_map(|candidate| {
+            let dist = levenshtein(&normalized, candidate);
+            let max_dist = if candidate.starts_with(&normalized) && normalized.len() >= 3 {
+                candidate.len()
+            } else {
+                3
+            };
+            (dist <= max_dist).then_some((dist, candidate))
+        })
+        .min_by_key(|(dist, _)| *dist)
+        .map(|(_, candidate)| candidate)?;
+    let suggestion = match valid_col {
+        Some(col) => format!("{best}@{col}"),
+        None => best.to_string(),
+    };
+    (suggestion != token).then_some(suggestion)
+}
+
 fn parse_ignore_filter(raw: &str) -> Option<IgnoreFilter> {
     let token = raw.trim();
     if token.is_empty() {
@@ -1015,6 +1079,7 @@ mod tests {
             effects: vec![],
             effects_of: None,
             witness: None,
+            likely_equivalent: None,
         }
     }
 
@@ -1095,6 +1160,7 @@ mod tests {
             add_tests: vec![],
             observed: None,
             verified: true,
+            likely_equivalent: None,
         };
         assert_ne!(base, fingerprint(&input), "another kind of finding");
     }
@@ -1317,5 +1383,30 @@ fn f() {
         assert_eq!(ignored[&14], "after quote char");
         assert_eq!(ignored[&17], "after escaped quote");
         assert!(ignored_lines("").is_empty());
+    }
+
+    #[test]
+    fn suggest_ignore_scope_matches_typos_and_preserves_column() {
+        assert_eq!(
+            suggest_ignore_scope("input_gaps"),
+            Some("input_gap".to_string())
+        );
+        assert_eq!(
+            suggest_ignore_scope("assertion"),
+            Some("assertion_gap".to_string())
+        );
+        assert_eq!(
+            suggest_ignore_scope("survivr@18"),
+            Some("survivor@18".to_string())
+        );
+        assert_eq!(
+            suggest_ignore_scope("input-gaps@42"),
+            Some("input_gap@42".to_string())
+        );
+        assert_eq!(suggest_ignore_scope("input_gap"), None);
+        assert_eq!(suggest_ignore_scope("completely_unrelated_xyz"), None);
+        assert_eq!(suggest_ignore_scope("@0"), None);
+        assert_eq!(suggest_ignore_scope("input_gaps@0"), None);
+        assert_eq!(suggest_ignore_scope(""), None);
     }
 }

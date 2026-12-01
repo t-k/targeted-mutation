@@ -107,6 +107,7 @@ fn pict_suppression_and_exclusion_matrix() {
                 add_tests: vec![],
                 observed: None,
                 verified: true,
+                likely_equivalent: None,
             },
             "assertion_gap" => report::Finding::AssertionGap {
                 at: report::Location {
@@ -122,6 +123,7 @@ fn pict_suppression_and_exclusion_matrix() {
                 effects: vec![],
                 effects_of: None,
                 witness: None,
+                likely_equivalent: None,
             },
             "survivor" => report::Finding::Survivor {
                 at: report::Location {
@@ -136,6 +138,7 @@ fn pict_suppression_and_exclusion_matrix() {
                 witness: None,
                 change_since: None,
                 advice: None,
+                likely_equivalent: None,
             },
             other => panic!("unexpected FindingKind: {other}"),
         };

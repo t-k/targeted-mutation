@@ -2938,6 +2938,7 @@ fn run_package_inner(
                 effects: vec![],
                 effects_of: None,
                 witness: None,
+                likely_equivalent: None,
             });
         }
     }
@@ -3330,6 +3331,7 @@ fn run_package_inner(
                 witness: None,
                 change_since: None,
                 advice: None,
+                likely_equivalent: None,
             });
         }
     }
@@ -3471,6 +3473,7 @@ fn run_package_inner(
                             witness: None,
                             advice: None,
                             change_since: Some(revision.to_string()),
+                            likely_equivalent: None,
                         });
                     }
                 };
@@ -4002,6 +4005,7 @@ fn run_package_inner(
                                 advice: survivor.candidate.advice.clone(),
                                 witness: None,
                                 change_since: None,
+                                likely_equivalent: None,
                             });
                         }
                     }
@@ -4055,6 +4059,7 @@ fn run_package_inner(
                                     advice: survivor.candidate.advice.clone(),
                                     witness: None,
                                     change_since: None,
+                                    likely_equivalent: None,
                                 });
                             }
                             continue;
@@ -4277,6 +4282,7 @@ fn run_package_inner(
                                     .filter(|_| evidence.is_none()),
                                 witness: evidence,
                                 change_since: None,
+                                likely_equivalent: None,
                             });
                         }
                     }
@@ -4839,8 +4845,11 @@ fn apply_suppressions_and_finish(
                     );
                 }
                 crate::baseline::IgnoreWarning::InvalidToken { line, token } => {
+                    let hint = crate::baseline::suggest_ignore_scope(token)
+                        .map(|s| format!("; did you mean `{s}`?"))
+                        .unwrap_or_default();
                     eprintln!(
-                        "tmt: warning: {}:{line}: unknown `tmt:ignore` scope `{}` (supported: input_gap, assertion_gap, survivor, @COL, or kind@COL)",
+                        "tmt: warning: {}:{line}: unknown `tmt:ignore` scope `{}`{hint} (supported: input_gap, assertion_gap, survivor, @COL, or kind@COL)",
                         crate::report::sanitize_inline(file),
                         crate::report::sanitize_inline(token),
                     );
@@ -4889,6 +4898,14 @@ fn apply_suppressions_and_finish(
     // or that matched a finding while also covering killed mutations at other columns.
     // Skip when interrupted, sharding, or when the run left mutants unevaluated/unbuilt.
     if !report.interrupted && options.shard.is_none() && report.mutants_not_evaluated == 0 {
+        let mut available_by_line: BTreeMap<(&str, usize), BTreeSet<String>> = BTreeMap::new();
+        for (finding, _) in &after_inline {
+            let at = finding.at();
+            available_by_line
+                .entry((at.file.as_str(), at.line))
+                .or_default()
+                .insert(format!("{}@{}", finding.kind(), at.column));
+        }
         let skipped_locs: BTreeSet<(&str, usize, usize)> = report
             .skipped
             .iter()
@@ -4953,15 +4970,29 @@ fn apply_suppressions_and_finish(
                         })
                         .map(|(_, count)| *count)
                         .sum();
+                    let available_hint = entry
+                        .target_lines
+                        .iter()
+                        .find_map(|line| {
+                            available_by_line
+                                .get(&(file.display.as_str(), *line))
+                                .filter(|s| !s.is_empty())
+                                .map(|selectors| {
+                                    let list: Vec<&str> =
+                                        selectors.iter().map(String::as_str).collect();
+                                    format!("; available on line {line}: {}", list.join(", "))
+                                })
+                        })
+                        .unwrap_or_default();
                     if covered_killed > 0 {
                         eprintln!(
-                            "tmt: warning: {}:{}: `tmt:ignore` matched no findings on an evaluated line (covers {covered_killed} killed mutation(s); remove or narrow with `// tmt:ignore[kind@COL]`)",
+                            "tmt: warning: {}:{}: `tmt:ignore` matched no findings on an evaluated line (covers {covered_killed} killed mutation(s); remove or narrow with `// tmt:ignore[kind@COL]`{available_hint})",
                             crate::report::sanitize_inline(&file.display),
                             entry.comment_line,
                         );
                     } else {
                         eprintln!(
-                            "tmt: warning: {}:{}: `tmt:ignore` matched no findings on an evaluated line (mutants may already be killed or selector/column may not match)",
+                            "tmt: warning: {}:{}: `tmt:ignore` matched no findings on an evaluated line (mutants may already be killed or selector/column may not match{available_hint})",
                             crate::report::sanitize_inline(&file.display),
                             entry.comment_line,
                         );

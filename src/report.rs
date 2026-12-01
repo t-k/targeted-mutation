@@ -32,6 +32,14 @@ pub fn finding_id(kind: &str, at: &Location, nth: usize) -> String {
     format!("{kind}|{}|{}|{}|{nth}", at.file, at.item, at.code)
 }
 
+/// Annotation for a finding that is likely equivalent (not auto-suppressed to avoid
+/// false negatives), paired with a copy-pasteable `// tmt:ignore[...]` directive.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct LikelyEquivalent {
+    pub reason: String,
+    pub ignore_comment: String,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case", tag = "kind")]
 pub enum Finding {
@@ -49,6 +57,9 @@ pub enum Finding {
         observed: Option<String>,
         /// Whether the tests were re-run against a survivor to confirm.
         verified: bool,
+        /// Present when the gap is statically likely to be equivalent.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        likely_equivalent: Option<LikelyEquivalent>,
     },
     /// Tests execute the changed behaviour, and still pass.
     AssertionGap {
@@ -64,6 +75,9 @@ pub enum Finding {
         effects_of: Option<String>,
         #[serde(skip_serializing_if = "Option::is_none")]
         witness: Option<VerifiedWitness>,
+        /// Present when the gap is statically likely to be equivalent.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        likely_equivalent: Option<LikelyEquivalent>,
     },
     /// A mutant that was built on its own passes every test, and nothing was recorded
     /// that says why: whether no test runs the code (nothing can be recorded in a
@@ -81,6 +95,9 @@ pub enum Finding {
         /// What to add, when the kind of mutant says it and nothing was verified.
         #[serde(skip_serializing_if = "Option::is_none")]
         advice: Option<String>,
+        /// Present when the survivor is statically likely to be equivalent.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        likely_equivalent: Option<LikelyEquivalent>,
     },
 }
 
@@ -149,6 +166,19 @@ impl Finding {
             Finding::AssertionGap { .. } => "assertion_gap",
             Finding::Survivor { .. } => "survivor",
         }
+    }
+
+    pub fn likely_equivalent(&self) -> Option<&LikelyEquivalent> {
+        let (Finding::InputGap {
+            likely_equivalent, ..
+        }
+        | Finding::AssertionGap {
+            likely_equivalent, ..
+        }
+        | Finding::Survivor {
+            likely_equivalent, ..
+        }) = self;
+        likely_equivalent.as_ref()
     }
 }
 
@@ -1294,6 +1324,7 @@ pub fn input_gap_finding(
         add_tests,
         observed,
         verified,
+        likely_equivalent: None,
     })
 }
 
@@ -1334,6 +1365,7 @@ pub fn logic_gap_finding(
         add_tests: vec![add],
         observed: None,
         verified,
+        likely_equivalent: None,
     })
 }
 
@@ -1352,6 +1384,7 @@ pub fn slice_end_gap_finding(file: &str, site: &Site, verified: bool) -> Option<
         )],
         observed: None,
         verified,
+        likely_equivalent: None,
     })
 }
 
@@ -1374,6 +1407,7 @@ pub fn min_max_gap_finding(file: &str, site: &Site, verified: bool) -> Option<Fi
         )],
         observed: None,
         verified,
+        likely_equivalent: None,
     })
 }
 
@@ -1401,6 +1435,7 @@ pub fn str_affix_gap_finding(file: &str, site: &Site, verified: bool) -> Option<
         )],
         observed: None,
         verified,
+        likely_equivalent: None,
     })
 }
 
@@ -1420,6 +1455,7 @@ pub fn str_replace_gap_finding(file: &str, site: &Site, verified: bool) -> Optio
         )],
         observed: None,
         verified,
+        likely_equivalent: None,
     })
 }
 
@@ -1459,6 +1495,7 @@ pub fn clamp_gap_finding(
         add_tests: vec![advice],
         observed: None,
         verified,
+        likely_equivalent: None,
     })
 }
 
@@ -1469,7 +1506,13 @@ pub fn rounding_gap_finding(
     mutation: Mutation,
     verified: bool,
 ) -> Option<Finding> {
-    let SiteKind::Rounding { op, receiver, .. } = &site.kind else {
+    let SiteKind::Rounding {
+        op,
+        receiver,
+        non_negative,
+        ..
+    } = &site.kind
+    else {
         return None;
     };
     let alt = if mutation == Mutation::RoundAlt2 {
@@ -1477,17 +1520,39 @@ pub fn rounding_gap_finding(
     } else {
         op.alt1()
     };
+    let floor_trunc_pair = matches!(
+        (*op, alt),
+        (
+            crate::instrument::RoundingOp::Floor,
+            crate::instrument::RoundingOp::Trunc
+        ) | (
+            crate::instrument::RoundingOp::Trunc,
+            crate::instrument::RoundingOp::Floor
+        )
+    );
+    let likely_equivalent = (*non_negative && floor_trunc_pair).then(|| LikelyEquivalent {
+        reason: format!(
+            "`{}` is statically non-negative, where `floor()` and `trunc()` agree",
+            one_line(receiver)
+        ),
+        ignore_comment: format!(
+            "// tmt:ignore[input_gap@{}] receiver is non-negative (floor == trunc)",
+            site.column
+        ),
+    });
+    let differs = if *non_negative {
+        op.differs_for_non_negative(alt)
+    } else {
+        op.differs_for(alt)
+    };
     Some(Finding::InputGap {
         at: location(file, site),
         survivors: vec![describe(site, mutation)],
         survivor_count: 1,
-        add_tests: vec![format!(
-            "`{}` that is {}",
-            one_line(receiver),
-            op.differs_for(alt)
-        )],
+        add_tests: vec![format!("`{}` that is {differs}", one_line(receiver))],
         observed: None,
         verified,
+        likely_equivalent,
     })
 }
 
@@ -1517,6 +1582,7 @@ pub fn saturating_gap_finding(file: &str, site: &Site, verified: bool) -> Option
         )],
         observed: None,
         verified,
+        likely_equivalent: None,
     })
 }
 
@@ -1546,6 +1612,7 @@ pub fn str_trim_gap_finding(
         )],
         observed: None,
         verified,
+        likely_equivalent: None,
     })
 }
 
@@ -1568,6 +1635,7 @@ pub fn str_case_eq_gap_finding(file: &str, site: &Site, verified: bool) -> Optio
         )],
         observed: None,
         verified,
+        likely_equivalent: None,
     })
 }
 
@@ -1583,6 +1651,7 @@ pub fn abs_gap_finding(file: &str, site: &Site, verified: bool) -> Option<Findin
         add_tests: vec![format!("negative `{}`", one_line(receiver))],
         observed: None,
         verified,
+        likely_equivalent: None,
     })
 }
 
@@ -1607,6 +1676,7 @@ pub fn iter_limit_gap_finding(file: &str, site: &Site, verified: bool) -> Option
         add_tests: vec![advice],
         observed: None,
         verified,
+        likely_equivalent: None,
     })
 }
 
@@ -1626,6 +1696,7 @@ pub fn endian_gap_finding(file: &str, site: &Site, verified: bool) -> Option<Fin
         )],
         observed: None,
         verified,
+        likely_equivalent: None,
     })
 }
 
@@ -1647,6 +1718,7 @@ pub fn bit_count_gap_finding(file: &str, site: &Site, verified: bool) -> Option<
         )],
         observed: None,
         verified,
+        likely_equivalent: None,
     })
 }
 
@@ -1672,6 +1744,7 @@ pub fn return_gap_finding(
         add_tests: vec![format!("a case where `{name}` returns {other}")],
         observed: None,
         verified,
+        likely_equivalent: None,
     })
 }
 
@@ -1698,6 +1771,7 @@ pub fn range_contains_gap_finding(file: &str, site: &Site, verified: bool) -> Op
         )],
         observed: None,
         verified,
+        likely_equivalent: None,
     })
 }
 
@@ -1727,6 +1801,7 @@ pub fn literal_set_gap_finding(
         )],
         observed: None,
         verified,
+        likely_equivalent: None,
     })
 }
 
@@ -1743,6 +1818,7 @@ pub fn guard_gap_finding(file: &str, site: &Site, always: bool, verified: bool) 
         )],
         observed: None,
         verified,
+        likely_equivalent: None,
     }
 }
 
@@ -1792,6 +1868,7 @@ pub fn arith_gap_finding(
         add_tests: vec![add],
         observed: None,
         verified,
+        likely_equivalent: None,
     })
 }
 
@@ -2108,11 +2185,16 @@ fn finding_body(finding: &Finding, sanitize: bool) -> Vec<String> {
                 clean_list(survivors)
             ));
             lines.extend(observed.iter().map(|s| clean(s)));
-            lines.extend(
-                add_tests
-                    .iter()
-                    .map(|test| format!("add a test with {}", clean(test))),
-            );
+            if let Some(eq) = finding.likely_equivalent() {
+                lines.push(format!("likely equivalent: {}", clean(&eq.reason)));
+                lines.push(format!("suppress with: {}", clean(&eq.ignore_comment)));
+            } else {
+                lines.extend(
+                    add_tests
+                        .iter()
+                        .map(|test| format!("add a test with {}", clean(test))),
+                );
+            }
         }
         Finding::AssertionGap {
             survivors,
@@ -2120,6 +2202,7 @@ fn finding_body(finding: &Finding, sanitize: bool) -> Vec<String> {
             effects,
             effects_of,
             witness,
+            likely_equivalent,
             ..
         } => {
             lines.push(format!("passes every test as: {}", clean_list(survivors)));
@@ -2128,7 +2211,10 @@ fn finding_body(finding: &Finding, sanitize: bool) -> Vec<String> {
                 "these tests run the changed code and still pass: {}",
                 list(&shown_tests, 5)
             ));
-            if effects.is_empty() {
+            if let Some(eq) = likely_equivalent {
+                lines.push(format!("likely equivalent: {}", clean(&eq.reason)));
+                lines.push(format!("suppress with: {}", clean(&eq.ignore_comment)));
+            } else if effects.is_empty() {
                 lines.push("add an assertion on what this code is responsible for".to_string());
             } else {
                 // Which of several mutants was followed, so that what is said of "the
@@ -2160,10 +2246,14 @@ fn finding_body(finding: &Finding, sanitize: bool) -> Vec<String> {
             survivors,
             witness,
             advice,
+            likely_equivalent,
             ..
         } => {
             lines.push(format!("passes every test as: {}", clean_list(survivors)));
-            if let Some(witness) = witness {
+            if let Some(eq) = likely_equivalent {
+                lines.push(format!("likely equivalent: {}", clean(&eq.reason)));
+                lines.push(format!("suppress with: {}", clean(&eq.ignore_comment)));
+            } else if let Some(witness) = witness {
                 lines.extend(witness_lines(witness, sanitize));
             } else if let Some(advice) = advice {
                 lines.push(clean(advice));
@@ -2976,6 +3066,7 @@ mod tests {
                 add_tests: vec!["`age` = 18 (the original gives true)".into()],
                 observed: Some("nearest values the tests passed: `age` = 17, 20".into()),
                 verified: true,
+                likely_equivalent: None,
             }
         );
         let report = Report {
@@ -3410,6 +3501,7 @@ mod tests {
                 witness: None,
                 change_since: None,
                 advice: None,
+                likely_equivalent: None,
             }],
             ..Report::default()
         };
@@ -3513,6 +3605,7 @@ mod tests {
                 witness: None,
                 change_since: None,
                 advice: None,
+                likely_equivalent: None,
             }],
             ..Report::default()
         };
@@ -3553,6 +3646,7 @@ mod tests {
                 witness: None,
                 change_since: None,
                 advice: None,
+                likely_equivalent: None,
             })
             .collect(),
             ..Report::default()
@@ -3706,6 +3800,7 @@ mod tests {
                     add_tests: vec!["`a` equal to `b` (the original gives true)".into()],
                     observed: Some("nearest values the tests passed: `a` - `b` = -1, 4".into()),
                     verified: false,
+                    likely_equivalent: None,
                 },
                 Finding::InputGap {
                     at: at.clone(),
@@ -3714,6 +3809,7 @@ mod tests {
                     add_tests: vec![],
                     observed: None,
                     verified: true,
+                    likely_equivalent: None,
                 },
                 Finding::AssertionGap {
                     at: Location { column: 4, ..at },
@@ -3722,6 +3818,7 @@ mod tests {
                     effects: vec![],
                     effects_of: None,
                     witness: None,
+                    likely_equivalent: None,
                 },
                 Finding::AssertionGap {
                     at: below,
@@ -3732,6 +3829,7 @@ mod tests {
                     ],
                     effects_of: None,
                     witness: None,
+                    likely_equivalent: None,
                 },
             ],
             ..Report::default()
@@ -3820,6 +3918,7 @@ mod tests {
             witness: None,
             change_since: None,
             advice: None,
+            likely_equivalent: None,
         };
         assert_eq!(survivor.kind(), "survivor");
         assert_eq!(survivor.at().line, 2);
@@ -3903,6 +4002,7 @@ mod tests {
                 effects: vec![],
                 effects_of: None,
                 witness: None,
+                likely_equivalent: None,
             }],
             unreached: vec![at.clone()],
             unstable: vec![at],
@@ -3936,6 +4036,7 @@ mod tests {
                 add_tests: vec![],
                 observed: None,
                 verified: true,
+                likely_equivalent: None,
             }],
             ..report.clone()
         };
@@ -4073,6 +4174,7 @@ mod tests {
             effects: vec!["with the mutant, `tests::t` now runs `x;` (src/lib.rs:2)".into()],
             effects_of: effects_of.map(str::to_string),
             witness: None,
+            likely_equivalent: None,
         };
         // Of several mutants one was followed: the report says which.
         let body = finding_body(&gap(&["`a <= b`", "`a == b`"], Some("`a <= b`")), false);
@@ -4285,6 +4387,7 @@ mod tests {
             effects: vec![],
             effects_of: None,
             witness: None,
+            likely_equivalent: None,
         };
         let mut report = Report {
             findings: vec![
@@ -4364,6 +4467,7 @@ mod tests {
                 add_tests: vec!["a case where the guard `n > 1` is true".into()],
                 observed: None,
                 verified: true,
+                likely_equivalent: None,
             }
         );
         let neg = of(&|k| matches!(k, SiteKind::Neg { .. }));
@@ -4550,6 +4654,7 @@ mod tests {
                 effects: vec![],
                 effects_of: None,
                 witness: None,
+                likely_equivalent: None,
             }],
             ..Report::default()
         };
@@ -4592,6 +4697,7 @@ mod tests {
                 effects: vec![],
                 effects_of: None,
                 witness: None,
+                likely_equivalent: None,
             }],
             ..Report::default()
         };

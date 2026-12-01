@@ -73,6 +73,7 @@ pub(crate) fn discover_parsed(
         indexed_ranges: std::collections::HashSet::new(),
         probed_cast_spans: std::collections::HashSet::new(),
         type_scopes: vec![HashMap::new()],
+        non_negative_scopes: vec![HashMap::new()],
         shadowed_prims,
     };
     finder.visit_file(file);
@@ -104,6 +105,9 @@ struct Finder<'s> {
     /// `Some(ty)` records a known primitive/slice type; `None` records a shadowing
     /// binding whose type is unknown so outer bindings of the same name are hidden.
     type_scopes: Vec<HashMap<String, Option<LocalBitType>>>,
+    /// Lexical stack of static non-negative value bindings for rounding-gap hints
+    /// and `likely_equivalent` annotations. `false` explicitly shadows outer bindings.
+    non_negative_scopes: Vec<HashMap<String, bool>>,
     /// Primitive type names shadowed anywhere in this file by type aliases, structs,
     /// enums, unions, traits, or explicit `use` imports.
     shadowed_prims: Vec<String>,
@@ -323,17 +327,76 @@ impl Finder<'_> {
 
     fn push_type_scope(&mut self) {
         self.type_scopes.push(HashMap::new());
+        self.non_negative_scopes.push(HashMap::new());
     }
 
     fn pop_type_scope(&mut self) {
         if self.type_scopes.len() > 1 {
             self.type_scopes.pop();
         }
+        if self.non_negative_scopes.len() > 1 {
+            self.non_negative_scopes.pop();
+        }
     }
 
     fn bind_type(&mut self, name: String, ty: Option<LocalBitType>) {
+        if let Some(scope) = self.non_negative_scopes.last_mut() {
+            scope.insert(name.clone(), false);
+        }
         if let Some(scope) = self.type_scopes.last_mut() {
             scope.insert(name, ty);
+        }
+    }
+
+    fn bind_non_negative(&mut self, name: String, non_negative: bool) {
+        if let Some(scope) = self.non_negative_scopes.last_mut() {
+            scope.insert(name, non_negative);
+        }
+    }
+
+    fn lookup_non_negative(&self, name: &str) -> bool {
+        for scope in self.non_negative_scopes.iter().rev() {
+            if let Some(&entry) = scope.get(name) {
+                return entry;
+            }
+        }
+        false
+    }
+
+    fn is_statically_non_negative(&self, expr: &syn::Expr) -> bool {
+        match expr {
+            syn::Expr::Paren(p) => self.is_statically_non_negative(&p.expr),
+            syn::Expr::Group(g) => self.is_statically_non_negative(&g.expr),
+            syn::Expr::Lit(syn::ExprLit { lit, .. }) => {
+                matches!(lit, syn::Lit::Float(_) | syn::Lit::Int(_))
+            }
+            syn::Expr::Path(path) if path.qself.is_none() => path
+                .path
+                .get_ident()
+                .is_some_and(|ident| self.lookup_non_negative(&ident.to_string())),
+            syn::Expr::MethodCall(call) => {
+                let name = call.method.to_string();
+                if matches!(name.as_str(), "abs" | "sqrt") && call.args.is_empty() {
+                    true
+                } else if name == "hypot" && call.args.len() == 1 {
+                    true
+                } else if matches!(name.as_str(), "floor" | "ceil" | "round" | "trunc")
+                    && call.args.is_empty()
+                {
+                    self.is_statically_non_negative(&call.receiver)
+                } else {
+                    false
+                }
+            }
+            syn::Expr::Binary(bin) => {
+                matches!(
+                    bin.op,
+                    syn::BinOp::Add(_) | syn::BinOp::Mul(_) | syn::BinOp::Div(_)
+                ) && self.is_statically_non_negative(&bin.left)
+                    && self.is_statically_non_negative(&bin.right)
+            }
+            syn::Expr::Cast(cast) => self.is_statically_non_negative(&cast.expr),
+            _ => false,
         }
     }
 
@@ -1298,6 +1361,33 @@ impl<'ast> Visit<'ast> for Finder<'_> {
                 }
                 _ => self.bind_pat_unknown(&node.pat),
             }
+            // Record static non-negativity for simple immutable `let x = expr;` or `let x: T = expr;`.
+            let simple_immut_ident = match &node.pat {
+                syn::Pat::Ident(ident)
+                    if ident.mutability.is_none()
+                        && ident.by_ref.is_none()
+                        && ident.subpat.is_none() =>
+                {
+                    Some(ident.ident.to_string())
+                }
+                syn::Pat::Type(typed) => match typed.pat.as_ref() {
+                    syn::Pat::Ident(ident)
+                        if ident.mutability.is_none()
+                            && ident.by_ref.is_none()
+                            && ident.subpat.is_none() =>
+                    {
+                        Some(ident.ident.to_string())
+                    }
+                    _ => None,
+                },
+                _ => None,
+            };
+            if let Some(name) = simple_immut_ident
+                && let Some(init) = &node.init
+                && self.is_statically_non_negative(&init.expr)
+            {
+                self.bind_non_negative(name, true);
+            }
         }
     }
     fn visit_pat(&mut self, node: &'ast syn::Pat) {
@@ -1463,9 +1553,11 @@ impl<'ast> Visit<'ast> for Finder<'_> {
             // An inline module starts a fresh item namespace: it does not implicitly
             // inherit parent-module constants without an explicit `use`.
             let saved = std::mem::replace(&mut self.type_scopes, vec![HashMap::new()]);
+            let saved_nn = std::mem::replace(&mut self.non_negative_scopes, vec![HashMap::new()]);
             self.seed_item_constants(items);
             visit::visit_item_mod(self, node);
             self.type_scopes = saved;
+            self.non_negative_scopes = saved_nn;
         } else {
             visit::visit_item_mod(self, node);
         }
@@ -1781,6 +1873,7 @@ impl<'ast> Visit<'ast> for Finder<'_> {
                 receiver: self.source[start..receiver_end].to_string(),
                 call: (receiver_end, end),
                 method,
+                non_negative: self.is_statically_non_negative(&node.receiver),
             };
             self.push(kind, start, end, node.receiver.span());
         }

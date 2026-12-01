@@ -1700,6 +1700,7 @@ fn a_finding_keeps_its_number_when_the_one_before_it_is_closed() {
         add_tests: vec![],
         observed: None,
         verified: true,
+        likely_equivalent: None,
     };
     let name = |finding: &Finding| {
         let at = finding.at();
