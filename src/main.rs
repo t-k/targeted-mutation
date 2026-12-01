@@ -59,6 +59,8 @@ enum OutputFormat {
     Jsonl,
     /// SARIF 2.1.0 for code scanning tools.
     Sarif,
+    /// GitHub-flavored Markdown report with per-file summary table.
+    Markdown,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
@@ -493,6 +495,7 @@ impl From<OutputFormat> for config::OutputFormat {
             OutputFormat::Json => Self::Json,
             OutputFormat::Jsonl => Self::Jsonl,
             OutputFormat::Sarif => Self::Sarif,
+            OutputFormat::Markdown => Self::Markdown,
         }
     }
 }
@@ -504,6 +507,7 @@ impl From<config::OutputFormat> for OutputFormat {
             config::OutputFormat::Json => Self::Json,
             config::OutputFormat::Jsonl => Self::Jsonl,
             config::OutputFormat::Sarif => Self::Sarif,
+            config::OutputFormat::Markdown => Self::Markdown,
         }
     }
 }
@@ -1015,6 +1019,9 @@ fn show_report(result: &report::Report, format: OutputFormat, show_unreached: bo
                 print!("{}", report::render_text(result, show_unreached));
             }
         }
+        OutputFormat::Markdown => {
+            print!("{}", report::render_markdown(result, show_unreached));
+        }
         OutputFormat::Jsonl => unreachable!("jsonl output is streamed by stream_reports"),
     }
 }
@@ -1170,6 +1177,19 @@ fn show_workspace(
             for result in &reports {
                 show_report(result, OutputFormat::Text, show_unreached);
             }
+        }
+        OutputFormat::Markdown => {
+            let failed: Vec<(String, String)> = errors
+                .iter()
+                .map(|error| {
+                    let text = |key: &str| error[key].as_str().unwrap_or_default().to_string();
+                    (text("package"), text("error"))
+                })
+                .collect();
+            print!(
+                "{}",
+                report::render_workspace_markdown(&reports, &failed, show_unreached, interrupted)
+            );
         }
         OutputFormat::Jsonl => unreachable!("jsonl output is streamed by stream_reports"),
     }

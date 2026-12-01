@@ -27,6 +27,7 @@ pub enum OutputFormat {
     Json,
     Jsonl,
     Sarif,
+    Markdown,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]

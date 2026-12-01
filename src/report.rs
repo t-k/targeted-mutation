@@ -619,6 +619,9 @@ pub struct Report {
     pub unassessed_test_changes: Vec<String>,
     /// Code no test executes.
     pub unreached: Vec<Location>,
+    /// Files where every instrumented site was unreached by tests.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unreached_files: Vec<String>,
     /// Survivors predicted from the trace that a re-run killed: the tests are not deterministic.
     pub unstable: Vec<Location>,
     /// Findings in code that did not change, of a file whose tests did (`--since`): the
@@ -656,6 +659,7 @@ impl Default for Report {
             baseline: None,
             unassessed_test_changes: Vec::new(),
             unreached: Vec::new(),
+            unreached_files: Vec::new(),
             unstable: Vec::new(),
             weakened: Vec::new(),
         }
@@ -2737,8 +2741,385 @@ pub fn render_text(report: &Report, show_unreached: bool) -> String {
             out.push_str("No mutants executed. See any skipped entries in --json. For a subprocess that clears the probe environment, try --source-only.\n");
         }
     }
+    if !report.unreached_files.is_empty() {
+        for file in &report.unreached_files {
+            let count = report.unreached.iter().filter(|u| &u.file == file).count();
+            if count > 0 {
+                let noun = if count == 1 { "site" } else { "sites" };
+                out.push_str(&format!(
+                    "Unreached file: {} ({count} unreached {noun}; consider --exclude-file)\n",
+                    sanitize_inline(file)
+                ));
+            }
+        }
+    }
     if !show_unreached && !report.unreached.is_empty() {
         out.push_str("(--show-unreached lists the code no test executes)\n");
+    }
+    sanitize_terminal(&out)
+}
+
+fn finding_counts(report: &Report) -> (usize, usize, usize) {
+    let input = report
+        .findings
+        .iter()
+        .filter(|f| matches!(f, Finding::InputGap { .. }))
+        .count();
+    let assertion = report
+        .findings
+        .iter()
+        .filter(|f| matches!(f, Finding::AssertionGap { .. }))
+        .count();
+    let survivors = report.findings.len() - input - assertion;
+    (input, assertion, survivors)
+}
+
+fn md_code(text: &str) -> String {
+    let clean = sanitize_inline(text);
+    let max_run = clean
+        .split(|c| c != '`')
+        .map(str::len)
+        .max()
+        .unwrap_or(0);
+    let fence = "`".repeat(max_run + 1);
+    if clean.starts_with('`') || clean.ends_with('`') {
+        format!("{fence} {clean} {fence}")
+    } else {
+        format!("{fence}{clean}{fence}")
+    }
+}
+
+fn md_table_cell(text: &str) -> String {
+    sanitize_inline(text).replace('|', "\\|")
+}
+
+/// Renders a single package report as GitHub-flavored Markdown.
+///
+/// Covers normal runs, `--list`, `--show-unreached`, `partial`/`no_sites`/`no_mutants_executed`,
+/// `interrupted`, `unstable`, `audit`, `skipped`, and `unreached_files`, keeping every count
+/// identical to [`render_text`] and JSON output.
+pub fn render_markdown(report: &Report, show_unreached: bool) -> String {
+    let mut out = String::new();
+    out.push_str(&format!(
+        "# Targeted Mutation Report: {}\n\n",
+        md_code(&report.package)
+    ));
+
+    if report.interrupted {
+        out.push_str("> **Interrupted**: stopped early before completion; results below are partial.\n\n");
+    }
+    if report.evaluation == Some(Evaluation::Partial) {
+        out.push_str("> **Partial evaluation**: some mutants were not built or evaluated.\n\n");
+    } else if report.evaluation == Some(Evaluation::NoSites) {
+        out.push_str("> **No mutation sites** were found in scope.\n\n");
+    } else if report.evaluation == Some(Evaluation::NoMutantsExecuted) {
+        out.push_str("> **No mutants executed**: see skipped entries or try `--source-only`.\n\n");
+    }
+
+    if let Some(mutants) = &report.mutants {
+        out.push_str(&format!(
+            "**{}** source mutation candidate(s).\n\n",
+            mutants.len()
+        ));
+        if !mutants.is_empty() {
+            out.push_str("| Location | Original | Replacement | Mode |\n");
+            out.push_str("| --- | --- | --- | --- |\n");
+            for candidate in mutants {
+                let edit = &candidate.edits[0];
+                let loc = format!("{}:{}:{}", edit.file, edit.line, edit.column);
+                let mode = if candidate.requires_rebuild {
+                    "rebuild"
+                } else {
+                    "probe"
+                };
+                out.push_str(&format!(
+                    "| {} | {} | {} | {mode} |\n",
+                    md_table_cell(&md_code(&loc)),
+                    md_table_cell(&md_code(&candidate.what)),
+                    md_table_cell(&md_code(&candidate.into)),
+                ));
+            }
+            out.push('\n');
+        }
+        if !report.skipped.is_empty() {
+            out.push_str(&format!(
+                "## Skipped ({})\n\n",
+                report.skipped.len()
+            ));
+            for skip in &report.skipped {
+                let loc = format!("{}:{}:{}", skip.at.file, skip.at.line, skip.at.column);
+                let detail = skip
+                    .diagnostic
+                    .as_deref()
+                    .map(|d| format!(" ({})", sanitize_inline(d)))
+                    .unwrap_or_default();
+                out.push_str(&format!(
+                    "- {} — `{:?}`{detail}\n",
+                    md_code(&loc),
+                    skip.reason
+                ));
+            }
+            out.push('\n');
+        }
+        return sanitize_terminal(&out);
+    }
+
+    let (input, assertion, unexplained) = finding_counts(report);
+    let by_time_limit = if report.mutants_timed_out > 0 {
+        format!(", {} by timeout", report.mutants_timed_out)
+    } else {
+        String::new()
+    };
+    out.push_str(&format!(
+        "- **Sites**: {} ({} unreached)\n",
+        report.sites,
+        report.unreached.len()
+    ));
+    out.push_str(&format!(
+        "- **Findings**: {} total ({} input gaps, {} assertion gaps, {} survivors)\n",
+        report.findings.len(),
+        input,
+        assertion,
+        unexplained
+    ));
+    out.push_str(&format!(
+        "- **Mutants run**: {} ({} killed{by_time_limit}, {} survived)\n",
+        report.mutants_run, report.mutants_killed, report.mutants_survived
+    ));
+    if report.suppressed > 0 {
+        out.push_str(&format!("- **Suppressed**: {}\n", report.suppressed));
+    }
+    if !report.timeout_rechecks.is_empty() {
+        let r = &report.timeout_rechecks;
+        out.push_str(&format!(
+            "- **Parallel timeouts**: {} ({} confirmed, {} recovered, {} unconfirmed)\n",
+            r.first_pass, r.confirmed, r.recovered, r.unconfirmed
+        ));
+    }
+    if report.skipped_sites > 0 {
+        out.push_str(&format!(
+            "- **Skipped sites**: {} (probe did not compile)\n",
+            report.skipped_sites
+        ));
+    }
+    if report.unviable_mutants > 0 {
+        out.push_str(&format!(
+            "- **Unviable mutants**: {} (did not compile)\n",
+            report.unviable_mutants
+        ));
+    }
+    out.push('\n');
+
+    // Per-file summary table (counts strictly match the report totals).
+    let mut by_file: std::collections::BTreeMap<&str, (usize, usize, usize, usize)> =
+        std::collections::BTreeMap::new();
+    for finding in &report.findings {
+        let entry = by_file.entry(finding.at().file.as_str()).or_default();
+        match finding {
+            Finding::InputGap { .. } => entry.0 += 1,
+            Finding::AssertionGap { .. } => entry.1 += 1,
+            Finding::Survivor { .. } => entry.2 += 1,
+        }
+    }
+    for u in &report.unreached {
+        by_file.entry(u.file.as_str()).or_default().3 += 1;
+    }
+    if !by_file.is_empty() {
+        out.push_str("## Summary by File\n\n");
+        out.push_str("| File | Input Gaps | Assertion Gaps | Survivors | Unreached |\n");
+        out.push_str("| --- | ---: | ---: | ---: | ---: |\n");
+        for (file, (ig, ag, sv, un)) in &by_file {
+            out.push_str(&format!(
+                "| {} | {ig} | {ag} | {sv} | {un} |\n",
+                md_table_cell(&md_code(file))
+            ));
+        }
+        out.push('\n');
+    }
+
+    if !report.unreached_files.is_empty() {
+        out.push_str("## Unreached Files\n\n");
+        for file in &report.unreached_files {
+            let count = report.unreached.iter().filter(|u| &u.file == file).count();
+            if count > 0 {
+                let noun = if count == 1 { "site" } else { "sites" };
+                out.push_str(&format!(
+                    "- {} ({count} unreached {noun}; consider `--exclude-file`)\n",
+                    md_code(file)
+                ));
+            }
+        }
+        out.push('\n');
+    }
+
+    if !report.findings.is_empty() {
+        out.push_str(&format!("## Findings ({})\n\n", report.findings.len()));
+        for finding in &report.findings {
+            let (kind, at) = finding_parts(finding);
+            let loc = format!("{}:{}:{}", at.file, at.line, at.column);
+            out.push_str(&format!("### {kind} — {}\n\n", md_code(&loc)));
+            if !at.id.is_empty() {
+                out.push_str(&format!("- **ID**: {}\n", md_code(&at.id)));
+            }
+            out.push_str(&format!("- **Code**: {}\n", md_code(&at.code)));
+            for line in finding_body(finding, true) {
+                out.push_str(&format!("- {line}\n"));
+            }
+            if report.weakened.iter().any(|before| {
+                (before.file.as_str(), before.line, before.column)
+                    == (at.file.as_str(), at.line, at.column)
+            }) {
+                out.push_str(&format!(
+                    "- **Weakened**: tests at {} caught this; a test change lets it through\n",
+                    md_code(short_revision(
+                        report.analysis.since.as_deref().unwrap_or("the revision")
+                    ))
+                ));
+            }
+            out.push('\n');
+        }
+    }
+
+    if show_unreached && !report.unreached.is_empty() {
+        out.push_str(&format!("## Unreached Sites ({})\n\n", report.unreached.len()));
+        for at in &report.unreached {
+            let loc = format!("{}:{}:{}", at.file, at.line, at.column);
+            out.push_str(&format!("- {} — {}\n", md_code(&loc), md_code(&at.code)));
+        }
+        out.push('\n');
+    }
+
+    if !report.unstable.is_empty() {
+        out.push_str(&format!("## Unstable Sites ({})\n\n", report.unstable.len()));
+        for at in &report.unstable {
+            let loc = format!("{}:{}:{}", at.file, at.line, at.column);
+            out.push_str(&format!(
+                "- {} — {} (trace predicted a survivor but re-run failed)\n",
+                md_code(&loc),
+                md_code(&at.code)
+            ));
+        }
+        out.push('\n');
+    }
+
+    if let Some(audit) = &report.audit {
+        out.push_str("## Audit\n\n");
+        out.push_str(&format!(
+            "- Sampled {}/{} surviving mutants against all tests: {} disagreement(s)",
+            audit.sampled,
+            audit.survivors,
+            audit.disagreements.len()
+        ));
+        if audit.not_audited > 0 {
+            out.push_str(&format!(", {} could not be judged", audit.not_audited));
+        }
+        out.push('\n');
+        if audit.rebuilt > 0 {
+            out.push_str(&format!(
+                "- Source rebuild audit: {} chosen, {} compared, {} disagreement(s), {} not compared\n",
+                audit.rebuilt,
+                audit.compared,
+                audit.source_disagreements.len(),
+                audit.not_compared
+            ));
+        }
+        if audit.trace_rerun_incomplete {
+            out.push_str("- Trace rerun interrupted before completion\n");
+        } else if audit.trace_differences.is_empty() {
+            out.push_str("- Trace rerun matched the first recording\n");
+        } else {
+            for diff in &audit.trace_differences {
+                out.push_str(&format!(
+                    "- Trace rerun differed in {} ({} records, rerun_failed={})\n",
+                    md_code(&diff.binary),
+                    diff.records,
+                    diff.rerun_failed
+                ));
+            }
+        }
+        out.push('\n');
+    }
+
+    let mut notes = Vec::new();
+    if report.mutants_not_compiled > 0 {
+        notes.push(format!(
+            "{} mutants not evaluated (not part of this build; try other `--features`)",
+            report.mutants_not_compiled
+        ));
+    }
+    let not_evaluated = report
+        .mutants_not_evaluated
+        .saturating_sub(report.mutants_not_compiled);
+    if not_evaluated > 0 {
+        notes.push(if report.interrupted {
+            format!("{not_evaluated} mutants not evaluated (interrupted before completion)")
+        } else {
+            format!("{not_evaluated} mutants not evaluated")
+        });
+    }
+    if report.mutants_not_built > 0 {
+        notes.push(format!(
+            "{} mutants require `--rebuild`",
+            report.mutants_not_built
+        ));
+    }
+    if !report.skipped.is_empty() {
+        notes.push(format!("{} skipped entries", report.skipped.len()));
+    }
+    if !report.unassessed_test_changes.is_empty() {
+        notes.push(format!(
+            "integration test changes in {} are not evaluated under `--since`",
+            report
+                .unassessed_test_changes
+                .iter()
+                .map(|f| md_code(f))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ));
+    }
+    if !notes.is_empty() {
+        out.push_str("## Notes\n\n");
+        for note in notes {
+            out.push_str(&format!("- {note}\n"));
+        }
+        out.push('\n');
+    }
+
+    sanitize_terminal(&out)
+}
+
+/// Renders a workspace run as a single Markdown document covering all completed packages
+/// and any package-level errors or early interruption.
+pub fn render_workspace_markdown(
+    reports: &[Report],
+    errors: &[(String, String)],
+    show_unreached: bool,
+    interrupted: bool,
+) -> String {
+    let mut out = String::new();
+    if interrupted && reports.is_empty() && errors.is_empty() {
+        out.push_str("# Targeted Mutation Workspace Report\n\n");
+        out.push_str("> **Interrupted**: stopped early before any workspace member completed.\n");
+        return sanitize_terminal(&out);
+    }
+    for (idx, report) in reports.iter().enumerate() {
+        if idx > 0 {
+            out.push_str("---\n\n");
+        }
+        out.push_str(&render_markdown(report, show_unreached));
+    }
+    if !errors.is_empty() {
+        if !reports.is_empty() {
+            out.push_str("---\n\n");
+        }
+        out.push_str("## Package Errors\n\n");
+        for (pkg, err) in errors {
+            out.push_str(&format!(
+                "- {}: {}\n",
+                md_code(pkg),
+                sanitize_inline(err)
+            ));
+        }
     }
     sanitize_terminal(&out)
 }
@@ -3995,6 +4376,7 @@ mod tests {
             suppressed: 0,
             baseline: None,
             unassessed_test_changes: vec![],
+            unreached_files: vec![],
             findings: vec![Finding::AssertionGap {
                 at: at.clone(),
                 survivors: vec!["delete `s.check()?;`".into()],

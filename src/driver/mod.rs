@@ -4826,6 +4826,45 @@ fn apply_suppressions_and_finish(
         report.interrupted = true;
         report.record_evaluation();
     }
+    if !report.interrupted && !report.unreached.is_empty() {
+        let unreached_locs: BTreeSet<(&str, usize, usize)> = report
+            .unreached
+            .iter()
+            .map(|u| (u.file.as_str(), u.line, u.column))
+            .collect();
+        let skipped_locs: BTreeSet<(&str, usize, usize)> = report
+            .skipped
+            .iter()
+            .map(|s| (s.at.file.as_str(), s.at.line, s.at.column))
+            .collect();
+        let files_with_findings: BTreeSet<&str> = report
+            .findings
+            .iter()
+            .map(|f| f.at().file.as_str())
+            .collect();
+        for file in files {
+            if file.sites.is_empty() || files_with_findings.contains(file.display.as_str()) {
+                continue;
+            }
+            let mut unreached_in_file = 0usize;
+            let mut all_unreached = true;
+            for site in &file.sites {
+                let key = (file.display.as_str(), site.line, site.column);
+                if skipped_locs.contains(&key) {
+                    continue;
+                }
+                if unreached_locs.contains(&key) {
+                    unreached_in_file += 1;
+                } else {
+                    all_unreached = false;
+                    break;
+                }
+            }
+            if all_unreached && unreached_in_file > 0 {
+                report.unreached_files.push(file.display.clone());
+            }
+        }
+    }
     let parsed_ignores: BTreeMap<&str, crate::baseline::ParsedLineIgnores> = files
         .iter()
         .map(|f| {
