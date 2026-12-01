@@ -540,3 +540,83 @@ fn symlink_manifest_arguments_point_to_actual_manifest_directory() {
         assert!(canonical_pkg_b.join("Cargo.toml").exists());
     }
 }
+
+#[test]
+fn write_list_text_propagates_write_errors() {
+    struct FailWriter {
+        remaining: usize,
+    }
+    impl std::io::Write for FailWriter {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            if self.remaining == 0 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::WriteZero,
+                    "simulated full output",
+                ));
+            }
+            let take = buf.len().min(self.remaining);
+            self.remaining -= take;
+            Ok(take)
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let short = Report {
+        package: "demo".into(),
+        mutants: Some(vec![]),
+        ..Report::default()
+    };
+    let err = report::write_list_text(&short, FailWriter { remaining: 0 }).unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::WriteZero);
+
+    let long = Report {
+        package: "demo".into(),
+        mutants: Some(vec![sample_candidate(); 20]),
+        ..Report::default()
+    };
+    let err = report::write_list_text(&long, FailWriter { remaining: 64 }).unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::WriteZero);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn cli_list_stdout_write_failure_returns_exit_1() {
+    use std::process::Stdio;
+
+    let dir = temp_dir("dev-full-list");
+    let mut big_src = String::new();
+    for i in 0..300 {
+        big_src.push_str(&format!("pub fn f_{i}(x: i32) -> bool {{ x > {i} }}\n"));
+    }
+    write_crate(&dir, "full_demo", &[("src/lib.rs", &big_src)]);
+
+    for extra in [
+        &["--no-config", "--list", "--lines", "src/lib.rs:1-1"][..],
+        &["--no-config", "--list"][..],
+        &["--no-config", "--workspace", "--list"][..],
+    ] {
+        let dev_full = fs::OpenOptions::new()
+            .write(true)
+            .open("/dev/full")
+            .unwrap();
+        let output = fixture_command(env!("CARGO_BIN_EXE_cargo-tmt"))
+            .arg(&dir)
+            .args(extra)
+            .stdout(Stdio::from(dev_full))
+            .output()
+            .unwrap();
+        assert_eq!(
+            output.status.code(),
+            Some(1),
+            "expected exit 1 on /dev/full (args={extra:?}), stderr={}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains("failed to write report"),
+            "expected write failure diagnostic (args={extra:?}), got:\n{stderr}"
+        );
+    }
+}

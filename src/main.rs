@@ -1133,7 +1133,13 @@ fn main() -> ExitCode {
     }
     match driver::run(&options) {
         Ok(result) => {
-            show_report(&result, output_format, show_unreached);
+            if let Err(err) = show_report(&result, output_format, show_unreached) {
+                eprintln!(
+                    "tmt: error: failed to write report: {}",
+                    report::sanitize_terminal(&err.to_string())
+                );
+                return ExitCode::FAILURE;
+            }
             if result.interrupted || targeted_mutation::interrupt::is_interrupted() {
                 exit_interrupted(options.checkpoint)
             } else {
@@ -1207,7 +1213,13 @@ fn report_json(result: &report::Report) -> serde_json::Value {
     }
 }
 
-fn show_report(result: &report::Report, format: OutputFormat, show_unreached: bool) {
+fn show_report(
+    result: &report::Report,
+    format: OutputFormat,
+    show_unreached: bool,
+) -> std::io::Result<()> {
+    use std::io::Write as _;
+
     match format {
         OutputFormat::Sarif => println!("{}", report::render_sarif(result)),
         OutputFormat::Json => {
@@ -1223,7 +1235,8 @@ fn show_report(result: &report::Report, format: OutputFormat, show_unreached: bo
         OutputFormat::Text => {
             if result.mutants.is_some() {
                 let mut stdout = std::io::BufWriter::new(std::io::stdout().lock());
-                let _ = report::write_list_text(result, &mut stdout);
+                report::write_list_text(result, &mut stdout)?;
+                stdout.flush()?;
             } else {
                 print!("{}", report::render_text(result, show_unreached));
             }
@@ -1239,6 +1252,7 @@ fn show_report(result: &report::Report, format: OutputFormat, show_unreached: bo
         }
         OutputFormat::Jsonl => unreachable!("jsonl output is streamed by stream_reports"),
     }
+    Ok(())
 }
 
 fn stream_reports(
@@ -1412,7 +1426,13 @@ fn show_workspace(
         }
         OutputFormat::Text => {
             for result in &reports {
-                show_report(result, OutputFormat::Text, show_unreached);
+                if let Err(err) = show_report(result, OutputFormat::Text, show_unreached) {
+                    eprintln!(
+                        "tmt: error: failed to write report: {}",
+                        report::sanitize_terminal(&err.to_string())
+                    );
+                    return ExitCode::FAILURE;
+                }
             }
         }
         OutputFormat::Markdown | OutputFormat::MarkdownSummary => {
