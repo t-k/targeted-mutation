@@ -5,6 +5,26 @@ All notable changes to `targeted-mutation` (`cargo tmt`) are documented in this 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.21.0] - 2026-12-01
+
+### Added
+
+- **Markdown output (`--format markdown` / `format = "markdown"`) and unreached-file summaries**:
+  - Added GitHub-flavored Markdown rendering for single-package runs, `--workspace` runs (including interrupted-between-members banners and member errors), `--list`, `--show-unreached`, `partial`/`no_sites`/`no_mutants_executed`/`interrupted` states, `audit`, and `unstable`, with a per-file summary table whose counts strictly match text and JSON totals.
+  - Files whose instrumented sites are all unreached by tests are recorded in `unreached_files` and summarized in one line (`Unreached file: <file> (<N> unreached sites; consider --exclude-file)`) while keeping `--show-unreached` backwards-compatible.
+- **`cargo tmt explain <ID> [--from FILE]` subcommand**:
+  - Inspects a single finding (or all findings sharing an ID at a multi-variant site) from single-package JSON, workspace JSON, JSONL, or piped stdin with bounded 16 MiB reads, Unix `O_NONBLOCK | O_NOFOLLOW` regular-file verification, prompt `SIGTERM` termination while waiting on stdin, total `survivor_count` reporting, and a copy-pasteable `// tmt:ignore[...]` directive.
+  - Resolves selectors in strict priority (`finding.id` exact match > `file:line:column` site > unique `finding.id` prefix) and preserves legacy `cargo tmt explain [ANALYSIS_FLAGS]` when a local `explain/` directory exists.
+- **Safe Rust test stub generator (`--emit-todos <FILE>`)**:
+  - Emits syntactically valid Rust `#[test] #[ignore]` stubs (`todo!("{}", ...)`) for findings using exclusive file creation (`O_CREAT | O_EXCL`), refusing to overwrite existing files or symlinks and skipping file creation when there are zero findings.
+- **Mutation-scoped `// tmt:ignore[kind@COL:mutation]` and enhanced directive diagnostics**:
+  - Added optional `:mutation` suffix filtering (matching replacement suffixes such as `:trunc`, `:floor`, `:ceil`, `:round`) so suppressing a likely-equivalent rounding mutation (e.g. `floor` → `trunc`) never hides distinguishable mutations at the same column (e.g. `floor` → `ceil`).
+  - Added sanitized `did you mean` suggestions on mistyped `// tmt:ignore[...]` scopes and `available on line N: kind@COL, ...` selector hints on unused directives.
+- **Static non-negative rounding hints and `likely_equivalent` annotations**:
+  - Tracks lexical primitive-float and non-negative bindings (respecting `let mut`, same-name rebindings, block/`match`/closure shadowing, and rejecting signed-integer casts or custom `abs()` methods) to omit impossible negative examples from rounding hints and attach `likely_equivalent` + copy-pasteable `// tmt:ignore[input_gap@COL:trunc]` guidance on `floor` ↔ `trunc` gaps instead of auto-suppressing them.
+- **Progress ETA**:
+  - Appends an elapsed-time remaining estimate (`~Xs remaining`, `~XmYs remaining`, `~XhYm remaining`) to periodic stderr progress reports once at least one item completes.
+
 ## [0.20.2] - 2026-11-30
 
 ### Fixed
