@@ -1221,23 +1221,8 @@ fn show_report(result: &report::Report, format: OutputFormat, show_unreached: bo
             }
         }
         OutputFormat::Text => {
-            if let Some(mutants) = &result.mutants {
-                println!(
-                    "{}: {} source candidates",
-                    report::sanitize_inline(&result.package),
-                    mutants.len()
-                );
-                for candidate in mutants {
-                    let edit = &candidate.edits[0];
-                    println!(
-                        "{}:{}:{}: {} -> {}",
-                        report::sanitize_inline(&edit.file),
-                        edit.line,
-                        edit.column,
-                        report::sanitize_inline(&candidate.what),
-                        report::sanitize_inline(&candidate.into)
-                    );
-                }
+            if result.mutants.is_some() {
+                print!("{}", report::render_list_text(result));
             } else {
                 print!("{}", report::render_text(result, show_unreached));
             }

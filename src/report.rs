@@ -2559,6 +2559,75 @@ pub fn sanitize_terminal(text: &str) -> String {
     sanitize_terminal_text(text, true)
 }
 
+fn active_scope_filters(analysis: &Analysis) -> Vec<String> {
+    let mut filters = Vec::new();
+    if let Some(rev) = &analysis.since {
+        filters.push(format!("--since {}", sanitize_inline(rev)));
+    }
+    if !analysis.lines.is_empty() {
+        filters.push("--lines".to_string());
+    }
+    if !analysis.exclude_files.is_empty() {
+        filters.push("--exclude-file".to_string());
+    }
+    if let Some(shard) = &analysis.shard {
+        filters.push(format!("--shard {}/{}", shard.index, shard.count));
+    }
+    filters
+}
+
+/// Human-readable text note explaining why zero mutation sites or `--list` source
+/// candidates were found.
+pub fn empty_sites_note(report: &Report, list_mode: bool) -> String {
+    let subject = if list_mode {
+        "source candidates"
+    } else {
+        "mutation sites"
+    };
+    let filters = active_scope_filters(&report.analysis);
+    if !filters.is_empty() {
+        format!(
+            "(no {subject} matched the active scope: {})",
+            filters.join(", ")
+        )
+    } else if !report.skipped.is_empty() {
+        format!("(no {subject} found; see skipped entries in --json)")
+    } else if list_mode {
+        "(no mutable Rust source candidates found in this package's targets)".to_string()
+    } else {
+        "(no mutable Rust sites found in this package's targets)".to_string()
+    }
+}
+
+/// Renders `--list` output in human-readable text format.
+pub fn render_list_text(report: &Report) -> String {
+    let Some(mutants) = &report.mutants else {
+        return String::new();
+    };
+    let mut out = format!(
+        "{}: {} source candidates\n",
+        sanitize_inline(&report.package),
+        mutants.len()
+    );
+    if mutants.is_empty() {
+        out.push_str(&empty_sites_note(report, true));
+        out.push('\n');
+        return out;
+    }
+    for candidate in mutants {
+        let edit = &candidate.edits[0];
+        out.push_str(&format!(
+            "{}:{}:{}: {} -> {}\n",
+            sanitize_inline(&edit.file),
+            edit.line,
+            edit.column,
+            sanitize_inline(&candidate.what),
+            sanitize_inline(&candidate.into)
+        ));
+    }
+    out
+}
+
 pub fn render_text(report: &Report, show_unreached: bool) -> String {
     let mut out = String::new();
     let mut previous: Option<(&str, usize)> = None;
@@ -2844,6 +2913,10 @@ pub fn render_text(report: &Report, show_unreached: bool) -> String {
     if report.evaluation == Some(Evaluation::Partial) {
         out.push_str("(partial evaluation: some mutants were not built or evaluated)\n");
     }
+    if report.evaluation == Some(Evaluation::NoSites) {
+        out.push_str(&empty_sites_note(report, false));
+        out.push('\n');
+    }
     if report.evaluation == Some(Evaluation::NoMutantsExecuted) {
         if report.unreached.is_empty()
             && report.mutants_not_evaluated == 0
@@ -2989,7 +3062,16 @@ fn render_markdown_impl(report: &Report, show_unreached: bool, compact: bool) ->
     if report.evaluation == Some(Evaluation::Partial) {
         out.push_str("> **Partial evaluation**: some mutants were not built or evaluated.\n\n");
     } else if report.evaluation == Some(Evaluation::NoSites) {
-        out.push_str("> **No mutation sites** were found in scope.\n\n");
+        let filters = active_scope_filters(&report.analysis);
+        if !filters.is_empty() {
+            let rendered: Vec<String> = filters.iter().map(|f| md_code(f)).collect();
+            out.push_str(&format!(
+                "> **No mutation sites** matched the active scope ({}).\n\n",
+                rendered.join(", ")
+            ));
+        } else {
+            out.push_str("> **No mutation sites** were found in this package's targets.\n\n");
+        }
     } else if report.evaluation == Some(Evaluation::NoMutantsExecuted) {
         out.push_str("> **No mutants executed**: see skipped entries or try `--source-only`.\n\n");
     }
@@ -2999,7 +3081,22 @@ fn render_markdown_impl(report: &Report, show_unreached: bool, compact: bool) ->
             "**{}** source mutation candidate(s).\n\n",
             mutants.len()
         ));
-        if !mutants.is_empty() {
+        if mutants.is_empty() {
+            let filters = active_scope_filters(&report.analysis);
+            if !filters.is_empty() {
+                let rendered: Vec<String> = filters.iter().map(|f| md_code(f)).collect();
+                out.push_str(&format!(
+                    "> No source candidates matched the active scope ({}).\n\n",
+                    rendered.join(", ")
+                ));
+            } else if !report.skipped.is_empty() {
+                out.push_str("> No source candidates found; see skipped entries in `--json`.\n\n");
+            } else {
+                out.push_str(
+                    "> No mutable Rust source candidates were found in this package's targets.\n\n",
+                );
+            }
+        } else {
             out.push_str("| Location | Original | Replacement | Mode |\n");
             out.push_str("| --- | --- | --- | --- |\n");
             for candidate in mutants {

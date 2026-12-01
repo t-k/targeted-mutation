@@ -1,0 +1,6 @@
+Mode: run_no_sites, list_empty, list_nonempty
+Format: text, markdown, markdown_summary
+ScopeFilters: none, since_only, lines_and_exclude, shard_only, all_four
+Skipped: empty, nonempty
+
+IF [Mode] = "run_no_sites" THEN [Skipped] = "empty";

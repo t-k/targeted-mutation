@@ -406,6 +406,32 @@ pub fn run_packages_each(
     run_packages_each_with(options, names, |_, base| Ok(base.clone()), completed)
 }
 
+fn ensure_package_dir(given: &Path, canonical: &Path, workspace_mode: bool) -> Result<()> {
+    if !canonical.is_file() {
+        return Ok(());
+    }
+    let given_text = crate::report::sanitize_inline(&given.display().to_string());
+    if canonical.file_name() == Some(std::ffi::OsStr::new("Cargo.toml")) {
+        let parent = given
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| ".".to_string());
+        let parent_text = crate::report::sanitize_inline(&parent);
+        bail!(
+            "`{given_text}` is a Cargo manifest file, not a directory; pass its parent directory `{parent_text}` instead"
+        );
+    }
+    let target_kind = if workspace_mode {
+        "workspace/package directory"
+    } else {
+        "package directory"
+    };
+    bail!(
+        "`{given_text}` is a file, not a Cargo package directory; pass the {target_kind} and `--lines <path-relative-to-package-or-workspace>` to analyse a single file"
+    );
+}
+
 /// Emit each completed package before starting the next one, resolving per-package options
 /// via `options_for_package`.
 pub fn run_packages_each_with(
@@ -418,12 +444,7 @@ pub fn run_packages_each_with(
         .dir
         .canonicalize()
         .with_context(|| format!("no such directory: {}", options.dir.display()))?;
-    if dir.is_file() {
-        let given = crate::report::sanitize_inline(&options.dir.display().to_string());
-        bail!(
-            "`{given}` is a file, not a Cargo package directory; pass the workspace/package directory and `--lines <path-relative-to-package-or-workspace>` to analyse a single file"
-        );
-    }
+    ensure_package_dir(&options.dir, &dir, true)?;
     let metadata = cargo_metadata(&dir, &options.cargo)?;
     let all: BTreeSet<_> = metadata.packages.iter().map(|p| p.name.clone()).collect();
     let selected = if names.is_empty() {
@@ -718,12 +739,7 @@ fn run_package_inner(
         .dir
         .canonicalize()
         .with_context(|| format!("no such directory: {}", options.dir.display()))?;
-    if dir.is_file() {
-        let given = crate::report::sanitize_inline(&options.dir.display().to_string());
-        bail!(
-            "`{given}` is a file, not a Cargo package directory; pass the package directory and `--lines <path-relative-to-package-or-workspace>` to analyse a single file"
-        );
-    }
+    ensure_package_dir(&options.dir, &dir, false)?;
 
     let local_metadata;
     let metadata = if let Some(batch) = batch {
