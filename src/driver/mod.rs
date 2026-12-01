@@ -4914,13 +4914,12 @@ fn apply_suppressions_and_finish(
     {
         let at = finding.at();
         if let Some((&file_key, parsed)) = parsed_ignores.get_key_value(at.file.as_str())
-            && parsed
-                .directives
-                .get(&at.line)
-                .is_some_and(|ignore| ignore.matches(finding.kind(), at.column))
+            && parsed.directives.get(&at.line).is_some_and(|ignore| {
+                ignore.matches_finding(finding.kind(), at.column, finding.survivors())
+            })
         {
             for entry in &parsed.entries {
-                if entry.matches(at.line, finding.kind(), at.column) {
+                if entry.matches_finding(at.line, finding.kind(), at.column, finding.survivors()) {
                     matched_entries
                         .entry((file_key, entry.comment_line))
                         .or_default()

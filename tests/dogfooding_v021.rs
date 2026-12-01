@@ -188,7 +188,18 @@ fn pict_dogfooding_v021_matrix() {
                 let eq = floor_trunc
                     .likely_equivalent()
                     .expect("floor<->trunc on non-negative receiver should be likely_equivalent");
-                assert!(eq.ignore_comment.contains("// tmt:ignore[input_gap@9]"));
+                assert!(
+                    eq.ignore_comment
+                        .contains("// tmt:ignore[input_gap@9:trunc]"),
+                    "{}",
+                    eq.ignore_comment
+                );
+                if let Finding::InputGap { add_tests, .. } = &floor_trunc {
+                    assert!(
+                        add_tests.is_empty(),
+                        "likely_equivalent rounding finding should not carry contradictory add_tests"
+                    );
+                }
                 let floor_ceil =
                     report::rounding_gap_finding("src/lib.rs", &site, Mutation::RoundAlt2, true)
                         .unwrap();
@@ -553,4 +564,178 @@ pub fn never_called(n: i32) -> bool {
         "{dup_err}"
     );
     assert_eq!(fs::read_to_string(&todo_file).unwrap(), todo_src);
+}
+
+#[test]
+fn mutation_scoped_ignore_hides_floor_to_trunc_without_hiding_floor_to_ceil() {
+    let dir = temp_dir("e2e-mutation-ignore");
+    write_crate(
+        &dir,
+        "v021_mut_ignore",
+        &[(
+            "src/lib.rs",
+            r#"pub fn round_abs(x: f64) -> f64 {
+    let a = x.abs();
+    // tmt:ignore[input_gap@5:trunc] receiver is non-negative (floor == trunc)
+    a.floor()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn integer_only() {
+        assert_eq!(round_abs(2.0), 2.0);
+    }
+}
+"#,
+        )],
+    );
+    let (code, stdout, stderr) = tmt(&dir, &["--format", "json"]);
+    assert_eq!(
+        code, 2,
+        "floor->ceil must remain reported as a gap; stderr:\n{stderr}\nstdout:\n{stdout}"
+    );
+    let json: Value = serde_json::from_str(&stdout).unwrap();
+    let findings = json["findings"].as_array().unwrap();
+    let survivors: Vec<&str> = findings
+        .iter()
+        .flat_map(|f| f["survivors"].as_array().into_iter().flatten())
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(
+        survivors.iter().any(|s| s.contains(".ceil()")),
+        "expected floor->ceil to remain unhidden: {survivors:?}"
+    );
+    assert!(
+        !survivors.iter().any(|s| s.contains(".trunc()")),
+        "expected floor->trunc to be suppressed by :trunc: {survivors:?}"
+    );
+}
+
+#[test]
+fn non_negative_analysis_handles_same_name_rebind_and_signed_cast() {
+    let src = r#"
+pub fn f(x: f64) -> f64 {
+    let v = x.abs();
+    let v = v;
+    let keep = v.floor();
+    let signed_cast = ((255_u8 as i8) as f64 / 2.0).floor();
+    let unsigned_cast = ((255_u8 as u16) as f64 / 2.0).floor();
+    keep + signed_cast + unsigned_cast
+}
+"#;
+    let found = instrument::discover(src, 0).unwrap();
+    let flags: Vec<(String, bool)> = found
+        .sites
+        .iter()
+        .filter_map(|s| match &s.kind {
+            SiteKind::Rounding {
+                receiver,
+                non_negative,
+                ..
+            } => Some((receiver.clone(), *non_negative)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        flags,
+        vec![
+            ("v".to_string(), true),
+            ("((255_u8 as i8) as f64 / 2.0)".to_string(), false),
+            ("((255_u8 as u16) as f64 / 2.0)".to_string(), true),
+        ]
+    );
+}
+
+#[test]
+fn explain_reports_total_survivor_count_and_sanitizes_unknown_kind() {
+    let payload = serde_json::json!({
+        "package": "demo",
+        "findings": [
+            {
+                "kind": "custom\nFAKE_HEADER",
+                "file": "src/lib.rs",
+                "line": 12,
+                "column": 5,
+                "code": "x >= 100",
+                "item": "f",
+                "id": "custom|src/lib.rs|f|x >= 100|0",
+                "survivors": ["x >= 101", "x >= 102"],
+                "survivor_count": 42,
+                "add_tests": ["`x` = 100"],
+                "likely_equivalent": {
+                    "reason": "demo reason",
+                    "ignore_comment": "// tmt:ignore[input_gap@5] demo"
+                }
+            }
+        ]
+    })
+    .to_string();
+    let parsed = explain::parse_findings(&payload).unwrap();
+    let found = explain::resolve_finding(&parsed, "custom|src/lib.rs|f|x >= 100|0").unwrap();
+    let text = explain::render_explanation_text(found);
+    assert!(
+        text.starts_with("custom FAKE_HEADER  src/lib.rs:12:5\n"),
+        "unknown kind must be inline-sanitized:\n{text}"
+    );
+    assert!(
+        text.contains("survivors (42 total, showing 2):"),
+        "expected total survivor_count in explain:\n{text}"
+    );
+    assert!(text.contains("(+40 more)"), "{text}");
+    assert!(
+        !text.contains("add test:"),
+        "likely_equivalent finding should not print contradictory add_tests:\n{text}"
+    );
+}
+
+#[test]
+fn workspace_markdown_shows_interrupted_banner_with_completed_packages() {
+    let rep = sample_report("no_gaps", false);
+    let md = report::render_workspace_markdown(&[rep], &[], false, true);
+    assert!(
+        md.contains("Interrupted") && md.contains("# Targeted Mutation Report: `demo`"),
+        "{md}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn explain_stdin_wait_terminates_promptly_on_sigterm() {
+    use std::os::unix::process::ExitStatusExt as _;
+    use std::time::{Duration, Instant};
+
+    unsafe extern "C" {
+        fn kill(pid: i32, sig: i32) -> i32;
+    }
+
+    let mut child = fixture_command(env!("CARGO_BIN_EXE_cargo-tmt"))
+        .args(["explain", "any_id"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    // Keep stdin open so explain blocks reading from the pipe, then send SIGTERM.
+    let _held_stdin = child.stdin.take();
+    std::thread::sleep(Duration::from_millis(100));
+    let rc = unsafe { kill(child.id() as i32, 15) };
+    assert_eq!(rc, 0, "failed to send SIGTERM to explain process");
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            assert_eq!(
+                status.signal(),
+                Some(15),
+                "expected explain to terminate via SIGTERM (signal 15), got {status:?}"
+            );
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "explain hung on stdin after SIGTERM"
+        );
+        std::thread::sleep(Duration::from_millis(25));
+    }
 }

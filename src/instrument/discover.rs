@@ -395,9 +395,32 @@ impl Finder<'_> {
                 ) && self.is_statically_non_negative(&bin.left)
                     && self.is_statically_non_negative(&bin.right)
             }
-            syn::Expr::Cast(cast) => self.is_statically_non_negative(&cast.expr),
+            syn::Expr::Cast(cast) => {
+                self.is_non_negative_preserving_cast_type(&cast.ty)
+                    && self.is_statically_non_negative(&cast.expr)
+            }
             _ => false,
         }
+    }
+
+    fn is_non_negative_preserving_cast_type(&self, ty: &syn::Type) -> bool {
+        let syn::Type::Path(tp) = strip_type_wrappers(ty) else {
+            return false;
+        };
+        if tp.qself.is_some() {
+            return false;
+        }
+        let Some(ident) = tp.path.get_ident() else {
+            return false;
+        };
+        let name = ident.to_string();
+        if self.shadowed_prims.contains(&name) {
+            return false;
+        }
+        matches!(
+            name.as_str(),
+            "f32" | "f64" | "u8" | "u16" | "u32" | "u64" | "u128" | "usize"
+        )
     }
 
     fn lookup_type(&self, name: &str) -> Option<LocalBitType> {
@@ -1323,6 +1346,12 @@ impl<'ast> Visit<'ast> for Finder<'_> {
                 self.bind_pat_unknown(&node.pat);
                 return;
             }
+            // Evaluate initializer non-negativity BEFORE binding `node.pat` so
+            // same-name rebindings like `let x = x;` still see the outer binding.
+            let init_non_negative = node
+                .init
+                .as_ref()
+                .is_some_and(|init| self.is_statically_non_negative(&init.expr));
             match &node.pat {
                 syn::Pat::Type(typed) => self.bind_pat_with_type(&typed.pat, &typed.ty),
                 syn::Pat::Ident(ident) => {
@@ -1383,8 +1412,7 @@ impl<'ast> Visit<'ast> for Finder<'_> {
                 _ => None,
             };
             if let Some(name) = simple_immut_ident
-                && let Some(init) = &node.init
-                && self.is_statically_non_negative(&init.expr)
+                && init_non_negative
             {
                 self.bind_non_negative(name, true);
             }

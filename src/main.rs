@@ -931,13 +931,15 @@ fn emit_todos_if_requested(
 }
 
 fn main() -> ExitCode {
-    targeted_mutation::interrupt::install();
     let raw_args = arguments(std::env::args_os());
-    if raw_args.get(1).is_some_and(|first| first == "explain") {
+    if raw_args.get(1).is_some_and(|first| first == "explain")
+        && !std::path::Path::new("explain").is_dir()
+    {
         let mut explain_args = raw_args;
         explain_args.remove(1);
         return run_explain(explain_args);
     }
+    targeted_mutation::interrupt::install();
     let cli = match parse_cli(std::env::args_os()) {
         Ok(cli) => cli,
         Err(code) => return code,

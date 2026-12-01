@@ -618,18 +618,44 @@ fn render_entries(entries: &[BaselineEntry], package: Option<&str>) -> String {
 }
 
 /// A single selector inside `// tmt:ignore[...]`: a finding kind, a 1-based column (`@COL`),
-/// or both (`kind@COL`).
+/// an optional mutation suffix (`:MUTATION`, e.g. `:trunc`), or combinations (`kind@COL:MUTATION`).
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct IgnoreFilter {
     /// `None` matches any finding kind; `Some(kind)` matches only that kind.
     pub kind: Option<String>,
     /// `None` matches any column on the line; `Some(col)` matches only that 1-based column.
     pub column: Option<usize>,
+    /// `None` matches any surviving mutation; `Some(m)` matches only findings whose survivors
+    /// all match `m` (e.g. `trunc` matches `.trunc()`, leaving `.ceil()` unhidden).
+    pub mutation: Option<String>,
+}
+
+fn survivor_matches_mutation(survivor: &str, mutation: &str) -> bool {
+    match mutation {
+        "floor" | "ceil" | "round" | "trunc" => survivor.contains(&format!(".{mutation}()")),
+        other => survivor.contains(other),
+    }
 }
 
 impl IgnoreFilter {
     pub fn matches(&self, kind: &str, column: usize) -> bool {
-        self.kind.as_deref().is_none_or(|k| k == kind) && self.column.is_none_or(|c| c == column)
+        self.mutation.is_none()
+            && self.kind.as_deref().is_none_or(|k| k == kind)
+            && self.column.is_none_or(|c| c == column)
+    }
+
+    pub fn matches_finding(&self, kind: &str, column: usize, survivors: &[String]) -> bool {
+        if !self.kind.as_deref().is_none_or(|k| k == kind)
+            || !self.column.is_none_or(|c| c == column)
+        {
+            return false;
+        }
+        match &self.mutation {
+            None => true,
+            Some(pat) => {
+                !survivors.is_empty() && survivors.iter().all(|s| survivor_matches_mutation(s, pat))
+            }
+        }
     }
 }
 
@@ -661,11 +687,23 @@ impl LineIgnore {
         }
     }
 
-    /// Returns true if this directive matches a finding with `kind` at 1-based `column`.
+    /// Returns true if this directive matches a finding with `kind` at 1-based `column`
+    /// without mutation-specific filtering.
     pub fn matches(&self, kind: &str, column: usize) -> bool {
         match &self.scope {
             IgnoreScope::All => true,
             IgnoreScope::Filters(filters) => filters.iter().any(|f| f.matches(kind, column)),
+        }
+    }
+
+    /// Returns true if this directive matches a finding with `kind`, 1-based `column`,
+    /// and surviving mutant descriptions `survivors`.
+    pub fn matches_finding(&self, kind: &str, column: usize, survivors: &[String]) -> bool {
+        match &self.scope {
+            IgnoreScope::All => true,
+            IgnoreScope::Filters(filters) => filters
+                .iter()
+                .any(|f| f.matches_finding(kind, column, survivors)),
         }
     }
 
@@ -725,6 +763,24 @@ impl IgnoreDirectiveEntry {
             IgnoreScope::Filters(filters) => filters.iter().any(|f| f.matches(kind, column)),
         }
     }
+
+    pub fn matches_finding(
+        &self,
+        line: usize,
+        kind: &str,
+        column: usize,
+        survivors: &[String],
+    ) -> bool {
+        if !self.target_lines.contains(&line) {
+            return false;
+        }
+        match &self.scope {
+            IgnoreScope::All => true,
+            IgnoreScope::Filters(filters) => filters
+                .iter()
+                .any(|f| f.matches_finding(kind, column, survivors)),
+        }
+    }
 }
 
 /// Full result of scanning a source file for `// tmt:ignore` comments.
@@ -760,9 +816,19 @@ pub fn suggest_ignore_scope(raw: &str) -> Option<String> {
     if token.is_empty() {
         return None;
     }
-    let (kind_part, col_part) = match token.split_once('@') {
-        Some((k, c)) => (k.trim(), Some(c.trim())),
+    let (base, mutation_part) = match token.split_once(':') {
+        Some((b, m)) => {
+            let m = m.trim();
+            if m.is_empty() {
+                return None;
+            }
+            (b.trim(), Some(m))
+        }
         None => (token, None),
+    };
+    let (kind_part, col_part) = match base.split_once('@') {
+        Some((k, c)) => (k.trim(), Some(c.trim())),
+        None => (base, None),
     };
     let valid_col = match col_part {
         Some(c) => {
@@ -792,10 +858,14 @@ pub fn suggest_ignore_scope(raw: &str) -> Option<String> {
         })
         .min_by_key(|(dist, _)| *dist)
         .map(|(_, candidate)| candidate)?;
-    let suggestion = match valid_col {
+    let mut suggestion = match valid_col {
         Some(col) => format!("{best}@{col}"),
         None => best.to_string(),
     };
+    if let Some(m) = mutation_part {
+        suggestion.push(':');
+        suggestion.push_str(m);
+    }
     (suggestion != token).then_some(suggestion)
 }
 
@@ -804,9 +874,19 @@ fn parse_ignore_filter(raw: &str) -> Option<IgnoreFilter> {
     if token.is_empty() {
         return None;
     }
-    let (kind_part, col_part) = match token.split_once('@') {
-        Some((k, c)) => (k.trim(), Some(c.trim())),
+    let (base, mutation) = match token.split_once(':') {
+        Some((b, m)) => {
+            let m = m.trim();
+            if m.is_empty() {
+                return None;
+            }
+            (b.trim(), Some(m.to_string()))
+        }
         None => (token, None),
+    };
+    let (kind_part, col_part) = match base.split_once('@') {
+        Some((k, c)) => (k.trim(), Some(c.trim())),
+        None => (base, None),
     };
     let column = match col_part {
         Some(c) => {
@@ -832,7 +912,11 @@ fn parse_ignore_filter(raw: &str) -> Option<IgnoreFilter> {
             return None;
         }
     };
-    Some(IgnoreFilter { kind, column })
+    Some(IgnoreFilter {
+        kind,
+        column,
+        mutation,
+    })
 }
 
 fn parse_ignore_comment(

@@ -1536,24 +1536,30 @@ pub fn rounding_gap_finding(
     );
     let likely_equivalent = (*non_negative && floor_trunc_pair).then(|| LikelyEquivalent {
         reason: format!(
-            "`{}` is statically non-negative, where `floor()` and `trunc()` agree",
+            "`{}` appears non-negative, where `floor()` and `trunc()` agree",
             one_line(receiver)
         ),
         ignore_comment: format!(
-            "// tmt:ignore[input_gap@{}] receiver is non-negative (floor == trunc)",
-            site.column
+            "// tmt:ignore[input_gap@{}:{}] receiver is non-negative (floor == trunc)",
+            site.column,
+            alt.name()
         ),
     });
-    let differs = if *non_negative {
-        op.differs_for_non_negative(alt)
+    let add_tests = if likely_equivalent.is_some() {
+        vec![]
     } else {
-        op.differs_for(alt)
+        let differs = if *non_negative {
+            op.differs_for_non_negative(alt)
+        } else {
+            op.differs_for(alt)
+        };
+        vec![format!("`{}` that is {differs}", one_line(receiver))]
     };
     Some(Finding::InputGap {
         at: location(file, site),
         survivors: vec![describe(site, mutation)],
         survivor_count: 1,
-        add_tests: vec![format!("`{}` that is {differs}", one_line(receiver))],
+        add_tests,
         observed: None,
         verified,
         likely_equivalent,
@@ -3098,10 +3104,17 @@ pub fn render_workspace_markdown(
     interrupted: bool,
 ) -> String {
     let mut out = String::new();
-    if interrupted && reports.is_empty() && errors.is_empty() {
-        out.push_str("# Targeted Mutation Workspace Report\n\n");
-        out.push_str("> **Interrupted**: stopped early before any workspace member completed.\n");
-        return sanitize_terminal(&out);
+    if interrupted {
+        if reports.is_empty() && errors.is_empty() {
+            out.push_str("# Targeted Mutation Workspace Report\n\n");
+            out.push_str(
+                "> **Interrupted**: stopped early before any workspace member completed.\n",
+            );
+            return sanitize_terminal(&out);
+        }
+        out.push_str(
+            "> **Interrupted**: workspace run stopped early before all members completed.\n\n",
+        );
     }
     for (idx, report) in reports.iter().enumerate() {
         if idx > 0 {

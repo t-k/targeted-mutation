@@ -4,6 +4,7 @@
 use std::fs::{self, OpenOptions};
 use std::io::{self, IsTerminal as _, Read as _, Write as _};
 use std::path::Path;
+use std::sync::Arc;
 
 use anyhow::{Context, Result, bail};
 use serde_json::Value;
@@ -16,7 +17,7 @@ const MAX_EXPLAIN_BYTES: u64 = 16 * 1024 * 1024;
 /// A finding extracted from a single-package JSON, workspace JSON, or JSONL report.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ExplainedFinding {
-    pub package: String,
+    pub package: Arc<str>,
     pub raw: Value,
 }
 
@@ -77,16 +78,86 @@ impl ExplainedFinding {
     }
 }
 
-/// Reads report JSON/JSONL from `from` or from piped stdin (rejecting TTY stdin and
-/// inputs larger than 16 MiB).
+/// Reads report JSON/JSONL from `from` or from piped stdin (rejecting TTY stdin,
+/// symlinks/non-regular files without TOCTOU, and inputs larger than 16 MiB).
 pub fn read_report_input(from: Option<&Path>) -> Result<String> {
     if let Some(path) = from {
-        let meta =
-            fs::symlink_metadata(path).with_context(|| format!("inspecting {}", path.display()))?;
+        let mut options = OpenOptions::new();
+        options.read(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+
+            #[cfg(any(
+                target_os = "macos",
+                target_os = "ios",
+                target_os = "freebsd",
+                target_os = "netbsd",
+                target_os = "openbsd",
+                target_os = "dragonfly"
+            ))]
+            const O_NONBLOCK: i32 = 0x0004;
+            #[cfg(any(
+                target_os = "macos",
+                target_os = "ios",
+                target_os = "freebsd",
+                target_os = "netbsd",
+                target_os = "openbsd",
+                target_os = "dragonfly"
+            ))]
+            const O_NOFOLLOW: i32 = 0x0100;
+
+            #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "x86")))]
+            const O_NONBLOCK: i32 = 0o4000;
+            #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "x86")))]
+            const O_NOFOLLOW: i32 = 0o400000;
+
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            const O_NONBLOCK: i32 = 0o4000;
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            const O_NOFOLLOW: i32 = 0o100000;
+
+            #[cfg(not(any(
+                target_os = "macos",
+                target_os = "ios",
+                target_os = "freebsd",
+                target_os = "netbsd",
+                target_os = "openbsd",
+                target_os = "dragonfly",
+                all(
+                    target_os = "linux",
+                    any(target_arch = "x86_64", target_arch = "x86", target_arch = "aarch64")
+                )
+            )))]
+            const O_NONBLOCK: i32 = 0;
+            #[cfg(not(any(
+                target_os = "macos",
+                target_os = "ios",
+                target_os = "freebsd",
+                target_os = "netbsd",
+                target_os = "openbsd",
+                target_os = "dragonfly",
+                all(
+                    target_os = "linux",
+                    any(target_arch = "x86_64", target_arch = "x86", target_arch = "aarch64")
+                )
+            )))]
+            const O_NOFOLLOW: i32 = 0;
+
+            let flags = O_NONBLOCK | O_NOFOLLOW;
+            if flags != 0 {
+                options.custom_flags(flags);
+            }
+        }
+        let file = options
+            .open(path)
+            .with_context(|| format!("reading {}", path.display()))?;
+        let meta = file
+            .metadata()
+            .with_context(|| format!("inspecting {}", path.display()))?;
         if !meta.is_file() {
             bail!("{} is not a regular file", path.display());
         }
-        let file = fs::File::open(path).with_context(|| format!("reading {}", path.display()))?;
         read_bounded(file, &path.display().to_string())
     } else {
         let stdin = io::stdin();
@@ -111,43 +182,49 @@ fn read_bounded<R: io::Read>(reader: R, label: &str) -> Result<String> {
     Ok(text)
 }
 
-fn collect_findings_from_report_value(val: &Value, out: &mut Vec<ExplainedFinding>) {
-    if let Some(packages) = val.get("packages").and_then(Value::as_array) {
+fn collect_findings_from_report_value(mut val: Value, out: &mut Vec<ExplainedFinding>) {
+    let Some(obj) = val.as_object_mut() else {
+        return;
+    };
+    if let Some(Value::Array(packages)) = obj.remove("packages") {
         for pkg in packages {
             collect_findings_from_report_value(pkg, out);
         }
         return;
     }
-    if let Some(inner) = val.get("report") {
-        let fallback_pkg = val
+    if let Some(mut inner) = obj.remove("report") {
+        let fallback_pkg = obj
             .get("package")
             .and_then(Value::as_str)
             .unwrap_or_default();
-        let pkg = inner
-            .get("package")
-            .and_then(Value::as_str)
-            .unwrap_or(fallback_pkg)
-            .to_string();
-        if let Some(findings) = inner.get("findings").and_then(Value::as_array) {
-            for f in findings {
-                out.push(ExplainedFinding {
-                    package: pkg.clone(),
-                    raw: f.clone(),
-                });
+        if let Some(inner_obj) = inner.as_object_mut() {
+            let pkg: Arc<str> = Arc::from(
+                inner_obj
+                    .get("package")
+                    .and_then(Value::as_str)
+                    .unwrap_or(fallback_pkg),
+            );
+            if let Some(Value::Array(findings)) = inner_obj.remove("findings") {
+                for f in findings {
+                    out.push(ExplainedFinding {
+                        package: Arc::clone(&pkg),
+                        raw: f,
+                    });
+                }
             }
         }
         return;
     }
-    let pkg = val
-        .get("package")
-        .and_then(Value::as_str)
-        .unwrap_or_default()
-        .to_string();
-    if let Some(findings) = val.get("findings").and_then(Value::as_array) {
+    let pkg: Arc<str> = Arc::from(
+        obj.get("package")
+            .and_then(Value::as_str)
+            .unwrap_or_default(),
+    );
+    if let Some(Value::Array(findings)) = obj.remove("findings") {
         for f in findings {
             out.push(ExplainedFinding {
-                package: pkg.clone(),
-                raw: f.clone(),
+                package: Arc::clone(&pkg),
+                raw: f,
             });
         }
     }
@@ -161,7 +238,7 @@ pub fn parse_findings(text: &str) -> Result<Vec<ExplainedFinding>> {
     }
     if let Ok(value) = serde_json::from_str::<Value>(trimmed) {
         let mut out = Vec::new();
-        collect_findings_from_report_value(&value, &mut out);
+        collect_findings_from_report_value(value, &mut out);
         return Ok(out);
     }
     // Fall back to JSONL (one JSON object per non-empty line).
@@ -173,7 +250,7 @@ pub fn parse_findings(text: &str) -> Result<Vec<ExplainedFinding>> {
         }
         let value: Value = serde_json::from_str(line)
             .with_context(|| format!("invalid JSON on line {}", idx + 1))?;
-        collect_findings_from_report_value(&value, &mut out);
+        collect_findings_from_report_value(value, &mut out);
     }
     Ok(out)
 }
@@ -271,7 +348,8 @@ pub fn render_explanation_text(finding: &ExplainedFinding) -> String {
         other => other,
     };
     out.push_str(&format!(
-        "{kind_label}  {}\n",
+        "{}  {}\n",
+        report::sanitize_inline(kind_label),
         report::sanitize_inline(&finding.site())
     ));
     if !finding.package.is_empty() {
@@ -303,10 +381,28 @@ pub fn render_explanation_text(finding: &ExplainedFinding) -> String {
             .filter_map(Value::as_str)
             .map(report::sanitize_inline)
             .collect();
+        let total = finding
+            .raw
+            .get("survivor_count")
+            .and_then(|v| v.as_u64().map(u128::from))
+            .unwrap_or(list.len() as u128)
+            .max(list.len() as u128);
         if !list.is_empty() {
-            out.push_str(&format!("  survivors ({}):\n", list.len()));
-            for s in list {
-                out.push_str(&format!("    - {s}\n"));
+            if total > list.len() as u128 {
+                let more = total - list.len() as u128;
+                out.push_str(&format!(
+                    "  survivors ({total} total, showing {}):\n",
+                    list.len()
+                ));
+                for s in list {
+                    out.push_str(&format!("    - {s}\n"));
+                }
+                out.push_str(&format!("    - (+{more} more)\n"));
+            } else {
+                out.push_str(&format!("  survivors ({total}):\n"));
+                for s in list {
+                    out.push_str(&format!("    - {s}\n"));
+                }
             }
         }
     }
@@ -316,7 +412,14 @@ pub fn render_explanation_text(finding: &ExplainedFinding) -> String {
             report::sanitize_inline(observed)
         ));
     }
-    if let Some(add_tests) = finding.raw.get("add_tests").and_then(Value::as_array) {
+    let has_likely_eq = finding
+        .raw
+        .get("likely_equivalent")
+        .and_then(Value::as_object)
+        .is_some();
+    if !has_likely_eq
+        && let Some(add_tests) = finding.raw.get("add_tests").and_then(Value::as_array)
+    {
         for item in add_tests.iter().filter_map(Value::as_str) {
             out.push_str(&format!("  add test: {}\n", report::sanitize_inline(item)));
         }
@@ -388,7 +491,7 @@ pub fn render_explanation_json(finding: &ExplainedFinding) -> String {
         if !finding.package.is_empty() {
             map.insert(
                 "package".to_string(),
-                Value::String(finding.package.clone()),
+                Value::String(finding.package.to_string()),
             );
         }
         map.insert(
