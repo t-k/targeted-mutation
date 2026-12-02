@@ -277,7 +277,9 @@ pub(super) fn validate_built_targets(
                 .filter(|t| !t.required_features.is_empty())
                 .map(|t| format!(" (requires feature(s): {})", t.required_features.join(", ")))
                 .unwrap_or_default();
-            bail!("explicitly requested integration test `--test {name}` was not built{req}");
+            bail!(
+                "no tests matched: explicitly requested integration test `--test {name}` was not built{req}"
+            );
         }
     }
     for name in &selection.targets {
@@ -292,7 +294,9 @@ pub(super) fn validate_built_targets(
                 .filter(|t| !t.required_features.is_empty())
                 .map(|t| format!(" (requires feature(s): {})", t.required_features.join(", ")))
                 .unwrap_or_default();
-            bail!("explicitly requested test target `--test-target {name}` was not built{req}");
+            bail!(
+                "no tests matched: explicitly requested test target `--test-target {name}` was not built{req}"
+            );
         }
     }
     Ok(())
