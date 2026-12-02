@@ -475,11 +475,44 @@ pub(super) enum RunOutput<'a> {
     Capture(&'a fs::File),
 }
 
-pub(super) fn nextest_outcome(code: Option<i32>) -> Result<Outcome> {
+pub(super) fn nextest_output_timed_out(output: &str) -> bool {
+    let mut saw_summary = false;
+    let mut summary_timed_out = false;
+    let mut saw_timeout_line = false;
+    let mut saw_fail_line = false;
+    for line in output.lines() {
+        let trimmed = line.trim_start();
+        if trimmed.starts_with("Summary [") {
+            saw_summary = true;
+            let has_timeout = trimmed.contains(" timed out") && !trimmed.contains(" 0 timed out");
+            let has_fail = trimmed.contains(" failed") && !trimmed.contains(" 0 failed");
+            if has_timeout && !has_fail {
+                summary_timed_out = true;
+            }
+        } else if trimmed.starts_with("TIMEOUT [") {
+            saw_timeout_line = true;
+        } else if trimmed.starts_with("FAIL [") {
+            saw_fail_line = true;
+        }
+    }
+    if saw_summary {
+        summary_timed_out
+    } else {
+        saw_timeout_line && !saw_fail_line
+    }
+}
+
+pub(super) fn nextest_outcome(code: Option<i32>, output: Option<&str>) -> Result<Outcome> {
     match code {
         Some(0) => Ok(Outcome::Pass),
         // Other exit codes indicate infrastructure errors or no selected tests.
-        Some(100) => Ok(Outcome::Fail),
+        Some(100) => {
+            if output.is_some_and(nextest_output_timed_out) {
+                Ok(Outcome::Timeout)
+            } else {
+                Ok(Outcome::Fail)
+            }
+        }
         _ => bail!("cargo nextest failed outside a test (exit code {code:?})"),
     }
 }
@@ -540,7 +573,7 @@ pub(super) fn run_binary(
             flags,
         } => {
             let mut cmd = Command::new("cargo");
-            cmd.args(["nextest", "run", "--no-tests=fail"]);
+            cmd.args(["nextest", "run", "--no-tests=fail", "--color", "never"]);
             if let Some(profile) = profile {
                 cmd.args(["--profile", profile]);
             }
@@ -589,6 +622,7 @@ pub(super) fn run_binary(
     }
     let nextest = matches!(bin.runner, Runner::Nextest { .. });
     let mut output_to_watch = None;
+    let mut nextest_log_path: Option<PathBuf> = None;
     match output {
         RunOutput::Capture(file) => {
             cmd.stdout(file.try_clone()?).stderr(file.try_clone()?);
@@ -599,6 +633,12 @@ pub(super) fn run_binary(
             let writer = fs::OpenOptions::new().append(true).open(&unable_mark)?;
             output_to_watch = Some(FailureOutput::new(fs::File::open(&unable_mark)?));
             cmd.stdout(writer).stderr(Stdio::null());
+        }
+        RunOutput::Quiet | RunOutput::FirstFailure if nextest => {
+            let log_path = reserve_file(&bin.marks, "nextest", &RUNS)?;
+            let writer = fs::OpenOptions::new().append(true).open(&log_path)?;
+            cmd.stdout(Stdio::null()).stderr(writer);
+            nextest_log_path = Some(log_path);
         }
         RunOutput::Quiet | RunOutput::FirstFailure => {
             cmd.stdout(Stdio::null()).stderr(Stdio::null());
@@ -614,6 +654,9 @@ pub(super) fn run_binary(
         Err(error) => {
             watch.finish(true);
             let _ = release_mark(&unable_mark);
+            if let Some(path) = &nextest_log_path {
+                let _ = release_mark(path);
+            }
             return Err(error).with_context(|| format!("starting the tests of `{}`", bin.name));
         }
     };
@@ -652,7 +695,10 @@ pub(super) fn run_binary(
                 kill_test_group(group);
             }
             if nextest {
-                return nextest_outcome(status.code());
+                let text = nextest_log_path
+                    .as_deref()
+                    .and_then(|path| fs::read_to_string(path).ok());
+                return nextest_outcome(status.code(), text.as_deref());
             }
             return Ok(if status.success() {
                 Outcome::Pass
@@ -760,6 +806,9 @@ pub(super) fn run_binary(
             kill(&mut child);
         }
         let _ = release_mark(&unable_mark);
+    }
+    if let Some(path) = &nextest_log_path {
+        let _ = release_mark(path);
     }
     // The run is over, whichever way: what it started and did not stop is stopped now.
     let leave_leftovers = if reaped_for_interrupt {

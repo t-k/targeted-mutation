@@ -223,6 +223,13 @@ impl TestSelection {
         self.lib || self.bins || !self.integration_tests.is_empty() || !self.targets.is_empty()
     }
 
+    pub(crate) fn is_narrowing(&self) -> bool {
+        self.has_target_filters()
+            || !self.include.is_empty()
+            || !self.filter.is_empty()
+            || !self.exclude.is_empty()
+    }
+
     fn enabled(&self) -> bool {
         self.isolate
             || self.has_target_filters()
@@ -789,7 +796,7 @@ fn run_package_inner(
                 .map_or(0, |root| root.as_os_str().len())
         });
     let package = match &options.package {
-        Some(name) => metadata.packages.iter().find(|p| &p.name == name),
+        Some(name) => find_package(&metadata.packages, name),
         None => metadata
             .packages
             .iter()
@@ -832,10 +839,7 @@ fn run_package_inner(
     // of the workspace that use it.
     let mut test_packages: Vec<&Package> = vec![package];
     for name in &options.also_test {
-        let other = metadata
-            .packages
-            .iter()
-            .find(|p| &p.name == name)
+        let other = find_package(&metadata.packages, name)
             .ok_or_else(|| anyhow!("--also-test: no package `{name}` in the workspace"))?;
         if !test_packages.iter().any(|p| p.name == other.name) {
             test_packages.push(other);
@@ -1548,6 +1552,10 @@ fn run_package_inner(
         && package.targets.len() == 1
         && root_target.test
         && root_target.test_build_arg() == Some(("--lib", None));
+    let test_package_specs: Vec<String> = test_packages
+        .iter()
+        .map(|p| p.cargo_spec(&metadata.packages))
+        .collect();
     let build_test_binaries = |observer: bool| {
         let mut command = Command::new("cargo");
         isolate_copy_command(&mut command, &work);
@@ -1556,7 +1564,7 @@ fn run_package_inner(
         }
         command
             .args(["test", "--no-run", "--message-format=json"])
-            .args(test_packages.iter().flat_map(|p| ["-p", p.name.as_str()]))
+            .args(test_package_specs.iter().flat_map(|p| ["-p", p.as_str()]))
             .args(target_flags.as_deref().unwrap_or_default())
             .args((observer && can_build_only_observer).then_some("--lib"))
             .args(options.cargo.flags())
@@ -1779,9 +1787,9 @@ fn run_package_inner(
     let mut discovered_tests: Vec<String> = vec![];
     let mut empty_bin_targets: Vec<(String, String)> = vec![];
     if let Some(nextest) = &options.nextest {
-        let mut flags: Vec<_> = test_packages
+        let mut flags: Vec<_> = test_package_specs
             .iter()
-            .flat_map(|p| ["-p".to_owned(), p.name.clone()])
+            .flat_map(|p| ["-p".to_owned(), p.clone()])
             .collect();
         flags.extend(options.cargo.flags());
         runners.push((
@@ -1796,6 +1804,8 @@ fn run_package_inner(
             session.package_dir.clone(),
         ));
     } else {
+        validate_built_targets(&test_packages, selection, &build.test_binaries)?;
+        let mut matched_includes: BTreeSet<String> = BTreeSet::new();
         for (name, exe, owner, kind) in build.test_binaries {
             if !artifact_target_selected(&name, &kind, selection) {
                 continue;
@@ -1826,6 +1836,9 @@ fn run_package_inner(
                     if !selection.matches_test(&test, was_ignored) {
                         continue;
                     }
+                    if selection.include.iter().any(|wanted| wanted == &test) {
+                        matched_includes.insert(test.clone());
+                    }
                     runners.push((
                         format!("{owner}::{}::{name}::{test}", kind.join("+")),
                         Runner::Isolated {
@@ -1846,6 +1859,30 @@ fn run_package_inner(
                 format!("{owner}::{name}")
             };
             runners.push((name, Runner::Exe(exe), cwd));
+        }
+        if selection.enabled() && !runners.is_empty() && !selection.include.is_empty() {
+            let missing: Vec<&str> = selection
+                .include
+                .iter()
+                .filter(|wanted| !matched_includes.contains(wanted.as_str()))
+                .map(String::as_str)
+                .collect();
+            if !missing.is_empty() {
+                let hint = no_tests_matched_hint(
+                    &test_packages,
+                    selection,
+                    &empty_bin_targets,
+                    &discovered_tests,
+                );
+                bail!(
+                    "{build_note}--include-test matched no test named {}{hint}",
+                    missing
+                        .iter()
+                        .map(|n| format!("`{n}`"))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                );
+            }
         }
     }
     if selection.enabled() && runners.is_empty() {
@@ -1869,7 +1906,7 @@ fn run_package_inner(
         let doc = Runner::Doc {
             copy: copy.clone(),
             target_dir: build_target.clone(),
-            package: owner.name.clone(),
+            package: owner.cargo_spec(&metadata.packages),
             opt_level: options.opt_level,
             flags: options.cargo.flags(),
         };
@@ -4470,11 +4507,19 @@ fn run_package_inner(
     name_findings(&mut report.findings, &places);
 
     // 8. Findings the user has already dealt with.
-    let partial_scope = is_partial_scope.then(|| crate::baseline::PartialScope {
-        scope: scope.as_ref(),
-        exclude_files: &options.exclude_files,
-        preserve_all_existing: options.shard.is_some(),
-    });
+    let evaluation_incomplete = report.interrupted
+        || report.mutants_not_evaluated > 0
+        || report.timeout_rechecks.unconfirmed > 0
+        || (report.analysis.source_only && report.mutants_timed_out > 0)
+        || (report.mutants_run == 0 && (report.sites > 0 || !report.unreached.is_empty()));
+    let preserve_all_existing =
+        options.shard.is_some() || options.test_selection.is_narrowing() || evaluation_incomplete;
+    let partial_scope =
+        (is_partial_scope || preserve_all_existing).then(|| crate::baseline::PartialScope {
+            scope: scope.as_ref(),
+            exclude_files: &options.exclude_files,
+            preserve_all_existing,
+        });
     let write_ctx = BaselineWriteContext {
         ws_package_prefix: &ws_package_prefix,
         partial_scope: partial_scope.as_ref(),

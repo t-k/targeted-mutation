@@ -24,6 +24,8 @@ pub(super) struct Metadata {
 pub(super) struct Package {
     pub(super) name: String,
     #[serde(default)]
+    pub(super) version: String,
+    #[serde(default)]
     pub(super) dependencies: Vec<Dependency>,
     pub(super) features: BTreeMap<String, Vec<String>>,
     pub(super) manifest_path: PathBuf,
@@ -31,11 +33,44 @@ pub(super) struct Package {
 }
 
 impl Package {
+    /// Returns a Cargo `-p` package spec that unambiguously identifies this package,
+    /// qualifying with `@version` when another dependency in the workspace shares the name.
+    pub(super) fn cargo_spec(&self, all_packages: &[Package]) -> String {
+        let self_dir = self.manifest_path.parent().map(normalize);
+        let name_collision = !self.version.is_empty()
+            && all_packages.iter().any(|pkg| {
+                (pkg.name == self.name && pkg.manifest_path != self.manifest_path)
+                    || pkg.dependencies.iter().any(|dep| {
+                        dep.name == self.name
+                            && dep
+                                .path
+                                .as_deref()
+                                .map(normalize)
+                                .is_some_and(|dep_dir| self_dir.as_ref() != Some(&dep_dir))
+                    })
+            });
+        if name_collision {
+            format!("{}@{}", self.name, self.version)
+        } else {
+            self.name.clone()
+        }
+    }
+
     /// Only count features we can establish without resolving the dependency graph.
+    #[cfg(test)]
     pub(super) fn enabled_local_features(
         &self,
         workspace: &Path,
         cargo: &CargoConfig,
+    ) -> BTreeSet<&str> {
+        self.enabled_local_features_in_workspace(workspace, cargo, false)
+    }
+
+    pub(super) fn enabled_local_features_in_workspace(
+        &self,
+        workspace: &Path,
+        cargo: &CargoConfig,
+        virtual_workspace: bool,
     ) -> BTreeSet<&str> {
         if cargo.all_features {
             return self.features.keys().map(String::as_str).collect();
@@ -44,7 +79,8 @@ impl Package {
         if !cargo.no_default_features {
             pending.push("default");
         }
-        // With resolver 1, unqualified CLI features only apply to the current package.
+        // With resolver 1, unqualified CLI features only apply to the workspace root package;
+        // in a virtual workspace (no root package), `-p <pkg> -F <feat>` applies to `<pkg>`.
         let at_workspace_root = self.manifest_path.parent() == Some(workspace);
         for feature in cargo
             .features
@@ -53,7 +89,11 @@ impl Package {
         {
             match feature.split_once('/') {
                 Some((package, name)) if package == self.name => pending.push(name),
-                None if at_workspace_root => pending.push(feature),
+                None if at_workspace_root
+                    || (virtual_workspace && self.features.contains_key(feature)) =>
+                {
+                    pending.push(feature);
+                }
                 _ => {}
             }
         }
@@ -69,9 +109,21 @@ impl Package {
     }
 }
 
+pub(super) fn find_package<'a>(packages: &'a [Package], spec: &str) -> Option<&'a Package> {
+    if let Some((name, version)) = spec.split_once('@') {
+        packages
+            .iter()
+            .find(|p| p.name == name && p.version == version)
+    } else {
+        packages.iter().find(|p| p.name == spec)
+    }
+}
+
 #[derive(Deserialize)]
 pub(super) struct Dependency {
     pub(super) name: String,
+    #[serde(default)]
+    pub(super) path: Option<PathBuf>,
 }
 
 #[derive(Deserialize)]
@@ -176,15 +228,20 @@ pub(super) fn validate_target_selection(
             );
         }
     }
-    if !selection.targets.is_empty()
-        && !all_targets
-            .iter()
-            .any(|t| t.test && selection.targets.contains(&t.name))
-    {
-        let hint = selection
-            .targets
-            .iter()
-            .find_map(|name| {
+    for name in &selection.targets {
+        if !all_targets.iter().any(|t| t.test && t.name == *name) {
+            let hint = if let Some(non_test) =
+                all_targets.iter().find(|t| !t.test && t.name == *name)
+            {
+                let kind = non_test
+                    .kind
+                    .first()
+                    .map(String::as_str)
+                    .unwrap_or("target");
+                format!(
+                    " (hint: `{name}` exists as a `{kind}` target with `test = false`; set `test = true` on it in Cargo.toml to run it as a test target)"
+                )
+            } else {
                 let lib_name = name.replace('-', "_");
                 all_targets
                     .iter()
@@ -194,11 +251,53 @@ pub(super) fn validate_target_selection(
                             " (hint: pass `--lib` or `--test-target {lib_name}` for the library target)"
                         )
                     })
-            })
-            .unwrap_or_default();
-        bail!(
-            "no tests matched: `--test-target` matched no test target in the selected packages{hint}"
-        );
+                    .unwrap_or_default()
+            };
+            bail!(
+                "no tests matched: `--test-target {name}` matched no test target in the selected packages{hint}"
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Verifies after `cargo test --no-run` that every explicitly requested `--test` or
+/// `--test-target` actually produced a built test binary (catching targets dropped due to
+/// missing `required-features`).
+pub(super) fn validate_built_targets(
+    packages: &[&Package],
+    selection: &TestSelection,
+    built: &[(String, PathBuf, String, Vec<String>)],
+) -> Result<()> {
+    for name in &selection.integration_tests {
+        let was_built = built.iter().any(|(target_name, _, _, kind)| {
+            target_name == name && kind.first().map(String::as_str) == Some("test")
+        });
+        if !was_built {
+            let req = packages
+                .iter()
+                .flat_map(|p| &p.targets)
+                .find(|t| t.is_integration_test() && t.name == *name)
+                .filter(|t| !t.required_features.is_empty())
+                .map(|t| format!(" (requires feature(s): {})", t.required_features.join(", ")))
+                .unwrap_or_default();
+            bail!("explicitly requested integration test `--test {name}` was not built{req}");
+        }
+    }
+    for name in &selection.targets {
+        let was_built = built
+            .iter()
+            .any(|(target_name, _, _, _)| target_name == name);
+        if !was_built {
+            let req = packages
+                .iter()
+                .flat_map(|p| &p.targets)
+                .find(|t| t.test && t.name == *name)
+                .filter(|t| !t.required_features.is_empty())
+                .map(|t| format!(" (requires feature(s): {})", t.required_features.join(", ")))
+                .unwrap_or_default();
+            bail!("explicitly requested test target `--test-target {name}` was not built{req}");
+        }
     }
     Ok(())
 }
@@ -260,9 +359,13 @@ pub(super) fn test_build_flags(
             || (target.is_integration_test() && selection.integration_tests.contains(&target.name));
         (target.test || explicit_cargo_selector) && target_selected(target, selection)
     };
+    let virtual_workspace = !packages
+        .iter()
+        .any(|p| p.manifest_path.parent() == Some(workspace));
     let mut selectors = BTreeSet::new();
     for package in packages {
-        let enabled_features = package.enabled_local_features(workspace, cargo);
+        let enabled_features =
+            package.enabled_local_features_in_workspace(workspace, cargo, virtual_workspace);
         for target in package.targets.iter().filter(|t| selected(t)) {
             let selector = target.test_build_arg()?;
             // Cargo skips gated targets in a default build but errors if named explicitly.
@@ -413,9 +516,24 @@ pub(super) fn source_build(output: &std::process::Output) -> SourceBuild {
 
 /// The workspace packages that depend on `package`, directly or through others.
 pub(super) fn dependents_of(package: &str, packages: &[Package]) -> Vec<String> {
+    let dir_by_name: BTreeMap<&str, Option<PathBuf>> = packages
+        .iter()
+        .map(|p| (p.name.as_str(), p.manifest_path.parent().map(normalize)))
+        .collect();
+    let has_path_info = packages
+        .iter()
+        .any(|p| p.dependencies.iter().any(|d| d.path.is_some()));
     let mut reverse = BTreeMap::<&str, Vec<&str>>::new();
     for other in packages {
         for dependency in &other.dependencies {
+            if has_path_info
+                && let Some(Some(target_dir)) = dir_by_name.get(dependency.name.as_str())
+                && !target_dir.as_os_str().is_empty()
+                && dependency.path.as_deref().map(normalize).as_ref() != Some(target_dir)
+            {
+                // External or registry dependency with the same name as a workspace member.
+                continue;
+            }
             reverse
                 .entry(&dependency.name)
                 .or_default()

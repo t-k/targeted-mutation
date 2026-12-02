@@ -355,6 +355,8 @@ Record or refresh the baseline locally when accepting existing gaps:
 cargo tmt --write-baseline .tmt-baseline.json
 ```
 
+> **Note:** `--since` scopes mutations to changed production files and detects weakened inline `#[cfg(test)]` tests, but does not trace standalone `tests/*.rs` integration tests back to library files. For PRs that only edit `tests/*.rs`, pass `--lines <file>` for the critical library files you want to re-check.
+
 ### Exit codes
 
 | Code | Meaning |

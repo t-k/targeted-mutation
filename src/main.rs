@@ -154,18 +154,21 @@ fn run_explain(args: Vec<std::ffi::OsString>) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    match cli.format {
-        ExplainFormat::Text => {
+    use std::io::Write as _;
+    let mut stdout = std::io::BufWriter::new(std::io::stdout().lock());
+    let write_res: std::io::Result<()> = match cli.format {
+        ExplainFormat::Text => (|| {
             for (idx, item) in found.iter().enumerate() {
                 if idx > 0 {
-                    println!();
+                    writeln!(stdout)?;
                 }
-                print!("{}", explain::render_explanation_text(item));
+                write!(stdout, "{}", explain::render_explanation_text(item))?;
             }
-        }
-        ExplainFormat::Json => {
+            stdout.flush()
+        })(),
+        ExplainFormat::Json => (|| {
             if found.len() == 1 {
-                println!("{}", explain::render_explanation_json(found[0]));
+                writeln!(stdout, "{}", explain::render_explanation_json(found[0]))?;
             } else {
                 let items: Vec<serde_json::Value> = found
                     .iter()
@@ -174,12 +177,21 @@ fn run_explain(args: Vec<std::ffi::OsString>) -> ExitCode {
                             .expect("finding explanation parses")
                     })
                     .collect();
-                println!(
+                writeln!(
+                    stdout,
                     "{}",
                     serde_json::to_string_pretty(&items).expect("finding list serialises")
-                );
+                )?;
             }
-        }
+            stdout.flush()
+        })(),
+    };
+    if let Err(err) = write_res {
+        eprintln!(
+            "tmt: error: failed to write report: {}",
+            report::sanitize_terminal(&err.to_string())
+        );
+        return ExitCode::FAILURE;
     }
     ExitCode::SUCCESS
 }
@@ -445,6 +457,10 @@ struct Cli {
         help_heading = HEADING_OUTPUT
     )]
     emit_todos: Option<PathBuf>,
+
+    /// Also write the machine-readable JSON report to FILE regardless of stdout `--format`.
+    #[arg(long, value_name = "FILE", help_heading = HEADING_OUTPUT)]
+    json_out: Option<PathBuf>,
 
     /// Exclude single-edit, non-weakened `likely_equivalent` findings from the exit-code gate.
     ///
@@ -1080,6 +1096,7 @@ fn main() -> ExitCode {
             &cli.package,
             is_workspace,
             cli.emit_todos.as_deref(),
+            cli.json_out.as_deref(),
             default_ignore_likely_equivalent,
             &member_ignore_likely_eq,
             per_package,
@@ -1098,6 +1115,7 @@ fn main() -> ExitCode {
                     show_unreached,
                     true,
                     None,
+                    cli.json_out.as_deref(),
                     default_ignore_likely_equivalent,
                     &member_ignore_likely_eq.borrow(),
                 );
@@ -1123,6 +1141,7 @@ fn main() -> ExitCode {
             (!interrupted)
                 .then_some(cli.emit_todos.as_deref())
                 .flatten(),
+            cli.json_out.as_deref(),
             default_ignore_likely_equivalent,
             &member_ignore_likely_eq.borrow(),
         );
@@ -1132,7 +1151,21 @@ fn main() -> ExitCode {
         return code;
     }
     match driver::run(&options) {
-        Ok(result) => {
+        Ok(mut result) => {
+            let (exit_code, gate_reason) =
+                report_exit_with_reason(&result, default_ignore_likely_equivalent);
+            if result.mutants.is_none() {
+                result.record_gate(default_ignore_likely_equivalent, exit_code, gate_reason);
+            }
+            if let Some(json_path) = cli.json_out.as_deref()
+                && let Err(err) = write_json_out(json_path, &report_json(&result))
+            {
+                eprintln!(
+                    "tmt: error: {}",
+                    report::sanitize_terminal(&format!("{err:#}"))
+                );
+                return ExitCode::FAILURE;
+            }
             if let Err(err) = show_report(&result, output_format, show_unreached) {
                 eprintln!(
                     "tmt: error: failed to write report: {}",
@@ -1153,7 +1186,7 @@ fn main() -> ExitCode {
                     );
                     return ExitCode::FAILURE;
                 }
-                ExitCode::from(report_exit(&result, default_ignore_likely_equivalent))
+                ExitCode::from(exit_code)
             }
         }
         Err(err)
@@ -1163,14 +1196,28 @@ fn main() -> ExitCode {
             exit_interrupted(options.checkpoint)
         }
         Err(err) => {
-            if output_format == OutputFormat::Json
-                && let Some(baseline_err) = err.downcast_ref::<driver::BaselineError>()
-            {
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&baseline_err.to_report())
-                        .expect("baseline error report serialises")
-                );
+            if let Some(baseline_err) = err.downcast_ref::<driver::BaselineError>() {
+                let value = serde_json::to_value(baseline_err.to_report())
+                    .expect("baseline error report serialises");
+                if let Some(json_path) = cli.json_out.as_deref()
+                    && let Err(write_err) = write_json_out(json_path, &value)
+                {
+                    eprintln!(
+                        "tmt: error: {}",
+                        report::sanitize_terminal(&format!("{write_err:#}"))
+                    );
+                }
+                if output_format == OutputFormat::Json {
+                    use std::io::Write as _;
+                    let mut stdout = std::io::stdout().lock();
+                    let _ = writeln!(
+                        stdout,
+                        "{}",
+                        serde_json::to_string_pretty(&value)
+                            .expect("baseline error report serialises")
+                    );
+                    let _ = stdout.flush();
+                }
             }
             eprintln!(
                 "tmt: error: {}",
@@ -1187,16 +1234,40 @@ fn incomplete_source_run(result: &report::Report) -> bool {
             && (result.mutants_timed_out > 0 || result.mutants_not_evaluated > 0))
 }
 
-fn report_exit(result: &report::Report, ignore_likely_equivalent: bool) -> u8 {
+fn report_exit_with_reason(
+    result: &report::Report,
+    ignore_likely_equivalent: bool,
+) -> (u8, &'static str) {
     if incomplete_source_run(result) {
-        3
+        (3, "incomplete_evaluation")
     } else if result.has_gaps_with_options(ignore_likely_equivalent) {
-        2
+        (2, "gaps_found")
     } else if result.evaluation == Some(report::Evaluation::NoMutantsExecuted) {
-        3
+        (3, "no_mutants_executed")
+    } else if ignore_likely_equivalent && !result.findings.is_empty() {
+        (0, "only_ignored_likely_equivalent")
     } else {
-        0
+        (0, "ok")
     }
+}
+
+fn report_exit(result: &report::Report, ignore_likely_equivalent: bool) -> u8 {
+    report_exit_with_reason(result, ignore_likely_equivalent).0
+}
+
+fn write_json_out(path: &std::path::Path, value: &serde_json::Value) -> Result<()> {
+    use anyhow::Context as _;
+    if let Ok(meta) = std::fs::symlink_metadata(path)
+        && meta.file_type().is_symlink()
+    {
+        anyhow::bail!(
+            "refusing to write --json-out through symlink {}",
+            path.display()
+        );
+    }
+    let rendered = serde_json::to_string_pretty(value).context("serialising JSON report")?;
+    std::fs::write(path, format!("{rendered}\n"))
+        .with_context(|| format!("writing --json-out {}", path.display()))
 }
 
 fn report_json(result: &report::Report) -> serde_json::Value {
@@ -1221,46 +1292,53 @@ fn show_report(
 ) -> std::io::Result<()> {
     use std::io::Write as _;
 
+    let mut stdout = std::io::BufWriter::new(std::io::stdout().lock());
     match format {
-        OutputFormat::Sarif => println!("{}", report::render_sarif(result)),
+        OutputFormat::Sarif => writeln!(stdout, "{}", report::render_sarif(result))?,
         OutputFormat::Json => {
             if result.mutants.is_some() {
-                println!("{:#}", report_json(result));
+                writeln!(stdout, "{:#}", report_json(result))?;
             } else {
-                println!(
+                writeln!(
+                    stdout,
                     "{}",
                     serde_json::to_string_pretty(result).expect("report serialises")
-                );
+                )?;
             }
         }
         OutputFormat::Text => {
             if result.mutants.is_some() {
-                let mut stdout = std::io::BufWriter::new(std::io::stdout().lock());
                 report::write_list_text(result, &mut stdout)?;
-                stdout.flush()?;
             } else {
-                print!("{}", report::render_text(result, show_unreached));
+                write!(stdout, "{}", report::render_text(result, show_unreached))?;
             }
         }
         OutputFormat::Markdown => {
-            print!("{}", report::render_markdown(result, show_unreached));
+            write!(
+                stdout,
+                "{}",
+                report::render_markdown(result, show_unreached)
+            )?;
         }
         OutputFormat::MarkdownSummary => {
-            print!(
+            write!(
+                stdout,
                 "{}",
                 report::render_markdown_summary(result, show_unreached)
-            );
+            )?;
         }
         OutputFormat::Jsonl => unreachable!("jsonl output is streamed by stream_reports"),
     }
-    Ok(())
+    stdout.flush()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn stream_reports(
     options: &driver::Options,
     packages: &[String],
     workspace: bool,
     emit_todos: Option<&std::path::Path>,
+    json_out: Option<&std::path::Path>,
     default_ignore_likely_equivalent: bool,
     member_ignore_likely_eq: &std::cell::RefCell<std::collections::BTreeMap<String, bool>>,
     options_for_package: impl FnMut(&str, &driver::Options) -> Result<driver::Options>,
@@ -1269,17 +1347,23 @@ fn stream_reports(
     let mut stdout = std::io::stdout().lock();
     let mut status = (0, 0);
     let mut collected = Vec::new();
+    let mut collected_errors = Vec::new();
+    let mut any_interrupted = false;
     let mut emit = |name: String, result: anyhow::Result<report::Report>| -> anyhow::Result<()> {
         let mut interrupted = false;
         let (record, rank) = match result {
-            Ok(result) => {
+            Ok(mut result) => {
                 interrupted = result.interrupted;
+                any_interrupted |= interrupted;
                 let ignore_le = member_ignore_likely_eq
                     .borrow()
                     .get(&result.package)
                     .copied()
                     .unwrap_or(default_ignore_likely_equivalent);
-                let code = report_exit(&result, ignore_le);
+                let (code, reason) = report_exit_with_reason(&result, ignore_le);
+                if result.mutants.is_none() {
+                    result.record_gate(ignore_le, code, reason);
+                }
                 let priority = if incomplete_source_run(&result) {
                     3
                 } else {
@@ -1294,7 +1378,7 @@ fn stream_reports(
                     "package": result.package,
                 });
                 record["report"] = report_json(&result);
-                if emit_todos.is_some() {
+                if emit_todos.is_some() || json_out.is_some() {
                     collected.push(result);
                 }
                 (record, (priority, code))
@@ -1316,6 +1400,13 @@ fn stream_reports(
                         "error": format!("{err:#}"),
                     })
                 };
+                if json_out.is_some() {
+                    let mut entry = record.clone();
+                    if let Some(obj) = entry.as_object_mut() {
+                        obj.remove("schema_version");
+                    }
+                    collected_errors.push(entry);
+                }
                 (record, (4, 1))
             }
         };
@@ -1336,6 +1427,31 @@ fn stream_reports(
             driver::run(options),
         )
     };
+    if let Some(json_path) = json_out {
+        let value = if workspace {
+            workspace_json(&collected, &collected_errors, any_interrupted)
+        } else if let Some(single) = collected.first() {
+            report_json(single)
+        } else if let Some(err_entry) = collected_errors.first() {
+            let mut val = err_entry.clone();
+            if let Some(obj) = val.as_object_mut() {
+                obj.insert(
+                    "schema_version".to_string(),
+                    serde_json::Value::from(report::SCHEMA_VERSION),
+                );
+            }
+            val
+        } else {
+            workspace_json(&collected, &collected_errors, any_interrupted)
+        };
+        if let Err(err) = write_json_out(json_path, &value) {
+            eprintln!(
+                "tmt: error: {}",
+                report::sanitize_terminal(&format!("{err:#}"))
+            );
+            return ExitCode::FAILURE;
+        }
+    }
     if let Err(err) = result {
         if targeted_mutation::interrupt::is_interrupted()
             || targeted_mutation::interrupt::is_interrupted_err(&err)
@@ -1361,20 +1477,50 @@ fn stream_reports(
     ExitCode::from(status.1)
 }
 
+fn workspace_json(
+    reports: &[report::Report],
+    errors: &[serde_json::Value],
+    interrupted: bool,
+) -> serde_json::Value {
+    let mut combined = serde_json::json!({
+        "schema_version": report::SCHEMA_VERSION,
+    });
+    if interrupted {
+        combined["interrupted"] = serde_json::Value::Bool(true);
+    }
+    combined["packages"] = serde_json::Value::Array(reports.iter().map(report_json).collect());
+    combined["errors"] = serde_json::Value::Array(errors.to_vec());
+    combined
+}
+
+#[allow(clippy::too_many_arguments)]
 fn show_workspace(
     members: Vec<(String, anyhow::Result<report::Report>)>,
     format: OutputFormat,
     show_unreached: bool,
     interrupted: bool,
     emit_todos: Option<&std::path::Path>,
+    json_out: Option<&std::path::Path>,
     default_ignore_likely_equivalent: bool,
     member_ignore_likely_eq: &std::collections::BTreeMap<String, bool>,
 ) -> ExitCode {
+    use std::io::Write as _;
+
     let mut reports = vec![];
     let mut errors = vec![];
     for (package, result) in members {
         match result {
-            Ok(result) => reports.push(result),
+            Ok(mut result) => {
+                let ignore_le = member_ignore_likely_eq
+                    .get(&result.package)
+                    .copied()
+                    .unwrap_or(default_ignore_likely_equivalent);
+                let (code, reason) = report_exit_with_reason(&result, ignore_le);
+                if result.mutants.is_none() {
+                    result.record_gate(ignore_le, code, reason);
+                }
+                reports.push(result);
+            }
             Err(err) => {
                 let message = format!("{err:#}");
                 eprintln!(
@@ -1399,18 +1545,20 @@ fn show_workspace(
         }
     }
     let has_errors = !errors.is_empty();
-    match format {
+    if let Some(json_path) = json_out
+        && let Err(err) = write_json_out(json_path, &workspace_json(&reports, &errors, interrupted))
+    {
+        eprintln!(
+            "tmt: error: {}",
+            report::sanitize_terminal(&format!("{err:#}"))
+        );
+        return ExitCode::FAILURE;
+    }
+    let write_res: std::io::Result<()> = match format {
         OutputFormat::Json => {
-            let mut combined = serde_json::json!({
-                "schema_version": report::SCHEMA_VERSION,
-            });
-            if interrupted {
-                combined["interrupted"] = serde_json::Value::Bool(true);
-            }
-            combined["packages"] =
-                serde_json::Value::Array(reports.iter().map(report_json).collect());
-            combined["errors"] = serde_json::Value::Array(errors);
-            println!("{combined:#}");
+            let combined = workspace_json(&reports, &errors, interrupted);
+            let mut stdout = std::io::BufWriter::new(std::io::stdout().lock());
+            writeln!(stdout, "{combined:#}").and_then(|()| stdout.flush())
         }
         OutputFormat::Sarif => {
             let failed: Vec<(String, String)> = errors
@@ -1420,21 +1568,23 @@ fn show_workspace(
                     (text("package"), text("error"))
                 })
                 .collect();
-            println!(
+            let mut stdout = std::io::BufWriter::new(std::io::stdout().lock());
+            writeln!(
+                stdout,
                 "{:#}",
                 report::workspace_sarif_interrupted(&reports, &failed, interrupted)
-            );
+            )
+            .and_then(|()| stdout.flush())
         }
         OutputFormat::Text => {
+            let mut res = Ok(());
             for result in &reports {
                 if let Err(err) = show_report(result, OutputFormat::Text, show_unreached) {
-                    eprintln!(
-                        "tmt: error: failed to write report: {}",
-                        report::sanitize_terminal(&err.to_string())
-                    );
-                    return ExitCode::FAILURE;
+                    res = Err(err);
+                    break;
                 }
             }
+            res
         }
         OutputFormat::Markdown | OutputFormat::MarkdownSummary => {
             let failed: Vec<(String, String)> = errors
@@ -1454,9 +1604,17 @@ fn show_workspace(
             } else {
                 report::render_workspace_markdown(&reports, &failed, show_unreached, interrupted)
             };
-            print!("{rendered}");
+            let mut stdout = std::io::BufWriter::new(std::io::stdout().lock());
+            write!(stdout, "{rendered}").and_then(|()| stdout.flush())
         }
         OutputFormat::Jsonl => unreachable!("jsonl output is streamed by stream_reports"),
+    };
+    if let Err(err) = write_res {
+        eprintln!(
+            "tmt: error: failed to write report: {}",
+            report::sanitize_terminal(&err.to_string())
+        );
+        return ExitCode::FAILURE;
     }
     if !interrupted && let Err(err) = emit_todos_if_requested(emit_todos, &reports) {
         eprintln!(

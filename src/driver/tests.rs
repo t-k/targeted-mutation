@@ -269,6 +269,7 @@ fn failed_build_retains_spanless_and_source_diagnostics() {
 fn test_build_scope_uses_only_known_local_features() {
     let package = Package {
         name: "pkg".to_owned(),
+        version: "0.1.0".to_owned(),
         dependencies: vec![],
         features: BTreeMap::from([
             ("default".to_owned(), vec!["alias".to_owned()]),
@@ -327,6 +328,7 @@ fn test_build_scope_preserves_cargo_target_eligibility() {
     };
     let package = |name: &str, targets| Package {
         name: name.to_owned(),
+        version: "0.1.0".to_owned(),
         dependencies: vec![],
         targets,
         manifest_path: PathBuf::new(),
@@ -897,11 +899,13 @@ fn pool_never_uses_more_threads_than_asked() {
 fn workspace_dependents() {
     let package = |name: &str, deps: &[&str]| Package {
         name: name.to_string(),
+        version: "0.1.0".to_string(),
         features: BTreeMap::new(),
         dependencies: deps
             .iter()
             .map(|d| Dependency {
                 name: d.to_string(),
+                path: None,
             })
             .collect(),
         manifest_path: PathBuf::new(),
@@ -1060,10 +1064,36 @@ fn stopping_nextest_reaps_a_runner_that_ignores_termination() {
 
 #[test]
 fn nextest_counts_only_a_test_failure_as_a_kill() {
-    assert_eq!(nextest_outcome(Some(0)).unwrap(), Outcome::Pass);
-    assert_eq!(nextest_outcome(Some(100)).unwrap(), Outcome::Fail);
+    assert_eq!(nextest_outcome(Some(0), None).unwrap(), Outcome::Pass);
+    assert_eq!(nextest_outcome(Some(100), None).unwrap(), Outcome::Fail);
+    assert_eq!(
+        nextest_outcome(
+            Some(100),
+            Some("     Summary [ 0.204s] 1 test run: 0 passed, 1 timed out, 0 skipped\n     TIMEOUT [ 0.204s] (1/1) looping tests::counts\n"),
+        )
+        .unwrap(),
+        Outcome::Timeout
+    );
+    assert_eq!(
+        nextest_outcome(
+            Some(100),
+            Some(
+                "     Summary [ 0.204s] 2 tests run: 0 passed, 1 failed, 1 timed out, 0 skipped\n"
+            ),
+        )
+        .unwrap(),
+        Outcome::Fail
+    );
+    assert_eq!(
+        nextest_outcome(
+            Some(100),
+            Some("     Summary [ 0.050s] 1 test run: 0 passed, 1 failed, 0 skipped\n        FAIL [ 0.050s] (1/1) pkg tests::a\n"),
+        )
+        .unwrap(),
+        Outcome::Fail
+    );
     for code in [Some(4), Some(101), Some(102), Some(105), None] {
-        assert!(nextest_outcome(code).is_err(), "{code:?}");
+        assert!(nextest_outcome(code, None).is_err(), "{code:?}");
     }
 }
 
@@ -2151,11 +2181,13 @@ fn source_mutants_are_described_like_the_others() {
 fn dependents_are_found_once_through_a_cycle_that_leaves_the_package_out() {
     let package = |name: &str, deps: &[&str]| Package {
         name: name.to_string(),
+        version: "0.1.0".to_string(),
         features: BTreeMap::new(),
         dependencies: deps
             .iter()
             .map(|d| Dependency {
                 name: d.to_string(),
+                path: None,
             })
             .collect(),
         manifest_path: PathBuf::new(),
@@ -2830,6 +2862,7 @@ fn test_selection_matches_pict_table() {
     };
     let pkg = Package {
         name: "my-api".to_string(),
+        version: "0.1.0".to_string(),
         dependencies: vec![],
         features: BTreeMap::new(),
         manifest_path: PathBuf::from("workspace/Cargo.toml"),
@@ -2944,6 +2977,7 @@ fn test_selection_matches_pict_table() {
 fn validate_target_selection_rejects_missing_targets_before_build() {
     let pkg = Package {
         name: "my-api".to_string(),
+        version: "0.1.0".to_string(),
         dependencies: vec![],
         features: BTreeMap::new(),
         manifest_path: PathBuf::from("workspace/Cargo.toml"),
@@ -3967,4 +4001,138 @@ fn run_binary_applies_proptest_persistence_env_policy() {
     {
         assert_eq!(fs::read_to_string(&seen).unwrap(), "<unset>");
     }
+}
+
+#[test]
+fn validate_target_selection_checks_every_test_target_and_hints_non_test_targets() {
+    let target = |name: &str, kind: &str, test: bool, required: &[&str]| Target {
+        name: name.to_string(),
+        kind: vec![kind.to_string()],
+        src_path: PathBuf::from(format!("src/{name}.rs")),
+        test,
+        doctest: false,
+        required_features: required.iter().map(|s| (*s).to_string()).collect(),
+    };
+    let pkg = Package {
+        name: "ws-app".to_string(),
+        version: "0.1.0".to_string(),
+        dependencies: vec![],
+        features: BTreeMap::from([("contract".to_string(), vec![])]),
+        manifest_path: PathBuf::from("ws/app/Cargo.toml"),
+        targets: vec![
+            target("uses_core", "test", true, &[]),
+            target("contract", "test", true, &["contract"]),
+            target("sample", "example", false, &[]),
+            target("timing", "bench", false, &[]),
+        ],
+    };
+
+    // One valid + one misspelled target must fail rather than silently dropping the typo.
+    let err = validate_target_selection(
+        &[&pkg],
+        &TestSelection {
+            targets: vec!["uses_core".to_string(), "uses_cor".to_string()],
+            ..Default::default()
+        },
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains("uses_cor"), "{err}");
+
+    // Existing example/bench with `test = false` gives an actionable hint.
+    let ex_err = validate_target_selection(
+        &[&pkg],
+        &TestSelection {
+            targets: vec!["sample".to_string()],
+            ..Default::default()
+        },
+    )
+    .unwrap_err();
+    assert!(ex_err.to_string().contains("example"), "{ex_err}");
+    assert!(ex_err.to_string().contains("test = true"), "{ex_err}");
+
+    // Post-build validation catches missing required-features on one of multiple `--test` flags.
+    let built = vec![(
+        "uses_core".to_string(),
+        PathBuf::from("target/debug/deps/uses_core"),
+        "ws-app".to_string(),
+        vec!["test".to_string()],
+    )];
+    let missing_err = validate_built_targets(
+        &[&pkg],
+        &TestSelection {
+            integration_tests: vec!["uses_core".to_string(), "contract".to_string()],
+            ..Default::default()
+        },
+        &built,
+    )
+    .unwrap_err();
+    assert!(
+        missing_err.to_string().contains("contract"),
+        "{missing_err}"
+    );
+    assert!(
+        missing_err
+            .to_string()
+            .contains("requires feature(s): contract"),
+        "{missing_err}"
+    );
+
+    // Virtual workspace: unqualified `-F contract` applies to selected package and keeps selected_targets.
+    let flags = test_build_flags(
+        &[&pkg],
+        &TestSelection {
+            integration_tests: vec!["contract".to_string()],
+            ..Default::default()
+        },
+        Path::new("ws"),
+        &CargoConfig {
+            features: vec!["contract".to_string()],
+            ..Default::default()
+        },
+    );
+    assert_eq!(flags, Some(vec!["--test=contract".to_string()]));
+}
+
+#[test]
+fn dependents_and_cargo_spec_separate_external_same_name_path_dependency() {
+    let ws_core = Package {
+        name: "ws-core".to_string(),
+        version: "0.0.0".to_string(),
+        dependencies: vec![],
+        features: BTreeMap::new(),
+        manifest_path: PathBuf::from("/repo/core/Cargo.toml"),
+        targets: vec![],
+    };
+    let ws_app = Package {
+        name: "ws-app".to_string(),
+        version: "0.0.0".to_string(),
+        dependencies: vec![Dependency {
+            name: "ws-core".to_string(),
+            path: Some(PathBuf::from("/repo/core")),
+        }],
+        features: BTreeMap::new(),
+        manifest_path: PathBuf::from("/repo/app/Cargo.toml"),
+        targets: vec![],
+    };
+    let ws_viewer = Package {
+        name: "ws-viewer".to_string(),
+        version: "0.0.0".to_string(),
+        dependencies: vec![Dependency {
+            name: "ws-core".to_string(),
+            path: Some(PathBuf::from("/external/ws-core-9")),
+        }],
+        features: BTreeMap::new(),
+        manifest_path: PathBuf::from("/repo/viewer/Cargo.toml"),
+        targets: vec![],
+    };
+    let packages = [ws_core, ws_app, ws_viewer];
+
+    assert_eq!(dependents_of("ws-core", &packages), vec!["ws-app"]);
+    assert_eq!(packages[0].cargo_spec(&packages), "ws-core@0.0.0");
+    assert_eq!(packages[1].cargo_spec(&packages), "ws-app");
+    assert_eq!(
+        find_package(&packages, "ws-core@0.0.0").map(|p| p.name.as_str()),
+        Some("ws-core")
+    );
+    assert!(find_package(&packages, "ws-core@9.0.0").is_none());
 }

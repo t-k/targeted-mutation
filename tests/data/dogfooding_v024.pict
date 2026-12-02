@@ -1,0 +1,7 @@
+# Dogfooding v0.23.0 feedback: baseline preservation, mutant matching, and runner outcome matrix
+scope_kind: full, line_scope, test_filter, shard
+eval_state: complete, partial_timeout, no_mutants_executed, interrupted
+existing_match: same_survivors, new_survivor, legacy_no_survivors, absent
+runner_exit: pass, fail, nextest_timeout, infra_error
+
+IF [eval_state] = "interrupted" THEN [runner_exit] <> "pass";

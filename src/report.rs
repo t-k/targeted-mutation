@@ -603,6 +603,15 @@ impl Default for Capabilities {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct Gate {
+    pub ignore_likely_equivalent: bool,
+    pub actionable_findings: usize,
+    pub ignored_likely_equivalent: usize,
+    pub exit_code: u8,
+    pub reason: &'static str,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct Report {
     pub schema_version: u32,
@@ -616,6 +625,9 @@ pub struct Report {
     pub audit: Option<Audit>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub evaluation: Option<Evaluation>,
+    /// Policy and exit verdict applied by the CLI gate when rendering this report.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub gate: Option<Gate>,
     /// True when the run was stopped early by `SIGINT` or `SIGTERM` and only
     /// already-completed outcomes are included.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -686,6 +698,7 @@ impl Default for Report {
             analysis: Analysis::default(),
             audit: None,
             evaluation: None,
+            gate: None,
             interrupted: false,
             sites: 0,
             skipped_sites: 0,
@@ -812,6 +825,35 @@ impl Report {
                     || !audit.source_disagreements.is_empty()
                     || !audit.trace_differences.is_empty()
             })
+    }
+
+    /// Records the CLI gate decision on this report so JSON consumers can reproduce
+    /// why the run exited with `exit_code`.
+    pub fn record_gate(
+        &mut self,
+        ignore_likely_equivalent: bool,
+        exit_code: u8,
+        reason: &'static str,
+    ) {
+        let ignored_likely_equivalent = if ignore_likely_equivalent {
+            self.findings
+                .iter()
+                .filter(|f| self.is_likely_equivalent_ignorable(f))
+                .count()
+        } else {
+            0
+        };
+        let actionable_findings = self
+            .findings
+            .len()
+            .saturating_sub(ignored_likely_equivalent);
+        self.gate = Some(Gate {
+            ignore_likely_equivalent,
+            actionable_findings,
+            ignored_likely_equivalent,
+            exit_code,
+            reason,
+        });
     }
 }
 
@@ -5153,6 +5195,7 @@ mod tests {
             analysis: Analysis::default(),
             audit: None,
             evaluation: None,
+            gate: None,
             interrupted: false,
             sites: 4,
             skipped_sites: 1,

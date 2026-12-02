@@ -32,6 +32,7 @@ pub struct BaselineGuard {
     pub file: String,
     pub item: String,
     pub code: String,
+    pub survivors: Vec<String>,
 }
 
 impl BaselineGuard {
@@ -41,6 +42,7 @@ impl BaselineGuard {
             file: entry.file.clone(),
             item: entry.item.clone(),
             code: entry.code.clone(),
+            survivors: entry.survivors.clone(),
         }
     }
 
@@ -64,6 +66,20 @@ impl BaselineGuard {
         }
         if !self.code.is_empty() && self.code != at.code {
             diffs.push(format!("code: expected `{}`, got `{}`", self.code, at.code));
+        }
+        if !self.survivors.is_empty() {
+            let unexpected: Vec<&str> = finding
+                .survivors()
+                .iter()
+                .filter(|s| !self.survivors.iter().any(|known| known == *s))
+                .map(String::as_str)
+                .collect();
+            if !unexpected.is_empty() {
+                diffs.push(format!(
+                    "new surviving mutant(s): {}",
+                    unexpected.join(", ")
+                ));
+            }
         }
         if diffs.is_empty() {
             Ok(())
@@ -650,16 +666,15 @@ pub fn write_scoped(
         .collect();
 
     let mut by_key: BTreeMap<(String, String), BaselineEntry> = BTreeMap::new();
-    let mut preserved = 0usize;
-    let mut in_scope_existing = 0usize;
+    let mut preserved_keys: BTreeSet<(String, String)> = BTreeSet::new();
+    let mut in_scope_keys: BTreeSet<(String, String)> = BTreeSet::new();
     for entry in existing_entries {
+        let key = (entry.package.clone(), entry.id.clone());
         if entry_in_evaluated_scope(&entry, package, workspace_package_prefix, partial) {
-            in_scope_existing += 1;
+            in_scope_keys.insert(key);
         } else {
-            by_key
-                .entry((entry.package.clone(), entry.id.clone()))
-                .or_insert(entry);
-            preserved += 1;
+            preserved_keys.insert(key.clone());
+            by_key.entry(key).or_insert(entry);
         }
     }
 
@@ -673,9 +688,11 @@ pub fn write_scoped(
                 .get(&(String::new(), at.id.clone()))
                 .is_some_and(|e| BaselineGuard::from_entry(e).verify(finding).is_ok())
         {
-            by_key.remove(&(String::new(), at.id.clone()));
-            preserved = preserved.saturating_sub(1);
+            let unscoped_key = (String::new(), at.id.clone());
+            by_key.remove(&unscoped_key);
+            preserved_keys.remove(&unscoped_key);
         }
+        preserved_keys.remove(&key);
         new_keys.insert(key.clone());
         let workspace_file = normalize_workspace_file(workspace_package_prefix, &at.file);
         // Inherit legacy unscoped reason only from an entry whose metadata matches this finding.
@@ -707,7 +724,8 @@ pub fn write_scoped(
         );
     }
 
-    let removed = in_scope_existing.saturating_sub(new_keys.len());
+    let preserved = preserved_keys.len();
+    let removed = in_scope_keys.difference(&new_keys).count();
     let entries: Vec<BaselineEntry> = by_key.into_values().collect();
     let written = entries.len();
 
@@ -1372,8 +1390,25 @@ mod tests {
         assert!(baseline.knows(&one));
         // The same code in another function is another finding.
         assert!(!baseline.knows(&other));
-        // Other words for the mutants, or one more of them, and it is still the one.
-        assert!(baseline.knows(&named(
+        // A newly surviving mutant at the same site must not be hidden by the baseline.
+        assert!(!baseline.knows(&named(
+            "assertion_gap|src/lib.rs|f|a > b|0",
+            &["`a >= b`", "the negation"]
+        )));
+        assert!(matches!(
+            baseline.check_in_package(
+                "",
+                &named(
+                    "assertion_gap|src/lib.rs|f|a > b|0",
+                    &["`a >= b`", "the negation"]
+                )
+            ),
+            BaselineMatch::Mismatched { ref reason } if reason.contains("the negation")
+        ));
+        // A v2 baseline (ID strings only, no recorded survivors) remains site-scoped for migration.
+        let v2 =
+            parse(r#"{"version": 2, "findings": ["assertion_gap|src/lib.rs|f|a > b|0"]}"#).unwrap();
+        assert!(v2.knows(&named(
             "assertion_gap|src/lib.rs|f|a > b|0",
             &["`a >= b`", "the negation"]
         )));
@@ -1699,5 +1734,149 @@ fn f() {
         assert_eq!(suggest_ignore_scope("@0"), None);
         assert_eq!(suggest_ignore_scope("input_gaps@0"), None);
         assert_eq!(suggest_ignore_scope(""), None);
+    }
+
+    #[test]
+    fn dogfooding_v024_pict_matrix() {
+        let dir =
+            std::env::temp_dir().join(format!("tmt-baseline-pict-v024-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let make_finding = |id: &str, file: &str, code: &str, survivors: &[&str]| {
+            let mut f = gap(10, code, survivors);
+            let Finding::AssertionGap { at, .. } = &mut f else {
+                unreachable!()
+            };
+            at.id = id.to_string();
+            at.file = file.to_string();
+            f
+        };
+
+        let table = include_str!("../tests/data/dogfooding_v024.tsv");
+        let mut rows = 0usize;
+        for (idx, row) in table.lines().skip(1).enumerate() {
+            let cols: Vec<&str> = row.split('\t').collect();
+            if cols.len() < 4 {
+                continue;
+            }
+            rows += 1;
+            let (scope_kind, eval_state, existing_match, _runner_exit) =
+                (cols[0], cols[1], cols[2], cols[3]);
+
+            let path = dir.join(format!("case-{idx}.json"));
+            let f_main = make_finding(
+                "assertion_gap|src/lib.rs|f|a < b|0",
+                "src/lib.rs",
+                "a < b",
+                &["`a <= b`"],
+            );
+            let f_other = make_finding(
+                "assertion_gap|src/other.rs|g|x > 0|0",
+                "src/other.rs",
+                "x > 0",
+                &["`x >= 0`"],
+            );
+
+            // Seed baseline according to `existing_match`.
+            if existing_match == "legacy_no_survivors" {
+                std::fs::write(
+                    &path,
+                    r#"{"version": 2, "findings": ["assertion_gap|src/lib.rs|f|a < b|0", "assertion_gap|src/other.rs|g|x > 0|0"]}"#,
+                )
+                .unwrap();
+            } else if existing_match != "absent" {
+                write_scoped(
+                    &path,
+                    "pkg",
+                    "",
+                    &[f_main.clone(), f_other.clone()],
+                    None,
+                    Some("pkg"),
+                )
+                .unwrap();
+            }
+
+            // Verify matching behaviour.
+            if existing_match != "absent" {
+                let loaded = load(&path).unwrap();
+                let candidate = if existing_match == "new_survivor" {
+                    make_finding(
+                        "assertion_gap|src/lib.rs|f|a < b|0",
+                        "src/lib.rs",
+                        "a < b",
+                        &["false"],
+                    )
+                } else {
+                    f_main.clone()
+                };
+                match existing_match {
+                    "same_survivors" | "legacy_no_survivors" => {
+                        assert_eq!(
+                            loaded.check_in_package("pkg", &candidate),
+                            BaselineMatch::Suppressed,
+                            "row {idx}: {row}"
+                        );
+                    }
+                    "new_survivor" => {
+                        assert!(
+                            matches!(
+                                loaded.check_in_package("pkg", &candidate),
+                                BaselineMatch::Mismatched { ref reason } if reason.contains("false")
+                            ),
+                            "row {idx}: {row}"
+                        );
+                    }
+                    _ => unreachable!(),
+                }
+            }
+
+            // Verify partial / incomplete preservation and accurate `preserved` count.
+            if eval_state != "interrupted"
+                && existing_match != "absent"
+                && existing_match != "legacy_no_survivors"
+            {
+                let mut line_scope = crate::scope::Scope::default();
+                line_scope.add("src/lib.rs", (10, 10));
+                let preserve_all = matches!(scope_kind, "test_filter" | "shard")
+                    || matches!(eval_state, "partial_timeout" | "no_mutants_executed");
+                let partial = if scope_kind == "line_scope" {
+                    Some(PartialScope {
+                        scope: Some(&line_scope),
+                        exclude_files: &[],
+                        preserve_all_existing: preserve_all,
+                    })
+                } else if preserve_all {
+                    Some(PartialScope {
+                        scope: None,
+                        exclude_files: &[],
+                        preserve_all_existing: true,
+                    })
+                } else {
+                    None
+                };
+                let summary = write_scoped(
+                    &path,
+                    "pkg",
+                    "",
+                    std::slice::from_ref(&f_main),
+                    partial.as_ref(),
+                    Some("pkg"),
+                )
+                .unwrap();
+                if partial.is_some() {
+                    // `f_main` was re-detected, so only `f_other` counts as preserved out of scope.
+                    assert_eq!(summary.preserved, 1, "row {idx}: {row}");
+                    assert_eq!(summary.removed, 0, "row {idx}: {row}");
+                    assert_eq!(summary.written, 2, "row {idx}: {row}");
+                } else {
+                    assert_eq!(summary.preserved, 0, "row {idx}: {row}");
+                    assert_eq!(summary.removed, 1, "row {idx}: {row}");
+                    assert_eq!(summary.written, 1, "row {idx}: {row}");
+                }
+            }
+        }
+        assert!(rows >= 8, "expected at least the 8 mandatory seed rows");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
