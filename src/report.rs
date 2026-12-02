@@ -860,8 +860,107 @@ pub(crate) fn one_line(code: &str) -> String {
         true
     };
 
+    let push_lit_ch = |ch: char, out: &mut String, w: &mut usize, short_at: &mut usize| -> bool {
+        match ch {
+            '\n' => push_ch('\\', out, w, short_at) && push_ch('n', out, w, short_at),
+            '\r' => push_ch('\\', out, w, short_at) && push_ch('r', out, w, short_at),
+            other => push_ch(other, out, w, short_at),
+        }
+    };
+
     let mut i = 0usize;
     while i < len {
+        // Line comment `// ...`: collapse whitespace inside comments without interpreting quotes.
+        if bytes[i] == b'/' && i + 1 < len && bytes[i + 1] == b'/' {
+            while i < len && bytes[i] != b'\n' {
+                let ch = code[i..].chars().next().unwrap();
+                let ch_len = ch.len_utf8();
+                i += ch_len;
+                if ch.is_whitespace() {
+                    separated = width != 0;
+                    continue;
+                }
+                if separated {
+                    if !push_ch(' ', &mut output, &mut width, &mut shortened_at) {
+                        return output;
+                    }
+                    separated = false;
+                }
+                if !push_ch(ch, &mut output, &mut width, &mut shortened_at) {
+                    return output;
+                }
+            }
+            continue;
+        }
+
+        // Nested block comment `/* ... */`: collapse whitespace without interpreting quotes.
+        if bytes[i] == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
+            if separated {
+                if !push_ch(' ', &mut output, &mut width, &mut shortened_at) {
+                    return output;
+                }
+                separated = false;
+            }
+            if !push_ch('/', &mut output, &mut width, &mut shortened_at)
+                || !push_ch('*', &mut output, &mut width, &mut shortened_at)
+            {
+                return output;
+            }
+            i += 2;
+            let mut depth = 1usize;
+            while i < len && depth > 0 {
+                if bytes[i] == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
+                    if separated {
+                        if !push_ch(' ', &mut output, &mut width, &mut shortened_at) {
+                            return output;
+                        }
+                        separated = false;
+                    }
+                    if !push_ch('/', &mut output, &mut width, &mut shortened_at)
+                        || !push_ch('*', &mut output, &mut width, &mut shortened_at)
+                    {
+                        return output;
+                    }
+                    i += 2;
+                    depth += 1;
+                    continue;
+                }
+                if bytes[i] == b'*' && i + 1 < len && bytes[i + 1] == b'/' {
+                    if separated {
+                        if !push_ch(' ', &mut output, &mut width, &mut shortened_at) {
+                            return output;
+                        }
+                        separated = false;
+                    }
+                    if !push_ch('*', &mut output, &mut width, &mut shortened_at)
+                        || !push_ch('/', &mut output, &mut width, &mut shortened_at)
+                    {
+                        return output;
+                    }
+                    i += 2;
+                    depth -= 1;
+                    continue;
+                }
+                let ch = code[i..].chars().next().unwrap();
+                let ch_len = ch.len_utf8();
+                i += ch_len;
+                if ch.is_whitespace() {
+                    separated = width != 0;
+                    continue;
+                }
+                if separated {
+                    if !push_ch(' ', &mut output, &mut width, &mut shortened_at) {
+                        return output;
+                    }
+                    separated = false;
+                }
+                if !push_ch(ch, &mut output, &mut width, &mut shortened_at) {
+                    return output;
+                }
+            }
+            continue;
+        }
+
         // Detect raw string literal: r"...", r#"..."#, br#"..."#, cr#"..."#.
         if bytes[i] == b'r' {
             let prev_is_ident = i > 0
@@ -892,8 +991,7 @@ pub(crate) fn one_line(code: &str) -> String {
                     while i < len {
                         let ch = code[i..].chars().next().unwrap();
                         let ch_len = ch.len_utf8();
-                        let emitted = if ch == '\n' || ch == '\r' { ' ' } else { ch };
-                        if !push_ch(emitted, &mut output, &mut width, &mut shortened_at) {
+                        if !push_lit_ch(ch, &mut output, &mut width, &mut shortened_at) {
                             return output;
                         }
                         i += ch_len;
@@ -934,8 +1032,7 @@ pub(crate) fn one_line(code: &str) -> String {
             while i < len {
                 let ch = code[i..].chars().next().unwrap();
                 let ch_len = ch.len_utf8();
-                let emitted = if ch == '\n' || ch == '\r' { ' ' } else { ch };
-                if !push_ch(emitted, &mut output, &mut width, &mut shortened_at) {
+                if !push_lit_ch(ch, &mut output, &mut width, &mut shortened_at) {
                     return output;
                 }
                 i += ch_len;
@@ -961,8 +1058,7 @@ pub(crate) fn one_line(code: &str) -> String {
                 separated = false;
             }
             for ch in code[i..=end_quote].chars() {
-                let emitted = if ch == '\n' || ch == '\r' { ' ' } else { ch };
-                if !push_ch(emitted, &mut output, &mut width, &mut shortened_at) {
+                if !push_lit_ch(ch, &mut output, &mut width, &mut shortened_at) {
                     return output;
                 }
             }
@@ -2523,6 +2619,7 @@ fn sarif_run(report: &Report) -> serde_json::Value {
     }
     let mut run = serde_json::json!({
         "tool": sarif_tool(),
+        "columnKind": "unicodeCodePoints",
         // What was looked at: a run of a part says nothing about the rest.
         "properties": properties,
     });
@@ -5994,8 +6091,23 @@ mod tests {
             one_line("fn  f<'a,  'static>(x:  &'a  str)  ->  bool"),
             "fn f<'a, 'static>(x: &'a str) -> bool"
         );
-        // Multi-line strings stay single-line while preserving horizontal spaces.
-        assert_eq!(one_line("s == \"a  \n  b\""), "s == \"a     b\"");
+        // Multi-line strings stay single-line while preserving distinction from single-space strings.
+        assert_eq!(one_line("s == \"a  \n  b\""), "s == \"a  \\n  b\"");
+        assert_ne!(one_line("s == \"a\nb\""), one_line("s == \"a b\""));
+        // Quotes inside line comments and nested block comments do not start string literals.
+        assert_eq!(
+            one_line("s  ==  /* \" */  \"a  b\""),
+            "s == /* \" */ \"a  b\""
+        );
+        assert_ne!(
+            one_line("s == /* \" */ \"a  b\""),
+            one_line("s == /* \" */ \"a b\"")
+        );
+        assert_eq!(
+            one_line("s == /* outer /* \" */ inner */ \"a  b\""),
+            "s == /* outer /* \" */ inner */ \"a  b\""
+        );
+        assert_eq!(one_line("// \"\ns  ==  \"a  b\""), "// \" s == \"a  b\"");
         // Long string truncates cleanly at 100 chars with "...".
         let long = format!("s == \"{}\"", "a ".repeat(60));
         let truncated = one_line(&long);

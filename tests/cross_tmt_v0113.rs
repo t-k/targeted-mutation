@@ -328,6 +328,7 @@ fn pict_cross_tmt_v0113_matrix() {
         };
 
         let sarif: serde_json::Value = serde_json::from_str(&report::render_sarif(&rep)).unwrap();
+        assert_eq!(sarif["runs"][0]["columnKind"], "unicodeCodePoints");
         let res = &sarif["runs"][0]["results"][0];
         let region = &res["locations"][0]["physicalLocation"]["region"];
         assert_eq!(region["startLine"], 7);
@@ -615,4 +616,135 @@ mod tests {
         !stderr2.contains("cached results for audit"),
         "audit phase must bypass checkpoint cache on resume:\n{stderr2}"
     );
+}
+
+#[test]
+fn review_regressions_baseline_unscoped_guards_and_list_capabilities() {
+    let dir = temp_dir("review-regressions");
+    let site = make_cmp_site("x >= 10", 5, 4);
+    let mut at = report::location("src/lib.rs", &site);
+    at.item = "check".to_string();
+    at.id = report::finding_id("input_gap", &at, 0);
+    let finding = Finding::InputGap {
+        at: at.clone(),
+        survivors: vec!["`x > 10`".into()],
+        survivor_count: 1,
+        add_tests: vec!["`x` = 10".into()],
+        observed: None,
+        tests: vec![],
+        verified: true,
+        likely_equivalent: None,
+    };
+
+    // 1. Shared multi-package baseline with an unscoped entry: partial update for pkg_a
+    // must keep the unscoped entry so pkg_b remains suppressed.
+    let shared_bl = dir.join("shared-baseline.json");
+    let shared_json = serde_json::json!({
+        "version": 3,
+        "findings": [
+            {
+                "id": at.id,
+                "kind": "input_gap",
+                "file": "src/lib.rs",
+                "item": "check",
+                "code": "x >= 10",
+                "reason": "shared legacy reason"
+            },
+            {
+                "id": "input_gap|src/other.rs|f|y > 0|0",
+                "package": "pkg_b",
+                "kind": "input_gap",
+                "file": "src/other.rs",
+                "item": "f",
+                "code": "y > 0",
+                "reason": "pkg_b entry"
+            }
+        ]
+    });
+    fs::write(
+        &shared_bl,
+        serde_json::to_string_pretty(&shared_json).unwrap(),
+    )
+    .unwrap();
+    let scope = Scope::parse_lines(&["src/lib.rs:5".to_string()]).unwrap();
+    let partial = PartialScope {
+        scope: Some(&scope),
+        exclude_files: &[],
+        preserve_all_existing: false,
+    };
+    baseline::write_scoped(
+        &shared_bl,
+        "pkg_a",
+        "",
+        std::slice::from_ref(&finding),
+        Some(&partial),
+        None,
+    )
+    .unwrap();
+    let loaded_shared = baseline::load(&shared_bl).unwrap();
+    assert_eq!(
+        loaded_shared.check_in_package("pkg_a", &finding),
+        BaselineMatch::Suppressed
+    );
+    assert_eq!(
+        loaded_shared.check_in_package("pkg_b", &finding),
+        BaselineMatch::Suppressed,
+        "pkg_b must remain suppressed by the preserved unscoped entry"
+    );
+
+    // 2. Single-package partial update with a metadata-mismatched unscoped entry:
+    // must neither delete the mismatched entry nor steal its reason.
+    let mismatch_bl = dir.join("mismatch-baseline.json");
+    let mismatch_json = serde_json::json!({
+        "version": 3,
+        "findings": [{
+            "id": at.id,
+            "kind": "input_gap",
+            "file": "src/lib.rs",
+            "item": "check",
+            "code": "other_expr >= 99",
+            "reason": "do not transfer this reason"
+        }]
+    });
+    fs::write(
+        &mismatch_bl,
+        serde_json::to_string_pretty(&mismatch_json).unwrap(),
+    )
+    .unwrap();
+    baseline::write_scoped(
+        &mismatch_bl,
+        "demo",
+        "",
+        std::slice::from_ref(&finding),
+        Some(&partial),
+        Some("demo"),
+    )
+    .unwrap();
+    let raw: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&mismatch_bl).unwrap()).unwrap();
+    let entries = raw["findings"].as_array().unwrap();
+    assert_eq!(
+        entries.len(),
+        2,
+        "mismatched unscoped entry must be preserved alongside new entry"
+    );
+    let demo_entry = entries.iter().find(|e| e["package"] == "demo").unwrap();
+    assert_eq!(
+        demo_entry["reason"], "",
+        "mismatched unscoped reason must not transfer to new finding"
+    );
+
+    // 3. `--list --format json` reports probe capabilities as inactive.
+    let list_dir = temp_dir("list-capabilities");
+    write_crate(
+        &list_dir,
+        "list_caps",
+        &[("src/lib.rs", "pub fn f(x: i32) -> bool { x >= 10 }\n")],
+    );
+    let (code, stdout, stderr) = tmt(&list_dir, &["--list", "--format", "json"]);
+    assert_eq!(code, 0, "--list failed: {stderr}");
+    let list_json: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(list_json["capabilities"]["operand_recording"], false);
+    assert_eq!(list_json["capabilities"]["threshold_synthesis"], false);
+    assert_eq!(list_json["capabilities"]["reachability"], false);
 }

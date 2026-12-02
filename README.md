@@ -338,9 +338,11 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - run: cargo install targeted-mutation --locked
       - name: Run cargo tmt
+        env:
+          BASE_REF: ${{ github.base_ref }}
         run: |
           cargo tmt \
-            --since "origin/${{ github.base_ref }}" \
+            --since "origin/${BASE_REF}" \
             --baseline .tmt-baseline.json \
             --markdown-summary \
             --json-out tmt-report.json \

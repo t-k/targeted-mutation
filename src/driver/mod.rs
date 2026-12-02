@@ -692,6 +692,7 @@ pub fn run(options: &Options) -> Result<Report> {
 }
 
 fn capabilities_for(options: &Options) -> report::Capabilities {
+    let active_probes = !options.source_only && !options.list;
     report::Capabilities {
         tool_version: env!("CARGO_PKG_VERSION").to_string(),
         test_tool: if options.nextest.is_some() {
@@ -699,9 +700,9 @@ fn capabilities_for(options: &Options) -> report::Capabilities {
         } else {
             "cargo".to_string()
         },
-        operand_recording: !options.source_only,
-        threshold_synthesis: !options.source_only,
-        reachability: !options.source_only,
+        operand_recording: active_probes,
+        threshold_synthesis: active_probes,
+        reachability: active_probes,
     }
 }
 

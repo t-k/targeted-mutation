@@ -1203,6 +1203,7 @@ fn report_json(result: &report::Report) -> serde_json::Value {
     if let Some(mutants) = &result.mutants {
         serde_json::json!({
             "schema_version": report::SCHEMA_VERSION,
+            "capabilities": result.capabilities,
             "package": result.package,
             "analysis": result.analysis,
             "mutants": mutants,

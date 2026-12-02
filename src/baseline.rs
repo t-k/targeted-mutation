@@ -628,6 +628,21 @@ pub fn write_scoped(
         None => (vec![], BTreeMap::new(), BTreeMap::new()),
     };
 
+    let has_other_packages = !package.is_empty()
+        && existing_entries
+            .iter()
+            .any(|e| !e.package.is_empty() && e.package != package);
+    let can_migrate_unscoped =
+        single_package == Some(package) && !package.is_empty() && !has_other_packages;
+    let mut unscoped_guards: BTreeMap<String, BaselineGuard> = BTreeMap::new();
+    for entry in &existing_entries {
+        if entry.package.is_empty() {
+            unscoped_guards
+                .entry(entry.id.clone())
+                .or_insert_with(|| BaselineGuard::from_entry(entry));
+        }
+    }
+
     let mut by_key: BTreeMap<(String, String), BaselineEntry> = BTreeMap::new();
     let mut preserved = 0usize;
     let mut in_scope_existing = 0usize;
@@ -647,16 +662,28 @@ pub fn write_scoped(
         let at = finding.at();
         let pkg = package.to_string();
         let key = (pkg.clone(), at.id.clone());
-        // If a legacy unscoped entry with the same ID was preserved on a partial update,
-        // drop the duplicate unscoped entry now that it has been migrated to `pkg`.
-        if !pkg.is_empty() && by_key.remove(&(String::new(), at.id.clone())).is_some() {
+        let unscoped_matches = unscoped_guards
+            .get(&at.id)
+            .is_some_and(|guard| guard.verify(finding).is_ok());
+        // Only migrate a preserved unscoped entry on a single-package baseline when
+        // no other package exists in the file and its recorded metadata matches.
+        if can_migrate_unscoped
+            && by_key
+                .get(&(String::new(), at.id.clone()))
+                .is_some_and(|e| BaselineGuard::from_entry(e).verify(finding).is_ok())
+        {
+            by_key.remove(&(String::new(), at.id.clone()));
             preserved = preserved.saturating_sub(1);
         }
         new_keys.insert(key.clone());
         let workspace_file = normalize_workspace_file(workspace_package_prefix, &at.file);
         let reason = reasons
             .get(&key)
-            .or_else(|| legacy_reasons.get(&at.id))
+            .or_else(|| {
+                unscoped_matches
+                    .then(|| legacy_reasons.get(&at.id))
+                    .flatten()
+            })
             .cloned()
             .unwrap_or_default();
         by_key.insert(
