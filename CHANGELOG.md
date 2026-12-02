@@ -5,6 +5,41 @@ All notable changes to `targeted-mutation` (`cargo tmt`) are documented in this 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.24.0] - 2026-12-02
+
+### Added
+
+- **`--json-out <FILE>` dual output**:
+  - Writes machine-readable JSON reports to a file alongside any stdout format (such as `--markdown-summary >> "$GITHUB_STEP_SUMMARY"`), matching the minimal CI workflow in `README.md`.
+- **Structured `gate` summary in JSON reports**:
+  - JSON reports now record the effective gate policy (`ignore_likely_equivalent`, `actionable_findings`, `ignored_likely_equivalent`, `exit_code`, `reason`) so CI verdicts can be reproduced from saved JSON alone.
+
+### Fixed
+
+- **Baseline survivor-level matching and safe partial/incomplete updates**:
+  - v3 baseline matching now checks recorded `survivors` and refuses to suppress newly surviving mutants at an already-accepted site (preserving backward compatibility with v2 ID-only baselines).
+  - Partial test selection (`--test-filter`, `--include-test`, `--exclude-test`, `--test`, `--test-target`, `--lib`, `--bins`) and incomplete evaluations (`Partial` / `NoMutantsExecuted`, including timeouts and uncompared survivors) now preserve existing baseline entries and previously accepted survivors on the same ID instead of pruning them as resolved.
+  - Fixed `preserved out of scope` accounting so re-detected findings are not double-counted as preserved.
+- **Nextest timeout classification**:
+  - `cargo nextest` exit code 100 runs are now inspected for `TIMEOUT` vs `FAIL` in both mutant and baseline paths, classifying pure timeouts as `Outcome::Timeout` (`mutants_timed_out`, `evaluation: partial`, exit 3) to match the Cargo runner.
+- **Strict target selection, virtual-workspace features, and same-name dependencies**:
+  - Validates every `--test-target`, `--test`, and `--include-test` selector before and after build, reporting missing `required-features` and hinting `test = true` for non-test `example`/`bench` targets.
+  - Recognizes unqualified `-F <feature>` on selected members of virtual workspaces so builds stay `selected_targets` instead of falling back to `package_wide`.
+  - Resolves `--dependents` using manifest/dependency paths to exclude same-name external path and registry dependencies, accepts `-p <name>@<version>`, and passes unambiguous `name@version` specs to Cargo on name collisions.
+- **Git diff attributes on Rust sources**:
+  - `--since` passes `--text --no-textconv -- '*.rs'` to `git diff` so `.gitattributes` `-diff` settings cannot silently hide changed Rust lines.
+- **False-positive reductions and diagnostics**:
+  - Suppresses unreachable `lhs == rhs` equality proposals and `<`↔`<=` / `>`↔`>=` mutants directly inside pure `if lhs != rhs { return ...; }` guards (excluding `Deref`).
+  - Stops emitting impossible `INPUT GAP` findings for zero-argument constant `true`/`false`/`None` functions.
+  - Detects when a `--since` revert removes runnable baseline tests (across libtest, isolated tests, and nextest) and marks the revert as not evaluated instead of a survivor.
+  - Warns when `--source-only` executes 0 runnable tests (suggesting `--doc` when doc tests exist), warns when a `--error` expression fails to compile at every candidate site, and names the specific conflicting flag for `--test-tool nextest`.
+- **Consistent stdout I/O error handling and Windows compatibility**:
+  - Unified all stdout renderers (text, JSON, JSONL, SARIF, Markdown, Markdown summary, and `explain`) to return I/O errors and exit 1 instead of panicking with exit 101 on broken pipes or full devices.
+  - Guarded Unix-only symlink tests with `#[cfg(unix)]`, normalized `/` vs `\` in `explain` location queries, and normalized Windows verbatim `\\?\` paths and drive letter casing in `BuiltSources`.
+- **Tooling & CI hygiene**:
+  - `eval/past-fixes.sh` now names per-run artifacts by both commit and package and records relative paths in `summary.tsv`.
+  - Fixed ShellCheck `SC2013` in `.github/workflows/ci.yml`, aligned `formal/README.md` PICT coverage orders with checked-in tables, and relaxed fixed PICT row-count assertions.
+
 ## [0.23.0] - 2026-12-02
 
 ### Added
