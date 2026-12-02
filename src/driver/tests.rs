@@ -1699,6 +1699,7 @@ fn a_finding_keeps_its_number_when_the_one_before_it_is_closed() {
         survivor_count: 0,
         add_tests: vec![],
         observed: None,
+        tests: vec![],
         verified: true,
         likely_equivalent: None,
     };

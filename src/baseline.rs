@@ -24,20 +24,98 @@ pub fn fingerprint(finding: &Finding) -> String {
     )
 }
 
+/// Metadata recorded alongside a v3 baseline entry used to guard against false suppression
+/// when an ID collides with a different finding.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct BaselineGuard {
+    pub kind: String,
+    pub file: String,
+    pub item: String,
+    pub code: String,
+}
+
+impl BaselineGuard {
+    fn from_entry(entry: &BaselineEntry) -> Self {
+        Self {
+            kind: entry.kind.clone(),
+            file: entry.file.clone(),
+            item: entry.item.clone(),
+            code: entry.code.clone(),
+        }
+    }
+
+    /// Returns `Ok(())` when every non-empty metadata field matches `finding`,
+    /// or `Err(description)` naming the mismatched fields.
+    fn verify(&self, finding: &Finding) -> std::result::Result<(), String> {
+        let at = finding.at();
+        let mut diffs = Vec::new();
+        if !self.kind.is_empty() && self.kind != finding.kind() {
+            diffs.push(format!(
+                "kind: expected `{}`, got `{}`",
+                self.kind,
+                finding.kind()
+            ));
+        }
+        if !self.file.is_empty() && self.file != at.file {
+            diffs.push(format!("file: expected `{}`, got `{}`", self.file, at.file));
+        }
+        if !self.item.is_empty() && self.item != at.item {
+            diffs.push(format!("item: expected `{}`, got `{}`", self.item, at.item));
+        }
+        if !self.code.is_empty() && self.code != at.code {
+            diffs.push(format!("code: expected `{}`, got `{}`", self.code, at.code));
+        }
+        if diffs.is_empty() {
+            Ok(())
+        } else {
+            Err(diffs.join("; "))
+        }
+    }
+}
+
+/// Outcome of matching a finding against a loaded [`Baseline`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum BaselineMatch {
+    /// No baseline entry matched the finding's ID (or legacy fingerprint).
+    NotFound,
+    /// A baseline entry matched both ID and recorded metadata (or had no metadata to check).
+    Suppressed,
+    /// A baseline entry matched the ID, but its v3 metadata disagreed with the finding.
+    Mismatched { reason: String },
+}
+
 /// The findings a baseline file lists.
 #[derive(Debug, PartialEq)]
 pub enum Baseline {
     /// As written before findings had names of their own: by [`fingerprint`].
     Fingerprints(BTreeSet<String>),
-    /// By the name of the finding (`report::finding_id`).
+    /// By the name of the finding (`report::finding_id`), with optional v3 metadata guards.
     Ids {
         /// Set when the baseline file was written for a single package.
         file_package: Option<String>,
-        /// Entries that record their owning package (`package -> finding ids`).
-        scoped: BTreeMap<String, BTreeSet<String>>,
+        /// Entries that record their owning package (`package -> finding id -> guards`).
+        scoped: BTreeMap<String, BTreeMap<String, Vec<BaselineGuard>>>,
         /// Legacy entries (v2 or v3 without `package`) that match any package.
-        unscoped: BTreeSet<String>,
+        unscoped: BTreeMap<String, Vec<BaselineGuard>>,
     },
+}
+
+fn check_guards(guards: &[BaselineGuard], finding: &Finding) -> BaselineMatch {
+    let mut first_mismatch: Option<String> = None;
+    for guard in guards {
+        match guard.verify(finding) {
+            Ok(()) => return BaselineMatch::Suppressed,
+            Err(reason) => {
+                if first_mismatch.is_none() {
+                    first_mismatch = Some(reason);
+                }
+            }
+        }
+    }
+    match first_mismatch {
+        Some(reason) => BaselineMatch::Mismatched { reason },
+        None => BaselineMatch::Suppressed,
+    }
 }
 
 impl Baseline {
@@ -58,20 +136,59 @@ impl Baseline {
         Ok(())
     }
 
-    /// Whether this baseline suppresses `finding` when analysing `package`.
-    pub fn knows_in_package(&self, package: &str, finding: &Finding) -> bool {
+    /// Checks whether this baseline suppresses `finding` when analysing `package`,
+    /// distinguishing a clean miss from a metadata mismatch on a matching ID.
+    pub fn check_in_package(&self, package: &str, finding: &Finding) -> BaselineMatch {
         let at = finding.at();
         match self {
-            Baseline::Fingerprints(prints) => prints.contains(&fingerprint(finding)),
+            Baseline::Fingerprints(prints) => {
+                if prints.contains(&fingerprint(finding)) {
+                    BaselineMatch::Suppressed
+                } else {
+                    BaselineMatch::NotFound
+                }
+            }
             Baseline::Ids {
                 scoped, unscoped, ..
             } => {
-                !at.id.is_empty()
-                    && (unscoped.contains(&at.id)
-                        || (!package.is_empty()
-                            && scoped.get(package).is_some_and(|ids| ids.contains(&at.id))))
+                if at.id.is_empty() {
+                    return BaselineMatch::NotFound;
+                }
+                let mut mismatch: Option<String> = None;
+                if !package.is_empty()
+                    && let Some(guards) = scoped.get(package).and_then(|ids| ids.get(&at.id))
+                {
+                    match check_guards(guards, finding) {
+                        BaselineMatch::Suppressed => return BaselineMatch::Suppressed,
+                        BaselineMatch::Mismatched { reason } => mismatch = Some(reason),
+                        BaselineMatch::NotFound => {}
+                    }
+                }
+                if let Some(guards) = unscoped.get(&at.id) {
+                    match check_guards(guards, finding) {
+                        BaselineMatch::Suppressed => return BaselineMatch::Suppressed,
+                        BaselineMatch::Mismatched { reason } => {
+                            if mismatch.is_none() {
+                                mismatch = Some(reason);
+                            }
+                        }
+                        BaselineMatch::NotFound => {}
+                    }
+                }
+                match mismatch {
+                    Some(reason) => BaselineMatch::Mismatched { reason },
+                    None => BaselineMatch::NotFound,
+                }
             }
         }
+    }
+
+    /// Whether this baseline suppresses `finding` when analysing `package`.
+    pub fn knows_in_package(&self, package: &str, finding: &Finding) -> bool {
+        matches!(
+            self.check_in_package(package, finding),
+            BaselineMatch::Suppressed
+        )
     }
 
     pub fn knows(&self, finding: &Finding) -> bool {
@@ -81,9 +198,19 @@ impl Baseline {
             Baseline::Ids {
                 scoped, unscoped, ..
             } => {
-                !at.id.is_empty()
-                    && (unscoped.contains(&at.id)
-                        || scoped.values().any(|ids| ids.contains(&at.id)))
+                if at.id.is_empty() {
+                    return false;
+                }
+                if let Some(guards) = unscoped.get(&at.id)
+                    && matches!(check_guards(guards, finding), BaselineMatch::Suppressed)
+                {
+                    return true;
+                }
+                scoped.values().any(|ids| {
+                    ids.get(&at.id).is_some_and(|guards| {
+                        matches!(check_guards(guards, finding), BaselineMatch::Suppressed)
+                    })
+                })
             }
         }
     }
@@ -223,12 +350,24 @@ fn parse_full(text: &str) -> Result<ParsedBaseline> {
                     reason: String::new(),
                 })
                 .collect();
-            let mut scoped = BTreeMap::new();
-            let mut unscoped = BTreeSet::new();
+            let mut scoped: BTreeMap<String, BTreeMap<String, Vec<BaselineGuard>>> =
+                BTreeMap::new();
+            let mut unscoped: BTreeMap<String, Vec<BaselineGuard>> = BTreeMap::new();
             if let Some(pkg) = &file_package {
-                scoped.insert(pkg.clone(), ids);
+                let pkg_map = scoped.entry(pkg.clone()).or_default();
+                for id in ids {
+                    pkg_map
+                        .entry(id)
+                        .or_default()
+                        .push(BaselineGuard::default());
+                }
             } else {
-                unscoped = ids;
+                for id in ids {
+                    unscoped
+                        .entry(id)
+                        .or_default()
+                        .push(BaselineGuard::default());
+                }
             }
             Ok(ParsedBaseline {
                 baseline: Baseline::Ids {
@@ -245,8 +384,9 @@ fn parse_full(text: &str) -> Result<ParsedBaseline> {
         Some(VERSION) => {
             let raw_entries: Vec<RawBaselineEntry> =
                 serde_json::from_value(value["findings"].take())?;
-            let mut scoped: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-            let mut unscoped = BTreeSet::new();
+            let mut scoped: BTreeMap<String, BTreeMap<String, Vec<BaselineGuard>>> =
+                BTreeMap::new();
+            let mut unscoped: BTreeMap<String, Vec<BaselineGuard>> = BTreeMap::new();
             let mut entries = Vec::with_capacity(raw_entries.len());
             let mut reasons = BTreeMap::new();
             let mut legacy_reasons = BTreeMap::new();
@@ -254,9 +394,17 @@ fn parse_full(text: &str) -> Result<ParsedBaseline> {
                 match raw {
                     RawBaselineEntry::Id(id) => {
                         if let Some(pkg) = &file_package {
-                            scoped.entry(pkg.clone()).or_default().insert(id.clone());
+                            scoped
+                                .entry(pkg.clone())
+                                .or_default()
+                                .entry(id.clone())
+                                .or_default()
+                                .push(BaselineGuard::default());
                         } else {
-                            unscoped.insert(id.clone());
+                            unscoped
+                                .entry(id.clone())
+                                .or_default()
+                                .push(BaselineGuard::default());
                         }
                         entries.push(BaselineEntry {
                             id,
@@ -290,13 +438,16 @@ fn parse_full(text: &str) -> Result<ParsedBaseline> {
                                     .or_insert_with(|| entry.reason.clone());
                             }
                         }
+                        let guard = BaselineGuard::from_entry(&entry);
                         if entry.package.is_empty() {
-                            unscoped.insert(entry.id.clone());
+                            unscoped.entry(entry.id.clone()).or_default().push(guard);
                         } else {
                             scoped
                                 .entry(entry.package.clone())
                                 .or_default()
-                                .insert(entry.id.clone());
+                                .entry(entry.id.clone())
+                                .or_default()
+                                .push(guard);
                         }
                         entries.push(entry);
                     }
@@ -496,6 +647,11 @@ pub fn write_scoped(
         let at = finding.at();
         let pkg = package.to_string();
         let key = (pkg.clone(), at.id.clone());
+        // If a legacy unscoped entry with the same ID was preserved on a partial update,
+        // drop the duplicate unscoped entry now that it has been migrated to `pkg`.
+        if !pkg.is_empty() && by_key.remove(&(String::new(), at.id.clone())).is_some() {
+            preserved = preserved.saturating_sub(1);
+        }
         new_keys.insert(key.clone());
         let workspace_file = normalize_workspace_file(workspace_package_prefix, &at.file);
         let reason = reasons
@@ -1244,6 +1400,7 @@ mod tests {
             survivor_count: 1,
             add_tests: vec![],
             observed: None,
+            tests: vec![],
             verified: true,
             likely_equivalent: None,
         };
@@ -1294,14 +1451,19 @@ mod tests {
         assert_eq!(rewritten["findings"][1]["reason"], "");
 
         let loaded = load(&path).unwrap();
-        let ids: BTreeSet<String> = ["id-0-é\n", "id-1-é\n"].map(str::to_string).into();
+        let Baseline::Ids {
+            file_package,
+            scoped,
+            unscoped,
+        } = &loaded
+        else {
+            panic!("expected Baseline::Ids");
+        };
+        assert_eq!(*file_package, None);
+        assert!(scoped.is_empty());
         assert_eq!(
-            loaded,
-            Baseline::Ids {
-                file_package: None,
-                scoped: BTreeMap::new(),
-                unscoped: ids,
-            }
+            unscoped.keys().cloned().collect::<BTreeSet<_>>(),
+            ["id-0-é\n", "id-1-é\n"].map(str::to_string).into()
         );
         assert!(findings.iter().all(|f| loaded.knows(f)));
 
@@ -1322,13 +1484,20 @@ mod tests {
     #[test]
     fn baseline_accepts_legacy_strings_and_structured_entries_mixed() {
         let v2 = r#"{"version": 2, "findings": ["v2-id"]}"#;
+        let parsed_v2 = parse(v2).unwrap();
+        let Baseline::Ids {
+            file_package,
+            scoped,
+            unscoped,
+        } = parsed_v2
+        else {
+            panic!("expected Baseline::Ids");
+        };
+        assert_eq!(file_package, None);
+        assert!(scoped.is_empty());
         assert_eq!(
-            parse(v2).unwrap(),
-            Baseline::Ids {
-                file_package: None,
-                scoped: BTreeMap::new(),
-                unscoped: ["v2-id"].map(str::to_string).into(),
-            }
+            unscoped.keys().cloned().collect::<BTreeSet<_>>(),
+            ["v2-id"].map(str::to_string).into()
         );
 
         let mixed = r#"{
@@ -1346,13 +1515,19 @@ mod tests {
   ]
 }"#;
         let parsed = parse_full(mixed).unwrap();
+        let Baseline::Ids {
+            file_package,
+            scoped,
+            unscoped,
+        } = &parsed.baseline
+        else {
+            panic!("expected Baseline::Ids");
+        };
+        assert_eq!(*file_package, None);
+        assert!(scoped.is_empty());
         assert_eq!(
-            parsed.baseline,
-            Baseline::Ids {
-                file_package: None,
-                scoped: BTreeMap::new(),
-                unscoped: ["legacy-id", "structured-id"].map(str::to_string).into(),
-            }
+            unscoped.keys().cloned().collect::<BTreeSet<_>>(),
+            ["legacy-id", "structured-id"].map(str::to_string).into()
         );
         assert_eq!(
             parsed

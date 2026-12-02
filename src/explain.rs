@@ -578,13 +578,24 @@ pub fn render_todo_stubs(reports: &[Report]) -> Option<String> {
             let at = finding.at();
             let stem = sanitize_ident(&at.file);
             let fn_name = format!("tmt_todo_{idx:03}_{stem}_l{}_c{}", at.line, at.column);
-            let summary = format!(
-                "tmt: {} at {}:{}:{}",
-                finding.kind(),
-                report::sanitize_inline(&at.file),
-                at.line,
-                at.column
-            );
+            let summary = if at.id.is_empty() {
+                format!(
+                    "tmt: {} at {}:{}:{}",
+                    finding.kind(),
+                    report::sanitize_inline(&at.file),
+                    at.line,
+                    at.column
+                )
+            } else {
+                format!(
+                    "tmt: {} [{}] at {}:{}:{}",
+                    finding.kind(),
+                    report::sanitize_inline(&at.id),
+                    report::sanitize_inline(&at.file),
+                    at.line,
+                    at.column
+                )
+            };
             out.push_str(&format!(
                 "// Package: {} | Kind: {} | Location: {}:{}:{}\n",
                 report::sanitize_inline(&rep.package),
@@ -604,8 +615,42 @@ pub fn render_todo_stubs(reports: &[Report]) -> Option<String> {
                     report::sanitize_inline(&eq.ignore_comment),
                 ));
             } else {
+                let emit_witness_comments = |out: &mut String, w: &report::VerifiedWitness| {
+                    if let Some(in_test) = &w.in_test {
+                        let loc = match (w.in_test_line, w.in_test_column) {
+                            (Some(line), Some(col)) => {
+                                format!(" ({}:{line}:{col})", report::sanitize_inline(&at.file))
+                            }
+                            (Some(line), None) => {
+                                format!(" ({}:{line})", report::sanitize_inline(&at.file))
+                            }
+                            _ => String::new(),
+                        };
+                        out.push_str(&format!(
+                            "// Source test: {}{loc}\n",
+                            report::sanitize_inline(in_test)
+                        ));
+                    }
+                    out.push_str(&format!(
+                        "// Suggested assertion: {}\n",
+                        report::sanitize_inline(&w.assertion)
+                    ));
+                };
                 match finding {
-                    Finding::InputGap { add_tests, .. } => {
+                    Finding::InputGap {
+                        add_tests, tests, ..
+                    } => {
+                        if !tests.is_empty() {
+                            out.push_str(&format!(
+                                "// Reaching tests: {}\n",
+                                tests
+                                    .iter()
+                                    .take(5)
+                                    .map(|t| report::sanitize_inline(t))
+                                    .collect::<Vec<_>>()
+                                    .join(", ")
+                            ));
+                        }
                         for hint in add_tests {
                             out.push_str(&format!(
                                 "// Add test: {}\n",
@@ -626,20 +671,14 @@ pub fn render_todo_stubs(reports: &[Report]) -> Option<String> {
                             ));
                         }
                         if let Some(w) = witness {
-                            out.push_str(&format!(
-                                "// Suggested assertion: {}\n",
-                                report::sanitize_inline(&w.assertion)
-                            ));
+                            emit_witness_comments(&mut out, w);
                         }
                     }
                     Finding::Survivor {
                         advice, witness, ..
                     } => {
                         if let Some(w) = witness {
-                            out.push_str(&format!(
-                                "// Suggested assertion: {}\n",
-                                report::sanitize_inline(&w.assertion)
-                            ));
+                            emit_witness_comments(&mut out, w);
                         } else if let Some(a) = advice {
                             out.push_str(&format!("// Advice: {}\n", report::sanitize_inline(a)));
                         }

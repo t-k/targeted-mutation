@@ -1,0 +1,7 @@
+LiteralKind	BaselineCase	SarifLoc	FindingShape
+none	v3_match	col_positive_with_id	input_gap_reached
+regular_str	v3_mismatch_code	col_positive_with_id	input_gap_reached
+raw_str	v3_mismatch_kind	col_zero_no_id	assertion_gap_witness
+byte_str	v2_legacy	col_positive_with_id	survivor_change
+char_lit	unscoped_partial_migrate	col_zero_no_id	input_gap_reached
+lifetime	v3_match	col_positive_with_id	assertion_gap_witness

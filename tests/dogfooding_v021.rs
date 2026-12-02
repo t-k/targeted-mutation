@@ -85,6 +85,7 @@ fn sample_report(state: &str, with_unreached_file: bool) -> Report {
                 survivor_count: 1,
                 add_tests: vec!["`x` = 0".into()],
                 observed: Some("nearest values the tests passed: `x` = 5".into()),
+                tests: vec![],
                 verified: true,
                 likely_equivalent: None,
             });
@@ -762,7 +763,9 @@ fn mutation_filter_matches_replacement_suffix_and_emit_todos_escapes_braces() {
     rep.findings[0].at_mut().file = "src/check{old}.rs".into();
     let stubs = explain::render_todo_stubs(&[rep]).unwrap();
     assert!(
-        stubs.contains("todo!(\"{}\", \"tmt: input_gap at src/check{old}.rs:10:12\");"),
+        stubs.contains(
+            "todo!(\"{}\", \"tmt: input_gap [input_gap|src/lib.rs|check|x >= 0|0] at src/check{old}.rs:10:12\");"
+        ),
         "braces in file paths must not be interpolated by todo! format string:\n{stubs}"
     );
     syn::parse_file(&stubs).expect("stub with braces in filename must parse cleanly");

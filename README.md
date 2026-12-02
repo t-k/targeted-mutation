@@ -319,6 +319,40 @@ cargo tmt --source-only --literal-operators --test-tool nextest --nextest-profil
 cargo tmt --list --format json
 ```
 
+### Minimal CI setup
+
+Emit a compact PR summary to `GITHUB_STEP_SUMMARY` and save machine-readable JSON in one run, gating new pull requests against a checked-in baseline:
+
+```yaml
+# .github/workflows/tmt.yml
+name: Targeted Mutation
+on: [pull_request]
+
+jobs:
+  tmt:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo install targeted-mutation --locked
+      - name: Run cargo tmt
+        run: |
+          cargo tmt \
+            --since "origin/${{ github.base_ref }}" \
+            --baseline .tmt-baseline.json \
+            --markdown-summary \
+            --json-out tmt-report.json \
+            >> "$GITHUB_STEP_SUMMARY"
+```
+
+Record or refresh the baseline locally when accepting existing gaps:
+
+```sh
+cargo tmt --write-baseline .tmt-baseline.json
+```
+
 ### Exit codes
 
 | Code | Meaning |

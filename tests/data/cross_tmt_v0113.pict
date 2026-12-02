@@ -1,0 +1,4 @@
+LiteralKind: none, regular_str, raw_str, byte_str, char_lit, lifetime
+BaselineCase: v3_match, v3_mismatch_code, v3_mismatch_kind, v2_legacy, unscoped_partial_migrate
+SarifLoc: col_positive_with_id, col_zero_no_id
+FindingShape: input_gap_reached, assertion_gap_witness, survivor_change

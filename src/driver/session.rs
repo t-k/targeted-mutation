@@ -1026,7 +1026,7 @@ impl Session {
                             Ok(checkpoint
                                 .map(|phase| {
                                     let res = phase.get::<JobResult>(i)?;
-                                    if res.is_some() {
+                                    if res.as_ref().is_some_and(|r| !r.unable) {
                                         phase.mark_reused();
                                     }
                                     Ok::<_, anyhow::Error>(res)
@@ -1084,7 +1084,9 @@ pub(super) fn evaluate_jobs(
                 .transpose()?
                 .flatten()
             {
-                if let Some(phase) = checkpoint {
+                if !cached.unable
+                    && let Some(phase) = checkpoint
+                {
                     phase.mark_reused();
                 }
                 progress.complete_cached(cached.progress_outcome());

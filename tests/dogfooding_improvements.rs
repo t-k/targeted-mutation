@@ -106,6 +106,7 @@ fn pict_suppression_and_exclusion_matrix() {
                 survivor_count: 1,
                 add_tests: vec![],
                 observed: None,
+                tests: vec![],
                 verified: true,
                 likely_equivalent: None,
             },

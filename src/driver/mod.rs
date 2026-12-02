@@ -691,8 +691,23 @@ pub fn run(options: &Options) -> Result<Report> {
     run_package(options, None, None)
 }
 
+fn capabilities_for(options: &Options) -> report::Capabilities {
+    report::Capabilities {
+        tool_version: env!("CARGO_PKG_VERSION").to_string(),
+        test_tool: if options.nextest.is_some() {
+            "nextest".to_string()
+        } else {
+            "cargo".to_string()
+        },
+        operand_recording: !options.source_only,
+        threshold_synthesis: !options.source_only,
+        reachability: !options.source_only,
+    }
+}
+
 fn interrupted_stub_report(options: &Options, package: Option<String>) -> Report {
     let mut report = Report {
+        capabilities: capabilities_for(options),
         package: package
             .or_else(|| options.package.clone())
             .unwrap_or_default(),
@@ -1286,6 +1301,7 @@ fn run_package_inner(
         report_path = workspace_report_prefix(relative);
     }
     let mut report = Report {
+        capabilities: capabilities_for(options),
         package: package.name.clone(),
         sites: if empty_shard { 0 } else { total_sites },
         analysis: report::Analysis {
@@ -2570,15 +2586,29 @@ fn run_package_inner(
                     jobs.push(session.job(site.id, mutation, tests_of));
                     jobs.len() - 1
                 };
+            let reached_tests: Vec<String> = if plan.gaps.is_empty() {
+                vec![]
+            } else {
+                session
+                    .binaries
+                    .iter()
+                    .flat_map(|bin| (plan.reaching)(bin))
+                    .collect::<BTreeSet<_>>()
+                    .into_iter()
+                    .collect()
+            };
             let gaps = plan
                 .gaps
                 .into_iter()
                 .map(
                     |PlannedGap {
-                         finding,
+                         mut finding,
                          survivors,
                          constant_expr,
                      }| {
+                        if let Finding::InputGap { ref mut tests, .. } = finding {
+                            *tests = reached_tests.clone();
+                        }
                         // The trace says no test can notice. Confirm by running every test
                         // that reaches the site against the listed survivors.
                         let confirm = if options.verify {
@@ -2639,7 +2669,6 @@ fn run_package_inner(
             &scratch,
             wanted,
             options.jobs,
-            &probe_phase,
         ) {
             Ok(audit) => report.audit = Some(audit),
             Err(err)
@@ -2834,6 +2863,7 @@ fn run_package_inner(
     let mut finding_run_survivors: Vec<usize> = vec![];
     // Killed mutant counts per `(file, line, column, finding_kind)` for `// tmt:ignore` warnings.
     let mut killed_by_loc: BTreeMap<(String, usize, usize, &'static str), usize> = BTreeMap::new();
+    let mut witness_evaluated_lines: BTreeSet<(String, usize)> = BTreeSet::new();
 
     // Expressions known to be constant in the tests: comparisons with a confirmed
     // one-sided gap or that cannot differ at all, and `&&` / `||` with a single value.
@@ -3122,20 +3152,29 @@ fn run_package_inner(
                 bin.warn_timeout_conflict(None);
             }
         }
+        let mut source_cp_index: Vec<Option<usize>> = vec![None; built.len()];
         let source_checkpoint = if checkpoint.is_some() {
-            let keys = built
-                .iter()
-                .map(|(file, _, mutation, twin)| {
-                    serde_json::to_string(&(
-                        &file.display,
-                        mutation.start,
-                        mutation.end,
-                        &mutation.replacement,
-                        twin,
-                    ))
-                })
-                .collect::<std::result::Result<Vec<_>, _>>()?;
-            phase("source", keys)?
+            let mut keys = Vec::new();
+            for (idx, (file, _, mutation, twin)) in built.iter().enumerate() {
+                // Audit source-build comparison twins always run live and never reuse or
+                // record checkpoint entries.
+                if twin.is_some() {
+                    continue;
+                }
+                source_cp_index[idx] = Some(keys.len());
+                keys.push(serde_json::to_string(&(
+                    &file.display,
+                    mutation.start,
+                    mutation.end,
+                    &mutation.replacement,
+                    twin,
+                ))?);
+            }
+            if keys.is_empty() {
+                None
+            } else {
+                phase("source", keys)?
+            }
         } else {
             None
         };
@@ -3176,24 +3215,22 @@ fn run_package_inner(
                         report.interrupted = true;
                         break;
                     }
-                    let cached = source_checkpoint
-                        .as_ref()
-                        .map(|phase| phase.get::<Option<Outcome>>(index))
-                        .transpose()?
-                        .flatten();
+                    let cp_idx = source_cp_index[index];
+                    let cached = match (source_checkpoint.as_ref(), cp_idx) {
+                        (Some(phase), Some(ci)) => phase.get::<Option<Outcome>>(ci)?,
+                        _ => None,
+                    };
                     let was_cached = cached.is_some();
-                    if was_cached && let Some(phase) = source_checkpoint.as_ref() {
-                        phase.mark_reused();
-                    }
                     let left_out = left_out
                         .entry(&file.path)
                         .or_insert_with(|| built_sources.left_out(file))
                         .iter()
                         .any(|(from, to)| *from <= site.start && site.end <= *to);
                     if left_out || !built_sources.contains(file) {
-                        if let Some(phase) = source_checkpoint.as_ref().filter(|_| cached.is_none())
+                        if let (Some(phase), Some(ci)) = (source_checkpoint.as_ref(), cp_idx)
+                            && cached.is_none()
                         {
-                            phase.record(index, &Some(Outcome::Unable))?;
+                            phase.record(ci, &Some(Outcome::Unable))?;
                         }
                         if twin.is_none() {
                             report.mutants_not_evaluated += 1;
@@ -3277,10 +3314,10 @@ fn run_package_inner(
                         };
                         // A run that could not be judged is tried again when the campaign
                         // is taken up: only what was established is kept.
-                        if let Some(phase) = &source_checkpoint
+                        if let (Some(phase), Some(ci)) = (source_checkpoint.as_ref(), cp_idx)
                             && outcome != Some(Outcome::Unable)
                         {
-                            phase.record(index, &outcome)?;
+                            phase.record(ci, &outcome)?;
                         }
                         outcome
                     };
@@ -3320,6 +3357,9 @@ fn run_package_inner(
                         None => report.unviable_mutants += 1,
                         Some(Outcome::Unable) => report.mutants_not_evaluated += 1,
                         Some(outcome) => {
+                            if was_cached && let Some(phase) = source_checkpoint.as_ref() {
+                                phase.mark_reused();
+                            }
                             report.mutants_run += 1;
                             if outcome != Outcome::Pass {
                                 report.mutants_killed += 1;
@@ -3875,9 +3915,6 @@ fn run_package_inner(
                             .transpose()?
                             .flatten();
                         let was_cached = cached.is_some();
-                        if was_cached && let Some(phase) = witness_checkpoint.as_ref() {
-                            phase.mark_reused();
-                        }
                         let at = witness_location(file, candidate);
                         // Code this build leaves out has no mutant to run.
                         if !built_sources.contains(file)
@@ -4032,14 +4069,42 @@ fn run_package_inner(
                             match outcome {
                                 Outcome::Unable => report.mutants_not_evaluated += 1,
                                 Outcome::Pass => {
+                                    if was_cached && let Some(phase) = witness_checkpoint.as_ref() {
+                                        phase.mark_reused();
+                                    }
+                                    witness_evaluated_lines.insert((file.display.clone(), at.line));
                                     report.mutants_run += 1;
                                     report.mutants_survived += 1;
                                 }
                                 Outcome::Fail => {
+                                    if was_cached && let Some(phase) = witness_checkpoint.as_ref() {
+                                        phase.mark_reused();
+                                    }
+                                    witness_evaluated_lines.insert((file.display.clone(), at.line));
+                                    *killed_by_loc
+                                        .entry((
+                                            file.display.clone(),
+                                            at.line,
+                                            at.column,
+                                            "survivor",
+                                        ))
+                                        .or_insert(0) += 1;
                                     report.mutants_run += 1;
                                     report.mutants_killed += 1;
                                 }
                                 Outcome::Timeout => {
+                                    if was_cached && let Some(phase) = witness_checkpoint.as_ref() {
+                                        phase.mark_reused();
+                                    }
+                                    witness_evaluated_lines.insert((file.display.clone(), at.line));
+                                    *killed_by_loc
+                                        .entry((
+                                            file.display.clone(),
+                                            at.line,
+                                            at.column,
+                                            "survivor",
+                                        ))
+                                        .or_insert(0) += 1;
                                     report.mutants_run += 1;
                                     report.mutants_killed += 1;
                                     report.mutants_timed_out += 1;
@@ -4421,6 +4486,7 @@ fn run_package_inner(
         &mut report,
         &finding_run_survivors,
         &killed_by_loc,
+        &witness_evaluated_lines,
         checkpoint.as_ref(),
         &write_ctx,
     )?;
@@ -4723,7 +4789,7 @@ fn prepare_work_copy(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn run_audit_phase<'a>(
+fn run_audit_phase(
     session: &Session,
     files: &[SourceFile],
     jobs: &[Job],
@@ -4732,7 +4798,6 @@ fn run_audit_phase<'a>(
     scratch: &Path,
     wanted: usize,
     workers: usize,
-    probe_phase: &impl Fn(&str, &[Job]) -> Result<Option<Phase<'a>>>,
 ) -> Result<report::Audit> {
     let survivors: Vec<usize> = (0..jobs.len())
         .filter(|job| results[*job].survived.is_some())
@@ -4759,13 +4824,12 @@ fn run_audit_phase<'a>(
         survivors: survivors.len(),
         ..report::Audit::default()
     };
-    let audit_checkpoint = probe_phase("audit", &against_all)?;
-    for (job, again) in chosen.iter().zip(session.run_jobs(
-        &against_all,
-        workers,
-        "audit mutants",
-        audit_checkpoint.as_ref(),
-    )?) {
+    // Audit re-runs always execute live against all tests and bypass checkpoint caches.
+    for (job, again) in
+        chosen
+            .iter()
+            .zip(session.run_jobs(&against_all, workers, "audit mutants", None)?)
+    {
         timeout_rechecks.include(&again);
         if again.unable || again.unconfirmed_timeout {
             audit.not_audited += 1;
@@ -4887,12 +4951,14 @@ struct BaselineWriteContext<'a> {
     note: &'a dyn Fn(&str),
 }
 
+#[allow(clippy::too_many_arguments)]
 fn apply_suppressions_and_finish(
     options: &Options,
     files: &[SourceFile],
     report: &mut Report,
     finding_run_survivors: &[usize],
     killed_by_loc: &BTreeMap<(String, usize, usize, &'static str), usize>,
+    witness_evaluated_lines: &BTreeSet<(String, usize)>,
     checkpoint: Option<&Checkpoint>,
     write_ctx: &BaselineWriteContext<'_>,
 ) -> Result<()> {
@@ -5037,7 +5103,7 @@ fn apply_suppressions_and_finish(
             if parsed.entries.is_empty() {
                 continue;
             }
-            let evaluated_lines: BTreeSet<usize> = file
+            let mut evaluated_lines: BTreeSet<usize> = file
                 .sites
                 .iter()
                 .chain(&file.rebuild_sites)
@@ -5047,6 +5113,11 @@ fn apply_suppressions_and_finish(
                 })
                 .map(|site| site.line)
                 .collect();
+            for (wfile, wline) in witness_evaluated_lines {
+                if wfile == &file.display {
+                    evaluated_lines.insert(*wline);
+                }
+            }
             for entry in &parsed.entries {
                 if !entry.is_active() {
                     continue;
@@ -5145,14 +5216,26 @@ fn apply_suppressions_and_finish(
         }
     }
     for (finding, run_survivors) in after_inline {
-        if known
+        match known
             .as_ref()
-            .is_some_and(|known| known.knows_in_package(&report.package, &finding))
+            .map(|known| known.check_in_package(&report.package, &finding))
         {
-            report.survivor_breakdown.suppressed += run_survivors;
-        } else {
-            report.survivor_breakdown.reported += run_survivors;
-            report.findings.push(finding);
+            Some(crate::baseline::BaselineMatch::Suppressed) => {
+                report.survivor_breakdown.suppressed += run_survivors;
+            }
+            Some(crate::baseline::BaselineMatch::Mismatched { reason }) => {
+                eprintln!(
+                    "tmt: warning: baseline entry for `{}` did not match finding metadata ({}); not suppressing",
+                    crate::report::sanitize_inline(&finding.at().id),
+                    crate::report::sanitize_inline(&reason),
+                );
+                report.survivor_breakdown.reported += run_survivors;
+                report.findings.push(finding);
+            }
+            Some(crate::baseline::BaselineMatch::NotFound) | None => {
+                report.survivor_breakdown.reported += run_survivors;
+                report.findings.push(finding);
+            }
         }
     }
     report.suppressed = before - report.findings.len();

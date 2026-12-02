@@ -55,6 +55,9 @@ pub enum Finding {
         add_tests: Vec<String>,
         /// What the tests did feed the comparison.
         observed: Option<String>,
+        /// Tests that executed this site during tracing.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        tests: Vec<String>,
         /// Whether the tests were re-run against a survivor to confirm.
         verified: bool,
         /// Present when the gap is statically likely to be equivalent.
@@ -578,9 +581,32 @@ fn is_zero(n: &usize) -> bool {
     *n == 0
 }
 
+/// Machine-readable summary of the analysis capabilities active for a run.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct Capabilities {
+    pub tool_version: String,
+    pub test_tool: String,
+    pub operand_recording: bool,
+    pub threshold_synthesis: bool,
+    pub reachability: bool,
+}
+
+impl Default for Capabilities {
+    fn default() -> Self {
+        Self {
+            tool_version: env!("CARGO_PKG_VERSION").to_string(),
+            test_tool: "cargo".to_string(),
+            operand_recording: true,
+            threshold_synthesis: true,
+            reachability: true,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct Report {
     pub schema_version: u32,
+    pub capabilities: Capabilities,
     pub package: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub mutants: Option<Vec<Candidate>>,
@@ -654,6 +680,7 @@ impl Default for Report {
     fn default() -> Self {
         Self {
             schema_version: SCHEMA_VERSION,
+            capabilities: Capabilities::default(),
             package: String::new(),
             mutants: None,
             analysis: Analysis::default(),
@@ -804,57 +831,191 @@ pub(crate) fn short_revision(revision: &str) -> &str {
     if full { &revision[..12] } else { revision }
 }
 
+/// Collapses runs of whitespace outside Rust string/char literals into single spaces
+/// while preserving horizontal whitespace inside string, byte-string, C-string, raw-string,
+/// and char/byte-char literals, and truncates at 100 characters with `"..."`.
 pub(crate) fn one_line(code: &str) -> String {
     const LIMIT: usize = 100;
     const ELLIPSIS: &str = "...";
     const PREFIX: usize = LIMIT - ELLIPSIS.len();
 
-    // A code preview can contain four bytes per displayed character.
-    // tmt:ignore performance only: the loop below gives the same text for code of any length
-    if code.len() <= 4 * LIMIT {
-        let mut words = code.split_whitespace();
-        let Some(first) = words.next() else {
-            return String::new();
-        };
-        let mut output = String::with_capacity(code.len());
-        output.push_str(first);
-        for word in words {
-            output.push(' ');
-            output.push_str(word);
-        }
-        // tmt:ignore performance only: text of more than LIMIT characters has more than LIMIT bytes, the first test only saves counting
-        if output.len() > LIMIT && output.chars().count() > LIMIT {
-            let cut = output.char_indices().nth(PREFIX).unwrap().0;
-            output.truncate(cut);
-            output.push_str(ELLIPSIS);
-        }
-        return output;
-    }
-
-    let mut output = String::with_capacity(LIMIT);
-    let mut width = 0;
-    let mut shortened_at = 0;
+    let bytes = code.as_bytes();
+    let len = bytes.len();
+    let mut output = String::with_capacity(code.len().min(LIMIT + 4));
+    let mut width = 0usize;
+    let mut shortened_at = 0usize;
     let mut separated = false;
-    for ch in code.chars() {
+
+    let push_ch = |ch: char, out: &mut String, w: &mut usize, short_at: &mut usize| -> bool {
+        if *w == LIMIT {
+            out.truncate(*short_at);
+            out.push_str(ELLIPSIS);
+            return false;
+        }
+        out.push(ch);
+        *w += 1;
+        if *w == PREFIX {
+            *short_at = out.len();
+        }
+        true
+    };
+
+    let mut i = 0usize;
+    while i < len {
+        // Detect raw string literal: r"...", r#"..."#, br#"..."#, cr#"..."#.
+        if bytes[i] == b'r' {
+            let prev_is_ident = i > 0
+                && (bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_')
+                && !((bytes[i - 1] == b'b' || bytes[i - 1] == b'c')
+                    && (i == 1 || !(bytes[i - 2].is_ascii_alphanumeric() || bytes[i - 2] == b'_')));
+            if !prev_is_ident {
+                let mut j = i + 1;
+                while j < len && bytes[j] == b'#' {
+                    j += 1;
+                }
+                if j < len && bytes[j] == b'"' {
+                    let hashes = j - (i + 1);
+                    if separated {
+                        if !push_ch(' ', &mut output, &mut width, &mut shortened_at) {
+                            return output;
+                        }
+                        separated = false;
+                    }
+                    // Emit `r` + hashes + opening `"`.
+                    for ch in code[i..=j].chars() {
+                        if !push_ch(ch, &mut output, &mut width, &mut shortened_at) {
+                            return output;
+                        }
+                    }
+                    i = j + 1;
+                    // Copy raw string body until closing `"` + `hashes` `#`s.
+                    while i < len {
+                        let ch = code[i..].chars().next().unwrap();
+                        let ch_len = ch.len_utf8();
+                        let emitted = if ch == '\n' || ch == '\r' { ' ' } else { ch };
+                        if !push_ch(emitted, &mut output, &mut width, &mut shortened_at) {
+                            return output;
+                        }
+                        i += ch_len;
+                        if ch == '"' {
+                            let mut h = 0usize;
+                            while h < hashes && i + h < len && bytes[i + h] == b'#' {
+                                h += 1;
+                            }
+                            if h == hashes {
+                                for _ in 0..hashes {
+                                    if !push_ch('#', &mut output, &mut width, &mut shortened_at) {
+                                        return output;
+                                    }
+                                }
+                                i += hashes;
+                                break;
+                            }
+                        }
+                    }
+                    continue;
+                }
+            }
+        }
+
+        // Detect regular/byte/C string literal starting at `"`.
+        if bytes[i] == b'"' {
+            if separated {
+                if !push_ch(' ', &mut output, &mut width, &mut shortened_at) {
+                    return output;
+                }
+                separated = false;
+            }
+            if !push_ch('"', &mut output, &mut width, &mut shortened_at) {
+                return output;
+            }
+            i += 1;
+            let mut escaped = false;
+            while i < len {
+                let ch = code[i..].chars().next().unwrap();
+                let ch_len = ch.len_utf8();
+                let emitted = if ch == '\n' || ch == '\r' { ' ' } else { ch };
+                if !push_ch(emitted, &mut output, &mut width, &mut shortened_at) {
+                    return output;
+                }
+                i += ch_len;
+                if escaped {
+                    escaped = false;
+                } else if ch == '\\' {
+                    escaped = true;
+                } else if ch == '"' {
+                    break;
+                }
+            }
+            continue;
+        }
+
+        // Detect char / byte-char literal `'x'` or `'\...'` without mistaking lifetimes like `'a`.
+        if bytes[i] == b'\''
+            && let Some(end_quote) = char_literal_end(code, i)
+        {
+            if separated {
+                if !push_ch(' ', &mut output, &mut width, &mut shortened_at) {
+                    return output;
+                }
+                separated = false;
+            }
+            for ch in code[i..=end_quote].chars() {
+                let emitted = if ch == '\n' || ch == '\r' { ' ' } else { ch };
+                if !push_ch(emitted, &mut output, &mut width, &mut shortened_at) {
+                    return output;
+                }
+            }
+            i = end_quote + 1;
+            continue;
+        }
+
+        let ch = code[i..].chars().next().unwrap();
+        let ch_len = ch.len_utf8();
+        i += ch_len;
         if ch.is_whitespace() {
             separated = width != 0;
             continue;
         }
-        for ch in [separated.then_some(' '), Some(ch)].into_iter().flatten() {
-            if width == LIMIT {
-                output.truncate(shortened_at);
-                output.push_str(ELLIPSIS);
+        if separated {
+            if !push_ch(' ', &mut output, &mut width, &mut shortened_at) {
                 return output;
             }
-            output.push(ch);
-            width += 1;
-            if width == PREFIX {
-                shortened_at = output.len();
-            }
+            separated = false;
         }
-        separated = false;
+        if !push_ch(ch, &mut output, &mut width, &mut shortened_at) {
+            return output;
+        }
     }
     output
+}
+
+/// If `code[start..]` begins with a Rust char/byte-char literal (`'x'`, `'\n'`, `'\u{20}'`),
+/// returns the byte index of its closing `'`. Returns `None` for lifetimes like `'a` or `'static`.
+fn char_literal_end(code: &str, start: usize) -> Option<usize> {
+    let rest = &code[start + 1..];
+    let mut chars = rest.char_indices();
+    let (_, first) = chars.next()?;
+    if first == '\'' || first == '\n' || first == '\r' {
+        return None;
+    }
+    if first == '\\' {
+        // Escaped char literal: scan for closing `'` within a bounded escape length.
+        let mut prev_backslash = true;
+        for (offset, ch) in chars.take(12) {
+            if ch == '\n' || ch == '\r' {
+                return None;
+            }
+            if ch == '\'' && !prev_backslash {
+                return Some(start + 1 + offset);
+            }
+            prev_backslash = ch == '\\' && !prev_backslash;
+        }
+        None
+    } else {
+        let (offset, next) = chars.next()?;
+        (next == '\'').then_some(start + 1 + offset)
+    }
 }
 
 /// Value of a float literal such as `30.5`, `1e3` or `2.5_f32`.
@@ -1386,6 +1547,7 @@ pub fn input_gap_finding(
         survivor_count,
         add_tests,
         observed,
+        tests: vec![],
         verified,
         likely_equivalent: None,
     })
@@ -1427,6 +1589,7 @@ pub fn logic_gap_finding(
         survivor_count: 1,
         add_tests: vec![add],
         observed: None,
+        tests: vec![],
         verified,
         likely_equivalent: None,
     })
@@ -1446,6 +1609,7 @@ pub fn slice_end_gap_finding(file: &str, site: &Site, verified: bool) -> Option<
             one_line(receiver)
         )],
         observed: None,
+        tests: vec![],
         verified,
         likely_equivalent: None,
     })
@@ -1469,6 +1633,7 @@ pub fn min_max_gap_finding(file: &str, site: &Site, verified: bool) -> Option<Fi
             one_line(argument)
         )],
         observed: None,
+        tests: vec![],
         verified,
         likely_equivalent: None,
     })
@@ -1497,6 +1662,7 @@ pub fn str_affix_gap_finding(file: &str, site: &Site, verified: bool) -> Option<
             one_line(pattern)
         )],
         observed: None,
+        tests: vec![],
         verified,
         likely_equivalent: None,
     })
@@ -1517,6 +1683,7 @@ pub fn str_replace_gap_finding(file: &str, site: &Site, verified: bool) -> Optio
             one_line(from)
         )],
         observed: None,
+        tests: vec![],
         verified,
         likely_equivalent: None,
     })
@@ -1557,6 +1724,7 @@ pub fn clamp_gap_finding(
         survivor_count: 1,
         add_tests: vec![advice],
         observed: None,
+        tests: vec![],
         verified,
         likely_equivalent: None,
     })
@@ -1620,6 +1788,7 @@ pub fn rounding_gap_finding(
         survivor_count: 1,
         add_tests,
         observed: None,
+        tests: vec![],
         verified,
         likely_equivalent,
     })
@@ -1650,6 +1819,7 @@ pub fn saturating_gap_finding(file: &str, site: &Site, verified: bool) -> Option
             op.overflow_phrase()
         )],
         observed: None,
+        tests: vec![],
         verified,
         likely_equivalent: None,
     })
@@ -1680,6 +1850,7 @@ pub fn str_trim_gap_finding(
             op.whitespace_phrase(alt)
         )],
         observed: None,
+        tests: vec![],
         verified,
         likely_equivalent: None,
     })
@@ -1703,6 +1874,7 @@ pub fn str_case_eq_gap_finding(file: &str, site: &Site, verified: bool) -> Optio
             one_line(argument)
         )],
         observed: None,
+        tests: vec![],
         verified,
         likely_equivalent: None,
     })
@@ -1719,6 +1891,7 @@ pub fn abs_gap_finding(file: &str, site: &Site, verified: bool) -> Option<Findin
         survivor_count: 1,
         add_tests: vec![format!("negative `{}`", one_line(receiver))],
         observed: None,
+        tests: vec![],
         verified,
         likely_equivalent: None,
     })
@@ -1744,6 +1917,7 @@ pub fn iter_limit_gap_finding(file: &str, site: &Site, verified: bool) -> Option
         survivor_count: 1,
         add_tests: vec![advice],
         observed: None,
+        tests: vec![],
         verified,
         likely_equivalent: None,
     })
@@ -1764,6 +1938,7 @@ pub fn endian_gap_finding(file: &str, site: &Site, verified: bool) -> Option<Fin
             one_line(receiver)
         )],
         observed: None,
+        tests: vec![],
         verified,
         likely_equivalent: None,
     })
@@ -1786,6 +1961,7 @@ pub fn bit_count_gap_finding(file: &str, site: &Site, verified: bool) -> Option<
             op.swapped().name()
         )],
         observed: None,
+        tests: vec![],
         verified,
         likely_equivalent: None,
     })
@@ -1812,6 +1988,7 @@ pub fn return_gap_finding(
         survivor_count: 1,
         add_tests: vec![format!("a case where `{name}` returns {other}")],
         observed: None,
+        tests: vec![],
         verified,
         likely_equivalent: None,
     })
@@ -1839,6 +2016,7 @@ pub fn range_contains_gap_finding(file: &str, site: &Site, verified: bool) -> Op
             one_line(rhs)
         )],
         observed: None,
+        tests: vec![],
         verified,
         likely_equivalent: None,
     })
@@ -1869,6 +2047,7 @@ pub fn literal_set_gap_finding(
             one_line(elem)
         )],
         observed: None,
+        tests: vec![],
         verified,
         likely_equivalent: None,
     })
@@ -1886,6 +2065,7 @@ pub fn guard_gap_finding(file: &str, site: &Site, always: bool, verified: bool) 
             !always
         )],
         observed: None,
+        tests: vec![],
         verified,
         likely_equivalent: None,
     }
@@ -1936,6 +2116,7 @@ pub fn arith_gap_finding(
         survivor_count: 1,
         add_tests: vec![add],
         observed: None,
+        tests: vec![],
         verified,
         likely_equivalent: None,
     })
@@ -2076,25 +2257,127 @@ fn sarif_result(
     fingerprint: Option<&str>,
     prefix: &str,
     at: &Location,
+    properties: Option<serde_json::Value>,
 ) -> serde_json::Value {
     let mut result = serde_json::json!({
         "ruleId": rule_id,
         "level": level,
         "message": { "text": text },
     });
-    if let Some(id) = fingerprint {
+    if let Some(id) = fingerprint.filter(|id| !id.is_empty()) {
         // What the service tells a finding of one run from that of another by.
         result["partialFingerprints"] = serde_json::json!({ "tmtFindingId/v2": id });
     }
     if let Some(uri) = sarif_uri(prefix, &at.file) {
+        let mut region = serde_json::Map::new();
+        region.insert("startLine".to_string(), serde_json::json!(at.line));
+        if at.column >= 1 {
+            region.insert("startColumn".to_string(), serde_json::json!(at.column));
+        }
         result["locations"] = serde_json::json!([{
             "physicalLocation": {
                 "artifactLocation": { "uri": uri },
-                "region": { "startLine": at.line, "startColumn": at.column }
+                "region": region
             }
         }]);
     }
+    if let Some(props) = properties {
+        result["properties"] = props;
+    }
     result
+}
+
+fn sarif_finding_properties(finding: &Finding) -> serde_json::Value {
+    let at = finding.at();
+    let mut props = serde_json::Map::new();
+    props.insert("kind".to_string(), serde_json::json!(finding.kind()));
+    if !at.id.is_empty() {
+        props.insert("findingId".to_string(), serde_json::json!(at.id));
+    }
+    if !at.item.is_empty() {
+        props.insert("item".to_string(), serde_json::json!(at.item));
+    }
+    if !at.code.is_empty() {
+        props.insert("code".to_string(), serde_json::json!(at.code));
+    }
+    props.insert(
+        "survivors".to_string(),
+        serde_json::json!(finding.survivors()),
+    );
+    match finding {
+        Finding::InputGap {
+            survivor_count,
+            add_tests,
+            observed,
+            tests,
+            verified,
+            likely_equivalent,
+            ..
+        } => {
+            props.insert(
+                "survivorCount".to_string(),
+                serde_json::json!(survivor_count),
+            );
+            props.insert("verified".to_string(), serde_json::json!(verified));
+            if let Some(obs) = observed {
+                props.insert("observed".to_string(), serde_json::json!(obs));
+            }
+            if !add_tests.is_empty() {
+                props.insert("addTests".to_string(), serde_json::json!(add_tests));
+            }
+            if !tests.is_empty() {
+                props.insert("tests".to_string(), serde_json::json!(tests));
+            }
+            if let Some(eq) = likely_equivalent {
+                props.insert("likelyEquivalent".to_string(), serde_json::json!(eq));
+            }
+        }
+        Finding::AssertionGap {
+            tests,
+            effects,
+            effects_of,
+            witness,
+            likely_equivalent,
+            ..
+        } => {
+            if !tests.is_empty() {
+                props.insert("tests".to_string(), serde_json::json!(tests));
+            }
+            if !effects.is_empty() {
+                props.insert("effects".to_string(), serde_json::json!(effects));
+            }
+            if let Some(of) = effects_of {
+                props.insert("effectsOf".to_string(), serde_json::json!(of));
+            }
+            if let Some(w) = witness {
+                props.insert("witness".to_string(), serde_json::json!(w));
+            }
+            if let Some(eq) = likely_equivalent {
+                props.insert("likelyEquivalent".to_string(), serde_json::json!(eq));
+            }
+        }
+        Finding::Survivor {
+            witness,
+            change_since,
+            advice,
+            likely_equivalent,
+            ..
+        } => {
+            if let Some(w) = witness {
+                props.insert("witness".to_string(), serde_json::json!(w));
+            }
+            if let Some(rev) = change_since {
+                props.insert("changeSince".to_string(), serde_json::json!(rev));
+            }
+            if let Some(adv) = advice {
+                props.insert("advice".to_string(), serde_json::json!(adv));
+            }
+            if let Some(eq) = likely_equivalent {
+                props.insert("likelyEquivalent".to_string(), serde_json::json!(eq));
+            }
+        }
+    }
+    serde_json::Value::Object(props)
 }
 
 fn sarif_tool() -> serde_json::Value {
@@ -2135,7 +2418,15 @@ fn sarif_run(report: &Report) -> serde_json::Value {
                 _ => "survivor",
             };
             let text = format!("`{}`: {}", at.code, finding_body(finding, false).join("; "));
-            sarif_result(rule, "warning", text, Some(&at.id), prefix, at)
+            sarif_result(
+                rule,
+                "warning",
+                text,
+                Some(&at.id),
+                prefix,
+                at,
+                Some(sarif_finding_properties(finding)),
+            )
         })
         .collect();
     for at in &report.unstable {
@@ -2149,6 +2440,7 @@ fn sarif_run(report: &Report) -> serde_json::Value {
             None,
             prefix,
             at,
+            None,
         ));
     }
     for at in &report.weakened {
@@ -2162,6 +2454,7 @@ fn sarif_run(report: &Report) -> serde_json::Value {
             None,
             prefix,
             at,
+            None,
         ));
     }
     if let Some(audit) = &report.audit {
@@ -2176,6 +2469,7 @@ fn sarif_run(report: &Report) -> serde_json::Value {
                 None,
                 prefix,
                 at,
+                None,
             ));
         }
         for diff in &audit.source_disagreements {
@@ -2189,6 +2483,7 @@ fn sarif_run(report: &Report) -> serde_json::Value {
                 None,
                 prefix,
                 &diff.at,
+                None,
             ));
         }
         for diff in &audit.trace_differences {
@@ -2274,6 +2569,7 @@ fn finding_body(finding: &Finding, sanitize: bool) -> Vec<String> {
             survivor_count,
             add_tests,
             observed,
+            tests,
             verified,
             ..
         } => {
@@ -2293,6 +2589,10 @@ fn finding_body(finding: &Finding, sanitize: bool) -> Vec<String> {
                 clean_list(survivors)
             ));
             lines.extend(observed.iter().map(|s| clean(s)));
+            if !tests.is_empty() {
+                let shown_tests: Vec<String> = tests.iter().map(|t| clean(t)).collect();
+                lines.push(format!("reached by: {}", list(&shown_tests, 5)));
+            }
             if let Some(eq) = finding.likely_equivalent() {
                 lines.push(format!("likely equivalent: {}", clean(&eq.reason)));
                 lines.push(format!("suppress with: {}", clean(&eq.ignore_comment)));
@@ -3806,6 +4106,7 @@ mod tests {
                 survivor_count: 2,
                 add_tests: vec!["`age` = 18 (the original gives true)".into()],
                 observed: Some("nearest values the tests passed: `age` = 17, 20".into()),
+                tests: vec![],
                 verified: true,
                 likely_equivalent: None,
             }
@@ -4574,6 +4875,7 @@ mod tests {
                     survivor_count: 4,
                     add_tests: vec!["`a` equal to `b` (the original gives true)".into()],
                     observed: Some("nearest values the tests passed: `a` - `b` = -1, 4".into()),
+                    tests: vec![],
                     verified: false,
                     likely_equivalent: None,
                 },
@@ -4583,6 +4885,7 @@ mod tests {
                     survivor_count: 1,
                     add_tests: vec![],
                     observed: None,
+                    tests: vec![],
                     verified: true,
                     likely_equivalent: None,
                 },
@@ -4744,6 +5047,7 @@ mod tests {
         };
         let report = Report {
             schema_version: SCHEMA_VERSION,
+            capabilities: Capabilities::default(),
             mutants: None,
             package: "p".into(),
             analysis: Analysis::default(),
@@ -4812,6 +5116,7 @@ mod tests {
                 survivor_count: 2,
                 add_tests: vec![],
                 observed: None,
+                tests: vec![],
                 verified: true,
                 likely_equivalent: None,
             }],
@@ -5243,6 +5548,7 @@ mod tests {
                 survivor_count: 1,
                 add_tests: vec!["a case where the guard `n > 1` is true".into()],
                 observed: None,
+                tests: vec![],
                 verified: true,
                 likely_equivalent: None,
             }
@@ -5655,5 +5961,45 @@ mod tests {
             format_literal_value(0x10_d800, LiteralDisplay::Char),
             "1103872"
         );
+    }
+
+    #[test]
+    fn one_line_preserves_literal_whitespace_and_handles_lifetimes() {
+        // Outside literals: collapse whitespace runs.
+        assert_eq!(one_line("  x   >=   10 \n\t "), "x >= 10");
+        // Regular strings preserve internal spaces (distinguishing `"a  b"` from `"a b"`).
+        assert_eq!(one_line("s   ==   \"a  b\""), "s == \"a  b\"");
+        assert_ne!(one_line("s == \"a  b\""), one_line("s == \"a b\""));
+        // Escaped quotes and backslashes inside strings do not terminate the literal early.
+        assert_eq!(
+            one_line(r#"s  ==  "a \"  b\"  \\  c""#),
+            r#"s == "a \"  b\"  \\  c""#
+        );
+        // Byte and C strings preserve internal whitespace.
+        assert_eq!(one_line("b  ==  b\"a  b\""), "b == b\"a  b\"");
+        assert_eq!(one_line("c  ==  c\"a  b\""), "c == c\"a  b\"");
+        // Raw strings (with and without hashes, byte/C raw strings) preserve internal whitespace.
+        assert_eq!(
+            one_line(r##"s  ==  r#"a  "  b"#"##),
+            r##"s == r#"a  "  b"#"##
+        );
+        assert_eq!(one_line(r##"s  ==  br#"a   b"#"##), r##"s == br#"a   b"#"##);
+        assert_eq!(one_line(r##"s  ==  cr#"a   b"#"##), r##"s == cr#"a   b"#"##);
+        // Identifier ending with `r` followed by `"` is not a raw string prefix.
+        assert_eq!(one_line("bar  ==  \"a  b\""), "bar == \"a  b\"");
+        // Char and byte-char literals preserve space without confusing lifetimes `'a` / `'static`.
+        assert_eq!(one_line("c  ==  ' '"), "c == ' '");
+        assert_eq!(one_line("b  ==  b' '"), "b == b' '");
+        assert_eq!(
+            one_line("fn  f<'a,  'static>(x:  &'a  str)  ->  bool"),
+            "fn f<'a, 'static>(x: &'a str) -> bool"
+        );
+        // Multi-line strings stay single-line while preserving horizontal spaces.
+        assert_eq!(one_line("s == \"a  \n  b\""), "s == \"a     b\"");
+        // Long string truncates cleanly at 100 chars with "...".
+        let long = format!("s == \"{}\"", "a ".repeat(60));
+        let truncated = one_line(&long);
+        assert_eq!(truncated.chars().count(), 100);
+        assert!(truncated.ends_with("..."));
     }
 }
