@@ -934,10 +934,10 @@ fn timeout_recheck_policy_distinguishes_parallel_and_serial_verdicts() {
     write(
         &path,
         "src/lib.rs",
-        r#"pub fn value() -> bool { true }
+        r#"pub fn value(n: u32) -> bool { n > 0 }
 #[test]
 fn hangs_on_false() {
-    if !value() { std::thread::sleep(std::time::Duration::from_secs(10)); }
+    if !value(1) { std::thread::sleep(std::time::Duration::from_secs(10)); }
 }
 "#,
     );
