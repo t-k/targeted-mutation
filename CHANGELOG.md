@@ -5,6 +5,36 @@ All notable changes to `targeted-mutation` (`cargo tmt`) are documented in this 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.23.0] - 2026-12-02
+
+### Added
+
+- **Machine-readable `capabilities` section in JSON reports**:
+  - Single-package, workspace, JSONL, and `--list --format json` outputs now include `capabilities` (`tool_version`, `test_tool`, `operand_recording`, `threshold_synthesis`, `reachability`), accurately reflecting active probe capabilities vs `--source-only` / `--list` runs.
+- **Structured SARIF 2.1.0 `result.properties` and `columnKind`**:
+  - Finding results in SARIF 2.1.0 now emit structured `properties` (`kind`, `findingId`, `item`, `code`, `survivors`, and variant-specific fields such as `survivorCount`, `verified`, `observed`, `addTests`, `tests`, `effects`, `effectsOf`, `witness`, `likelyEquivalent`, `changeSince`, `advice`) and declare `"columnKind": "unicodeCodePoints"` on every run.
+- **Reaching tests on `INPUT GAP` diagnostics**:
+  - `Finding::InputGap` now records reaching test names in `tests` and displays `reached by: ...` in text, Markdown, SARIF, and `--emit-todos` outputs.
+- **Enhanced `--emit-todos` traceability**:
+  - Generated `#[test] #[ignore = ...]` stubs now embed `[<finding-id>]` in the ignore/todo message and emit `// Source test: <test> (<file>:<line>:<col>)` when a verified witness records the calling test location.
+- **Minimal CI setup guide**:
+  - Added a copy-pasteable GitHub Actions workflow in `README.md` combining `--since`, `--baseline`, `--markdown-summary`, and `--json-out` (passing `github.base_ref` safely via `env:`).
+
+### Fixed
+
+- **Literal-preserving whitespace normalization in `finding_id` / `report::location`**:
+  - `report::one_line` now preserves horizontal whitespace inside Rust string, byte-string, C-string, raw-string, and char/byte-char literals while ignoring quotes inside line and nested block comments, preserving lifetime handling (`'a`, `'static`), and using an injective single-line encoding for raw literal newlines so distinct literals never collide in `finding_id`.
+- **Baseline v3 metadata guard and safe unscoped partial updates**:
+  - `Baseline::check_in_package` now validates non-empty v3 metadata (`kind`, `file`, `item`, `code`) when an ID matches; mismatched entries are not suppressed and emit a warning to stderr.
+  - Partial `--write-baseline` updates only migrate preserved unscoped entries when the existing baseline is already scoped to that single package and metadata matches, preventing cross-package suppression loss or mismatched reason transfer.
+- **`--audit` bypassing `--checkpoint` cache reuse and public `checkpoint_reused` accounting**:
+  - `--audit` all-tests survivor re-runs and source-build comparison twins now always execute live without reusing or writing checkpoint records.
+  - `Report.checkpoint_reused` now counts only evaluated public mutants (excluding audit twins, `candidate.existing` witness trials, `Unable`, `Inapplicable`, `Unviable`, and unconfirmed timeouts), preserving `checkpoint_reused <= mutants_run`.
+- **SARIF 2.1.0 `startColumn` and empty `partialFingerprints` compliance**:
+  - Omits `region.startColumn` when `column == 0` and omits `partialFingerprints` when `id` is empty.
+- **Standalone witness `tmt:ignore` diagnostics**:
+  - Standalone witness evaluations and kills are now recorded in `evaluated_lines` and `killed_by_loc` so unused `// tmt:ignore` warnings fire on lines containing only standalone witness candidates.
+
 ## [0.22.1] - 2026-12-01
 
 ### Fixed
