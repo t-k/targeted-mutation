@@ -278,6 +278,8 @@ fn pict_cross_tmt_v0113_matrix() {
                 );
             }
             "unscoped_partial_migrate" => {
+                // Existing baseline without top-level `package` may be shared across packages:
+                // partial update for `demo` preserves the unscoped entry and inherits its reason.
                 let json = serde_json::json!({
                     "version": 3,
                     "findings": [{
@@ -306,15 +308,21 @@ fn pict_cross_tmt_v0113_matrix() {
                 )
                 .unwrap();
                 assert_eq!(
-                    summary.written, 1,
-                    "row {rows}: unscoped entry must migrate without duplicating"
+                    summary.written, 2,
+                    "row {rows}: shared unscoped entry must remain for other packages on partial update"
                 );
                 let raw: serde_json::Value =
                     serde_json::from_str(&fs::read_to_string(&bl_path).unwrap()).unwrap();
+                assert!(raw.get("package").is_none());
                 let arr = raw["findings"].as_array().unwrap();
-                assert_eq!(arr.len(), 1);
-                assert_eq!(arr[0]["package"], "demo");
-                assert_eq!(arr[0]["reason"], "keep this reason");
+                let demo_entry = arr.iter().find(|e| e["package"] == "demo").unwrap();
+                assert_eq!(demo_entry["reason"], "keep this reason");
+                // Another package can still load and suppress via the preserved unscoped entry.
+                let loaded = baseline::load(&bl_path).unwrap();
+                assert_eq!(
+                    loaded.check_in_package("other_pkg", &bl_finding),
+                    BaselineMatch::Suppressed
+                );
             }
             other => panic!("unexpected BaselineCase: {other}"),
         }

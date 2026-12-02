@@ -860,10 +860,13 @@ pub(crate) fn one_line(code: &str) -> String {
         true
     };
 
+    // Injective single-line encoding for raw newlines inside literals:
+    // preserves backslashes verbatim so `r"a\nb"` and `r"a<LF>b"` never collide.
     let push_lit_ch = |ch: char, out: &mut String, w: &mut usize, short_at: &mut usize| -> bool {
         match ch {
-            '\n' => push_ch('\\', out, w, short_at) && push_ch('n', out, w, short_at),
-            '\r' => push_ch('\\', out, w, short_at) && push_ch('r', out, w, short_at),
+            '\n' => push_ch('↵', out, w, short_at) && push_ch('n', out, w, short_at),
+            '\r' => push_ch('↵', out, w, short_at) && push_ch('r', out, w, short_at),
+            '↵' => push_ch('↵', out, w, short_at) && push_ch('↵', out, w, short_at),
             other => push_ch(other, out, w, short_at),
         }
     };
@@ -6091,9 +6094,12 @@ mod tests {
             one_line("fn  f<'a,  'static>(x:  &'a  str)  ->  bool"),
             "fn f<'a, 'static>(x: &'a str) -> bool"
         );
-        // Multi-line strings stay single-line while preserving distinction from single-space strings.
-        assert_eq!(one_line("s == \"a  \n  b\""), "s == \"a  \\n  b\"");
+        // Multi-line strings stay single-line while remaining injective against literal `\n` and `↵`.
+        assert_eq!(one_line("s == \"a  \n  b\""), "s == \"a  ↵n  b\"");
         assert_ne!(one_line("s == \"a\nb\""), one_line("s == \"a b\""));
+        assert_ne!(one_line("r\"a\nb\""), one_line(r#"r"a\nb""#));
+        assert_ne!(one_line("r\"a\rb\""), one_line(r#"r"a\rb""#));
+        assert_ne!(one_line("r\"a\nb\""), one_line("r\"a↵nb\""));
         // Quotes inside line comments and nested block comments do not start string literals.
         assert_eq!(
             one_line("s  ==  /* \" */  \"a  b\""),

@@ -278,6 +278,7 @@ struct ParsedBaseline {
     is_legacy_fingerprints: bool,
     entries: Vec<BaselineEntry>,
     reasons: BTreeMap<(String, String), String>,
+    #[cfg_attr(not(test), allow(dead_code))]
     legacy_reasons: BTreeMap<String, String>,
 }
 
@@ -623,25 +624,30 @@ pub fn write_scoped(
             path.display()
         );
     }
-    let (existing_entries, reasons, legacy_reasons) = match existing {
-        Some(parsed) => (parsed.entries, parsed.reasons, parsed.legacy_reasons),
-        None => (vec![], BTreeMap::new(), BTreeMap::new()),
+    let existing_file_package = existing.as_ref().and_then(|parsed| match &parsed.baseline {
+        Baseline::Ids { file_package, .. } => file_package.clone(),
+        Baseline::Fingerprints(_) => None,
+    });
+    let (existing_entries, reasons) = match existing {
+        Some(parsed) => (parsed.entries, parsed.reasons),
+        None => (vec![], BTreeMap::new()),
     };
 
     let has_other_packages = !package.is_empty()
         && existing_entries
             .iter()
             .any(|e| !e.package.is_empty() && e.package != package);
-    let can_migrate_unscoped =
-        single_package == Some(package) && !package.is_empty() && !has_other_packages;
-    let mut unscoped_guards: BTreeMap<String, BaselineGuard> = BTreeMap::new();
-    for entry in &existing_entries {
-        if entry.package.is_empty() {
-            unscoped_guards
-                .entry(entry.id.clone())
-                .or_insert_with(|| BaselineGuard::from_entry(entry));
-        }
-    }
+    // Only drop/migrate a preserved unscoped entry on a partial update when the existing
+    // baseline file was already scoped to this single package (not a shared workspace baseline).
+    let can_migrate_unscoped = single_package == Some(package)
+        && existing_file_package.as_deref() == Some(package)
+        && !package.is_empty()
+        && !has_other_packages;
+    let unscoped_entries: Vec<BaselineEntry> = existing_entries
+        .iter()
+        .filter(|e| e.package.is_empty())
+        .cloned()
+        .collect();
 
     let mut by_key: BTreeMap<(String, String), BaselineEntry> = BTreeMap::new();
     let mut preserved = 0usize;
@@ -662,11 +668,6 @@ pub fn write_scoped(
         let at = finding.at();
         let pkg = package.to_string();
         let key = (pkg.clone(), at.id.clone());
-        let unscoped_matches = unscoped_guards
-            .get(&at.id)
-            .is_some_and(|guard| guard.verify(finding).is_ok());
-        // Only migrate a preserved unscoped entry on a single-package baseline when
-        // no other package exists in the file and its recorded metadata matches.
         if can_migrate_unscoped
             && by_key
                 .get(&(String::new(), at.id.clone()))
@@ -677,14 +678,17 @@ pub fn write_scoped(
         }
         new_keys.insert(key.clone());
         let workspace_file = normalize_workspace_file(workspace_package_prefix, &at.file);
+        // Inherit legacy unscoped reason only from an entry whose metadata matches this finding.
+        let matching_unscoped_reason = unscoped_entries.iter().find_map(|entry| {
+            (entry.id == at.id
+                && !entry.reason.is_empty()
+                && BaselineGuard::from_entry(entry).verify(finding).is_ok())
+            .then(|| entry.reason.clone())
+        });
         let reason = reasons
             .get(&key)
-            .or_else(|| {
-                unscoped_matches
-                    .then(|| legacy_reasons.get(&at.id))
-                    .flatten()
-            })
             .cloned()
+            .or(matching_unscoped_reason)
             .unwrap_or_default();
         by_key.insert(
             key,
