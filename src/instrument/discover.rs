@@ -75,6 +75,7 @@ pub(crate) fn discover_parsed(
         type_scopes: vec![HashMap::new()],
         non_negative_scopes: vec![HashMap::new()],
         shadowed_prims,
+        ne_guards: Vec::new(),
     };
     finder.visit_file(file);
     finder.found
@@ -118,6 +119,9 @@ struct Finder<'s> {
     /// Primitive type names shadowed anywhere in this file by type aliases, structs,
     /// enums, unions, traits, or explicit `use` imports.
     shadowed_prims: Vec<String>,
+    /// Active `(lhs_tokens, rhs_tokens)` pairs guaranteed unequal by an enclosing pure
+    /// `if lhs != rhs { return ...; }` guard.
+    ne_guards: Vec<(String, String)>,
 }
 
 impl Finder<'_> {
@@ -173,8 +177,19 @@ impl Finder<'_> {
             });
         };
         let name = sig.ident.to_string();
+        let written = sole_expr.map(|(from, to)| tokens_of(&self.source[from..to]));
+        let is_written = |value: &str| {
+            written
+                .as_deref()
+                .is_some_and(|text| text == tokens_of(value))
+        };
+        let is_constant_result = sig.inputs.is_empty()
+            && written
+                .as_deref()
+                .is_some_and(|text| matches!(text, "true" | "false" | "None"));
         if let Some(option) = self.result_kind(&sig.output)
             && !may_bypass_result_probe(body)
+            && !is_constant_result
         {
             let kind = SiteKind::Return {
                 name: name.clone(),
@@ -194,12 +209,6 @@ impl Finder<'_> {
             self.found.single_statement_bodies.push(name);
             return;
         }
-        let written = sole_expr.map(|(from, to)| tokens_of(&self.source[from..to]));
-        let is_written = |value: &str| {
-            written
-                .as_deref()
-                .is_some_and(|text| text == tokens_of(value))
-        };
         let probe_values = body_values_with_errors(&sig.output, self.error_values, false);
         // tmt:ignore performance only: the set answers what `probe_values.contains` answers
         let probe_index = (probe_values.len() > 32).then(|| {
@@ -241,6 +250,46 @@ impl Finder<'_> {
                 );
             }
         }
+    }
+
+    fn pure_ne_guard(
+        &self,
+        cond: &syn::Expr,
+        then_branch: &syn::Block,
+    ) -> Option<(String, String)> {
+        let syn::Expr::Binary(bin) = strip_parens_ref(cond) else {
+            return None;
+        };
+        if !matches!(bin.op, syn::BinOp::Ne(_)) {
+            return None;
+        }
+        if !is_pure_guard_operand(&bin.left) || !is_pure_guard_operand(&bin.right) {
+            return None;
+        }
+        // Only apply when the guarded block is a single pure expression or `return <expr>`,
+        // so neither operand can be mutated before the inner comparison executes.
+        let inner = match &then_branch.stmts[..] {
+            [syn::Stmt::Expr(syn::Expr::Return(ret), _)] => ret.expr.as_deref()?,
+            [syn::Stmt::Expr(expr, None)] => expr,
+            _ => return None,
+        };
+        if !is_pure_guard_body(inner) {
+            return None;
+        }
+        let (l_start, l_end) = self.range(bin.left.span())?;
+        let (r_start, r_end) = self.range(bin.right.span())?;
+        Some((
+            tokens_of(&self.source[l_start..l_end]),
+            tokens_of(&self.source[r_start..r_end]),
+        ))
+    }
+
+    fn is_guarded_ne(&self, lhs: &str, rhs: &str) -> bool {
+        let lt = tokens_of(lhs);
+        let rt = tokens_of(rhs);
+        self.ne_guards
+            .iter()
+            .any(|(gl, gr)| (*gl == lt && *gr == rt) || (*gl == rt && *gr == lt))
     }
 
     /// `Some(None)` for a function that returns `bool`, `Some(Some(type))` for one that
@@ -2471,7 +2520,13 @@ impl<'ast> Visit<'ast> for Finder<'_> {
         }
         self.push_type_scope();
         self.visit_expr(&node.cond);
-        self.visit_block(&node.then_branch);
+        if let Some(pair) = self.pure_ne_guard(&node.cond, &node.then_branch) {
+            self.ne_guards.push(pair);
+            self.visit_block(&node.then_branch);
+            self.ne_guards.pop();
+        } else {
+            self.visit_block(&node.then_branch);
+        }
         self.pop_type_scope();
         if let Some((_, else_branch)) = &node.else_branch {
             self.visit_expr(else_branch);
@@ -2852,12 +2907,19 @@ impl<'ast> Visit<'ast> for Finder<'_> {
                 (Some(k), None) => LiteralSide::Lhs(k),
                 _ => LiteralSide::None,
             };
+            let lhs_text = self.source[start..lhs_end].to_string();
+            let rhs_text = self.source[rhs_start..end].to_string();
+            let guarded_ne = matches!(op, CmpOp::Lt | CmpOp::Le | CmpOp::Gt | CmpOp::Ge)
+                && is_pure_guard_operand(&node.left)
+                && is_pure_guard_operand(&node.right)
+                && self.is_guarded_ne(&lhs_text, &rhs_text);
             let kind = SiteKind::Cmp {
                 op,
-                lhs: self.source[start..lhs_end].to_string(),
-                rhs: self.source[rhs_start..end].to_string(),
+                lhs: lhs_text,
+                rhs: rhs_text,
                 literal,
                 gap: (lhs_end, rhs_start),
+                guarded_ne,
             };
             self.push(kind, start, end, node.left.span());
         } else if node.attrs.is_empty()
@@ -3176,6 +3238,47 @@ fn strip_parens_ref(mut expr: &syn::Expr) -> &syn::Expr {
         expr = inner;
     }
     expr
+}
+
+fn is_pure_guard_operand(expr: &syn::Expr) -> bool {
+    match strip_parens_ref(expr) {
+        syn::Expr::Path(p) => p.qself.is_none() && p.attrs.is_empty(),
+        syn::Expr::Field(f) => f.attrs.is_empty() && is_pure_guard_operand(&f.base),
+        syn::Expr::Lit(l) => l.attrs.is_empty(),
+        syn::Expr::Reference(r) => {
+            r.attrs.is_empty() && r.mutability.is_none() && is_pure_guard_operand(&r.expr)
+        }
+        syn::Expr::Unary(u) => {
+            u.attrs.is_empty()
+                && matches!(u.op, syn::UnOp::Deref(_) | syn::UnOp::Neg(_))
+                && is_pure_guard_operand(&u.expr)
+        }
+        _ => false,
+    }
+}
+
+fn is_pure_guard_body(expr: &syn::Expr) -> bool {
+    match strip_parens_ref(expr) {
+        syn::Expr::Binary(b) => {
+            !matches!(
+                b.op,
+                syn::BinOp::AddAssign(_)
+                    | syn::BinOp::SubAssign(_)
+                    | syn::BinOp::MulAssign(_)
+                    | syn::BinOp::DivAssign(_)
+                    | syn::BinOp::RemAssign(_)
+                    | syn::BinOp::BitXorAssign(_)
+                    | syn::BinOp::BitAndAssign(_)
+                    | syn::BinOp::BitOrAssign(_)
+                    | syn::BinOp::ShlAssign(_)
+                    | syn::BinOp::ShrAssign(_)
+            ) && is_pure_guard_body(&b.left)
+                && is_pure_guard_body(&b.right)
+        }
+        syn::Expr::Unary(u) => is_pure_guard_body(&u.expr),
+        syn::Expr::Cast(c) => is_pure_guard_body(&c.expr),
+        other => is_pure_guard_operand(other),
+    }
 }
 
 fn is_read_only_slice_method(name: &str) -> bool {

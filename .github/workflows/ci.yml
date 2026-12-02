@@ -77,10 +77,10 @@ jobs:
           test -s tests-of-this-part.txt
       - name: Run them
         run: |
-          for target in $(cut -d' ' -f1 tests-of-this-part.txt | sort -u); do
+          while IFS= read -r target; do
             awk -v target="$target" '$1 == target { print $2 }' tests-of-this-part.txt \
               | xargs cargo test --test "$target" -- --exact --test-threads=2
-          done
+          done < <(cut -d' ' -f1 tests-of-this-part.txt | sort -u)
 
   msrv:
     name: Builds with the oldest supported Rust (1.88)

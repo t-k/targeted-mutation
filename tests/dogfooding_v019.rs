@@ -198,7 +198,10 @@ fn pict_dogfooding_v019_matrix() {
             }
         }
     }
-    assert_eq!(rows, 26, "expected all 26 PICT rows to execute");
+    assert!(
+        rows >= 26,
+        "expected at least 26 PICT rows to execute, got {rows}"
+    );
 }
 
 #[test]

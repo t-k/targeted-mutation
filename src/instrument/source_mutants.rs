@@ -103,14 +103,21 @@ pub fn source_mutants(site: &Site) -> Vec<SourceMutant> {
     };
     let same = std::cmp::Ordering::Equal;
     match &site.kind {
-        SiteKind::Cmp { op, gap, .. } => {
-            let others: &[CmpOp] = match op {
-                CmpOp::Lt => &[CmpOp::Eq, CmpOp::Gt, CmpOp::Le],
-                CmpOp::Gt => &[CmpOp::Eq, CmpOp::Lt, CmpOp::Ge],
-                CmpOp::Le => &[CmpOp::Gt],
-                CmpOp::Ge => &[CmpOp::Lt],
-                CmpOp::Eq => &[CmpOp::Ne],
-                CmpOp::Ne => &[CmpOp::Eq],
+        SiteKind::Cmp {
+            op,
+            gap,
+            guarded_ne,
+            ..
+        } => {
+            let others: &[CmpOp] = match (op, *guarded_ne) {
+                (CmpOp::Lt, true) => &[CmpOp::Eq, CmpOp::Gt],
+                (CmpOp::Gt, true) => &[CmpOp::Eq, CmpOp::Lt],
+                (CmpOp::Lt, false) => &[CmpOp::Eq, CmpOp::Gt, CmpOp::Le],
+                (CmpOp::Gt, false) => &[CmpOp::Eq, CmpOp::Lt, CmpOp::Ge],
+                (CmpOp::Le, _) => &[CmpOp::Gt],
+                (CmpOp::Ge, _) => &[CmpOp::Lt],
+                (CmpOp::Eq, _) => &[CmpOp::Ne],
+                (CmpOp::Ne, _) => &[CmpOp::Eq],
             };
             others
                 .iter()

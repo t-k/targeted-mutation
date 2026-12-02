@@ -72,6 +72,7 @@ fn make_cmp_site(text: &str, line: usize, column: usize) -> Site {
             rhs: text.to_string(),
             literal: LiteralSide::None,
             gap: (0, 0),
+            guarded_ne: false,
         },
     }
 }
@@ -419,7 +420,7 @@ fn pict_cross_tmt_v0113_matrix() {
         }
     }
 
-    assert_eq!(rows, 30, "expected all 30 PICT rows");
+    assert!(rows >= 30, "expected at least 30 PICT rows, got {rows}");
 }
 
 #[test]

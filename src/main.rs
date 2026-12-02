@@ -1042,7 +1042,10 @@ fn main() -> ExitCode {
     let effective = match if is_workspace {
         resolve_workspace_base_settings(loaded.as_ref(), &cli_settings)
     } else {
-        resolve_settings(loaded.as_ref(), single_package.as_deref(), &cli_settings)
+        let config_pkg = single_package
+            .as_deref()
+            .map(|spec| spec.split_once('@').map_or(spec, |(name, _)| name));
+        resolve_settings(loaded.as_ref(), config_pkg, &cli_settings)
     } {
         Ok(effective) => effective,
         Err(err) => {
@@ -1210,13 +1213,19 @@ fn main() -> ExitCode {
                 if output_format == OutputFormat::Json {
                     use std::io::Write as _;
                     let mut stdout = std::io::stdout().lock();
-                    let _ = writeln!(
+                    if let Err(io_err) = writeln!(
                         stdout,
                         "{}",
                         serde_json::to_string_pretty(&value)
                             .expect("baseline error report serialises")
-                    );
-                    let _ = stdout.flush();
+                    )
+                    .and_then(|()| stdout.flush())
+                    {
+                        eprintln!(
+                            "tmt: error: failed to write report: {}",
+                            report::sanitize_terminal(&io_err.to_string())
+                        );
+                    }
                 }
             }
             eprintln!(
@@ -1238,7 +1247,9 @@ fn report_exit_with_reason(
     result: &report::Report,
     ignore_likely_equivalent: bool,
 ) -> (u8, &'static str) {
-    if incomplete_source_run(result) {
+    if result.interrupted || targeted_mutation::interrupt::is_interrupted() {
+        (targeted_mutation::interrupt::exit_code(), "interrupted")
+    } else if incomplete_source_run(result) {
         (3, "incomplete_evaluation")
     } else if result.has_gaps_with_options(ignore_likely_equivalent) {
         (2, "gaps_found")
@@ -1427,9 +1438,18 @@ fn stream_reports(
             driver::run(options),
         )
     };
-    if let Some(json_path) = json_out {
+    let interrupted = any_interrupted
+        || targeted_mutation::interrupt::is_interrupted()
+        || result
+            .as_ref()
+            .err()
+            .is_some_and(targeted_mutation::interrupt::is_interrupted_err);
+    let write_json = |is_interrupted: bool| -> std::result::Result<(), ExitCode> {
+        let Some(json_path) = json_out else {
+            return Ok(());
+        };
         let value = if workspace {
-            workspace_json(&collected, &collected_errors, any_interrupted)
+            workspace_json(&collected, &collected_errors, is_interrupted)
         } else if let Some(single) = collected.first() {
             report_json(single)
         } else if let Some(err_entry) = collected_errors.first() {
@@ -1442,21 +1462,24 @@ fn stream_reports(
             }
             val
         } else {
-            workspace_json(&collected, &collected_errors, any_interrupted)
+            workspace_json(&collected, &collected_errors, is_interrupted)
         };
         if let Err(err) = write_json_out(json_path, &value) {
             eprintln!(
                 "tmt: error: {}",
                 report::sanitize_terminal(&format!("{err:#}"))
             );
-            return ExitCode::FAILURE;
+            return Err(ExitCode::FAILURE);
         }
+        Ok(())
+    };
+    if interrupted {
+        let _ = write_json(true);
+        return exit_interrupted(options.checkpoint);
     }
     if let Err(err) = result {
-        if targeted_mutation::interrupt::is_interrupted()
-            || targeted_mutation::interrupt::is_interrupted_err(&err)
-        {
-            return exit_interrupted(options.checkpoint);
+        if !collected.is_empty() || !collected_errors.is_empty() {
+            let _ = write_json(false);
         }
         eprintln!(
             "tmt: error: {}",
@@ -1464,8 +1487,8 @@ fn stream_reports(
         );
         return ExitCode::FAILURE;
     }
-    if targeted_mutation::interrupt::is_interrupted() {
-        return exit_interrupted(options.checkpoint);
+    if let Err(code) = write_json(false) {
+        return code;
     }
     if let Err(err) = emit_todos_if_requested(emit_todos, &collected) {
         eprintln!(

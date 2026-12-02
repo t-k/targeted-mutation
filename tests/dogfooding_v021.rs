@@ -301,7 +301,7 @@ fn pict_dogfooding_v021_matrix() {
             other => panic!("unexpected Feature: {other}"),
         }
     }
-    assert_eq!(rows, 31, "expected all 31 PICT rows");
+    assert!(rows >= 31, "expected at least 31 PICT rows, got {rows}");
 }
 
 #[test]

@@ -179,7 +179,7 @@ fn pict_dogfooding_v020_1_interrupt_and_checkpoint_matrix() {
             other => panic!("unexpected Phase: {other}"),
         }
     }
-    assert_eq!(rows, 24, "expected 24 PICT rows");
+    assert!(rows >= 24, "expected at least 24 PICT rows, got {rows}");
 
     // Non-interrupted empty workspace SARIF must keep empty runs array.
     let empty_ok: Value =

@@ -48,6 +48,9 @@ pub enum SiteKind {
         literal: LiteralSide,
         /// Byte range of the operator and the whitespace around it.
         gap: (usize, usize),
+        /// True when an immediately enclosing `if lhs != rhs { ... }` (with no mutations to
+        /// either side) guarantees `lhs != rhs` at this site, making `lhs == rhs` unreachable.
+        guarded_ne: bool,
     },
     /// `lhs && rhs` or `lhs || rhs`.
     Logic {

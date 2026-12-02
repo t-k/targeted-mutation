@@ -6008,6 +6008,9 @@ mod tests {
                             observed,
                             "nearest values the tests passed: `tag` = b'\\n' (10)"
                         );
+                    } else if lit_side == "lhs" && obs_kind == "pos_only" {
+                        // 10 - 46 = -36 < 0: falls back cleanly to plain integer.
+                        assert_eq!(observed, "nearest values the tests passed: `tag` = -36");
                     } else {
                         assert!(
                             observed.contains("b'") && observed.contains('('),

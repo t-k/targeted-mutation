@@ -246,8 +246,9 @@ pub(super) fn since_changed_files(workspace: &Path, revision: &str) -> Result<Ve
 /// What changed in the workspace since a revision, as `git diff -U0` says it.
 pub(super) fn since_diff(workspace: &Path, revision: &str) -> Result<String> {
     // `--relative` gives paths from the workspace root even inside a larger repository.
-    // `--text` and `--no-textconv` ensure `.gitattributes` `-diff` or custom diff drivers
-    // cannot hide changed Rust source lines from `--since`.
+    // `--text` and `--no-textconv` scoped to `*.rs` ensure `.gitattributes` `-diff` or
+    // custom diff drivers cannot hide changed Rust source lines without expanding large
+    // non-Rust binary assets into memory.
     git_output(
         workspace,
         &[
@@ -263,6 +264,7 @@ pub(super) fn since_diff(workspace: &Path, revision: &str) -> Result<String> {
             "--dst-prefix=b/",
             revision,
             "--",
+            "*.rs",
         ],
     )
 }

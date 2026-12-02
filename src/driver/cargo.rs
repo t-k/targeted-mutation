@@ -42,11 +42,7 @@ impl Package {
                 (pkg.name == self.name && pkg.manifest_path != self.manifest_path)
                     || pkg.dependencies.iter().any(|dep| {
                         dep.name == self.name
-                            && dep
-                                .path
-                                .as_deref()
-                                .map(normalize)
-                                .is_some_and(|dep_dir| self_dir.as_ref() != Some(&dep_dir))
+                            && dep.path.as_deref().map(normalize).as_ref() != self_dir.as_ref()
                     })
             });
         if name_collision {
@@ -349,6 +345,7 @@ pub(super) fn test_build_flags(
     selection: &TestSelection,
     workspace: &Path,
     cargo: &CargoConfig,
+    virtual_workspace: bool,
 ) -> Option<Vec<String>> {
     if !selection.has_target_filters() {
         return None;
@@ -359,9 +356,6 @@ pub(super) fn test_build_flags(
             || (target.is_integration_test() && selection.integration_tests.contains(&target.name));
         (target.test || explicit_cargo_selector) && target_selected(target, selection)
     };
-    let virtual_workspace = !packages
-        .iter()
-        .any(|p| p.manifest_path.parent() == Some(workspace));
     let mut selectors = BTreeSet::new();
     for package in packages {
         let enabled_features =
@@ -518,20 +512,22 @@ pub(super) fn source_build(output: &std::process::Output) -> SourceBuild {
 pub(super) fn dependents_of(package: &str, packages: &[Package]) -> Vec<String> {
     let dir_by_name: BTreeMap<&str, Option<PathBuf>> = packages
         .iter()
-        .map(|p| (p.name.as_str(), p.manifest_path.parent().map(normalize)))
+        .map(|p| {
+            let dir = p
+                .manifest_path
+                .parent()
+                .filter(|d| !d.as_os_str().is_empty())
+                .map(normalize);
+            (p.name.as_str(), dir)
+        })
         .collect();
-    let has_path_info = packages
-        .iter()
-        .any(|p| p.dependencies.iter().any(|d| d.path.is_some()));
     let mut reverse = BTreeMap::<&str, Vec<&str>>::new();
     for other in packages {
         for dependency in &other.dependencies {
-            if has_path_info
-                && let Some(Some(target_dir)) = dir_by_name.get(dependency.name.as_str())
-                && !target_dir.as_os_str().is_empty()
+            if let Some(Some(target_dir)) = dir_by_name.get(dependency.name.as_str())
                 && dependency.path.as_deref().map(normalize).as_ref() != Some(target_dir)
             {
-                // External or registry dependency with the same name as a workspace member.
+                // External path or registry dependency sharing a workspace member's name.
                 continue;
             }
             reverse
@@ -652,13 +648,34 @@ pub(super) fn dependency_file(artifact: &Path) -> Option<String> {
         .or_else(|| fs::read_to_string(artifact.with_extension("d")).ok())
 }
 
+/// Normalizes a path for cross-platform identity comparisons (dep-info vs Cargo metadata):
+/// strips Windows verbatim `\\?\` prefixes, unifies separators to `/`, lowercases a leading
+/// Windows drive letter, and resolves `.` / `..`.
+pub(super) fn comparable_path(path: &Path) -> PathBuf {
+    let raw = path.to_string_lossy();
+    let stripped = if let Some(rest) = raw.strip_prefix(r"\\?\UNC\") {
+        format!("//{rest}")
+    } else if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        rest.to_owned()
+    } else {
+        raw.into_owned()
+    };
+    let mut unified = stripped.replace('\\', "/");
+    let bytes = unified.as_bytes();
+    if bytes.len() >= 2 && bytes[0].is_ascii_uppercase() && bytes[1] == b':' {
+        let lower = (bytes[0] as char).to_ascii_lowercase();
+        unified.replace_range(0..1, &lower.to_string());
+    }
+    normalize(Path::new(&unified))
+}
+
 pub(super) fn dep_inputs(text: &str, copy: &Path) -> BTreeSet<PathBuf> {
     // Rustc writes one empty rule per input. This avoids counting output
     // artifacts and excludes Cargo's transitive, promoted dependency file.
     text.lines()
         .filter_map(|line| line.strip_suffix(':'))
         .map(|name| name.replace("\\ ", " ").replace("\\#", "#"))
-        .map(|name| normalize(&copy.join(name)))
+        .map(|name| comparable_path(&copy.join(name)))
         .collect()
 }
 
@@ -717,10 +734,11 @@ pub(super) fn compare_streams(
 }
 
 pub(super) fn artifact_inputs(artifact: &Path, root: &Path, copy: &Path) -> BTreeSet<PathBuf> {
+    let root_key = comparable_path(root);
     let read = |binary: &Path| {
         dependency_file(binary)
             .map(|text| dep_inputs(&text, copy))
-            .filter(|inputs| inputs.contains(root))
+            .filter(|inputs| inputs.contains(&root_key))
     };
     if let Some(inputs) = read(artifact) {
         return inputs;
@@ -824,19 +842,21 @@ impl BuiltSources {
         copy: &Path,
     ) -> Self {
         let mut built = Self::default();
+        let copy_key = comparable_path(copy);
         for (root, features) in features.iter().filter(|_| features_known) {
             let set: BTreeSet<String> = features.iter().cloned().collect();
-            let sets = built.features.entry(root.clone()).or_default();
+            let sets = built.features.entry(comparable_path(root)).or_default();
             if !sets.contains(&set) {
                 sets.push(set);
             }
         }
         for (root, artifacts) in artifacts {
-            if !root.starts_with(copy) {
+            let root_key = comparable_path(root);
+            if !root_key.starts_with(&copy_key) {
                 continue;
             }
-            let files = built.files.entry(root.clone()).or_default();
-            files.insert(root.clone());
+            let files = built.files.entry(root_key.clone()).or_default();
+            files.insert(root_key);
             if let Some(inputs) = artifacts
                 .iter()
                 .map(|file| artifact_inputs(file, root, copy))
@@ -849,10 +869,11 @@ impl BuiltSources {
     }
 
     pub(super) fn contains(&self, source: &SourceFile) -> bool {
+        let source_key = comparable_path(&source.path);
         source.owners.iter().any(|root| {
             self.files
-                .get(root)
-                .is_some_and(|files| files.contains(&source.path))
+                .get(&comparable_path(root))
+                .is_some_and(|files| files.contains(&source_key))
         })
     }
 
@@ -867,16 +888,18 @@ impl BuiltSources {
     /// The feature sets of the builds that compiled the file. `None` when one of them
     /// did not say its features.
     pub(super) fn builds_of(&self, source: &SourceFile) -> Option<Vec<&BTreeSet<String>>> {
+        let source_key = comparable_path(&source.path);
         let mut builds: Vec<&BTreeSet<String>> = vec![];
         for root in &source.owners {
+            let root_key = comparable_path(root);
             if !self
                 .files
-                .get(root)
-                .is_some_and(|files| files.contains(&source.path))
+                .get(&root_key)
+                .is_some_and(|files| files.contains(&source_key))
             {
                 continue;
             }
-            builds.extend(self.features.get(root)?);
+            builds.extend(self.features.get(&root_key)?);
         }
         Some(builds)
     }

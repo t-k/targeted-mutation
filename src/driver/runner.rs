@@ -623,8 +623,12 @@ pub(super) fn run_binary(
     let nextest = matches!(bin.runner, Runner::Nextest { .. });
     let mut output_to_watch = None;
     let mut nextest_log_path: Option<PathBuf> = None;
+    let mut nextest_capture_file: Option<fs::File> = None;
     match output {
         RunOutput::Capture(file) => {
+            if nextest {
+                nextest_capture_file = Some(file.try_clone()?);
+            }
             cmd.stdout(file.try_clone()?).stderr(file.try_clone()?);
         }
         RunOutput::FirstFailure if !nextest && !matches!(bin.runner, Runner::Isolated { .. }) => {
@@ -695,9 +699,17 @@ pub(super) fn run_binary(
                 kill_test_group(group);
             }
             if nextest {
-                let text = nextest_log_path
-                    .as_deref()
-                    .and_then(|path| fs::read_to_string(path).ok());
+                let text = if let Some(path) = nextest_log_path.as_deref() {
+                    fs::read_to_string(path).ok()
+                } else if let Some(file) = nextest_capture_file.as_mut() {
+                    use std::io::{Read as _, Seek as _, SeekFrom};
+                    let mut buf = String::new();
+                    let _ = file.seek(SeekFrom::Start(0));
+                    let _ = file.read_to_string(&mut buf);
+                    Some(buf)
+                } else {
+                    None
+                };
                 return nextest_outcome(status.code(), text.as_deref());
             }
             return Ok(if status.success() {

@@ -318,8 +318,13 @@ pub fn resolve_findings<'a>(
         return Ok(exact_id);
     }
 
-    let exact_site: Vec<&ExplainedFinding> =
-        findings.iter().filter(|f| f.site() == query).collect();
+    let norm = |s: &str| s.replace('\\', "/");
+    let query_norm = norm(query);
+
+    let exact_site: Vec<&ExplainedFinding> = findings
+        .iter()
+        .filter(|f| norm(&f.site()) == query_norm)
+        .collect();
     if !exact_site.is_empty() {
         let distinct_keys: std::collections::BTreeSet<_> =
             exact_site.iter().map(|f| distinct_finding_key(f)).collect();
@@ -329,8 +334,10 @@ pub fn resolve_findings<'a>(
         return Err(ambiguous_error(query, &exact_site));
     }
 
-    let exact_line: Vec<&ExplainedFinding> =
-        findings.iter().filter(|f| f.line_site() == query).collect();
+    let exact_line: Vec<&ExplainedFinding> = findings
+        .iter()
+        .filter(|f| norm(&f.line_site()) == query_norm)
+        .collect();
     if !exact_line.is_empty() {
         let distinct_keys: std::collections::BTreeSet<_> =
             exact_line.iter().map(|f| distinct_finding_key(f)).collect();
@@ -742,5 +749,40 @@ fn sanitize_ident(path: &str) -> String {
         format!("f_{trimmed}")
     } else {
         trimmed.to_string()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolve_findings_normalizes_windows_and_posix_path_separators() {
+        let report = r#"{
+            "schema_version": 1,
+            "package": "demo",
+            "findings": [{
+                "id": "input_gap|src\\lib.rs|f|age >= 18|0",
+                "kind": "input_gap",
+                "file": "src\\lib.rs",
+                "line": 4,
+                "column": 5,
+                "item": "f",
+                "code": "age >= 18"
+            }]
+        }"#;
+        let findings = parse_findings(report).unwrap();
+        assert_eq!(
+            resolve_findings(&findings, "src/lib.rs:4").unwrap().len(),
+            1
+        );
+        assert_eq!(
+            resolve_findings(&findings, "src\\lib.rs:4").unwrap().len(),
+            1
+        );
+        assert_eq!(
+            resolve_findings(&findings, "src/lib.rs:4:5").unwrap().len(),
+            1
+        );
     }
 }

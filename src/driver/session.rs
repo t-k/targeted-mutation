@@ -475,6 +475,7 @@ impl Session {
                 lhs,
                 rhs,
                 gap: operator,
+                guarded_ne,
             } => {
                 let op = *op;
                 let mut merged = Obs::default();
@@ -552,6 +553,17 @@ impl Session {
                     });
                 }
                 let mut cmp_plan = plan::plan_cmp(op, &merged, domain);
+                if *guarded_ne
+                    && matches!(
+                        cmp_plan.gap,
+                        Some(plan::InputGap::EqualNeverObserved { .. })
+                    )
+                {
+                    // An enclosing `if lhs != rhs` guarantees equality is unreachable here,
+                    // so `>` <-> `>=` and `<` <-> `<=` are equivalent and proposing `lhs == rhs`
+                    // would be an impossible test input.
+                    cmp_plan.gap = None;
+                }
                 if let Some((reach, number, is_rhs)) = against
                     && let Some(gap) = cmp_plan.gap.take()
                 {

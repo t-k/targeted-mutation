@@ -465,11 +465,14 @@ pub fn run_packages_each_with(
     let selected = if names.is_empty() {
         all.clone()
     } else {
-        names.iter().cloned().collect()
+        let mut resolved = BTreeSet::new();
+        for spec in names {
+            let pkg = find_package(&metadata.packages, spec)
+                .ok_or_else(|| anyhow!("no package `{spec}` in the workspace"))?;
+            resolved.insert(pkg.name.clone());
+        }
+        resolved
     };
-    if let Some(unknown) = selected.difference(&all).next() {
-        bail!("no package `{unknown}` in the workspace");
-    }
     if !options.lines.is_empty() {
         let selected_pkgs: Vec<&Package> = metadata
             .packages
@@ -1530,7 +1533,17 @@ fn run_package_inner(
     let mut disabled: HashSet<u32> = HashSet::new();
     let mut repairs = BTreeMap::new();
     let build_target = work_directory(&work, "target")?;
-    let target_flags = test_build_flags(&test_packages, selection, &workspace, &options.cargo);
+    let virtual_workspace = !metadata
+        .packages
+        .iter()
+        .any(|p| p.manifest_path.parent() == Some(workspace.as_path()));
+    let target_flags = test_build_flags(
+        &test_packages,
+        selection,
+        &workspace,
+        &options.cargo,
+        virtual_workspace,
+    );
     let build_scope = if target_flags.is_some() {
         report::TestBuildScope::SelectedTargets
     } else {
@@ -2464,6 +2477,25 @@ fn run_package_inner(
             }));
         }
     }
+    if options.source_only
+        && !options.doc
+        && options.nextest.is_none()
+        && !session.binaries.is_empty()
+        && session
+            .binaries
+            .iter()
+            .all(|bin| matches!(bin.runner, Runner::Exe(_)) && bin.tests.is_empty())
+    {
+        let doc_hint = if package.targets.iter().any(|t| t.doctest) {
+            " (pass `--doc` to include doc tests)"
+        } else {
+            ""
+        };
+        eprintln!(
+            "tmt: warning: baseline executed 0 tests in `{}`; surviving mutants may be untested{doc_hint}",
+            report::sanitize_inline(&package.name)
+        );
+    }
     if let (Some(checkpoint), Some(identity)) = (&checkpoint, &identity) {
         checkpoint.start(
             identity,
@@ -3232,6 +3264,8 @@ fn run_package_inner(
         let mut skipped_targets = BTreeSet::new();
         // Per file, the code its builds leave out.
         let mut left_out: BTreeMap<&PathBuf, Vec<(usize, usize)>> = BTreeMap::new();
+        let mut error_expr_stats: BTreeMap<String, (usize, usize, Option<String>)> =
+            BTreeMap::new();
         let mut survivors: Vec<(report::Location, Vec<String>)> = vec![];
         progress::track(
             options.progress,
@@ -3304,14 +3338,54 @@ fn run_package_inner(
                             &file.original[mutant.end..]
                         );
                         // `None`: it does not build. Otherwise what stopped it, if anything did.
-                        let attempt = || -> Result<Option<Outcome>> {
+                        let matched_error_expr = match &site.kind {
+                            SiteKind::Body { value, .. } => error_values
+                                .iter()
+                                .find(|expr| value.contains(*expr))
+                                .copied(),
+                            _ => None,
+                        };
+                        let mut attempt = || -> Result<Option<Outcome>> {
                             state.write(
                                 &file.path,
                                 &instrumented(file, &mutated, root_mutant_suffix),
                             )?;
-                            match source_build(&cargo_build()?) {
-                                SourceBuild::Built => run_source_tests(&by_speed).map(Some),
-                                SourceBuild::Refused => Ok(None),
+                            let build_out = cargo_build()?;
+                            match source_build(&build_out) {
+                                SourceBuild::Built => {
+                                    if let Some(expr) = matched_error_expr {
+                                        let entry =
+                                            error_expr_stats.entry(expr.to_string()).or_default();
+                                        entry.0 += 1;
+                                    }
+                                    run_source_tests(&by_speed).map(Some)
+                                }
+                                SourceBuild::Refused => {
+                                    if let Some(expr) = matched_error_expr {
+                                        let entry =
+                                            error_expr_stats.entry(expr.to_string()).or_default();
+                                        entry.1 += 1;
+                                        if entry.2.is_none() {
+                                            let parsed = parse_build_output(
+                                                &String::from_utf8_lossy(&build_out.stdout),
+                                                &[],
+                                            );
+                                            if let Some(first) = parsed.diagnostics.first() {
+                                                let summary = first
+                                                    .lines()
+                                                    .next()
+                                                    .unwrap_or_default()
+                                                    .trim()
+                                                    .to_string();
+                                                entry.2 = Some(format!(
+                                                    "{}:{}: {summary}",
+                                                    file.display, site.line
+                                                ));
+                                            }
+                                        }
+                                    }
+                                    Ok(None)
+                                }
                                 // Nothing is known of the mutant: not one that does not
                                 // compile, and not one to remember as such.
                                 SourceBuild::Failed(why) => {
@@ -3450,6 +3524,18 @@ fn run_package_inner(
         {
             phase.finish_if_complete()?;
         }
+        for (expr, (built_count, refused_count, first_diag)) in error_expr_stats {
+            if built_count == 0 && refused_count > 0 {
+                let detail = first_diag
+                    .as_deref()
+                    .map(|d| format!(" (e.g. {})", report::sanitize_inline(d)))
+                    .unwrap_or_default();
+                eprintln!(
+                    "tmt: warning: --error expression `{}` failed to compile at all {refused_count} candidate site(s){detail}",
+                    report::sanitize_inline(&expr)
+                );
+            }
+        }
         for (at, survivors) in survivors {
             finding_run_survivors.push(survivors.len());
             report.findings.push(Finding::Survivor {
@@ -3564,7 +3650,56 @@ fn run_package_inner(
                             write(file, text, root_mutant_suffix)?;
                         }
                         Ok(match source_build(&cargo_build()?) {
-                            SourceBuild::Built => Some(run_source_tests(&by_speed)?),
+                            SourceBuild::Built => {
+                                // Check that reverting the change did not silently remove
+                                // any baseline test (for example, undoing `pub mod foo;`).
+                                let mut removed_tests = Vec::new();
+                                for bin in &by_speed {
+                                    match &bin.runner {
+                                        Runner::Exe(exe) if !bin.tests.is_empty() => {
+                                            let current = list_tests(
+                                                exe,
+                                                &bin.cwd,
+                                                &bin.git_ceiling,
+                                                false,
+                                                false,
+                                                bin.work_lock.as_deref(),
+                                            )?;
+                                            for t in &bin.tests {
+                                                if !current.contains(t) {
+                                                    removed_tests.push(t.clone());
+                                                }
+                                            }
+                                        }
+                                        Runner::Isolated {
+                                            exe, test, ignored, ..
+                                        } => {
+                                            let current = list_tests(
+                                                exe,
+                                                &bin.cwd,
+                                                &bin.git_ceiling,
+                                                *ignored,
+                                                false,
+                                                bin.work_lock.as_deref(),
+                                            )?;
+                                            if !current.contains(test) {
+                                                removed_tests.push(test.clone());
+                                            }
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                                if !removed_tests.is_empty() {
+                                    session.note(&format!(
+                                        "reverting this change removed {} baseline test(s) (e.g. `{}`); marking revert as not evaluated",
+                                        removed_tests.len(),
+                                        report::sanitize_inline(&removed_tests[0])
+                                    ));
+                                    Some(Outcome::Unable)
+                                } else {
+                                    Some(run_source_tests(&by_speed)?)
+                                }
+                            }
                             SourceBuild::Refused => None,
                             SourceBuild::Failed(why) => {
                                 session.note(&format!(
@@ -4507,11 +4642,19 @@ fn run_package_inner(
     name_findings(&mut report.findings, &places);
 
     // 8. Findings the user has already dealt with.
+    // Match `Report::record_evaluation`: any partial/incomplete evaluation must preserve
+    // existing baseline entries rather than treating unbuilt/skipped/unevaluated sites as resolved.
     let evaluation_incomplete = report.interrupted
+        || report.skipped_sites > 0
+        || report.mutants_not_built > 0
         || report.mutants_not_evaluated > 0
         || report.timeout_rechecks.unconfirmed > 0
         || (report.analysis.source_only && report.mutants_timed_out > 0)
-        || (report.mutants_run == 0 && (report.sites > 0 || !report.unreached.is_empty()));
+        || (report.mutants_run == 0 && (report.sites > 0 || !report.unreached.is_empty()))
+        || report
+            .skipped
+            .iter()
+            .any(|s| s.reason == report::SkipReason::UnparseableSource);
     let preserve_all_existing =
         options.shard.is_some() || options.test_selection.is_narrowing() || evaluation_incomplete;
     let partial_scope =
@@ -4574,9 +4717,31 @@ fn validate_package_options(options: &Options) -> Result<Vec<&str>> {
         if !cfg!(unix) {
             bail!("the nextest runner is available on Unix");
         }
-        if !options.source_only || options.doc || selection.enabled() {
+        if !options.source_only {
+            bail!("--test-tool nextest requires --source-only");
+        }
+        if options.doc {
+            bail!("--test-tool nextest cannot be combined with --doc");
+        }
+        if selection.enabled() {
+            let mut conflicts = Vec::new();
+            if selection.wrapper.is_some() {
+                conflicts.push("--test-wrapper");
+            }
+            if selection.has_target_filters() {
+                conflicts.push("--lib/--bins/--test/--test-target");
+            }
+            if !selection.include.is_empty()
+                || !selection.filter.is_empty()
+                || !selection.exclude.is_empty()
+                || selection.include_ignored
+                || selection.isolate
+            {
+                conflicts.push("libtest test selection/isolation flags");
+            }
             bail!(
-                "--test-tool nextest requires --source-only; select tests through the nextest profile"
+                "--test-tool nextest cannot be combined with {} (select tests through the nextest profile)",
+                conflicts.join(", ")
             );
         }
     }

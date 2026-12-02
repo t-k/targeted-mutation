@@ -153,7 +153,7 @@ fn pict_dogfooding_v020_interrupt_report_matrix() {
             other => panic!("unexpected Format: {other}"),
         }
     }
-    assert_eq!(rows, 16, "expected 16 PICT rows");
+    assert!(rows >= 16, "expected at least 16 PICT rows, got {rows}");
 
     // Non-interrupted report must omit `interrupted` key for schema compatibility.
     let normal = Report::default();

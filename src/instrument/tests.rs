@@ -4341,3 +4341,72 @@ pub fn f(x: f64, y: f64) -> f64 {
         ]
     );
 }
+
+#[test]
+fn guarded_ne_marks_inner_comparison_and_skips_unreachable_equality_mutant() {
+    let source = r#"
+pub fn cmp(a: u64, b: u64) -> bool {
+    if a != b {
+        return a > b;
+    }
+    a > b
+}
+"#;
+    let found = discover(source, 0).unwrap();
+    let gt_sites: Vec<_> = found.sites.iter().filter(|s| s.text == "a > b").collect();
+    assert_eq!(gt_sites.len(), 2);
+    assert!(matches!(
+        gt_sites[0].kind,
+        SiteKind::Cmp {
+            guarded_ne: true,
+            ..
+        }
+    ));
+    assert!(matches!(
+        gt_sites[1].kind,
+        SiteKind::Cmp {
+            guarded_ne: false,
+            ..
+        }
+    ));
+    let guarded_mutants: Vec<_> = source_mutants(gt_sites[0])
+        .into_iter()
+        .map(|m| m.into)
+        .collect();
+    assert!(
+        !guarded_mutants.iter().any(|m| m == ">="),
+        "{guarded_mutants:?}"
+    );
+    assert!(
+        guarded_mutants.iter().any(|m| m == "<"),
+        "{guarded_mutants:?}"
+    );
+    let unguarded_mutants: Vec<_> = source_mutants(gt_sites[1])
+        .into_iter()
+        .map(|m| m.into)
+        .collect();
+    assert!(
+        unguarded_mutants.iter().any(|m| m == ">="),
+        "{unguarded_mutants:?}"
+    );
+}
+
+#[test]
+fn zero_arg_constant_result_functions_do_not_register_return_probe() {
+    let source = r#"
+pub fn always_true() -> bool { true }
+pub fn always_false() -> bool { false }
+pub fn always_none() -> Option<u32> { None }
+pub fn with_arg(x: bool) -> bool { x }
+"#;
+    let found = discover(source, 0).unwrap();
+    let return_names: Vec<&str> = found
+        .sites
+        .iter()
+        .filter_map(|s| match &s.kind {
+            SiteKind::Return { name, .. } => Some(name.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(return_names, vec!["with_arg"]);
+}

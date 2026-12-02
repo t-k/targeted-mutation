@@ -707,6 +707,25 @@ pub fn write_scoped(
             .cloned()
             .or(matching_unscoped_reason)
             .unwrap_or_default();
+        // On partial updates, preserve previously accepted survivors for the same finding
+        // (when its static metadata still matches) so a shard or filtered run does not drop
+        // already-accepted variants that were not evaluated in this run.
+        let mut survivors = finding.survivors().to_vec();
+        if partial.is_some()
+            && let Some(prev) = by_key.get(&key)
+            && prev.kind == finding.kind()
+            && prev.file == at.file
+            && prev.item == at.item
+            && prev.code == at.code
+        {
+            let mut merged = prev.survivors.clone();
+            for s in survivors {
+                if !merged.contains(&s) {
+                    merged.push(s);
+                }
+            }
+            survivors = merged;
+        }
         by_key.insert(
             key,
             BaselineEntry {
@@ -718,7 +737,7 @@ pub fn write_scoped(
                 line: Some(at.line),
                 item: at.item.clone(),
                 code: at.code.clone(),
-                survivors: finding.survivors().to_vec(),
+                survivors,
                 reason,
             },
         );
@@ -1877,6 +1896,50 @@ fn f() {
             }
         }
         assert!(rows >= 8, "expected at least the 8 mandatory seed rows");
+
+        // Partial update preserves previously accepted survivors on the same finding ID.
+        let shard_path = dir.join("shard-merge.json");
+        let both = make_finding(
+            "assertion_gap|src/lib.rs|f|a < b|0",
+            "src/lib.rs",
+            "a < b",
+            &["`a <= b`", "`a != b`"],
+        );
+        write_scoped(
+            &shard_path,
+            "pkg",
+            "",
+            std::slice::from_ref(&both),
+            None,
+            Some("pkg"),
+        )
+        .unwrap();
+        let partial_one = make_finding(
+            "assertion_gap|src/lib.rs|f|a < b|0",
+            "src/lib.rs",
+            "a < b",
+            &["`a <= b`"],
+        );
+        let partial_scope = PartialScope {
+            scope: None,
+            exclude_files: &[],
+            preserve_all_existing: true,
+        };
+        write_scoped(
+            &shard_path,
+            "pkg",
+            "",
+            std::slice::from_ref(&partial_one),
+            Some(&partial_scope),
+            Some("pkg"),
+        )
+        .unwrap();
+        let reloaded = load(&shard_path).unwrap();
+        assert_eq!(
+            reloaded.check_in_package("pkg", &both),
+            BaselineMatch::Suppressed
+        );
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

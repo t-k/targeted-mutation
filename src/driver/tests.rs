@@ -370,6 +370,7 @@ fn test_build_scope_preserves_cargo_target_eligibility() {
                 all_features: all,
                 ..CargoConfig::default()
             },
+            false,
         )
     };
     assert_eq!(
@@ -1588,6 +1589,7 @@ fn work_copy_log_follows_every_write() {
     fs::remove_dir_all(&dir).unwrap();
 }
 
+#[cfg(unix)]
 #[test]
 fn sync_copies_what_is_not_up_to_date_and_nothing_else() {
     let dir = scratch("copy-sync");
@@ -2928,6 +2930,7 @@ fn test_selection_matches_pict_table() {
             &sel,
             Path::new("workspace"),
             &CargoConfig::default(),
+            false,
         );
         match selector {
             "none" => assert_eq!(build_flags, None, "{row}"),
@@ -4089,8 +4092,25 @@ fn validate_target_selection_checks_every_test_target_and_hints_non_test_targets
             features: vec!["contract".to_string()],
             ..Default::default()
         },
+        true,
     );
     assert_eq!(flags, Some(vec!["--test=contract".to_string()]));
+
+    // Non-virtual workspace (root package exists): unqualified `-F contract` is not assumed for a child member.
+    let non_virtual_flags = test_build_flags(
+        &[&pkg],
+        &TestSelection {
+            integration_tests: vec!["contract".to_string()],
+            ..Default::default()
+        },
+        Path::new("ws"),
+        &CargoConfig {
+            features: vec!["contract".to_string()],
+            ..Default::default()
+        },
+        false,
+    );
+    assert_eq!(non_virtual_flags, None);
 }
 
 #[test]
@@ -4125,14 +4145,61 @@ fn dependents_and_cargo_spec_separate_external_same_name_path_dependency() {
         manifest_path: PathBuf::from("/repo/viewer/Cargo.toml"),
         targets: vec![],
     };
-    let packages = [ws_core, ws_app, ws_viewer];
+    let ws_registry = Package {
+        name: "ws-reg".to_string(),
+        version: "0.0.0".to_string(),
+        dependencies: vec![Dependency {
+            name: "ws-core".to_string(),
+            path: None,
+        }],
+        features: BTreeMap::new(),
+        manifest_path: PathBuf::from("/repo/reg/Cargo.toml"),
+        targets: vec![],
+    };
+    let packages = [ws_core, ws_app, ws_viewer, ws_registry];
 
     assert_eq!(dependents_of("ws-core", &packages), vec!["ws-app"]);
     assert_eq!(packages[0].cargo_spec(&packages), "ws-core@0.0.0");
     assert_eq!(packages[1].cargo_spec(&packages), "ws-app");
+    // Even without any path dependencies at all, a same-name registry dep must not match.
+    let reg_only = [
+        Package {
+            name: "ws-core".to_string(),
+            version: "0.0.0".to_string(),
+            dependencies: vec![],
+            features: BTreeMap::new(),
+            manifest_path: PathBuf::from("/repo/core/Cargo.toml"),
+            targets: vec![],
+        },
+        Package {
+            name: "ws-reg".to_string(),
+            version: "0.0.0".to_string(),
+            dependencies: vec![Dependency {
+                name: "ws-core".to_string(),
+                path: None,
+            }],
+            features: BTreeMap::new(),
+            manifest_path: PathBuf::from("/repo/reg/Cargo.toml"),
+            targets: vec![],
+        },
+    ];
+    assert!(dependents_of("ws-core", &reg_only).is_empty());
+    assert_eq!(reg_only[0].cargo_spec(&reg_only), "ws-core@0.0.0");
     assert_eq!(
         find_package(&packages, "ws-core@0.0.0").map(|p| p.name.as_str()),
         Some("ws-core")
     );
     assert!(find_package(&packages, "ws-core@9.0.0").is_none());
+}
+
+#[test]
+fn comparable_path_normalizes_windows_verbatim_separators_and_drive_case() {
+    assert_eq!(
+        comparable_path(Path::new(r"\\?\C:\review-app\src\lib.rs")),
+        comparable_path(Path::new(r"c:\review-app\src\lib.rs"))
+    );
+    assert_eq!(
+        comparable_path(Path::new(r"\\?\Z:\review\win-source\src\lib.rs")),
+        comparable_path(Path::new("z:/review/win-source/src/lib.rs"))
+    );
 }

@@ -14,16 +14,20 @@ lean formal/lean/Planner.lean
 
 ## PICT combinatorial tables (`formal/pict/`)
 
-3-way covering arrays generated from PICT models and replayed in Rust tests (`tests/data/*.pict.tsv`):
+Combinatorial covering arrays generated from PICT models (with mandatory seed rows verified by `pict-check`) and replayed in Rust tests (`tests/data/*.pict.tsv`):
 
-| Model | Scope |
-|---|---|
-| `planner.pict` | Comparison operator, observation shape, literal position, and type range (`plan::tests::pict_table`) |
-| `workcopy.pict` | Previous file state, user edits, and instrumentation decisions (`driver::tests::work_copy_table`) |
-| `slice_ends.pict` | Sequence receiver shapes and observed lengths (`tests/e2e.rs::slice_end_table`) |
-| `unpinned_calls.pict` | Test call contexts, argument shapes, and function kinds (`witness::assertions::tests::pict_table`) |
-| `reverts.pict` | Diff hunks, test-only edits, and `cfg`-disabled code (`reverts::tests`) |
-| `output-fixture.pict` & `output-destinations.pict` | Staged output fixture ownership, replacements, and case/path conflicts (`output_fixture::tests`) |
+| Model | Order | Scope |
+|---|---|---|
+| `planner.pict` | 3-way | Comparison operator, observation shape, literal position, and type range (`plan::tests::pict_table`) |
+| `workcopy.pict` | 3-way | Previous file state, user edits, and instrumentation decisions (`driver::tests::work_copy_table`) |
+| `reverts.pict` | 3-way | Diff hunks, test-only edits, and `cfg`-disabled code (`reverts::tests`) |
+| `output-fixture.pict` | 3-way | Staged output fixture ownership and crash recovery (`output_fixture::tests`) |
+| `proptest_persistence.pict` | 3-way | Proptest persistence suppression policy (`driver::tests::proptest_persistence_policy_matches_pict_table`) |
+| `slice_ends.pict` | 2-way | Sequence receiver shapes and observed lengths (`tests/e2e.rs::slice_end_table`) |
+| `unpinned_calls.pict` | 2-way | Test call contexts, argument shapes, and function kinds (`witness::assertions::tests::pict_table`) |
+| `output-destinations.pict` | 2-way | Staged output fixture destination conflicts (`output_fixture::tests`) |
+| `dogfooding.pict` | 2-way | Suppression and exclusion matrix (`tests/e2e.rs`) |
+| `report_evaluation.pict` | 2-way | Report evaluation and exit code matrix (`report::tests`, `tests`) |
 
 ```sh
 pict formal/pict/planner.pict /o:3 /e:formal/pict/planner.seed.tsv > tests/data/planner.pict.tsv
