@@ -728,6 +728,30 @@ impl Default for Report {
 }
 
 impl Report {
+    /// Whether this report is incomplete (`Partial` or `NoMutantsExecuted`), meaning
+    /// existing baseline entries must not be pruned as resolved.
+    pub(crate) fn is_incomplete_evaluation(&self) -> bool {
+        if self.mutants_run == 0 {
+            !(!self.interrupted
+                && self.sites == 0
+                && self.skipped.is_empty()
+                && self.mutants_not_built == 0
+                && self.mutants_not_evaluated == 0)
+        } else {
+            self.interrupted
+                || self.mutants_not_built > 0
+                || self.mutants_not_evaluated > 0
+                || self.skipped_sites > 0
+                || self.timeout_rechecks.unconfirmed > 0
+                || self.survivor_breakdown.unchanged_not_compared > 0
+                || (self.analysis.source_only && self.mutants_timed_out > 0)
+                || self
+                    .skipped
+                    .iter()
+                    .any(|entry| entry.reason == SkipReason::UnparseableSource)
+        }
+    }
+
     pub(crate) fn record_evaluation(&mut self) {
         self.evaluation = if self.mutants_run == 0 {
             if !self.interrupted
@@ -740,18 +764,7 @@ impl Report {
             } else {
                 Some(Evaluation::NoMutantsExecuted)
             }
-        } else if self.interrupted
-            || self.mutants_not_built > 0
-            || self.mutants_not_evaluated > 0
-            || self.skipped_sites > 0
-            || self.timeout_rechecks.unconfirmed > 0
-            || self.survivor_breakdown.unchanged_not_compared > 0
-            || (self.analysis.source_only && self.mutants_timed_out > 0)
-            || self
-                .skipped
-                .iter()
-                .any(|entry| entry.reason == SkipReason::UnparseableSource)
-        {
+        } else if self.is_incomplete_evaluation() {
             Some(Evaluation::Partial)
         } else {
             None

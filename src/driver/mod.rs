@@ -2267,32 +2267,57 @@ fn run_package_inner(
                     )
                     .into());
                 }
-                if let Runner::Exe(exe) = &bin.runner {
-                    bin.tests = match list_tests(
-                        exe,
-                        &bin.cwd,
-                        &work,
-                        false,
-                        false,
-                        work_lock.as_deref(),
-                    ) {
-                        Ok(tests) => tests,
-                        Err(err)
-                            if crate::interrupt::is_interrupted()
-                                || crate::interrupt::is_interrupted_err(&err) =>
-                        {
-                            return Err(err);
-                        }
-                        Err(err) => {
-                            return Err(make_baseline_failure(
-                                baseline_stage,
-                                "failed to list baseline tests",
-                                exe.clone(),
-                                format!("{err:#}"),
-                            )
-                            .into());
-                        }
-                    };
+                match &bin.runner {
+                    Runner::Exe(exe) => {
+                        let all = match list_tests(
+                            exe,
+                            &bin.cwd,
+                            &work,
+                            false,
+                            false,
+                            work_lock.as_deref(),
+                        ) {
+                            Ok(tests) => tests,
+                            Err(err)
+                                if crate::interrupt::is_interrupted()
+                                    || crate::interrupt::is_interrupted_err(&err) =>
+                            {
+                                return Err(err);
+                            }
+                            Err(err) => {
+                                return Err(make_baseline_failure(
+                                    baseline_stage,
+                                    "failed to list baseline tests",
+                                    exe.clone(),
+                                    format!("{err:#}"),
+                                )
+                                .into());
+                            }
+                        };
+                        let ignored =
+                            list_tests(exe, &bin.cwd, &work, true, false, work_lock.as_deref())
+                                .unwrap_or_default();
+                        bin.tests = all.difference(&ignored).cloned().collect();
+                    }
+                    Runner::Nextest {
+                        copy,
+                        target_dir,
+                        profile,
+                        opt_level,
+                        flags,
+                    } => {
+                        bin.tests = list_nextest_tests(
+                            copy,
+                            target_dir,
+                            profile.as_deref(),
+                            *opt_level,
+                            flags,
+                            &work,
+                            work_lock.as_deref(),
+                        )
+                        .unwrap_or_default();
+                    }
+                    _ => {}
                 }
                 if let Ok(mut timings) = completed_timings.lock() {
                     timings.push(report::BaselineTimingEntry {
@@ -3328,6 +3353,14 @@ fn run_package_inner(
                         }
                         continue;
                     }
+                    let matched_error_expr = match &site.kind {
+                        SiteKind::Body { value, .. } => error_values
+                            .iter()
+                            .find(|expr| *value == **expr || *value == format!("Err({expr})"))
+                            .copied(),
+                        _ => None,
+                    };
+                    let mut refusal_diag: Option<String> = None;
                     let outcome = if let Some(cached) = cached {
                         cached
                     } else {
@@ -3338,13 +3371,6 @@ fn run_package_inner(
                             &file.original[mutant.end..]
                         );
                         // `None`: it does not build. Otherwise what stopped it, if anything did.
-                        let matched_error_expr = match &site.kind {
-                            SiteKind::Body { value, .. } => error_values
-                                .iter()
-                                .find(|expr| value.contains(*expr))
-                                .copied(),
-                            _ => None,
-                        };
                         let mut attempt = || -> Result<Option<Outcome>> {
                             state.write(
                                 &file.path,
@@ -3352,36 +3378,24 @@ fn run_package_inner(
                             )?;
                             let build_out = cargo_build()?;
                             match source_build(&build_out) {
-                                SourceBuild::Built => {
-                                    if let Some(expr) = matched_error_expr {
-                                        let entry =
-                                            error_expr_stats.entry(expr.to_string()).or_default();
-                                        entry.0 += 1;
-                                    }
-                                    run_source_tests(&by_speed).map(Some)
-                                }
+                                SourceBuild::Built => run_source_tests(&by_speed).map(Some),
                                 SourceBuild::Refused => {
-                                    if let Some(expr) = matched_error_expr {
-                                        let entry =
-                                            error_expr_stats.entry(expr.to_string()).or_default();
-                                        entry.1 += 1;
-                                        if entry.2.is_none() {
-                                            let parsed = parse_build_output(
-                                                &String::from_utf8_lossy(&build_out.stdout),
-                                                &[],
-                                            );
-                                            if let Some(first) = parsed.diagnostics.first() {
-                                                let summary = first
-                                                    .lines()
-                                                    .next()
-                                                    .unwrap_or_default()
-                                                    .trim()
-                                                    .to_string();
-                                                entry.2 = Some(format!(
-                                                    "{}:{}: {summary}",
-                                                    file.display, site.line
-                                                ));
-                                            }
+                                    if matched_error_expr.is_some() {
+                                        let parsed = parse_build_output(
+                                            &String::from_utf8_lossy(&build_out.stdout),
+                                            &[],
+                                        );
+                                        if let Some(first) = parsed.diagnostics.first() {
+                                            let summary = first
+                                                .lines()
+                                                .next()
+                                                .unwrap_or_default()
+                                                .trim()
+                                                .to_string();
+                                            refusal_diag = Some(format!(
+                                                "{}:{}: {summary}",
+                                                file.display, site.line
+                                            ));
                                         }
                                     }
                                     Ok(None)
@@ -3433,6 +3447,21 @@ fn run_package_inner(
                         }
                         outcome
                     };
+                    if let Some(expr) = matched_error_expr {
+                        let entry = error_expr_stats.entry(expr.to_string()).or_default();
+                        match outcome {
+                            None => {
+                                entry.1 += 1;
+                                if entry.2.is_none() {
+                                    entry.2 = refusal_diag;
+                                }
+                            }
+                            Some(Outcome::Unable) => {}
+                            Some(_) => {
+                                entry.0 += 1;
+                            }
+                        }
+                    }
                     let progress_outcome = outcome.map_or(progress::Outcome::Unable, Into::into);
                     if was_cached {
                         progress.complete_cached(progress_outcome);
@@ -3657,7 +3686,7 @@ fn run_package_inner(
                                 for bin in &by_speed {
                                     match &bin.runner {
                                         Runner::Exe(exe) if !bin.tests.is_empty() => {
-                                            let current = list_tests(
+                                            let current_all = list_tests(
                                                 exe,
                                                 &bin.cwd,
                                                 &bin.git_ceiling,
@@ -3665,8 +3694,19 @@ fn run_package_inner(
                                                 false,
                                                 bin.work_lock.as_deref(),
                                             )?;
+                                            let current_ignored = list_tests(
+                                                exe,
+                                                &bin.cwd,
+                                                &bin.git_ceiling,
+                                                true,
+                                                false,
+                                                bin.work_lock.as_deref(),
+                                            )
+                                            .unwrap_or_default();
                                             for t in &bin.tests {
-                                                if !current.contains(t) {
+                                                if !current_all.contains(t)
+                                                    || current_ignored.contains(t)
+                                                {
                                                     removed_tests.push(t.clone());
                                                 }
                                             }
@@ -3684,6 +3724,28 @@ fn run_package_inner(
                                             )?;
                                             if !current.contains(test) {
                                                 removed_tests.push(test.clone());
+                                            }
+                                        }
+                                        Runner::Nextest {
+                                            copy,
+                                            target_dir,
+                                            profile,
+                                            opt_level,
+                                            flags,
+                                        } if !bin.tests.is_empty() => {
+                                            let current = list_nextest_tests(
+                                                copy,
+                                                target_dir,
+                                                profile.as_deref(),
+                                                *opt_level,
+                                                flags,
+                                                &bin.git_ceiling,
+                                                bin.work_lock.as_deref(),
+                                            )?;
+                                            for t in &bin.tests {
+                                                if !current.contains(t) {
+                                                    removed_tests.push(t.clone());
+                                                }
                                             }
                                         }
                                         _ => {}
@@ -4644,19 +4706,9 @@ fn run_package_inner(
     // 8. Findings the user has already dealt with.
     // Match `Report::record_evaluation`: any partial/incomplete evaluation must preserve
     // existing baseline entries rather than treating unbuilt/skipped/unevaluated sites as resolved.
-    let evaluation_incomplete = report.interrupted
-        || report.skipped_sites > 0
-        || report.mutants_not_built > 0
-        || report.mutants_not_evaluated > 0
-        || report.timeout_rechecks.unconfirmed > 0
-        || (report.analysis.source_only && report.mutants_timed_out > 0)
-        || (report.mutants_run == 0 && (report.sites > 0 || !report.unreached.is_empty()))
-        || report
-            .skipped
-            .iter()
-            .any(|s| s.reason == report::SkipReason::UnparseableSource);
-    let preserve_all_existing =
-        options.shard.is_some() || options.test_selection.is_narrowing() || evaluation_incomplete;
+    let preserve_all_existing = options.shard.is_some()
+        || options.test_selection.is_narrowing()
+        || report.is_incomplete_evaluation();
     let partial_scope =
         (is_partial_scope || preserve_all_existing).then(|| crate::baseline::PartialScope {
             scope: scope.as_ref(),

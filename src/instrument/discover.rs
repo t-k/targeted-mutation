@@ -3250,7 +3250,7 @@ fn is_pure_guard_operand(expr: &syn::Expr) -> bool {
         }
         syn::Expr::Unary(u) => {
             u.attrs.is_empty()
-                && matches!(u.op, syn::UnOp::Deref(_) | syn::UnOp::Neg(_))
+                && matches!(u.op, syn::UnOp::Neg(_))
                 && is_pure_guard_operand(&u.expr)
         }
         _ => false,

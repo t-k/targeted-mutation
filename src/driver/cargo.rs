@@ -648,10 +648,22 @@ pub(super) fn dependency_file(artifact: &Path) -> Option<String> {
         .or_else(|| fs::read_to_string(artifact.with_extension("d")).ok())
 }
 
-/// Normalizes a path for cross-platform identity comparisons (dep-info vs Cargo metadata):
-/// strips Windows verbatim `\\?\` prefixes, unifies separators to `/`, lowercases a leading
-/// Windows drive letter, and resolves `.` / `..`.
+/// Normalizes a path for cross-platform identity comparisons (dep-info vs Cargo metadata).
+/// On Windows, strips verbatim `\\?\` prefixes, unifies separators to `/`, and lowercases
+/// a leading drive letter; on Unix, preserves native `\` bytes in filenames.
 pub(super) fn comparable_path(path: &Path) -> PathBuf {
+    #[cfg(windows)]
+    {
+        comparable_path_windows(path)
+    }
+    #[cfg(not(windows))]
+    {
+        normalize(path)
+    }
+}
+
+#[cfg(any(windows, test))]
+pub(super) fn comparable_path_windows(path: &Path) -> PathBuf {
     let raw = path.to_string_lossy();
     let stripped = if let Some(rest) = raw.strip_prefix(r"\\?\UNC\") {
         format!("//{rest}")

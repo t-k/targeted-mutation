@@ -1247,7 +1247,7 @@ fn report_exit_with_reason(
     result: &report::Report,
     ignore_likely_equivalent: bool,
 ) -> (u8, &'static str) {
-    if result.interrupted || targeted_mutation::interrupt::is_interrupted() {
+    if result.interrupted {
         (targeted_mutation::interrupt::exit_code(), "interrupted")
     } else if incomplete_source_run(result) {
         (3, "incomplete_evaluation")

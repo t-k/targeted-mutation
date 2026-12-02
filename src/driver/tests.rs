@@ -4195,11 +4195,16 @@ fn dependents_and_cargo_spec_separate_external_same_name_path_dependency() {
 #[test]
 fn comparable_path_normalizes_windows_verbatim_separators_and_drive_case() {
     assert_eq!(
-        comparable_path(Path::new(r"\\?\C:\review-app\src\lib.rs")),
-        comparable_path(Path::new(r"c:\review-app\src\lib.rs"))
+        comparable_path_windows(Path::new(r"\\?\C:\review-app\src\lib.rs")),
+        comparable_path_windows(Path::new(r"c:\review-app\src\lib.rs"))
     );
     assert_eq!(
-        comparable_path(Path::new(r"\\?\Z:\review\win-source\src\lib.rs")),
-        comparable_path(Path::new("z:/review/win-source/src/lib.rs"))
+        comparable_path_windows(Path::new(r"\\?\Z:\review\win-source\src\lib.rs")),
+        comparable_path_windows(Path::new("z:/review/win-source/src/lib.rs"))
+    );
+    #[cfg(unix)]
+    assert_ne!(
+        comparable_path(Path::new(r"a\b.rs")),
+        comparable_path(Path::new("a/b.rs"))
     );
 }

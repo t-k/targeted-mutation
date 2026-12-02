@@ -434,6 +434,51 @@ pub(super) fn list_tests(
     Ok(parse_test_list(&String::from_utf8_lossy(&listing.stdout)))
 }
 
+/// Lists the runnable tests selected by `cargo nextest list` (excluding ignored tests).
+pub(super) fn list_nextest_tests(
+    copy: &Path,
+    target_dir: &Path,
+    profile: Option<&str>,
+    opt_level: Option<u8>,
+    flags: &[String],
+    git_ceiling: &Path,
+    work_lock: Option<&WorkLock>,
+) -> Result<BTreeSet<String>> {
+    let mut cmd = Command::new("cargo");
+    cmd.args([
+        "nextest",
+        "list",
+        "--list-type",
+        "full",
+        "--message-format",
+        "terse",
+        "--color",
+        "never",
+    ]);
+    if let Some(profile) = profile {
+        cmd.args(["--profile", profile]);
+    }
+    cmd.args(flags)
+        .current_dir(copy)
+        .env("CARGO_TARGET_DIR", target_dir)
+        .env("CARGO_BUILD_BUILD_DIR", target_dir)
+        .envs(profile_env(opt_level));
+    isolate_copy_command(&mut cmd, git_ceiling);
+    if let Some(lock) = work_lock {
+        lock.retain_for(&mut cmd);
+    }
+    let output = output_interruptible(&mut cmd).context("listing tests with cargo nextest")?;
+    if !output.status.success() {
+        return Ok(BTreeSet::new());
+    }
+    Ok(String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .map(str::to_owned)
+        .collect())
+}
+
 /// Overflow checks and debug assertions stay as the profile has them.
 pub(super) fn profile_env(opt_level: Option<u8>) -> Vec<(&'static str, String)> {
     opt_level.map_or(vec![], |level| {
