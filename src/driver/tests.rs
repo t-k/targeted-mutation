@@ -2063,24 +2063,33 @@ fn a_build_that_failed_is_not_code_the_compiler_refused() {
         stderr: stderr.as_bytes().to_vec(),
     };
     let refusal = r#"{"reason":"compiler-message","message":{"level":"error","message":"mismatched types","rendered":"error: mismatched types","spans":[{"file_name":"src/lib.rs","byte_start":10,"line_start":2,"is_primary":true}]}}"#;
+    // Whether a file the compiler names (relative to the workspace) is one this build
+    // changed.
+    let lib = |file: &Path| file == Path::new("src/lib.rs");
     let warning = r#"{"reason":"compiler-message","message":{"level":"warning","message":"unused","rendered":"warning: unused","spans":[]}}"#;
     // A wait status: exit code 101 is 101 << 8, a signal is its number.
-    assert_eq!(source_build(&output(0, warning, "")), SourceBuild::Built);
     assert_eq!(
-        source_build(&output(101 << 8, refusal, "error: could not compile")),
+        source_build(&output(0, warning, ""), &lib),
+        SourceBuild::Built
+    );
+    assert_eq!(
+        source_build(&output(101 << 8, refusal, "error: could not compile"), &lib),
         SourceBuild::Refused
     );
     // Ended badly with nothing said against the code: killed, or cargo itself failed.
-    let killed = source_build(&output(9, warning, "Compiling x\nlast words"));
+    let killed = source_build(&output(9, warning, "Compiling x\nlast words"), &lib);
     assert!(
         matches!(&killed, SourceBuild::Failed(why) if why.contains("last words")),
         "{killed:?}"
     );
-    let cargo = source_build(&output(
-        101 << 8,
-        "",
-        "error: failed to open lock\nno space left on device",
-    ));
+    let cargo = source_build(
+        &output(
+            101 << 8,
+            "",
+            "error: failed to open lock\nno space left on device",
+        ),
+        &lib,
+    );
     assert!(
         matches!(&cargo, SourceBuild::Failed(why) if why.contains("no space left")),
         "{cargo:?}"
@@ -2107,9 +2116,12 @@ fn a_build_that_failed_is_not_code_the_compiler_refused() {
         elsewhere("/rustc/0123/library/core/src/lib.rs"),
         elsewhere("/home/u/.cargo/registry/src/x/lib.rs"),
         elsewhere("<anon>"),
+        // A file of the workspace that this build did not change: an error there is
+        // not about the change (a read failing at an unchanged `include_bytes!`).
+        elsewhere("src/other.rs"),
         secondary_only.to_owned(),
     ] {
-        let built = source_build(&output(101 << 8, &stdout, "error: could not compile"));
+        let built = source_build(&output(101 << 8, &stdout, "error: could not compile"), &lib);
         assert!(
             matches!(built, SourceBuild::Failed(_)),
             "{stdout}: {built:?}"
@@ -2121,7 +2133,7 @@ fn a_build_that_failed_is_not_code_the_compiler_refused() {
         spanless("aborting due to 1 previous error")
     );
     assert_eq!(
-        source_build(&output(101 << 8, &mixed, "")),
+        source_build(&output(101 << 8, &mixed, ""), &lib),
         SourceBuild::Refused
     );
 }
@@ -5008,7 +5020,7 @@ impl SimulatedCargo<'_> {
                 "timed_out" => Err(BuildTimedOut(Duration::from_secs(1)).into()),
                 "refused" => Ok(build_output(
                     101,
-                    r#"{"reason":"compiler-message","message":{"level":"error","message":"mismatched types","rendered":"error: mismatched types","spans":[{"file_name":"src/lib.rs","byte_start":1,"line_start":1,"is_primary":true}],"code":null}}"#.to_string(),
+                    r#"{"reason":"compiler-message","message":{"level":"error","message":"mismatched types","rendered":"error: mismatched types","spans":[{"file_name":"src/math.rs","byte_start":1,"line_start":1,"is_primary":true}],"code":null}}"#.to_string(),
                 )),
                 "failed" => Ok(build_output(101, String::new())),
                 "built" => {
@@ -5141,7 +5153,7 @@ fn a_build_of_changed_source_is_built_only_from_the_text_that_was_written() {
             }),
             seen_until: std::cell::Cell::new(disk.now.get()),
         };
-        let changed = ChangedSources::new(&disk);
+        let changed = ChangedSources::new(&disk).within(Path::new("/copy/dep"));
 
         // The baseline: everything is compiled from the original.
         disk.touch(cargo.file, Duration::ZERO);
@@ -5287,6 +5299,43 @@ fn the_limit_of_a_mutant_build_follows_the_longest_build_that_compiled_the_crate
 
 /// A build whose output a helper kept open past the grace is no build of the mutant:
 /// it is counted as failed (never a reason to end the campaign).
+/// A build is refused only by an error in a file it changed: the same error in another
+/// file of the workspace (a read that failed at an unchanged `include_bytes!`) is a
+/// failed build.
+#[cfg(unix)]
+#[test]
+fn a_build_is_refused_only_by_an_error_in_a_file_it_changed() {
+    use std::os::unix::process::ExitStatusExt;
+    let disk = SimulatedDisk::new(Duration::from_nanos(1));
+    let changed = ChangedSources::new(&disk).within(Path::new("/copy"));
+    let roots = BTreeSet::from([PathBuf::from("/copy/src/lib.rs")]);
+    let error_in = |file: &str| {
+        std::process::Output {
+        status: std::process::ExitStatus::from_raw(101 << 8),
+        stdout: format!(
+            r#"{{"reason":"compiler-message","message":{{"level":"error","message":"x","rendered":"error: x","spans":[{{"file_name":"{file}","byte_start":0,"line_start":1,"is_primary":true}}]}}}}"#
+        )
+        .into_bytes(),
+        stderr: Vec::new(),
+    }
+    };
+    changed.changed(Path::new("/copy/src/rules.rs"), &roots);
+    let (built, _) = changed
+        .build(true, |_| Ok(error_in("src/rules.rs")))
+        .unwrap();
+    assert_eq!(built, SourceBuild::Refused);
+    changed.changed(Path::new("/copy/src/rules.rs"), &roots);
+    let (built, _) = changed
+        .build(true, |_| Ok(error_in("src/data.rs")))
+        .unwrap();
+    assert!(matches!(built, SourceBuild::Failed(_)), "{built:?}");
+    // What the previous build changed is not this one's change.
+    let (built, _) = changed
+        .build(true, |_| Ok(error_in("src/rules.rs")))
+        .unwrap();
+    assert!(matches!(built, SourceBuild::Failed(_)), "{built:?}");
+}
+
 #[test]
 fn a_build_whose_output_was_kept_open_is_a_failed_build() {
     let disk = SimulatedDisk::new(Duration::from_nanos(1));
