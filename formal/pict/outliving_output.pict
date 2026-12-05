@@ -1,0 +1,12 @@
+# A command whose output a process it started outlives (src/driver/runner.rs: PipeReader, output_interruptible; src/driver/cargo.rs: run_cargo_with_progress_interval).
+# Path: build is the build of the tests (cargo test --no-run, with a limit); output is a command whose output is read whole (cargo metadata, a listing of tests).
+# End: how the command's own process ends. exits: by itself; limit: stopped with its group at the build limit (a build only).
+# Helper: a process the command started in a group of its own, which is not stopped with it. none; holds_stdout; holds_stderr: it keeps that pipe open after the command has ended.
+# Volume: what the command writes to stderr before it ends. small: a line; over_pipe: more than a pipe holds (200 kB), which must be read while it runs.
+# An interrupt while the output is waited for is not a factor: the signal is process-wide state, and tests/interrupt_and_baseline_timeout.rs covers it.
+Path:   build, output
+End:    exits, limit
+Helper: none, holds_stdout, holds_stderr
+Volume: small, over_pipe
+
+IF [Path] = "output" THEN [End] = "exits";
