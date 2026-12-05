@@ -2361,8 +2361,7 @@ fn f() {
             Some("pkg"),
             &|| asked.fetch_add(1, std::sync::atomic::Ordering::SeqCst) >= 2,
         )
-        .err()
-        .expect("nothing written once interrupted");
+        .expect_err("nothing written once interrupted");
         assert!(crate::interrupt::is_interrupted_err(&err), "{err:#}");
         assert!(asked.load(std::sync::atomic::Ordering::SeqCst) >= 3);
         assert_eq!(std::fs::read(&baseline_path).unwrap(), before);
