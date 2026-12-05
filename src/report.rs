@@ -904,11 +904,15 @@ impl Report {
                 && self.sites == 0
                 && self.skipped.is_empty()
                 && self.mutants_not_built == 0
-                && self.mutants_not_evaluated == 0)
+                && self.mutants_not_evaluated == 0
+                && self.failed_builds == 0)
         } else {
             self.interrupted
                 || self.mutants_not_built > 0
                 || self.mutants_not_evaluated > 0
+                // Not always among those: an audit twin or an existing witness whose build
+                // failed has no mutant of its own there.
+                || self.failed_builds > 0
                 || self.skipped_sites > 0
                 || self.timeout_rechecks.unconfirmed > 0
                 || self.survivor_breakdown.unchanged_not_compared > 0
@@ -3040,6 +3044,9 @@ fn sarif_run(report: &Report) -> serde_json::Value {
     if report.interrupted {
         properties["interrupted"] = serde_json::json!(true);
     }
+    if report.failed_builds > 0 {
+        properties["failed_builds"] = serde_json::json!(report.failed_builds);
+    }
     let mut run = serde_json::json!({
         "tool": sarif_tool(),
         "columnKind": "unicodeCodePoints",
@@ -3048,6 +3055,15 @@ fn sarif_run(report: &Report) -> serde_json::Value {
     });
     run["results"] = serde_json::Value::Array(results);
     run
+}
+
+/// `failed_builds` as words: "1 build ended without a verdict".
+fn failed_builds_phrase(count: usize) -> String {
+    if count == 1 {
+        "1 build ended without a verdict".to_string()
+    } else {
+        format!("{count} builds ended without a verdict")
+    }
 }
 
 fn list(items: &[String], limit: usize) -> String {
@@ -3695,6 +3711,12 @@ pub fn render_text(report: &Report, show_unreached: bool) -> String {
         }
     } else if report.interrupted {
         out.push_str("(interrupted before completion: results above are partial)\n");
+    }
+    if report.failed_builds > 0 {
+        out.push_str(&format!(
+            "({}: stopped at its time limit, killed, failed in cargo, or answered with an earlier compilation after the retry; what it was to evaluate is not evaluated, and the run cannot pass)\n",
+            failed_builds_phrase(report.failed_builds)
+        ));
     }
     if report.mutants_not_built > 0 {
         out.push_str(&format!(
@@ -4427,6 +4449,12 @@ fn render_markdown_impl(report: &Report, show_unreached: bool, compact: bool) ->
             format!("{not_evaluated} mutants not evaluated")
         });
     }
+    if report.failed_builds > 0 {
+        notes.push(format!(
+            "{} (the run cannot pass)",
+            failed_builds_phrase(report.failed_builds)
+        ));
+    }
     if report.mutants_not_built > 0 {
         notes.push(format!(
             "{} mutants require `--rebuild`",
@@ -4610,6 +4638,55 @@ mod tests {
                 proptest::prop_assert_eq!(&spans[0], &code);
             }
         }
+    }
+
+    /// A build that ended without a verdict where no mutant is counted as not evaluated
+    /// for it (an audit twin, an existing witness): the evaluation is still partial, so
+    /// the baseline is not pruned as after a complete run, and every format names it.
+    #[test]
+    fn a_failed_build_alone_makes_the_evaluation_partial_and_is_shown() {
+        let mut report = Report {
+            package: "demo".into(),
+            sites: 1,
+            mutants_run: 1,
+            mutants_killed: 1,
+            failed_builds: 1,
+            ..Report::default()
+        };
+        assert!(report.is_incomplete_evaluation());
+        report.record_evaluation();
+        assert_eq!(report.evaluation, Some(Evaluation::Partial));
+        for (format, rendered) in [
+            ("text", render_text(&report, false)),
+            ("markdown", render_markdown(&report, false)),
+            ("markdown-summary", render_markdown_summary(&report, false)),
+        ] {
+            assert!(
+                rendered.contains("1 build ended without a verdict"),
+                "{format}: {rendered}"
+            );
+        }
+        let sarif: serde_json::Value = serde_json::from_str(&render_sarif(&report)).unwrap();
+        assert_eq!(
+            sarif["runs"][0]["properties"]["failed_builds"], 1,
+            "{sarif:#}"
+        );
+        assert_eq!(
+            sarif["runs"][0]["properties"]["evaluation"], "partial",
+            "{sarif:#}"
+        );
+        // None: nothing is added.
+        let clean = Report {
+            failed_builds: 0,
+            ..report.clone()
+        };
+        assert!(!render_text(&clean, false).contains("without a verdict"));
+        let sarif: serde_json::Value = serde_json::from_str(&render_sarif(&clean)).unwrap();
+        assert!(
+            sarif["runs"][0]["properties"]
+                .get("failed_builds")
+                .is_none()
+        );
     }
 
     /// The runs of backticks in `text`, in order, by length.

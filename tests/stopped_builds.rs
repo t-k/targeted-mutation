@@ -104,6 +104,7 @@ fn assert_cannot_pass(run: &Output, report: &Value, stderr: &str) {
         report["gate"]["reason"], "incomplete_evaluation",
         "{report:#}\n{stderr}"
     );
+    assert_eq!(report["evaluation"], "partial", "{report:#}\n{stderr}");
     assert_eq!(run.status.code(), Some(3), "{report:#}\n{stderr}");
 }
 
