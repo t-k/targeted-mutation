@@ -587,11 +587,11 @@ impl InputGap {
             }
             InputGap::EqualNeverObserved {
                 flipped,
-                float_gap,
                 never_equal,
+                ..
             } => {
                 if *never_equal {
-                    float_gap.map(|(_, hi)| Mutation::ShiftF(hi / 2.0))
+                    self.survivors().first().copied()
                 } else {
                     Some(Mutation::Op(*flipped))
                 }
@@ -622,8 +622,17 @@ impl InputGap {
                 if !never_equal {
                     all.push(Mutation::Op(*flipped));
                 }
-                if let Some((lo, hi)) = float_gap {
-                    all.extend([Mutation::ShiftF(hi / 2.0), Mutation::ShiftF(lo / 2.0)]);
+                // Only the shifts that are mutants: half of the smallest differences
+                // rounds to zero, which moves nothing.
+                if let (Some((lo, hi)), Some(op)) = (float_gap, flipped.flip_eq()) {
+                    all.extend(
+                        [hi / 2.0, lo / 2.0]
+                            .into_iter()
+                            .filter(|s| {
+                                float_shift_witness(op, *s, (*lo, *hi), *never_equal).is_some()
+                            })
+                            .map(Mutation::ShiftF),
+                    );
                 }
                 all
             }
@@ -956,15 +965,52 @@ pub fn never_equal(gap: InputGap, op: CmpOp, obs: &Obs) -> Option<InputGap> {
         } if op.truth_mask() ^ flipped.truth_mask() == EQUAL => {
             // The flipped operator is no mutant here; the float shifts between the
             // differences the tests gave are, and they alone are named.
-            float_gap.map(|range| InputGap::EqualNeverObserved {
-                flipped,
-                float_gap: Some(range),
-                never_equal: true,
-            })
+            // A gap that has no float shift left that is a mutant hides nothing.
+            float_gap
+                .map(|range| InputGap::EqualNeverObserved {
+                    flipped,
+                    float_gap: Some(range),
+                    never_equal: true,
+                })
+                .filter(|gap| !gap.survivors().is_empty())
         }
         gap @ InputGap::Boundary { .. } => boundary_among(gap, op, obs, Among::NotZero, 0, true),
         other => Some(other),
     }
+}
+
+/// `op` on a float difference, as the runtime answers it (`rel_of_f` in the runtime).
+fn eval_f(op: CmpOp, d: f64) -> bool {
+    op.eval_rel(if d < 0.0 {
+        Rel::Less
+    } else if d == 0.0 {
+        Rel::Equal
+    } else if d > 0.0 {
+        Rel::Greater
+    } else {
+        Rel::Unordered
+    })
+}
+
+/// A difference that tells the float shift `s` of `op` apart from the original, when
+/// the tests gave the nearest differences `lo` and `hi` on either side of zero: `None`
+/// when `s` is no mutant that passes them. The difference lies strictly between the two;
+/// where the operands are never equal it is not zero. Half the shift where that is one
+/// (halving rounds on the smallest floats, to zero at last), else the shift itself.
+pub fn float_shift_witness(
+    op: CmpOp,
+    s: f64,
+    (lo, hi): (f64, f64),
+    never_equal: bool,
+) -> Option<f64> {
+    // A shift the tests find out is no survivor; zero moves nothing.
+    let passes = eval_f(op, lo) == eval_f(op, lo - s) && eval_f(op, hi) == eval_f(op, hi - s);
+    if !s.is_finite() || s == 0.0 || !passes {
+        return None;
+    }
+    [s / 2.0, s].into_iter().find(|&d| {
+        lo < d && d < hi && !(never_equal && d == 0.0) && eval_f(op, d) != eval_f(op, d - s)
+    })
 }
 
 fn boundary_among(
@@ -3126,6 +3172,95 @@ mod tests {
             "{kept:?}"
         );
         assert_ne!(eval_f(CmpOp::Gt, 0.5), eval_f(CmpOp::Gt, 0.5 - 1.0));
+    }
+
+    /// Ground truth for the float shifts of a gap, on the smallest floats, where halving
+    /// rounds: every float strictly between the two differences the tests gave is tried
+    /// as a shift and as a difference. A shift that is named passes the tests, is not
+    /// zero, and is told apart by the difference `float_shift_witness` gives, which is
+    /// one that can occur (not zero where the operands are never equal). A gap that is
+    /// dropped, or names no shift, hides no shift that some such difference tells apart.
+    #[test]
+    fn float_shifts_on_the_smallest_floats_are_mutants_or_not_named() {
+        let tiny = |k: i64| {
+            let magnitude = f64::from_bits(k.unsigned_abs());
+            if k < 0 { -magnitude } else { magnitude }
+        };
+        let (mut named, mut dropped) = (0u32, 0u32);
+        for op in ORDERINGS {
+            for below in -5..=-1_i64 {
+                for above in 1..=5_i64 {
+                    let (lo, hi) = (tiny(below), tiny(above));
+                    let mut obs = Obs::of_f(lo);
+                    obs.merge(&Obs::of_f(hi));
+                    let inside: Vec<f64> = (below + 1..above).map(tiny).collect();
+                    let passes = |s: f64| {
+                        eval_f(op, lo) == eval_f(op, lo - s) && eval_f(op, hi) == eval_f(op, hi - s)
+                    };
+                    let gap = plan_cmp(op, &obs, None).gap.unwrap();
+                    for guarded in [false, true] {
+                        let ctx = format!("{op:?} given {below}, {above} (guarded: {guarded})");
+                        let can_be: Vec<f64> = inside
+                            .iter()
+                            .copied()
+                            .filter(|d| !guarded || *d != 0.0)
+                            .collect();
+                        let tells =
+                            |s: f64| can_be.iter().any(|d| eval_f(op, *d) != eval_f(op, *d - s));
+                        let answer = if guarded {
+                            never_equal(gap.clone(), op, &obs)
+                        } else {
+                            Some(gap.clone())
+                        };
+                        let shifts: Vec<f64> = answer
+                            .iter()
+                            .flat_map(|gap| gap.survivors())
+                            .filter_map(|m| match m {
+                                Mutation::ShiftF(s) => Some(s),
+                                _ => None,
+                            })
+                            .collect();
+                        for s in &shifts {
+                            assert!(*s != 0.0 && passes(*s), "{ctx}: {s:e}");
+                            let w = float_shift_witness(op, *s, (lo, hi), guarded)
+                                .unwrap_or_else(|| panic!("{ctx}: no witness for {s:e}"));
+                            assert!(can_be.contains(&w), "{ctx}: {w:e} cannot be");
+                            assert_ne!(eval_f(op, w), eval_f(op, w - s), "{ctx}: {s:e} by {w:e}");
+                        }
+                        if shifts.is_empty() {
+                            // Nothing named: no shift between the differences given is a
+                            // mutant that passes the tests.
+                            for s in &inside {
+                                assert!(!(passes(*s) && tells(*s)), "{ctx}: {s:e} hidden");
+                            }
+                            dropped += 1;
+                        } else {
+                            named += 1;
+                        }
+                        if guarded && answer.is_some() {
+                            assert!(!shifts.is_empty(), "{ctx}: a gap that names nothing");
+                        }
+                    }
+                }
+            }
+        }
+        assert!(
+            named > 50 && dropped > 4,
+            "{named} named, {dropped} dropped"
+        );
+        // The case of the review: the smallest differences there are leave no float
+        // between them but zero, which cannot occur inside the guard.
+        let mut obs = Obs::of_f(-f64::from_bits(1));
+        obs.merge(&Obs::of_f(f64::from_bits(1)));
+        for op in ORDERINGS {
+            let gap = plan_cmp(op, &obs, None).gap.unwrap();
+            assert_eq!(never_equal(gap.clone(), op, &obs), None, "{op:?}");
+            assert!(
+                !gap.survivors().contains(&Mutation::ShiftF(0.0)),
+                "{op:?}: {:?}",
+                gap.survivors()
+            );
+        }
     }
 
     /// What `instrument::reach` reads from the last operation of an expression, at the
