@@ -33,6 +33,71 @@ pub(crate) fn remove_git_overrides(command: &mut Command) {
     }
 }
 
+/// Environment variables that point Git at another repository, index, work tree or
+/// object store than the one a directory belongs to.
+const REPOSITORY_REDIRECTS: [&str; 13] = [
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_IMPLICIT_WORK_TREE",
+    "GIT_COMMON_DIR",
+    "GIT_INDEX_FILE",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_GRAFT_FILE",
+    "GIT_SHALLOW_FILE",
+    "GIT_NO_REPLACE_OBJECTS",
+    "GIT_REPLACE_REF_BASE",
+    "GIT_NAMESPACE",
+    "GIT_PREFIX",
+];
+
+/// Environment variables that change what the arguments of a Git command mean: how a
+/// pathspec matches, and how a patch is written.
+const REINTERPRETERS: [&str; 7] = [
+    "GIT_LITERAL_PATHSPECS",
+    "GIT_GLOB_PATHSPECS",
+    "GIT_NOGLOB_PATHSPECS",
+    "GIT_ICASE_PATHSPECS",
+    // Takes precedence over `-U0` on the command line.
+    "GIT_DIFF_OPTS",
+    "GIT_EXTERNAL_DIFF",
+    // The file `git config` reads, of no use to any command run here.
+    "GIT_CONFIG",
+];
+
+/// Git as every question about the user's repository is asked of it: about the
+/// repository that `dir` is in, whatever the environment says (a hook, a linked work
+/// tree and `git rebase --exec` all export `GIT_DIR` or `GIT_INDEX_FILE`), with
+/// pathspecs and patches meaning what the callers wrote.
+///
+/// Injected configuration (`GIT_CONFIG_COUNT`, `GIT_CONFIG_PARAMETERS`,
+/// `GIT_CONFIG_GLOBAL`) is kept: it is the user's configuration as much as
+/// `~/.gitconfig` is, and a container may need its `safe.directory` to read the
+/// repository at all. What configuration could change in an answer is pinned by the
+/// options of each call instead (see `PINNED_DIFF`).
+pub(crate) fn user_repository(dir: &Path) -> Command {
+    let mut command = Command::new("git");
+    command.arg("-C").arg(dir);
+    for key in REPOSITORY_REDIRECTS.iter().chain(&REINTERPRETERS) {
+        command.env_remove(key);
+    }
+    command
+}
+
+/// Options that make `git diff` say the same whatever `diff.*` is configured: no rename
+/// or copy detection (a copied file is a new file, all of it), no external driver or
+/// text conversion, a submodule as one line (`diff.submodule=diff` would inline a patch
+/// with context lines), a changed submodule shown even where it is configured ignored.
+pub(crate) const PINNED_DIFF: [&str; 7] = [
+    "--no-renames",
+    "--no-color",
+    "--no-ext-diff",
+    "--no-textconv",
+    "--submodule=short",
+    "--ignore-submodules=none",
+    "--no-relative",
+];
+
 fn git(dir: &Path) -> Command {
     let mut command = Command::new("git");
     command.current_dir(dir);

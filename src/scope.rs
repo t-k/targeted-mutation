@@ -142,6 +142,8 @@ pub struct Hunk {
     /// The old lines, each with its line end (the last one without, if the old file
     /// ended without one there).
     pub old: String,
+    /// The new lines, the same way: what the text the hunk was computed from has there.
+    pub new: String,
 }
 
 /// The hunks of the files that are still there. The lines of a hunk are counted as its
@@ -160,6 +162,7 @@ pub fn hunks(diff: &str) -> Vec<Hunk> {
             continue;
         };
         let mut old = String::new();
+        let mut new = String::new();
         let (mut old_left, mut new_left) = (old_count, count);
         while old_left + new_left > 0 {
             let Some(body) = lines.next() else { break };
@@ -168,15 +171,20 @@ pub fn hunks(diff: &str) -> Vec<Hunk> {
                     old.push_str(&body[1..]);
                     old_left -= 1;
                 }
-                Some(b'+') if new_left > 0 => new_left -= 1,
+                Some(b'+') if new_left > 0 => {
+                    new.push_str(&body[1..]);
+                    new_left -= 1;
+                }
                 Some(b' ') if old_left > 0 && new_left > 0 => {
                     old.push_str(&body[1..]);
+                    new.push_str(&body[1..]);
                     old_left -= 1;
                     new_left -= 1;
                 }
                 // `diff.suppressBlankEmpty=true` emits empty context lines without a leading space.
                 Some(b'\n' | b'\r') if old_left > 0 && new_left > 0 => {
                     old.push_str(body);
+                    new.push_str(body);
                     old_left -= 1;
                     new_left -= 1;
                 }
@@ -188,6 +196,9 @@ pub fn hunks(diff: &str) -> Vec<Hunk> {
                 if body.starts_with('-') || body.starts_with(' ') {
                     old.truncate(old.trim_end_matches(['\n', '\r']).len());
                 }
+                if body.starts_with('+') || body.starts_with(' ') {
+                    new.truncate(new.trim_end_matches(['\n', '\r']).len());
+                }
             }
         }
         if let Some(file) = &file {
@@ -196,10 +207,31 @@ pub fn hunks(diff: &str) -> Vec<Hunk> {
                 start,
                 count,
                 old,
+                new,
             });
         }
     }
     found
+}
+
+/// Whether `text` is the text the hunks were computed from, as far as they can tell: each
+/// has its new lines where it says they are. A file that was edited after the diff was
+/// taken, or is another file altogether, does not fit; undoing the hunks in it would put
+/// old lines where they never were.
+///
+/// Line ends are compared as git compares them where it converts them: a carriage return
+/// before a line feed is not part of the line.
+pub fn fits(text: &str, hunks: &[Hunk]) -> bool {
+    let plain = |lines: &str| lines.replace("\r\n", "\n");
+    let line_count = line_count(text);
+    hunks.iter().all(|hunk| {
+        if hunk.count == 0 {
+            // Old lines came after line `start`: the text has to reach that far.
+            return hunk.start <= line_count;
+        }
+        let (from, to) = range_of(text, hunk);
+        hunk.start + hunk.count - 1 <= line_count && plain(&text[from..to]) == plain(&hunk.new)
+    })
 }
 
 /// `@@ -a,b +c,d @@`: the count of old lines, the first new line and the count of new ones.
@@ -873,6 +905,9 @@ new file mode 100644
                 "{row:?}\n{diff}\n{found:?}"
             );
             assert!(found.iter().all(|hunk| hunk.file == "new"), "{found:?}");
+            // The hunks are of the new text, and say so.
+            assert!(fits(&new, &found), "{row:?}\n{diff}");
+            assert!(fits(&new.replace('\n', "\r\n"), &found), "{row:?}");
             let all: Vec<&Hunk> = found.iter().collect();
             assert_eq!(
                 undo(&new, &all).as_deref(),
@@ -900,6 +935,7 @@ new file mode 100644
             start,
             count,
             old: "old\n".into(),
+            new: String::new(),
         };
         assert_eq!(undo("a\nb\n", &[&hunk(2, 1)]).as_deref(), Some("a\nold\n"));
         assert_eq!(
@@ -918,6 +954,28 @@ new file mode 100644
         // A hunk before any file is of no file; one of a deleted file has no new lines.
         assert_eq!(hunks("@@ -1 +1 @@\n-a\n+b\n"), []);
         assert_eq!(hunks("--- a/f\n+++ /dev/null\n@@ -1 +0,0 @@\n-a\n"), []);
+    }
+
+    #[test]
+    fn hunks_fit_only_the_text_they_were_computed_from() {
+        let diff = "+++ b/f\n@@ -2 +2 @@\n-old\n+new\n@@ -5,2 +4,0 @@\n-x\n-y\n";
+        let found = hunks(diff);
+        assert_eq!(found[0].new, "new\n");
+        assert_eq!(found[1].new, "");
+        assert!(fits("a\nnew\nc\nd\n", &found));
+        // The last line without its line end, as the diff says it is.
+        let last = hunks("+++ b/f\n@@ -2 +2 @@\n-old\n+new\n\\ No newline at end of file\n");
+        assert_eq!(last[0].new, "new");
+        assert!(fits("a\nnew", &last));
+        assert!(!fits("a\nnew\n", &last));
+        // Edited since: another line there, the lines moved, or the file cut short.
+        assert!(!fits("a\nnewer\nc\nd\n", &found));
+        assert!(!fits("inserted\na\nnew\nc\nd\n", &found));
+        assert!(!fits("a\nnew\nc\n", &found));
+        assert!(!fits("a\n", &found));
+        assert!(!fits("", &found));
+        // No hunks fit any text.
+        assert!(fits("", &[]));
     }
 
     #[test]
