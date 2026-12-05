@@ -59,8 +59,13 @@ impl Scope {
     /// only deletes marks the lines on either side of the deletion, because the code that
     /// is left there now behaves differently.
     pub fn from_diff(diff: &str) -> Scope {
+        Scope::from_hunks(&hunks(diff))
+    }
+
+    /// The same, of hunks already read.
+    pub fn from_hunks(hunks: &[Hunk]) -> Scope {
         let mut scope = Scope::default();
-        for hunk in hunks(diff) {
+        for hunk in hunks {
             let range = if hunk.count == 0 {
                 // `+N,0`: lines were removed after line N.
                 (hunk.start.max(1), hunk.start + 1)

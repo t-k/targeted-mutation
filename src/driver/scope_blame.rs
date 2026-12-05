@@ -2,9 +2,7 @@
 
 use std::collections::HashSet;
 use std::path::Path;
-use std::process::Command;
-
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, anyhow, bail};
 
 use crate::instrument::{self, LiteralSide};
 use crate::scope::Scope;
@@ -155,12 +153,13 @@ pub(super) fn validate_workspace_lines(
 /// are relative to the workspace root.
 pub(super) fn requested_scope(
     options: &Options,
+    since: Option<&SinceChanges>,
     workspace: &Path,
     package_orig_dir: &Path,
     package_name: &str,
     allow_unmatched_lines: bool,
 ) -> Result<Option<Scope>> {
-    if options.since.is_none() && options.lines.is_empty() {
+    if since.is_none() && options.lines.is_empty() {
         return Ok(None);
     }
     let workspace_canon = workspace
@@ -179,27 +178,20 @@ pub(super) fn requested_scope(
             }
         }
     }
-    if let Some(revision) = &options.since {
-        scope.merge(Scope::from_diff(&since_diff(workspace, revision)?));
-        // `-z`: the names as they are, not quoted.
-        for file in git_output(
-            workspace,
-            &["ls-files", "--others", "--exclude-standard", "-z"],
-        )?
-        .split('\0')
-        .filter(|file| !file.is_empty())
-        {
-            scope.add_whole_file(file);
+    if let Some(since) = since {
+        scope.merge(Scope::from_hunks(&since.hunks));
+        for file in since.untracked_in_workspace() {
+            scope.add_whole_file(&file);
         }
     }
     Ok(Some(scope))
 }
 
-pub(super) fn git_output(workspace: &Path, args: &[&str]) -> Result<String> {
-    let output = Command::new("git")
-        .arg("-C")
-        .arg(workspace)
+/// What git says about the repository `dir` is in (`git_index::user_repository`).
+pub(super) fn git_output(dir: &Path, args: &[&str]) -> Result<String> {
+    let output = git_index::user_repository(dir)
         .args(args)
+        .stdin(Stdio::null())
         .output()
         .context("running git")?;
     if !output.status.success() {
@@ -212,113 +204,469 @@ pub(super) fn git_output(workspace: &Path, args: &[&str]) -> Result<String> {
     Ok(String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
-/// Files modified, added, deleted, renamed, or untracked in the workspace since `revision`.
-pub(super) fn since_changed_files(workspace: &Path, revision: &str) -> Result<Vec<String>> {
-    let mut files = std::collections::BTreeSet::new();
-    // `--name-status -z` reports both old and new paths for renames as well as deleted files.
-    let diff_out = git_output(
-        workspace,
-        &["diff", "--name-status", "--relative", "-z", revision, "--"],
-    )?;
-    let mut iter = diff_out.split('\0').filter(|s| !s.is_empty());
-    while let Some(status) = iter.next() {
-        if status.starts_with('R') || status.starts_with('C') {
-            if let Some(old_path) = iter.next() {
-                files.insert(old_path.replace('\\', "/"));
-            }
-            if let Some(new_path) = iter.next() {
-                files.insert(new_path.replace('\\', "/"));
-            }
-        } else if let Some(path) = iter.next() {
-            files.insert(path.replace('\\', "/"));
-        }
-    }
-    let untracked = git_output(
-        workspace,
-        &["ls-files", "--others", "--exclude-standard", "-z"],
-    )?;
-    for file in untracked.split('\0').filter(|s| !s.is_empty()) {
-        files.insert(file.replace('\\', "/"));
-    }
-    Ok(files.into_iter().collect())
+/// The name of one object, as `git rev-parse` prints it: nothing else on the line (a
+/// range prints two lines, `^A` a name with a `^` before it).
+fn object_id(printed: &str) -> Option<&str> {
+    let id = printed.strip_suffix('\n').unwrap_or(printed);
+    let id = id.strip_suffix('\r').unwrap_or(id);
+    (matches!(id.len(), 40 | 64) && id.bytes().all(|byte| byte.is_ascii_hexdigit())).then_some(id)
 }
 
-/// Returns `(git_top, status_by_git_rel, untracked_git_rels)` from `git diff --no-renames`
-/// and `git ls-files --others --exclude-standard` inspected from the Git top-level.
-pub(super) fn rev_diff_statuses(
-    workspace: &Path,
-    revision: &str,
-) -> Result<(
-    PathBuf,
-    std::collections::BTreeMap<String, char>,
-    std::collections::BTreeSet<String>,
-)> {
-    let top_raw = git_output(workspace, &["rev-parse", "--show-toplevel"])?;
-    let git_top = PathBuf::from(top_raw.trim_end_matches(['\r', '\n']));
-    let git_top = git_top.canonicalize().unwrap_or(git_top);
-    let diff_out = git_output(
-        &git_top,
-        &[
-            "diff",
-            "--no-renames",
-            "--name-status",
-            "-z",
-            "--end-of-options",
-            revision,
-            "--",
-        ],
-    )?;
-    let mut statuses = std::collections::BTreeMap::new();
-    let mut iter = diff_out.split('\0').filter(|s| !s.is_empty());
-    while let Some(status) = iter.next() {
-        let code = status.chars().next().unwrap_or('M');
-        if matches!(code, 'R' | 'C') {
-            if let Some(old_path) = iter.next() {
-                statuses.insert(old_path.replace('\\', "/"), 'D');
-            }
-            if let Some(new_path) = iter.next() {
-                statuses.insert(new_path.replace('\\', "/"), 'A');
-            }
-        } else if let Some(path) = iter.next() {
-            statuses.insert(path.replace('\\', "/"), code);
+/// The commit that `--since REV` names right now, or the tree if it names one (a tree is
+/// a state of the files too, and `git write-tree` gives one without a commit).
+///
+/// REV is never an option to git (`--end-of-options`), and is one revision: a range
+/// (`A..B`, `A...`), an exclusion (`^A`) and a blob mean something else to `git diff`
+/// than "the code as it was", and are refused.
+pub(super) fn resolve_since(workspace: &Path, revision: &str) -> Result<String> {
+    let verify = |name: &str| -> std::result::Result<String, String> {
+        let output = git_index::user_repository(workspace)
+            .args(["rev-parse", "--verify", "--end-of-options", name])
+            .stdin(Stdio::null())
+            .output()
+            .map_err(|err| format!("running git: {err}"))?;
+        let printed = String::from_utf8_lossy(&output.stdout);
+        match object_id(&printed) {
+            Some(id) if output.status.success() => Ok(id.to_string()),
+            _ => Err(String::from_utf8_lossy(&output.stderr)
+                .lines()
+                .find(|line| !line.trim().is_empty())
+                .unwrap_or("it is not one revision")
+                .trim()
+                .to_string()),
         }
+    };
+    let refused = |why: String| {
+        anyhow!(
+            "`--since {}` does not name one commit: {}. Pass a single revision, such as \
+             `--since \"$(git merge-base origin/main HEAD)\"`",
+            report::sanitize_inline(revision),
+            report::sanitize_inline(&why)
+        )
+    };
+    if revision.is_empty() || revision.contains(['\0', '\n', '\r']) {
+        return Err(refused("it is not a revision".to_string()));
     }
-    let untracked_out = git_output(
-        &git_top,
-        &["ls-files", "-z", "--others", "--exclude-standard"],
-    )?;
-    let untracked = untracked_out
-        .split('\0')
-        .filter(|s| !s.is_empty())
-        .map(|s| s.replace('\\', "/"))
-        .collect();
-    Ok((git_top, statuses, untracked))
+    let named = verify(revision).map_err(refused)?;
+    verify(&format!("{named}^{{commit}}"))
+        .or_else(|_| verify(&format!("{named}^{{tree}}")))
+        .map_err(|_| refused("it names neither a commit nor a tree".to_string()))
 }
 
-/// Reads the UTF-8 content of `git_rel` (relative to `git_top`) at `revision`, returning `Ok(None)`
-/// if the blob did not exist or was not UTF-8 text.
-pub(super) fn git_show_at_rev(
-    git_top: &Path,
-    revision: &str,
-    git_rel: &str,
-) -> Result<Option<String>> {
-    let spec = format!("{revision}:{git_rel}");
-    let out = Command::new("git")
-        .arg("-C")
-        .arg(git_top)
-        .args(["cat-file", "-p", &spec])
-        .stderr(Stdio::null())
+/// `resolve_since`, once for the whole process: every package of a workspace run, and
+/// every later question of one run, is about the object REV named the first time. A
+/// branch that moves while the run goes on does not move the comparison.
+pub(super) fn pinned_since(workspace: &Path, revision: &str) -> Result<String> {
+    use std::sync::{Mutex, OnceLock};
+    static PINNED: OnceLock<Mutex<BTreeMap<(PathBuf, String), String>>> = OnceLock::new();
+    let key = (workspace.to_path_buf(), revision.to_string());
+    let pinned = PINNED.get_or_init(Default::default);
+    if let Some(found) = pinned.lock().expect("no panic while held").get(&key) {
+        return Ok(found.clone());
+    }
+    let resolved = resolve_since(workspace, revision)?;
+    Ok(pinned
+        .lock()
+        .expect("no panic while held")
+        .entry(key)
+        .or_insert(resolved)
+        .clone())
+}
+
+/// `<mode> <type> <object>` of `path` in the tree `base` of the repository at `top`;
+/// `None` when the tree has no such path.
+fn tree_entry(top: &Path, base: &str, path: &str) -> Result<Option<(String, String)>> {
+    // A path is a path here, whatever characters it has.
+    let output = git_index::user_repository(top)
+        .args(["--literal-pathspecs", "ls-tree", "-z", "--full-tree", base])
+        .arg("--")
+        .arg(path)
+        .stdin(Stdio::null())
         .output()
-        .with_context(|| format!("reading {spec} from git"))?;
-    if !out.status.success() {
+        .context("running git")?;
+    if !output.status.success() {
+        bail!(
+            "git could not read `{path}` at {}: {}",
+            report::short_revision(base),
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+    }
+    let listed = String::from_utf8_lossy(&output.stdout);
+    for entry in listed.split('\0').filter(|entry| !entry.is_empty()) {
+        let Some((meta, name)) = entry.split_once('\t') else {
+            bail!("git ls-tree printed an entry that cannot be read: {entry}");
+        };
+        let mut meta = meta.split(' ');
+        if let (Some(_mode), Some(kind), Some(object)) = (meta.next(), meta.next(), meta.next())
+            && name == path
+        {
+            return Ok(Some((kind.to_string(), object.to_string())));
+        }
+    }
+    Ok(None)
+}
+
+/// The UTF-8 text of `path` in the tree `base`: `Ok(None)` when the tree has no file
+/// there, or the file is not UTF-8 text. Any other failure is an error: "git could not
+/// tell" is not "it was not there".
+fn text_at(top: &Path, base: &str, path: &str) -> Result<Option<String>> {
+    let Some((kind, object)) = tree_entry(top, base, path)? else {
+        return Ok(None);
+    };
+    if kind != "blob" {
         return Ok(None);
     }
-    Ok(String::from_utf8(out.stdout).ok())
+    let output = git_index::user_repository(top)
+        .args(["cat-file", "blob", &object])
+        .stdin(Stdio::null())
+        .output()
+        .with_context(|| format!("reading `{path}` at {base} from git"))?;
+    if !output.status.success() {
+        bail!(
+            "git could not read `{path}` at {}: {}",
+            report::short_revision(base),
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+    }
+    Ok(String::from_utf8(output.stdout).ok())
+}
+
+/// What changed in the Rust files of a repository since `base`, as `git diff -U0` says
+/// it. `within` is where the repository is in the workspace, for a submodule; the
+/// workspace's own repository names the files from the workspace root (`--relative`),
+/// even when the workspace is a directory of a larger repository.
+fn rust_diff(dir: &Path, base: &str, within: Option<&str>) -> Result<String> {
+    // `--text` and `--no-textconv` scoped to `*.rs`: a `.gitattributes` `-diff` or a
+    // custom diff driver cannot hide changed Rust lines, and no large binary asset is
+    // read into memory. The prefixes are given, whatever `diff.noprefix` says.
+    let (source, destination) = match within {
+        Some(within) => (format!("--src-prefix=a/{within}/"), format!("--dst-prefix=b/{within}/")),
+        None => ("--src-prefix=a/".to_string(), "--dst-prefix=b/".to_string()),
+    };
+    let mut args = vec!["diff"];
+    args.extend(git_index::PINNED_DIFF);
+    args.extend(["-U0", "--inter-hunk-context=0", "--text"]);
+    if within.is_none() {
+        args.push("--relative");
+    }
+    args.extend([&source, &destination, "--end-of-options", base, "--", "*.rs"]);
+    git_output(dir, &args)
+}
+
+/// The files of the repository at `top` that differ from `base` (added, modified,
+/// deleted: a rename is a deletion and an addition) and those git does not track or
+/// ignore, each with `prefix` before its name.
+fn changed_names(
+    top: &Path,
+    base: &str,
+    prefix: &str,
+    statuses: &mut BTreeMap<String, char>,
+    untracked: &mut BTreeSet<String>,
+) -> Result<()> {
+    let mut args = vec!["diff"];
+    args.extend(git_index::PINNED_DIFF);
+    args.extend(["--name-status", "-z", "--end-of-options", base, "--"]);
+    let listed = git_output(top, &args)?;
+    let mut fields = listed.split('\0').filter(|field| !field.is_empty());
+    while let Some(status) = fields.next() {
+        let code = status.chars().next().unwrap_or('M');
+        if let Some(path) = fields.next() {
+            statuses.insert(format!("{prefix}{}", path.replace('\\', "/")), code);
+        }
+    }
+    let others = git_output(top, &["ls-files", "-z", "--others", "--exclude-standard"])?;
+    untracked.extend(
+        others
+            .split('\0')
+            .filter(|name| !name.is_empty())
+            .map(|name| format!("{prefix}{}", name.replace('\\', "/"))),
+    );
+    Ok(())
+}
+
+/// The submodules the index of the repository at `top` has, by their paths in it.
+fn submodule_paths(top: &Path) -> Result<Vec<String>> {
+    let staged = git_output(top, &["ls-files", "-z", "--stage"])?;
+    Ok(staged
+        .split('\0')
+        .filter_map(|entry| entry.split_once('\t'))
+        .filter(|(meta, _)| meta.starts_with("160000 "))
+        .map(|(_, path)| path.to_string())
+        .collect())
+}
+
+/// A submodule whose changes were read: where it is, and the commit the comparison is
+/// with (`None` when the outer repository had no such submodule then).
+struct ReadSubmodule {
+    git_rel: String,
+    dir: PathBuf,
+    base: Option<String>,
+}
+
+/// Everything `--since REV` says about one run of one package, taken once when the run
+/// starts (formal/tla/SinceDiff.tla): the object REV named then, and what the files of
+/// the user's tree differ from it in at that moment, just before they are copied.
+/// Nothing is asked of git about REV again by name, and the diff is not taken again:
+/// a commit or an edit while the run goes on changes neither.
+///
+/// The hunks are of the user's files as they were when the diff was taken. The copy is
+/// made a moment later, so a text is checked to be the one its hunks are of
+/// (`scope::fits`) before they are used on it.
+pub(super) struct SinceChanges {
+    /// The commit (or tree) REV named when the run started.
+    pub(super) base: String,
+    workspace: PathBuf,
+    pub(super) git_top: PathBuf,
+    /// The hunks of the Rust files of the workspace, and of the submodules in it.
+    pub(super) hunks: Vec<scope::Hunk>,
+    /// `A`, `M` or `D` (or `T`) by path from `git_top`, submodule files included.
+    pub(super) statuses: BTreeMap<String, char>,
+    /// Paths from `git_top` that git neither tracks nor ignores.
+    pub(super) untracked: BTreeSet<String>,
+    submodules: Vec<ReadSubmodule>,
+    /// Submodules whose changes could not be read, by path from `git_top`, with why.
+    pub(super) unread_submodules: Vec<(String, String)>,
+}
+
+impl SinceChanges {
+    pub(super) fn take(workspace: &Path, revision: &str) -> Result<Self> {
+        let workspace = workspace
+            .canonicalize()
+            .unwrap_or_else(|_| workspace.to_path_buf());
+        let base = pinned_since(&workspace, revision)?;
+        let top = git_output(&workspace, &["rev-parse", "--show-toplevel"])?;
+        let git_top = PathBuf::from(top.trim_end_matches(['\r', '\n']));
+        let git_top = git_top.canonicalize().unwrap_or(git_top);
+        let mut diff = rust_diff(&workspace, &base, None)?;
+        let mut changes = Self {
+            base: base.clone(),
+            workspace,
+            git_top: git_top.clone(),
+            hunks: vec![],
+            statuses: BTreeMap::new(),
+            untracked: BTreeSet::new(),
+            submodules: vec![],
+            unread_submodules: vec![],
+        };
+        changed_names(
+            &git_top,
+            &base,
+            "",
+            &mut changes.statuses,
+            &mut changes.untracked,
+        )?;
+        changes.read_submodules(&git_top, Some(&base), "", &mut diff)?;
+        changes.hunks = scope::hunks(&diff);
+        Ok(changes)
+    }
+
+    /// The outer repository shows a submodule as one entry (`M vendor/dep`), whatever
+    /// changed in it. The files of a submodule are copied and analysed like any others,
+    /// so their changes are read where they are: in the submodule, against the commit
+    /// the outer repository recorded for it at `base`.
+    fn read_submodules(
+        &mut self,
+        top: &Path,
+        base: Option<&str>,
+        prefix: &str,
+        diff: &mut String,
+    ) -> Result<()> {
+        for path in submodule_paths(top)? {
+            let dir = top.join(&path);
+            if !dir.join(".git").exists() {
+                continue; // not checked out: there are no files of it to analyse
+            }
+            let git_rel = format!("{prefix}{path}");
+            let recorded = match base {
+                Some(base) => tree_entry(top, base, &path)?
+                    .filter(|(kind, _)| kind == "commit")
+                    .map(|(_, commit)| commit),
+                None => None,
+            };
+            if let Err(why) = self.read_submodule(&dir, recorded, &git_rel, diff) {
+                self.unread_submodules.push((git_rel, format!("{why:#}")));
+            }
+        }
+        Ok(())
+    }
+
+    fn read_submodule(
+        &mut self,
+        dir: &Path,
+        recorded: Option<String>,
+        git_rel: &str,
+        diff: &mut String,
+    ) -> Result<()> {
+        let base = match &recorded {
+            Some(commit) => {
+                git_output(
+                    dir,
+                    &[
+                        "rev-parse",
+                        "--verify",
+                        "--quiet",
+                        "--end-of-options",
+                        &format!("{commit}^{{commit}}"),
+                    ],
+                )
+                .map_err(|_| {
+                    anyhow!(
+                        "the submodule does not have commit {} that the revision records for it",
+                        report::short_revision(commit)
+                    )
+                })?;
+                commit.clone()
+            }
+            // New since the revision: every file of it is, as against no files at all.
+            None => git_output(dir, &["hash-object", "-t", "tree", "--stdin"])?
+                .trim()
+                .to_string(),
+        };
+        let (mut statuses, mut untracked) = (BTreeMap::new(), BTreeSet::new());
+        changed_names(dir, &base, &format!("{git_rel}/"), &mut statuses, &mut untracked)?;
+        let within = self
+            .git_top
+            .join(git_rel)
+            .strip_prefix(&self.workspace)
+            .ok()
+            .map(|within| within.to_string_lossy().replace('\\', "/"));
+        if let Some(within) = within.filter(|within| !within.is_empty()) {
+            diff.push_str(&rust_diff(dir, &base, Some(&within))?);
+        }
+        self.statuses.extend(statuses);
+        self.untracked.extend(untracked);
+        self.submodules.push(ReadSubmodule {
+            git_rel: git_rel.to_string(),
+            dir: dir.to_path_buf(),
+            base: recorded.clone(),
+        });
+        self.read_submodules(dir, recorded.as_deref(), &format!("{git_rel}/"), diff)
+    }
+
+    /// A path from `git_top` as a path from the workspace root, if it is in the workspace.
+    fn in_workspace(&self, git_rel: &str) -> Option<String> {
+        let within = self.git_top.join(git_rel);
+        let within = within.strip_prefix(&self.workspace).ok()?;
+        Some(within.to_string_lossy().replace('\\', "/"))
+    }
+
+    /// The files of the workspace that git neither tracks nor ignores, from its root.
+    pub(super) fn untracked_in_workspace(&self) -> Vec<String> {
+        self.untracked
+            .iter()
+            .filter_map(|file| self.in_workspace(file))
+            .collect()
+    }
+
+    /// The files of the workspace that were modified, added, deleted or are untracked,
+    /// from its root.
+    pub(super) fn changed_files(&self) -> Vec<String> {
+        let files: BTreeSet<String> = self
+            .statuses
+            .keys()
+            .chain(&self.untracked)
+            .filter_map(|file| self.in_workspace(file))
+            .collect();
+        files.into_iter().collect()
+    }
+
+    /// The UTF-8 text a file (by its path from `git_top`) had at the revision: `Ok(None)`
+    /// if it was not there or was not UTF-8 text.
+    pub(super) fn text_at_revision(&self, git_rel: &str) -> Result<Option<String>> {
+        let inner = self
+            .submodules
+            .iter()
+            .filter_map(|submodule| {
+                let path = git_rel.strip_prefix(&submodule.git_rel)?.strip_prefix('/')?;
+                Some((submodule, path))
+            })
+            .max_by_key(|(submodule, _)| submodule.git_rel.len());
+        match inner {
+            Some((submodule, path)) => match &submodule.base {
+                Some(base) => text_at(&submodule.dir, base, path),
+                None => Ok(None),
+            },
+            None => text_at(&self.git_top, &self.base, git_rel),
+        }
+    }
+}
+
+/// A change since the revision that the run says nothing about, and why: named in the
+/// report and counted as not evaluated, so that a run with one is not a clean run.
+pub(super) struct UnevaluatedChange {
+    /// The file, or the directory of a submodule, from the workspace root.
+    pub(super) path: String,
+    pub(super) why: String,
+}
+
+/// The changed Rust files of the selected package that no analysis accounts for: not a
+/// file of the modules that are analysed (`analysed`), and not one that any target of
+/// the workspace is known to compile (`known`: the tests, the examples, a build script,
+/// a module marked not to be mutated). Such a file may well be part of the program, by a
+/// module declaration that cannot be followed (one a macro expands to): saying nothing
+/// of it would be saying that nothing changed.
+///
+/// Also the submodules of the package whose changes could not be read.
+///
+/// A file under another manifest (a crate of its own inside the package directory) is
+/// that crate's, and a file the user excluded is not asked about.
+pub(super) fn unattributed_changes(
+    since: &SinceChanges,
+    package_orig_dir: &Path,
+    excluded: &dyn Fn(&Path) -> bool,
+    analysed: &dyn Fn(&Path) -> bool,
+    known: &mut dyn FnMut(&Path) -> Result<bool>,
+) -> Result<Vec<UnevaluatedChange>> {
+    let package_dir = package_orig_dir
+        .canonicalize()
+        .unwrap_or_else(|_| package_orig_dir.to_path_buf());
+    let mut found = vec![];
+    for (git_rel, why) in &since.unread_submodules {
+        let dir = since.git_top.join(git_rel);
+        if (dir.starts_with(&package_dir) || package_dir.starts_with(&dir))
+            && let Some(path) = since.in_workspace(git_rel)
+        {
+            found.push(UnevaluatedChange {
+                path,
+                why: format!(
+                    "a git submodule whose changes since the revision could not be read ({why})"
+                ),
+            });
+        }
+    }
+    let changed: BTreeSet<String> = since
+        .hunks
+        .iter()
+        .map(|hunk| hunk.file.clone())
+        .chain(since.untracked_in_workspace())
+        .filter(|file| file.ends_with(".rs"))
+        .collect();
+    for file in changed {
+        let full = since.workspace.join(&file);
+        if !full.starts_with(&package_dir) || !full.is_file() {
+            continue;
+        }
+        let of_another_crate = full
+            .ancestors()
+            .skip(1)
+            .take_while(|dir| *dir != package_dir)
+            .any(|dir| dir.join("Cargo.toml").is_file());
+        if of_another_crate || excluded(&full) || analysed(&full) || known(&full)? {
+            continue;
+        }
+        found.push(UnevaluatedChange {
+            path: file,
+            why: "changed since the revision, but no module declaration or include that \
+                  can be followed leads to this file: it was not analysed"
+                .to_string(),
+        });
+    }
+    Ok(found)
 }
 
 /// Whether any production input, build/manifest/data file, external workspace file, or
-/// non-test deleted/renamed file changed since `revision` (inspected from the Git top-level with
-/// `--no-renames` plus untracked files).
+/// non-test deleted/renamed file changed since the revision (`SinceChanges::statuses` and
+/// `SinceChanges::untracked`, as taken when the run started).
 ///
 /// Returns `false` only when every changed, deleted, or untracked path in the repository
 /// (outside `ignore_dirs`) is a `.rs` file inside `workspace` that is proven test-only:
@@ -333,18 +681,14 @@ pub(super) fn has_non_test_changes_since(
     ignore_dirs: &[&Path],
     git_top: &Path,
     diff_statuses: &std::collections::BTreeMap<String, char>,
+    untracked: &std::collections::BTreeSet<String>,
     pure_test_only_copy_files: &HashSet<PathBuf>,
     curr_test_only_copy_files: &HashSet<PathBuf>,
     rev_test_only_copy_files: &HashSet<PathBuf>,
 ) -> Result<bool> {
     let is_ignored_dir = |full: &Path| ignore_dirs.iter().any(|dir| full.starts_with(dir));
 
-    let untracked_out = git_output(
-        git_top,
-        &["ls-files", "-z", "--others", "--exclude-standard"],
-    )?;
-    for raw in untracked_out.split('\0').filter(|s| !s.is_empty()) {
-        let rel = raw.replace('\\', "/");
+    for rel in untracked {
         let full = git_top.join(&rel);
         if is_ignored_dir(&full) {
             continue;
@@ -399,32 +743,6 @@ pub(super) fn has_non_test_changes_since(
     }
 
     Ok(false)
-}
-
-/// What changed in the workspace since a revision, as `git diff -U0` says it.
-pub(super) fn since_diff(workspace: &Path, revision: &str) -> Result<String> {
-    // `--relative` gives paths from the workspace root even inside a larger repository.
-    // `--text` and `--no-textconv` scoped to `*.rs` ensure `.gitattributes` `-diff` or
-    // custom diff drivers cannot hide changed Rust source lines without expanding large
-    // non-Rust binary assets into memory.
-    git_output(
-        workspace,
-        &[
-            "diff",
-            "-U0",
-            "--inter-hunk-context=0",
-            "--no-color",
-            "--no-ext-diff",
-            "--no-textconv",
-            "--text",
-            "--relative",
-            "--src-prefix=a/",
-            "--dst-prefix=b/",
-            revision,
-            "--",
-            "*.rs",
-        ],
-    )
 }
 
 /// Whether a compiler error is caused by a missing external file or compile-time
