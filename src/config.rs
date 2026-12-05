@@ -158,6 +158,102 @@ impl LoadedConfig {
     }
 }
 
+/// The packages of the workspace under analysis: what a `[package.<name>]` section can
+/// be about.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WorkspacePackages {
+    /// The workspace root, canonical.
+    pub root: PathBuf,
+    /// The name of every member, sorted, whether this run analyses it or not.
+    pub names: Vec<String>,
+}
+
+/// Asks Cargo for the members of the workspace that `dir` is in. `None` where Cargo
+/// cannot say (no manifest, a manifest it rejects): the run itself reports that.
+pub fn workspace_packages(dir: &Path) -> Option<WorkspacePackages> {
+    #[derive(Deserialize)]
+    struct Package {
+        name: String,
+    }
+    #[derive(Deserialize)]
+    struct Metadata {
+        packages: Vec<Package>,
+        workspace_root: PathBuf,
+    }
+    let output = std::process::Command::new("cargo")
+        .args(["metadata", "--no-deps", "--format-version", "1"])
+        .current_dir(dir)
+        .stdin(std::process::Stdio::null())
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let metadata: Metadata = serde_json::from_slice(&output.stdout).ok()?;
+    let mut names: Vec<String> = metadata.packages.into_iter().map(|p| p.name).collect();
+    names.sort();
+    names.dedup();
+    let root = fs::canonicalize(&metadata.workspace_root).unwrap_or(metadata.workspace_root);
+    Some(WorkspacePackages { root, names })
+}
+
+/// Cargo treats `-` and `_` alike in many places and people type either; case is the
+/// other slip that leaves a name looking right.
+fn package_name_key(name: &str) -> String {
+    name.replace('-', "_").to_lowercase()
+}
+
+impl LoadedConfig {
+    /// Checks that every `[package.<name>]` section names a package of the workspace, so
+    /// that a misspelt section is not silently a run with defaults.
+    ///
+    /// A section matches by package name alone (the `@version` of a package spec is not
+    /// part of it), and matches a member whether or not this run analyses it.
+    ///
+    /// - A section that differs from a member's name only by `-`/`_`, by case, or by an
+    ///   `@version` suffix is an error wherever the file lies.
+    /// - Any other section that matches nothing is an error when the file lies inside
+    ///   the workspace. A file above the workspace root or given with `--config` from
+    ///   elsewhere may serve several workspaces, so there it is returned as a warning.
+    pub fn check_package_sections(&self, workspace: &WorkspacePackages) -> Result<Vec<String>> {
+        let base = fs::canonicalize(&self.base_dir).unwrap_or_else(|_| self.base_dir.clone());
+        let inside = base.starts_with(&workspace.root);
+        let known = workspace.names.join(", ");
+        let mut errors = Vec::new();
+        let mut warnings = Vec::new();
+        for section in self.file.package.keys() {
+            if workspace.names.iter().any(|name| name == section) {
+                continue;
+            }
+            let bare = section.split_once('@').map_or(section.as_str(), |(n, _)| n);
+            let near = workspace
+                .names
+                .iter()
+                .find(|name| package_name_key(name) == package_name_key(bare));
+            match near {
+                Some(name) => errors.push(format!(
+                    "`[package.{section}]` matches no package (did you mean `[package.{name}]`?)"
+                )),
+                None if inside || section.contains('@') => {
+                    errors.push(format!("`[package.{section}]` matches no package"));
+                }
+                None => warnings.push(format!(
+                    "{}: `[package.{section}]` matches no package of this workspace and is ignored (packages of this workspace: {known})",
+                    self.path.display()
+                )),
+            }
+        }
+        if errors.is_empty() {
+            return Ok(warnings);
+        }
+        bail!(
+            "{}: {}; sections are matched by package name, and the packages of this workspace: {known}",
+            self.path.display(),
+            errors.join("; ")
+        )
+    }
+}
+
 /// Resolves settings when no configuration file was loaded.
 pub fn resolve_without_config(cli: &Settings) -> Result<Settings> {
     cli.validate_effective("CLI options")?;
@@ -1165,13 +1261,180 @@ mod tests {
         let outer = temp_dir("workspace-boundary");
         write(&outer.join("tmt.toml"), "jobs = 9\n");
         let ws = outer.join("ws");
-        write(&ws.join("Cargo.toml"), "[workspace]\nmembers = [\"crates/*\"]\n");
+        write(
+            &ws.join("Cargo.toml"),
+            "[workspace]\nmembers = [\"crates/*\"]\n",
+        );
         let member = ws.join("crates/m");
         write(&member.join("Cargo.toml"), PACKAGE);
         assert_eq!(found(&member), None);
         write(&ws.join("tmt.toml"), "jobs = 4\n");
         assert_eq!(found(&member), Some(4));
         let _ = fs::remove_dir_all(&outer);
+    }
+
+    #[test]
+    fn package_sections_pict_table() {
+        // formal/pict/config_package_sections.pict, with its seed rows.
+        let table = include_str!("../tests/data/config_package_sections.pict.tsv");
+        let mut lines = table.lines();
+        assert_eq!(
+            lines.next(),
+            Some("section\tconfig_home\tmembers\tother_sections")
+        );
+        let mut rows = 0;
+        for line in lines.filter(|line| !line.trim().is_empty()) {
+            rows += 1;
+            let cols: Vec<&str> = line.split('\t').collect();
+            let [section, config_home, members, other_sections] = cols[..] else {
+                panic!("row: {line}");
+            };
+            // `My-Crate_x` has a dash, an underscore and capitals, so each near miss
+            // differs from it in one way only.
+            let section_name = match section {
+                "exact" => "My-Crate_x",
+                "dash_for_underscore" => "My-Crate-x",
+                "underscore_for_dash" => "My_Crate_x",
+                "other_case" => "my-crate_x",
+                "with_version" => "My-Crate_x@0.1.0",
+                "unrelated" => "elsewhere",
+                other => panic!("section {other}"),
+            };
+            let mut names = vec!["My-Crate_x".to_string()];
+            match members {
+                "one" => {}
+                "several" => names.extend(["alpha".to_string(), "beta".to_string()]),
+                other => panic!("members {other}"),
+            }
+            let mut toml = format!("[package.\"{section_name}\"]\nrebuild = true\n");
+            match other_sections {
+                "none" => {}
+                "matching" => toml.push_str("[package.My-Crate_x]\njobs = 2\n"),
+                other => panic!("other_sections {other}"),
+            }
+            if section == "exact" && other_sections == "matching" {
+                // The same table twice is not TOML.
+                toml = "[package.My-Crate_x]\nrebuild = true\njobs = 2\n".into();
+            }
+            let workspace = WorkspacePackages {
+                root: PathBuf::from("/ws"),
+                names,
+            };
+            let base_dir = match config_home {
+                "workspace_root" => "/ws",
+                "member_dir" => "/ws/crates/m",
+                "above_workspace" => "/",
+                "elsewhere" => "/shared/ci",
+                other => panic!("config_home {other}"),
+            };
+            let loaded = LoadedConfig {
+                path: Path::new(base_dir).join("tmt.toml"),
+                base_dir: PathBuf::from(base_dir),
+                file: parse_config(&toml, "tmt.toml").unwrap(),
+            };
+            let inside = matches!(config_home, "workspace_root" | "member_dir");
+            let outcome = loaded.check_package_sections(&workspace);
+            match (section, inside) {
+                ("exact", _) => assert_eq!(outcome.unwrap(), Vec::<String>::new(), "row: {line}"),
+                ("unrelated", false) => {
+                    // The file may serve several workspaces: said, not refused.
+                    let warnings = outcome.unwrap();
+                    assert_eq!(warnings.len(), 1, "row: {line}");
+                    assert!(
+                        warnings[0].contains("`[package.elsewhere]`")
+                            && warnings[0].contains("is ignored")
+                            && warnings[0].contains("My-Crate_x"),
+                        "row: {line}: {warnings:?}"
+                    );
+                }
+                ("unrelated", true) => {
+                    let message = format!("{:#}", outcome.unwrap_err());
+                    assert!(
+                        message.contains("`[package.elsewhere]` matches no package")
+                            && message.contains("My-Crate_x")
+                            && !message.contains("did you mean"),
+                        "row: {line}: {message}"
+                    );
+                    if members == "several" {
+                        assert!(
+                            message.contains("My-Crate_x, alpha, beta"),
+                            "row: {line}: {message}"
+                        );
+                    }
+                }
+                // A near miss is a mistake wherever the file lies.
+                _ => {
+                    let message = format!("{:#}", outcome.unwrap_err());
+                    assert!(
+                        message.contains(&format!("`[package.{section_name}]` matches no package"))
+                            && message.contains("did you mean `[package.My-Crate_x]`?")
+                            && message.contains("tmt.toml"),
+                        "row: {line}: {message}"
+                    );
+                }
+            }
+        }
+        assert_eq!(rows, 25);
+    }
+
+    #[test]
+    fn package_sections_are_checked_against_every_member_and_each_miss_is_named() {
+        let workspace = WorkspacePackages {
+            root: PathBuf::from("/ws"),
+            names: vec!["core".into(), "my-crate".into()],
+        };
+        let loaded = |toml: &str| LoadedConfig {
+            path: PathBuf::from("/ws/tmt.toml"),
+            base_dir: PathBuf::from("/ws"),
+            file: parse_config(toml, "tmt.toml").unwrap(),
+        };
+        // A section for a member that this run does not analyse is in order.
+        let all = loaded("[package.core]\njobs = 2\n[package.my-crate]\nrebuild = true\n");
+        assert!(all.check_package_sections(&workspace).unwrap().is_empty());
+        // No section, nothing to check.
+        assert!(
+            loaded("jobs = 2\n")
+                .check_package_sections(&workspace)
+                .unwrap()
+                .is_empty()
+        );
+        // Every miss is in the one message.
+        let two = loaded("[package.my_crate]\nrebuild = true\n[package.cor]\njobs = 2\n");
+        let message = format!("{:#}", two.check_package_sections(&workspace).unwrap_err());
+        assert!(
+            message.contains("`[package.my_crate]` matches no package")
+                && message.contains("did you mean `[package.my-crate]`?")
+                && message.contains("`[package.cor]` matches no package")
+                && message.contains("packages of this workspace: core, my-crate"),
+            "{message}"
+        );
+    }
+
+    #[test]
+    fn workspace_packages_lists_every_member_or_nothing_without_a_manifest() {
+        const PACKAGE: &str = "version = \"0.1.0\"\nedition = \"2021\"\n";
+        let root = temp_dir("workspace-packages");
+        let ws = root.join("ws");
+        write(
+            &ws.join("Cargo.toml"),
+            "[workspace]\nmembers = [\"crates/*\"]\nresolver = \"2\"\n",
+        );
+        for name in ["my-crate", "other"] {
+            write(
+                &ws.join("crates").join(name).join("Cargo.toml"),
+                &format!("[package]\nname = \"{name}\"\n{PACKAGE}"),
+            );
+            write(&ws.join("crates").join(name).join("src/lib.rs"), "");
+        }
+        // From a member, the whole workspace is known.
+        let found = workspace_packages(&ws.join("crates/other")).expect("cargo metadata");
+        assert_eq!(found.names, ["my-crate", "other"]);
+        assert_eq!(found.root, fs::canonicalize(&ws).unwrap());
+        // Where Cargo has nothing to say, the check is left to the run itself.
+        let empty = root.join("empty");
+        fs::create_dir_all(&empty).unwrap();
+        assert!(workspace_packages(&empty).is_none());
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
