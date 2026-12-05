@@ -946,3 +946,78 @@ fn packages_that_share_a_root_include_from_their_own_manifest_directory() {
     assert!(lines.iter().all(|line| *line <= 3), "{lines:?}");
     fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn a_file_the_code_may_include_by_a_name_a_build_script_sets_is_not_excused_by_the_tests() {
+    let dir = scratch("since-unresolved-include");
+    repository(&dir);
+    package(
+        &dir,
+        "since-unresolved-include",
+        "include!(concat!(env!(\"CARGO_MANIFEST_DIR\"), env!(\"RULES\")));\n",
+    );
+    fs::write(
+        dir.join("build.rs"),
+        "fn main() {\n    println!(\"cargo:rustc-env=RULES=/src/rules.rs\");\n}\n",
+    )
+    .unwrap();
+    fs::write(dir.join("src/rules.rs"), UNCHANGED).unwrap();
+    fs::create_dir_all(dir.join("tests")).unwrap();
+    fs::write(
+        dir.join("tests/it.rs"),
+        "#[path = \"../src/rules.rs\"]\nmod rules;\n#[test]\nfn t() {\n    assert!(rules::limit(9));\n}\n",
+    )
+    .unwrap();
+    commit_all(&dir, "base");
+    fs::write(dir.join("src/rules.rs"), CHANGED).unwrap();
+
+    // The tests compile the file too, but that does not say the library does not: what
+    // the library includes cannot be told, and the change is named.
+    let run = tmt(&dir, &["--list", "--json", "--quiet", "--since", "HEAD"]);
+    assert_eq!(run.code, 0, "{}", run.stderr);
+    let (lines, not_evaluated) = listed(&report(&run), "src/rules.rs");
+    assert!(lines.is_empty(), "{lines:?}");
+    assert_eq!(not_evaluated, ["src/rules.rs"], "{}", run.stdout);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn a_submodule_that_cannot_be_read_is_named_by_a_package_that_reaches_into_it() {
+    let root = scratch("since-submodule-reached");
+    let dir = root.join("repo");
+    repository(&dir);
+    fs::write(
+        dir.join("Cargo.toml"),
+        "[workspace]\nmembers = [\"pkg\"]\nresolver = \"2\"\n",
+    )
+    .unwrap();
+    fs::write(dir.join(".gitignore"), "target/\nCargo.lock\n").unwrap();
+    // The package is beside the submodule, and reaches into it by a path.
+    package(
+        &dir.join("pkg"),
+        "since-submodule-reached",
+        "#[path = \"../../vendor/changed.rs\"]\nmod changed;\npub use changed::limit;\n",
+    );
+    add_submodule(
+        &dir,
+        &root.join("subrepo"),
+        "vendor",
+        &[("changed.rs", UNCHANGED)],
+    );
+    commit_all(&dir, "base");
+    // The commit the outer repository records is not in the submodule.
+    let sub = dir.join("vendor");
+    git(&sub, &["config", "user.name", "Test"]);
+    git(&sub, &["config", "user.email", "test@example.com"]);
+    let orphan = git(&sub, &["commit-tree", "-m", "unrelated", "HEAD^{tree}"]);
+    git(&sub, &["update-ref", "HEAD", &orphan]);
+    git(&sub, &["remote", "remove", "origin"]);
+    git(&sub, &["reflog", "expire", "--expire=now", "--all"]);
+    git(&sub, &["gc", "-q", "--prune=now"]);
+
+    let run = tmt(&dir, &["--list", "--json", "--quiet", "--since", "HEAD"]);
+    assert_eq!(run.code, 0, "{}", run.stderr);
+    let (_, not_evaluated) = listed(&report(&run), "../vendor/changed.rs");
+    assert_eq!(not_evaluated, ["../vendor"], "{}", run.stdout);
+    fs::remove_dir_all(root).unwrap();
+}

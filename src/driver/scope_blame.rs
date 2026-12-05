@@ -1031,9 +1031,16 @@ pub(super) struct UnevaluatedChange {
 ///
 /// A file under another manifest (a crate of its own inside the package directory) is
 /// that crate's, and a file the user excluded is not asked about.
+///
+/// `reached` are the files of the user's tree that are analysed: a submodule that one of
+/// them is in is the package's, wherever it is. With `unresolved_include` (the analysed
+/// code has an `include!` that cannot be followed and may be of any source file), a file
+/// that other targets compile is not taken for theirs alone.
 pub(super) fn unattributed_changes(
     since: &SinceChanges,
     package_orig_dir: &Path,
+    reached: &[PathBuf],
+    unresolved_include: bool,
     excluded: &dyn Fn(&Path) -> bool,
     analysed: &dyn Fn(&Path) -> bool,
     known: &mut dyn FnMut(&Path) -> Result<bool>,
@@ -1044,9 +1051,10 @@ pub(super) fn unattributed_changes(
     let mut found = vec![];
     for (git_rel, why) in &since.unread_submodules {
         let dir = since.git_top.join(git_rel);
-        if (dir.starts_with(&package_dir) || package_dir.starts_with(&dir))
-            && let Some(path) = since.in_workspace(git_rel)
-        {
+        let of_package = dir.starts_with(&package_dir)
+            || package_dir.starts_with(&dir)
+            || reached.iter().any(|file| file.starts_with(&dir));
+        if of_package && let Some(path) = since.in_workspace(git_rel) {
             found.push(UnevaluatedChange {
                 path,
                 why: format!(
@@ -1072,7 +1080,19 @@ pub(super) fn unattributed_changes(
             .skip(1)
             .take_while(|dir| *dir != package_dir)
             .any(|dir| dir.join("Cargo.toml").is_file());
-        if of_another_crate || excluded(&full) || analysed(&full) || known(&full)? {
+        if of_another_crate || excluded(&full) || analysed(&full) {
+            continue;
+        }
+        if known(&full)? {
+            if unresolved_include {
+                found.push(UnevaluatedChange {
+                    path: file,
+                    why: "changed since the revision; the code of the package includes a file \
+                          named by an expression that cannot be followed (such as a variable a \
+                          build script sets), which may be this one: it was not analysed"
+                        .to_string(),
+                });
+            }
             continue;
         }
         found.push(UnevaluatedChange {

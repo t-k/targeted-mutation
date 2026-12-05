@@ -980,6 +980,9 @@ pub(super) struct ModuleOwners {
     pub(super) consumers: BTreeSet<PathBuf>,
     pub(super) raw_included: bool,
     pub(super) unresolvable_non_test_include: bool,
+    /// Reached as production code, and has an `include!` that cannot be followed and may
+    /// be of any source file (`modules::ExternalScan::unresolved_production_include`).
+    pub(super) unresolved_production_include: bool,
 }
 
 #[cfg(test)]
@@ -1062,18 +1065,23 @@ pub(super) fn source_graph_with_non_test(
                                         ))
                                     })
                                     .collect::<Vec<_>>();
-                            (children, scan.has_unresolvable_non_test_include)
+                            (
+                                children,
+                                scan.has_unresolvable_non_test_include,
+                                scan.unresolved_production_include,
+                            )
                         });
                         entry.insert(scanned)
                     }
                 };
-            let Some((children, has_unresolvable)) = scanned else {
+            let Some((children, has_unresolvable, unresolved_production)) = scanned else {
                 continue;
             };
             let record = files.entry(path).or_default();
             record.consumers.insert(root.clone());
             if active {
                 record.production.insert(root.clone());
+                record.unresolved_production_include |= *unresolved_production;
             }
             if non_test_active {
                 record.non_test.insert(root.clone());

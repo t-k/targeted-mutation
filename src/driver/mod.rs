@@ -968,6 +968,9 @@ fn run_package_inner(
         |path| state.original(path, &workspace),
     )?;
     let analysed_graph: HashSet<PathBuf> = paths.keys().cloned().collect();
+    let unresolved_production_include = paths
+        .values()
+        .any(|owners| owners.unresolved_production_include);
     // A file of the package (or analysed with it) whose copy is not the text the changes
     // were taken of, because it was edited after they were taken (while the run was
     // starting, or while an earlier package of the run went on): its hunks are not used
@@ -1624,9 +1627,15 @@ fn run_package_inner(
                 Some(&copy),
             )
         };
+        let reached: Vec<PathBuf> = analysed_graph
+            .iter()
+            .filter_map(|path| Some(workspace.join(path.strip_prefix(&copy).ok()?)))
+            .collect();
         unevaluated_changes = unattributed_changes(
             since,
             package_orig_dir,
+            &reached,
+            unresolved_production_include,
             &|full| in_copy(full).is_ok_and(|path| excluded_in_copy(&path)),
             &|full| in_copy(full).is_ok_and(|path| analysed_graph.contains(&path)),
             &mut |full| {
