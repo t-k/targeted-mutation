@@ -3591,6 +3591,10 @@ fn run_package_inner(
         })
     };
 
+    // Builds of a mutant, a change undone, a witness or the tests as they were that ended without the compiler
+    // judging the code (`SourceBuild::Failed`): reported, and they keep the run from
+    // passing in every mode.
+    let failed_builds = std::cell::Cell::new(0usize);
     // The targets that may compile a test file as it was (its own target, or the one
     // whose module it is): those of the tested packages, without their build scripts.
     let test_roots: BTreeSet<PathBuf> = test_packages
@@ -3881,6 +3885,7 @@ fn run_package_inner(
                             let build_out = match build_changed(false)? {
                                 (SourceBuild::Built, Some(build_out)) => build_out,
                                 (SourceBuild::Failed(why), _) => {
+                                    failed_builds.set(failed_builds.get() + 1);
                                     session.note(&format!(
                                         "no binary of the tests as they were: skipping weakened-test checks: {why}"
                                     ));
@@ -4124,6 +4129,7 @@ fn run_package_inner(
                     let build_out = match build_changed(false)? {
                         (SourceBuild::Built, Some(build_out)) => build_out,
                         (SourceBuild::Failed(why), _) => {
+                            failed_builds.set(failed_builds.get() + 1);
                             session.note(&format!(
                                 "no binary of the tests as they were: skipping weakened-test checks: {why}"
                             ));
@@ -4642,10 +4648,6 @@ fn run_package_inner(
     }
     let mut by_speed: Vec<&TestBinary> = session.binaries.iter().collect();
     by_speed.sort_by_key(|bin| bin.baseline);
-    // Builds of a mutant, a change undone or a witness that ended without the compiler
-    // judging the code (`SourceBuild::Failed`): reported, and they keep the run from
-    // passing in every mode.
-    let failed_builds = std::cell::Cell::new(0usize);
     // A root replacement removes all of its probes. Other files may still use the runtime.
     let root_mutant_suffix = if files.iter().any(|file| {
         file.path != root_file
@@ -5578,8 +5580,18 @@ fn run_package_inner(
                     return Ok(None);
                 }
                 // An observer that cargo did not rebuild observes the previous source.
-                let (SourceBuild::Built, Some(build)) = build_changed(true)? else {
-                    return Ok(None);
+                let build = match build_changed(true)? {
+                    (SourceBuild::Built, Some(build)) => build,
+                    // The generated test was not built although nothing refused it: a
+                    // failed build, as that of the suite would be.
+                    (SourceBuild::Failed(why), _) => {
+                        failed_builds.set(failed_builds.get() + 1);
+                        session.note(&format!(
+                            "the build of a distinguishing test failed without the compiler refusing the code: {why}"
+                        ));
+                        return Ok(None);
+                    }
+                    _ => return Ok(None),
                 };
                 let artifacts = parse_build_output(
                     &String::from_utf8_lossy(&build.stdout),
