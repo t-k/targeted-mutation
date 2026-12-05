@@ -1315,6 +1315,7 @@ fn run_package_inner(
         analysis: report::Analysis {
             package_path: report_path,
             since: options.since.clone(),
+            no_weakened_tests: false,
             lines: options.lines.clone(),
             exclude_files: options.exclude_files.clone(),
             tests_of: test_packages.iter().map(|p| p.name.clone()).collect(),

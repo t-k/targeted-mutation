@@ -1,0 +1,11 @@
+# --since weakened-test lazy precheck, production-change boundary, interruption, and summary model
+SourceScope: scoped_and_beyond, outside_file_prod_diff, test_only_no_prod_diff
+WeakenedFlag: enabled, disabled, source_only
+OldTestState: compatible_weakened, compatible_preexisting, incompatible_build_or_fail, old_baseline_failed_or_timeout, interrupted_mid_beyond, interrupted_mid_comparison
+BeyondTrialState: clean, current_unable
+ReportFormat: text, json, jsonl, markdown, markdown_summary
+
+IF [WeakenedFlag] <> "enabled" THEN [OldTestState] = "compatible_preexisting" AND [BeyondTrialState] = "clean";
+IF [SourceScope] = "test_only_no_prod_diff" THEN [OldTestState] <> "incompatible_build_or_fail";
+IF [SourceScope] <> "test_only_no_prod_diff" AND [OldTestState] = "old_baseline_failed_or_timeout" THEN [BeyondTrialState] = "clean";
+IF [OldTestState] = "incompatible_build_or_fail" THEN [BeyondTrialState] = "clean";

@@ -1,0 +1,13 @@
+SourceScope	WeakenedFlag	OldTestState	BeyondTrialState	ReportFormat
+scoped_and_beyond	enabled	compatible_weakened	clean	text
+scoped_and_beyond	enabled	compatible_weakened	clean	markdown
+scoped_and_beyond	enabled	compatible_preexisting	current_unable	json
+scoped_and_beyond	enabled	incompatible_build_or_fail	clean	text
+scoped_and_beyond	enabled	incompatible_build_or_fail	clean	json
+outside_file_prod_diff	enabled	incompatible_build_or_fail	clean	jsonl
+test_only_no_prod_diff	enabled	old_baseline_failed_or_timeout	clean	json
+test_only_no_prod_diff	enabled	compatible_weakened	clean	markdown_summary
+scoped_and_beyond	enabled	interrupted_mid_beyond	clean	json
+scoped_and_beyond	enabled	interrupted_mid_comparison	clean	text
+scoped_and_beyond	disabled	compatible_preexisting	clean	text
+scoped_and_beyond	source_only	compatible_preexisting	clean	json

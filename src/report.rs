@@ -227,6 +227,9 @@ pub struct Analysis {
     pub package_path: String,
     /// Only the code changed since this revision.
     pub since: Option<String>,
+    /// Skip unchanged-line weakened-test auditing under `--since`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub no_weakened_tests: bool,
     /// Only these lines.
     pub lines: Vec<String>,
     /// Package-relative file glob patterns excluded from mutation.
@@ -612,6 +615,81 @@ pub struct Gate {
     pub reason: &'static str,
 }
 
+/// Reason weakened-test comparison against the tests at `--since` was skipped or failed baseline.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WeakenedSkipReason {
+    /// Disabled via `--no-weakened-tests` or `weakened_tests = false`.
+    Disabled,
+    /// `--source-only` mode cannot evaluate unchanged-line weakened tests without per-site rebuilds.
+    SourceOnly,
+    /// Earlier tests failed to compile or failed on current code while production changes were present.
+    IncompatiblePreviousTests,
+    /// Earlier tests failed to compile or pass even though no production changes occurred since `--since`.
+    PreviousTestsFailed,
+    /// Earlier tests timed out on current unmutated code.
+    PreviousTestsTimedOut,
+    /// Earlier tests could not be judged (`Unable`) on current unmutated code.
+    PreviousTestsUnable,
+}
+
+impl WeakenedSkipReason {
+    /// True when the earlier tests failed, timed out, or were unable without an incompatible
+    /// production-code excuse, requiring an incomplete exit status (`3`).
+    pub fn is_baseline_failure(self) -> bool {
+        matches!(
+            self,
+            Self::PreviousTestsFailed | Self::PreviousTestsTimedOut | Self::PreviousTestsUnable
+        )
+    }
+}
+
+/// Breakdown of unchanged-line (`beyond`) weakened-test checks performed under `--since`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct WeakenedChecks {
+    /// Unchanged-line (`beyond`) sites included for weakened-test auditing.
+    pub sites: usize,
+    /// Unchanged-line (`beyond`) mutants executed against current tests.
+    pub evaluated: usize,
+    /// Unchanged-line (`beyond`) mutants killed by current tests.
+    pub killed: usize,
+    /// Unsuppressed weakened-test findings emitted in [`Report::findings`].
+    pub weakened: usize,
+    /// Weakened-test findings suppressed by `// tmt:ignore` or `--baseline`.
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub suppressed: usize,
+    /// Executed unchanged-line mutants whose current-test verdict was `Unable` or unconfirmed timeout.
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub incomplete: usize,
+    /// Surviving unchanged-line mutants interrupted before comparison against earlier tests completed.
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub pending_comparison: usize,
+    /// Planned unchanged-line mutants not executed (interrupted or skipped after precheck).
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub not_evaluated: usize,
+    /// Reason comparison against earlier tests was skipped or failed baseline, if applicable.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub skipped_reason: Option<WeakenedSkipReason>,
+}
+
+impl WeakenedChecks {
+    /// True when weakened-test auditing left candidates uncompared or failed earlier-test checks
+    /// (excluding explicit user opt-outs `--no-weakened-tests` and `--source-only`).
+    pub fn is_incomplete(&self) -> bool {
+        self.incomplete > 0
+            || self.pending_comparison > 0
+            || matches!(
+                self.skipped_reason,
+                Some(
+                    WeakenedSkipReason::IncompatiblePreviousTests
+                        | WeakenedSkipReason::PreviousTestsFailed
+                        | WeakenedSkipReason::PreviousTestsTimedOut
+                        | WeakenedSkipReason::PreviousTestsUnable
+                )
+            )
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct Report {
     pub schema_version: u32,
@@ -686,6 +764,9 @@ pub struct Report {
     /// tests as they were at the revision found these mutants out.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub weakened: Vec<Location>,
+    /// Accounting of unchanged-line (`beyond`) weakened-test checks under `--since`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub weakened_checks: Option<WeakenedChecks>,
 }
 
 impl Default for Report {
@@ -723,6 +804,7 @@ impl Default for Report {
             unreached_files: Vec::new(),
             unstable: Vec::new(),
             weakened: Vec::new(),
+            weakened_checks: None,
         }
     }
 }
@@ -731,19 +813,30 @@ impl Report {
     /// Whether this report is incomplete (`Partial` or `NoMutantsExecuted`), meaning
     /// existing baseline entries must not be pruned as resolved.
     pub(crate) fn is_incomplete_evaluation(&self) -> bool {
+        let weakened_baseline_failed = self
+            .weakened_checks
+            .as_ref()
+            .and_then(|wc| wc.skipped_reason)
+            .is_some_and(WeakenedSkipReason::is_baseline_failure);
         if self.mutants_run == 0 {
             !(!self.interrupted
+                && !weakened_baseline_failed
                 && self.sites == 0
                 && self.skipped.is_empty()
                 && self.mutants_not_built == 0
                 && self.mutants_not_evaluated == 0)
         } else {
             self.interrupted
+                || weakened_baseline_failed
                 || self.mutants_not_built > 0
                 || self.mutants_not_evaluated > 0
                 || self.skipped_sites > 0
                 || self.timeout_rechecks.unconfirmed > 0
                 || self.survivor_breakdown.unchanged_not_compared > 0
+                || self
+                    .weakened_checks
+                    .as_ref()
+                    .is_some_and(WeakenedChecks::is_incomplete)
                 || (self.analysis.source_only && self.mutants_timed_out > 0)
                 || self
                     .skipped
@@ -752,9 +845,15 @@ impl Report {
         }
     }
 
-    pub(crate) fn record_evaluation(&mut self) {
+    pub fn record_evaluation(&mut self) {
+        let weakened_baseline_failed = self
+            .weakened_checks
+            .as_ref()
+            .and_then(|wc| wc.skipped_reason)
+            .is_some_and(WeakenedSkipReason::is_baseline_failure);
         self.evaluation = if self.mutants_run == 0 {
             if !self.interrupted
+                && !weakened_baseline_failed
                 && self.sites == 0
                 && self.skipped.is_empty()
                 && self.mutants_not_built == 0
@@ -775,10 +874,20 @@ impl Report {
     /// - `mutants_run == mutants_killed + mutants_survived`
     /// - `mutants_timed_out <= mutants_killed`
     /// - `mutants_survived == survivor_breakdown.checked_total()`
+    /// - `weakened_checks` sub-counts lie within total report counts when present
     pub fn counts_reconcile(&self) -> bool {
+        let wc_ok = self.weakened_checks.as_ref().is_none_or(|wc| {
+            wc.sites <= self.sites
+                && wc.evaluated <= self.mutants_run
+                && wc.killed <= wc.evaluated
+                && wc.killed <= self.mutants_killed
+                && wc.weakened <= self.findings.len()
+                && wc.suppressed <= self.suppressed
+        });
         self.mutants_killed.checked_add(self.mutants_survived) == Some(self.mutants_run)
             && self.mutants_timed_out <= self.mutants_killed
             && self.survivor_breakdown.checked_total() == Some(self.mutants_survived)
+            && wc_ok
     }
 
     /// Puts the findings in reading order. Sites are numbered as they are discovered, and
@@ -3368,6 +3477,14 @@ pub fn render_text(report: &Report, show_unreached: bool) -> String {
             sanitize_inline(&report.package)
         ));
     }
+    if let Some(wc) = &report.weakened_checks {
+        let (scoped_sites, scoped_findings, scoped_run, scoped_killed) =
+            scoped_breakdown(report, wc);
+        out.push_str(&format!(
+            "(scoped changes: {scoped_sites} sites, {scoped_findings} findings, {scoped_run} mutants run ({scoped_killed} killed); weakened-test checks: {})\n",
+            format_weakened_checks_summary(wc)
+        ));
+    }
     if !report.unassessed_test_changes.is_empty() {
         let files: Vec<String> = report
             .unassessed_test_changes
@@ -3414,6 +3531,89 @@ pub fn render_text(report: &Report, show_unreached: bool) -> String {
         out.push_str("(--show-unreached lists the code no test executes)\n");
     }
     sanitize_terminal(&out)
+}
+
+fn scoped_breakdown(report: &Report, wc: &WeakenedChecks) -> (usize, usize, usize, usize) {
+    let scoped_sites = report.sites.saturating_sub(wc.sites);
+    let scoped_findings = report
+        .findings
+        .iter()
+        .filter(|f| !report.is_weakened(f.at()))
+        .count();
+    let scoped_run = report.mutants_run.saturating_sub(wc.evaluated);
+    let scoped_killed = report.mutants_killed.saturating_sub(wc.killed);
+    (scoped_sites, scoped_findings, scoped_run, scoped_killed)
+}
+
+fn format_weakened_checks_summary(wc: &WeakenedChecks) -> String {
+    if let Some(reason) = wc.skipped_reason {
+        return match reason {
+            WeakenedSkipReason::Disabled => "skipped (--no-weakened-tests)".to_string(),
+            WeakenedSkipReason::SourceOnly => "skipped (--source-only mode)".to_string(),
+            WeakenedSkipReason::IncompatiblePreviousTests => {
+                if wc.evaluated > 0 || wc.not_evaluated > 0 {
+                    format!(
+                        "skipped (earlier tests did not pass against current code; {} evaluated before precheck, {} skipped)",
+                        wc.evaluated, wc.not_evaluated
+                    )
+                } else {
+                    "skipped (earlier tests did not pass against current code)".to_string()
+                }
+            }
+            WeakenedSkipReason::PreviousTestsFailed => {
+                if wc.evaluated > 0 || wc.not_evaluated > 0 {
+                    format!(
+                        "incomplete (earlier tests failed despite no production changes; {} evaluated, {} not evaluated)",
+                        wc.evaluated, wc.not_evaluated
+                    )
+                } else {
+                    "incomplete (earlier tests failed despite no production changes)".to_string()
+                }
+            }
+            WeakenedSkipReason::PreviousTestsTimedOut => {
+                if wc.evaluated > 0 || wc.not_evaluated > 0 {
+                    format!(
+                        "incomplete (earlier tests timed out; {} evaluated, {} not evaluated)",
+                        wc.evaluated, wc.not_evaluated
+                    )
+                } else {
+                    "incomplete (earlier tests timed out)".to_string()
+                }
+            }
+            WeakenedSkipReason::PreviousTestsUnable => {
+                if wc.evaluated > 0 || wc.not_evaluated > 0 {
+                    format!(
+                        "incomplete (earlier tests could not be run; {} evaluated, {} not evaluated)",
+                        wc.evaluated, wc.not_evaluated
+                    )
+                } else {
+                    "incomplete (earlier tests could not be run)".to_string()
+                }
+            }
+        };
+    }
+    let mut parts = vec![
+        format!("{} killed", wc.killed),
+        format!("{} weakened", wc.weakened),
+    ];
+    if wc.suppressed > 0 {
+        parts.push(format!("{} suppressed", wc.suppressed));
+    }
+    if wc.incomplete > 0 {
+        parts.push(format!("{} incomplete", wc.incomplete));
+    }
+    if wc.pending_comparison > 0 {
+        parts.push(format!("{} pending comparison", wc.pending_comparison));
+    }
+    if wc.not_evaluated > 0 {
+        parts.push(format!("{} not evaluated", wc.not_evaluated));
+    }
+    format!(
+        "{} sites, {} evaluated ({})",
+        wc.sites,
+        wc.evaluated,
+        parts.join(", ")
+    )
 }
 
 fn finding_counts(report: &Report) -> (usize, usize, usize) {
@@ -3644,6 +3844,17 @@ fn render_markdown_impl(report: &Report, show_unreached: bool, compact: bool) ->
         "- **Mutants run**: {} ({} killed{by_time_limit}, {} survived)\n",
         report.mutants_run, report.mutants_killed, report.mutants_survived
     ));
+    if let Some(wc) = &report.weakened_checks {
+        let (scoped_sites, scoped_findings, scoped_run, scoped_killed) =
+            scoped_breakdown(report, wc);
+        out.push_str(&format!(
+            "- **Scoped changes**: {scoped_sites} sites, {scoped_findings} findings, {scoped_run} mutants run ({scoped_killed} killed)\n"
+        ));
+        out.push_str(&format!(
+            "- **Weakened-test checks**: {}\n",
+            sanitize_inline(&format_weakened_checks_summary(wc))
+        ));
+    }
     if report.suppressed > 0 {
         out.push_str(&format!("- **Suppressed**: {}\n", report.suppressed));
     }
@@ -3857,6 +4068,14 @@ fn render_markdown_impl(report: &Report, show_unreached: bool, compact: bool) ->
     }
     if !report.skipped.is_empty() {
         notes.push(format!("{} skipped entries", report.skipped.len()));
+    }
+    if let Some(wc) = &report.weakened_checks {
+        let (scoped_sites, scoped_findings, scoped_run, scoped_killed) =
+            scoped_breakdown(report, wc);
+        out.push_str(&format!(
+            "(scoped changes: {scoped_sites} sites, {scoped_findings} findings, {scoped_run} mutants run ({scoped_killed} killed); weakened-test checks: {})\n",
+            format_weakened_checks_summary(wc)
+        ));
     }
     if !report.unassessed_test_changes.is_empty() {
         notes.push(format!(
@@ -5244,6 +5463,7 @@ mod tests {
             unreached: vec![at.clone()],
             unstable: vec![at],
             weakened: vec![],
+            weakened_checks: None,
         };
         let text = render_text(&report, false);
         assert!(
