@@ -1222,10 +1222,14 @@ mod since_tests {
         fs::write(dir.join("src/guard.rs"), "fn f() {\n    n > 3\n}\n").unwrap();
         fs::remove_file(dir.join("src/gone.rs")).unwrap();
         fs::write(dir.join("src/new.rs"), "new\n").unwrap();
+        fs::write(dir.join("src/added.rs"), "added\n").unwrap();
+        git(&dir, &["add", "src/added.rs"]);
         let taken = SinceChanges::take(&dir, "HEAD").unwrap();
         let files = || {
-            ["lib", "other", "guard", "gone", "new", "ignored", "absent"]
-                .map(|name| format!("src/{name}.rs"))
+            [
+                "lib", "other", "guard", "gone", "new", "added", "ignored", "absent",
+            ]
+            .map(|name| format!("src/{name}.rs"))
         };
         let copy_of = |edits: &[(&str, Option<&str>)]| {
             let edits: BTreeMap<String, Option<String>> = edits
@@ -1266,6 +1270,19 @@ mod since_tests {
         // A deleted file back in the copy; a new one with other text is still all new.
         assert_eq!(misfits(&[("src/gone.rs", Some("gone\n"))]), ["src/gone.rs"]);
         assert!(misfits(&[("src/new.rs", Some("newer\n"))]).is_empty());
+        // A file added to the index is new in the lines the diff has of it.
+        assert_eq!(
+            misfits(&[("src/added.rs", Some("added again\n"))]),
+            ["src/added.rs"]
+        );
+        // A file git ignores does not keep the others from being asked about.
+        assert_eq!(
+            misfits(&[
+                ("src/ignored.rs", Some("anything\n")),
+                ("src/other.rs", Some("a\nB\nc\n")),
+            ]),
+            ["src/other.rs"]
+        );
         // Edited and put back before the copy: the copy is the text that was diffed.
         assert!(misfits(&[("src/other.rs", Some(base_other))]).is_empty());
         // A file the copy does not have is not used.

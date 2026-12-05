@@ -1022,6 +1022,9 @@ new file mode 100644
         let now = old.replace("n > 3", "n > 4");
         assert!(is_diffed_text(&now, &of, old));
         assert!(!is_diffed_text(&now.replace("== 100", "== 101"), &of, old));
+        // The changed line itself edited again: undone, it would give the old text all the
+        // same, but the text is not the one the hunk was taken of.
+        assert!(!is_diffed_text(&now.replace("n > 4", "n > 5"), &of, old));
         // Carriage returns before line feeds are not part of a line, as in `fits`.
         assert!(is_diffed_text(&now.replace('\n', "\r\n"), &of, old));
     }
