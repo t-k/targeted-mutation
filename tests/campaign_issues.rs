@@ -2194,3 +2194,71 @@ fn a_mutant_is_never_judged_by_another_package_whose_unit_cargo_reused() {
         "{stderr}"
     );
 }
+
+/// Under `--lib` the binary's own tests are not built: a test of `src/main.rs` changed
+/// since the revision is no file the build has to compile, and the check of earlier
+/// tests neither waits for it nor ends the campaign when the tests are put back.
+#[cfg(unix)]
+#[test]
+fn a_test_of_a_target_left_out_of_the_build_neither_skips_nor_ends_the_check_of_earlier_tests() {
+    let path = package("earlier-tests-lib-only");
+    write(&path, ".gitignore", "target/\nCargo.lock\nwork/\n");
+    write(
+        &path,
+        "src/lib.rs",
+        "pub fn limit(n: u32) -> bool {\n    n > 3\n}\n\n\
+         #[cfg(test)]\nmod tests {\n    #[test]\n    fn edge() {\n        assert!(super::limit(4));\n        assert!(!super::limit(3));\n    }\n}\n",
+    );
+    write(
+        &path,
+        "src/main.rs",
+        "fn main() {\n    println!(\"{}\", campaign_example::limit(5));\n}\n\n\
+         #[cfg(test)]\nmod tests {\n    #[test]\n    fn five() {\n        assert!(campaign_example::limit(5));\n    }\n}\n",
+    );
+    git_in(&path, &["init", "-q"]);
+    git_in(&path, &["add", "-A"]);
+    git_in(&path, &["commit", "-q", "-m", "base"]);
+    // The code stays; the library's test is weakened, and so is the binary's.
+    write(
+        &path,
+        "src/lib.rs",
+        "pub fn limit(n: u32) -> bool {\n    n > 3\n}\n\n\
+         #[cfg(test)]\nmod tests {\n    #[test]\n    fn edge() {\n        assert!(super::limit(4));\n    }\n}\n",
+    );
+    write(
+        &path,
+        "src/main.rs",
+        "fn main() {\n    println!(\"{}\", campaign_example::limit(5));\n}\n\n\
+         #[cfg(test)]\nmod tests {\n    #[test]\n    fn five() {\n        let _ = campaign_example::limit(5);\n    }\n}\n",
+    );
+    let work = path.join("work");
+    let run = command(
+        &path,
+        &[
+            "--lib",
+            "--since",
+            "HEAD",
+            "--json",
+            "--work-dir",
+            work.to_str().unwrap(),
+        ],
+    )
+    .output()
+    .unwrap();
+    let stderr = String::from_utf8_lossy(&run.stderr);
+    assert!(
+        !stderr.contains("was not rebuilt once its tests were put back"),
+        "{stderr}"
+    );
+    assert!(
+        !stderr.contains("skipping weakened-test checks"),
+        "{stderr}"
+    );
+    let report: Value =
+        serde_json::from_slice(&run.stdout).unwrap_or_else(|err| panic!("{err}\n{stderr}"));
+    assert_ne!(run.status.code(), Some(1), "{report:#}\n{stderr}");
+    assert!(
+        report["weakened_checks"]["skipped_reason"].is_null(),
+        "{report:#}\n{stderr}"
+    );
+}

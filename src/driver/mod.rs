@@ -3595,15 +3595,27 @@ fn run_package_inner(
             None => state.remove_if_exists(path, &workspace),
         }
     };
+    // The roots the build of the tests compiles. A source file that none of them
+    // compiles (`src/main.rs` under `--lib`) need not be compiled by the next build:
+    // it only must not be reused stale by a unit that reads it.
+    let built_roots: BTreeSet<PathBuf> = build
+        .artifacts
+        .iter()
+        .map(|(root, _)| comparable_path(root))
+        .collect();
+    let write_source = |file: &SourceFile, text: &str| -> Result<()> {
+        let built = file
+            .compiled_by
+            .iter()
+            .any(|root| built_roots.contains(&comparable_path(root)));
+        if !built && fs::read_to_string(&file.path).map_or(true, |on_disk| on_disk != text) {
+            changed_sources.changed_where_read(&file.path, &file.compiled_by);
+        }
+        changed_sources.write(&state, &file.path, &file.compiled_by, built, text)
+    };
     let write_earlier_sources = |earlier: &[(&SourceFile, String)]| -> Result<()> {
         for (file, text) in earlier {
-            changed_sources.write(
-                &state,
-                &file.path,
-                &file.compiled_by,
-                true,
-                &format!("{text}{}", suffix_for(file)),
-            )?;
+            write_source(file, &format!("{text}{}", suffix_for(file)))?;
         }
         for (path, _, earlier_text) in &earlier_test_modules {
             write_test_module(path, earlier_text)?;
@@ -3613,13 +3625,7 @@ fn run_package_inner(
     let write_current_sources = |earlier: &[(&SourceFile, String)]| -> Result<()> {
         for (file, _) in earlier {
             let rendered = file.rendered.as_ref().expect("rendered before building");
-            changed_sources.write(
-                &state,
-                &file.path,
-                &file.compiled_by,
-                true,
-                &format!("{}{}", rendered.text, suffix_for(file)),
-            )?;
+            write_source(file, &format!("{}{}", rendered.text, suffix_for(file)))?;
         }
         for (path, current_text, _) in &earlier_test_modules {
             write_test_module(path, current_text)?;
