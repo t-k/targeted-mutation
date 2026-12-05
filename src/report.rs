@@ -3257,7 +3257,10 @@ fn finding_parts(finding: &Finding) -> (&'static str, &Location) {
 fn sanitize_terminal_text(text: &str, preserve_newlines: bool) -> String {
     fn consume_csi(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) {
         while let Some(&next) = chars.peek() {
-            if (' '..='?').contains(&next) {
+            if next == '`' {
+                // A backtick is left in the text, whatever it would end: see below.
+                break;
+            } else if (' '..='?').contains(&next) {
                 chars.next();
             } else if ('@'..='~').contains(&next) {
                 chars.next();
@@ -3272,7 +3275,11 @@ fn sanitize_terminal_text(text: &str, preserve_newlines: bool) -> String {
         chars: &mut std::iter::Peekable<std::str::Chars<'_>>,
         allow_bel: bool,
     ) {
-        while let Some(next) = chars.next() {
+        while let Some(&next) = chars.peek() {
+            if next == '`' {
+                break;
+            }
+            chars.next();
             if (allow_bel && next == '\x07') || next == '\u{009c}' {
                 break;
             }
@@ -3284,7 +3291,16 @@ fn sanitize_terminal_text(text: &str, preserve_newlines: bool) -> String {
     }
     let mut out = String::with_capacity(text.len());
     let mut chars = text.chars().peekable();
+    // Whether something was removed since the last character kept. A code span's fence
+    // is chosen before its text is sanitized here, so removing must not change the runs
+    // of backticks: no backtick is removed (the escape sequences stop before one), and
+    // where removing would join two backticks, U+FFFD stands in for what was removed.
+    let mut removed = false;
     while let Some(ch) = chars.next() {
+        if ch == '`' && removed && out.ends_with('`') {
+            out.push('\u{fffd}');
+        }
+        removed = true;
         if ch == '\x1b' {
             match chars.peek().copied() {
                 // 7-bit CSI: ESC [ <param/interm 0x20-0x3F>* <final 0x40-0x7E>
@@ -3307,7 +3323,7 @@ fn sanitize_terminal_text(text: &str, preserve_newlines: bool) -> String {
                     while let Some(&c) = chars.peek() {
                         if (' '..='/').contains(&c) {
                             chars.next();
-                        } else if ('0'..='~').contains(&c) {
+                        } else if ('0'..='~').contains(&c) && c != '`' {
                             chars.next();
                             break;
                         } else {
@@ -3316,7 +3332,7 @@ fn sanitize_terminal_text(text: &str, preserve_newlines: bool) -> String {
                     }
                 }
                 // Single-final ESC sequence (e.g., ESC c, ESC 7, ESC =).
-                Some(next) if ('0'..='~').contains(&next) => {
+                Some(next) if ('0'..='~').contains(&next) && next != '`' => {
                     chars.next();
                 }
                 _ => {}
@@ -3358,6 +3374,7 @@ fn sanitize_terminal_text(text: &str, preserve_newlines: bool) -> String {
         if ch.is_control() {
             continue;
         }
+        removed = false;
         out.push(ch);
     }
     out
@@ -4582,6 +4599,74 @@ mod tests {
             if !code.is_empty() {
                 proptest::prop_assert_eq!(&spans[0], &code);
             }
+        }
+    }
+
+    /// The runs of backticks in `text`, in order, by length.
+    fn backtick_runs(text: &str) -> Vec<usize> {
+        text.split(|c| c != '`')
+            .map(str::len)
+            .filter(|len| *len > 0)
+            .collect()
+    }
+
+    proptest::proptest! {
+        /// Sanitizing removes control characters, escape sequences and bidi controls,
+        /// and never a backtick, and never joins the backticks on either side of what it
+        /// removed: the fence `code_span` chose before is still the fence after.
+        #[test]
+        fn sanitizing_keeps_every_run_of_backticks(
+            text in "[`a\\[\\]\\\\P_\u{7}\u{1b}\u{9b}\u{9d}\u{90}\u{9c}\u{202e}\n\r\t]{0,16}"
+        ) {
+            let runs = backtick_runs(&text);
+            proptest::prop_assert_eq!(&backtick_runs(&sanitize_inline(&text)), &runs);
+            proptest::prop_assert_eq!(&backtick_runs(&sanitize_terminal(&text)), &runs);
+        }
+    }
+
+    /// A control character between two backticks of a string literal is removed when
+    /// the report is rendered, after `code_span` chose the fence for the text with it.
+    /// The backticks on either side stay apart, so the fence still closes the span
+    /// where the text ends, in text and in Markdown.
+    #[test]
+    fn a_control_character_between_backticks_does_not_close_the_code_span() {
+        let src = "fn f(s: &str) -> bool {\n    s.starts_with(\"`\u{7}`\")\n}\n";
+        let sites = discover(src, 0).unwrap().sites;
+        let site = sites
+            .iter()
+            .find(|site| matches!(site.kind, SiteKind::StrAffix { .. }))
+            .expect("a string pattern site");
+        let finding = str_affix_gap_finding("src/lib.rs", site, true).expect("a finding");
+        let report = Report {
+            package: "demo".into(),
+            findings: vec![finding],
+            ..Report::default()
+        };
+        for (format, rendered) in [
+            ("text", render_text(&report, false)),
+            ("markdown", render_markdown(&report, false)),
+            ("markdown-summary", render_markdown_summary(&report, false)),
+        ] {
+            assert!(!rendered.contains('\u{7}'), "{format}: {rendered}");
+            let mut seen = false;
+            // The lines that set the source in code spans (the text report also quotes
+            // the source line as it is, without one).
+            for line in rendered
+                .lines()
+                .filter(|line| line.contains("(\"`") && line.contains("``"))
+            {
+                seen = true;
+                let (spans, outside) = read_code_spans(line);
+                assert!(
+                    !outside.contains('(') && !outside.contains("\")"),
+                    "{format}: source text outside its code span in {line:?} (outside: {outside:?})"
+                );
+                assert!(
+                    spans.iter().any(|span| span.contains("(\"`\u{fffd}`\")")),
+                    "{format}: {line:?} as {spans:?}"
+                );
+            }
+            assert!(seen, "{format}: {rendered}");
         }
     }
 
