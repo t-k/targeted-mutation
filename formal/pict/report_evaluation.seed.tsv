@@ -16,3 +16,5 @@ zero	zero	nonempty	zero	false	zero	zero	zero	false	false	false	true
 nonzero	nonzero	nonempty	zero	false	zero	nonzero	zero	false	false	true	true
 nonzero	nonzero	nonempty	zero	false	nonzero	nonzero	zero	false	false	false	true
 nonzero	nonzero	nonempty	zero	false	zero	nonzero	nonzero	false	false	false	true
+nonzero	nonzero	nonempty	zero	false	zero	zero	zero	false	false	true	true
+nonzero	nonzero	nonempty	zero	false	zero	zero	zero	false	true	true	true

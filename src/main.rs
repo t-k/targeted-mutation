@@ -1299,7 +1299,16 @@ fn incomplete_source_run(result: &report::Report) -> bool {
                 || (wc.not_evaluated > 0 && wc.skipped_reason.is_none())
         })
         || (result.analysis.source_only
-            && (result.mutants_timed_out > 0 || result.mutants_not_evaluated > 0))
+            && (result.mutants_timed_out > 0 || not_evaluated_mutants(result) > 0))
+}
+
+/// The mutants counted as not evaluated, without the changes that `--since` could not
+/// evaluate: those are counted there too, and have a reason of their own
+/// (`unevaluated_changes`). Where both are missing, the mutants decide the reason.
+fn not_evaluated_mutants(result: &report::Report) -> usize {
+    result
+        .mutants_not_evaluated
+        .saturating_sub(result.unevaluated_changes().count())
 }
 
 /// Under `--since`, a changed file that no analysis accounts for: the run said nothing
@@ -2392,7 +2401,10 @@ mod tests {
                 skipped,
                 skipped_sites: usize::from(cols[3] == "nonzero"),
                 mutants_not_built: usize::from(cols[5] == "nonzero"),
-                mutants_not_evaluated: usize::from(cols[6] == "nonzero"),
+                // The driver counts a change it did not evaluate among the mutants not
+                // evaluated; `cols[6]` is about mutants.
+                mutants_not_evaluated: usize::from(cols[6] == "nonzero")
+                    + usize::from(change_not_evaluated),
                 timeout_rechecks: report::TimeoutRechecks {
                     first_pass: usize::from(cols[7] == "nonzero"),
                     unconfirmed: usize::from(cols[7] == "nonzero"),

@@ -4983,7 +4983,10 @@ fn g(s: &str) -> Option<&str> {
                 skipped,
                 skipped_sites: usize::from(cols[3] == "nonzero"),
                 mutants_not_built: usize::from(cols[5] == "nonzero"),
-                mutants_not_evaluated: usize::from(cols[6] == "nonzero"),
+                // The driver counts a change it did not evaluate among the mutants not
+                // evaluated; `cols[6]` is about mutants.
+                mutants_not_evaluated: usize::from(cols[6] == "nonzero")
+                    + usize::from(change_not_evaluated),
                 timeout_rechecks: TimeoutRechecks {
                     first_pass: usize::from(cols[7] == "nonzero"),
                     unconfirmed: usize::from(cols[7] == "nonzero"),
@@ -5044,9 +5047,9 @@ fn g(s: &str) -> Option<&str> {
                     change_not_evaluated,
                     "row: {line}: {format}\n{rendered}"
                 );
-                // The change is the one thing counted as not evaluated here, and it is
-                // not a mutant.
-                if change_not_evaluated {
+                // Where the change is the one thing counted as not evaluated, no mutant
+                // is said to be.
+                if change_not_evaluated && cols[6] == "zero" {
                     assert!(
                         !rendered.contains("mutants not evaluated"),
                         "row: {line}: {format}\n{rendered}"
