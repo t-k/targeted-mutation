@@ -1,0 +1,6 @@
+# What `--emit-todos FILE` and `--json-out FILE` point at when the run starts, and
+# whether the run may begin. Replayed by `report_destinations_pict_table` in src/main.rs.
+flag: emit_todos, json_out
+state: absent, regular_file, symlink_to_file, dangling_symlink, directory, parent_missing, parent_is_file, parent_read_only
+spelling: bare_relative, nested_relative, absolute
+other_flag: unset, valid

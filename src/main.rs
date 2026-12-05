@@ -1308,6 +1308,18 @@ fn report_json(result: &report::Report) -> serde_json::Value {
     }
 }
 
+/// The single-package `--format json` document. A campaign report is written field by
+/// field in the order of [`report::Report`]; `--json-out`, JSONL and workspace JSON go
+/// through [`report_json`] instead, and `survivor_count_pict_table` holds the two to the
+/// same content.
+fn report_json_text(result: &report::Report) -> String {
+    if result.mutants.is_some() {
+        format!("{:#}", report_json(result))
+    } else {
+        serde_json::to_string_pretty(result).expect("report serialises")
+    }
+}
+
 fn show_report(
     result: &report::Report,
     format: OutputFormat,
@@ -1318,17 +1330,7 @@ fn show_report(
     let mut stdout = std::io::BufWriter::new(std::io::stdout().lock());
     match format {
         OutputFormat::Sarif => writeln!(stdout, "{}", report::render_sarif(result))?,
-        OutputFormat::Json => {
-            if result.mutants.is_some() {
-                writeln!(stdout, "{:#}", report_json(result))?;
-            } else {
-                writeln!(
-                    stdout,
-                    "{}",
-                    serde_json::to_string_pretty(result).expect("report serialises")
-                )?;
-            }
-        }
+        OutputFormat::Json => writeln!(stdout, "{}", report_json_text(result))?,
         OutputFormat::Text => {
             if result.mutants.is_some() {
                 report::write_list_text(result, &mut stdout)?;
@@ -2114,5 +2116,199 @@ mod tests {
             };
             assert_eq!(report_exit(&rep, false), expected, "row: {line}");
         }
+    }
+
+    fn report_with_survivor_count(count: u128, listed: usize) -> report::Report {
+        report::Report {
+            package: "demo".into(),
+            sites: 1,
+            findings: vec![report::Finding::InputGap {
+                at: report::Location {
+                    file: "src/lib.rs".into(),
+                    line: 1,
+                    column: 5,
+                    code: "len < cap".into(),
+                    item: "fits".into(),
+                    id: "input_gap|src/lib.rs|fits|len < cap|0".into(),
+                },
+                survivors: (1..=listed).map(|n| format!("`len < cap + {n}`")).collect(),
+                survivor_count: count,
+                add_tests: vec!["`len` equal to `cap`".into()],
+                observed: None,
+                tests: vec![],
+                verified: true,
+                likely_equivalent: None,
+            }],
+            ..report::Report::default()
+        }
+    }
+
+    /// Every output of a report, for every size of `survivor_count`: none may fail, the
+    /// JSON ones agree on the representation, and the ones for people give the exact total.
+    #[test]
+    fn survivor_count_pict_table() {
+        // formal/pict/survivor_count_formats.pict, with its seed rows.
+        let table = include_str!("../tests/data/survivor_count_formats.pict.tsv");
+        let mut lines = table.lines();
+        assert_eq!(lines.next(), Some("format\tmagnitude\tscope\tlisted"));
+        let mut rows = 0;
+        for line in lines.filter(|line| !line.trim().is_empty()) {
+            rows += 1;
+            let cols: Vec<&str> = line.split('\t').collect();
+            let [format, magnitude, scope, listed] = cols[..] else {
+                panic!("row: {line}");
+            };
+            let count: u128 = match magnitude {
+                "one" => 1,
+                "small" => 24,
+                "u64_max" => u128::from(u64::MAX),
+                "two_pow_64" => u128::from(u64::MAX) + 1,
+                "u128_max" => u128::MAX,
+                other => panic!("magnitude {other}"),
+            };
+            let listed = match listed {
+                "none" => 0,
+                "some" => 2,
+                other => panic!("listed {other}"),
+            };
+            let workspace = match scope {
+                "single" => false,
+                "workspace" => true,
+                other => panic!("scope {other}"),
+            };
+            let rep = report_with_survivor_count(count, listed);
+            let reports = std::slice::from_ref(&rep);
+            let expected = report::SurvivorCountFields::of(count);
+            let more = count - listed as u128;
+            let more_note = format!("(+{more} more)");
+
+            // The finding as a consumer of each machine-readable output finds it.
+            let check_json = |finding: &serde_json::Value| {
+                assert_eq!(
+                    finding["survivor_count"],
+                    serde_json::json!(expected.number),
+                    "row: {line}"
+                );
+                assert_eq!(
+                    finding
+                        .get("survivor_count_exact")
+                        .and_then(serde_json::Value::as_str),
+                    expected.exact.as_deref(),
+                    "row: {line}"
+                );
+                assert_eq!(
+                    report::SurvivorCountFields::read(finding),
+                    Some(count),
+                    "row: {line}"
+                );
+            };
+            let parse = |text: &str| -> serde_json::Value {
+                serde_json::from_str(text).unwrap_or_else(|err| panic!("row: {line}: {err}"))
+            };
+            match format {
+                "text" => {
+                    let text = report::render_text(&rep, false);
+                    assert_eq!(text.contains(&more_note), more > 0, "row: {line}\n{text}");
+                }
+                "markdown" | "markdown_summary" => {
+                    let compact = format == "markdown_summary";
+                    let md = match (workspace, compact) {
+                        (false, false) => report::render_markdown(&rep, false),
+                        (false, true) => report::render_markdown_summary(&rep, false),
+                        (true, false) => {
+                            report::render_workspace_markdown(reports, &[], false, false)
+                        }
+                        (true, true) => {
+                            report::render_workspace_markdown_summary(reports, &[], false, false)
+                        }
+                    };
+                    assert_eq!(md.contains(&more_note), more > 0, "row: {line}\n{md}");
+                }
+                "json" => {
+                    if workspace {
+                        let doc = parse(&format!("{:#}", workspace_json(reports, &[], false)));
+                        check_json(&doc["packages"][0]["findings"][0]);
+                    } else {
+                        let doc = parse(&report_json_text(&rep));
+                        check_json(&doc["findings"][0]);
+                        // The two ways a single report becomes JSON hold the same.
+                        assert_eq!(doc, report_json(&rep), "row: {line}");
+                    }
+                }
+                "json_out" => {
+                    let value = if workspace {
+                        workspace_json(reports, &[], false)
+                    } else {
+                        report_json(&rep)
+                    };
+                    let doc = parse(&serde_json::to_string_pretty(&value).unwrap());
+                    let finding = if workspace {
+                        &doc["packages"][0]["findings"][0]
+                    } else {
+                        &doc["findings"][0]
+                    };
+                    check_json(finding);
+                }
+                "jsonl" => {
+                    let mut record = serde_json::json!({
+                        "schema_version": report::SCHEMA_VERSION,
+                        "package": rep.package,
+                    });
+                    record["report"] = report_json(&rep);
+                    let doc = parse(&serde_json::to_string(&record).unwrap());
+                    check_json(&doc["report"]["findings"][0]);
+                }
+                "workspace_json" => {
+                    let doc = parse(&format!("{:#}", workspace_json(reports, &[], false)));
+                    check_json(&doc["packages"][0]["findings"][0]);
+                }
+                "sarif" => {
+                    let doc = if workspace {
+                        parse(&format!(
+                            "{:#}",
+                            report::workspace_sarif_interrupted(reports, &[], false)
+                        ))
+                    } else {
+                        parse(&report::render_sarif(&rep))
+                    };
+                    let props = &doc["runs"][0]["results"][0]["properties"];
+                    assert_eq!(
+                        props["survivorCount"],
+                        serde_json::json!(expected.number),
+                        "row: {line}"
+                    );
+                    assert_eq!(
+                        props
+                            .get("survivorCountExact")
+                            .and_then(serde_json::Value::as_str),
+                        expected.exact.as_deref(),
+                        "row: {line}"
+                    );
+                }
+                "explain_text" | "explain_json" => {
+                    let findings = explain::parse_findings(&report_json_text(&rep)).unwrap();
+                    let found = explain::resolve_finding(&findings, "src/lib.rs:1:5").unwrap();
+                    if format == "explain_json" {
+                        check_json(&parse(&explain::render_explanation_json(found)));
+                    } else {
+                        let text = explain::render_explanation_text(found);
+                        if listed == 0 {
+                            // Without a list there is no survivors block to total.
+                            assert!(!text.contains("survivors ("), "row: {line}\n{text}");
+                        } else if more > 0 {
+                            assert!(
+                                text.contains(&format!("survivors ({count} total, showing 2)"))
+                                    && text.contains(&format!("(+{more} more)")),
+                                "row: {line}\n{text}"
+                            );
+                        } else {
+                            assert!(text.contains("survivors (2)"), "row: {line}\n{text}");
+                        }
+                    }
+                }
+                other => panic!("format {other}"),
+            }
+        }
+        assert_eq!(rows, 51);
     }
 }

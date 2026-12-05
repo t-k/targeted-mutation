@@ -49,7 +49,10 @@ pub enum Finding {
         at: Location,
         /// Source-level form of mutants that pass every test.
         survivors: Vec<String>,
-        /// How many mutants the gap lets through in total.
+        /// How many mutants the gap lets through in total. In JSON this is the number
+        /// `survivor_count`, which stops at `u64::MAX`; a larger total is given in full
+        /// by the string `survivor_count_exact` beside it (see [`SurvivorCountFields`]).
+        #[serde(flatten, serialize_with = "serialize_survivor_count")]
         survivor_count: u128,
         /// Inputs to add, in words.
         add_tests: Vec<String>,
@@ -127,6 +130,65 @@ pub struct VerifiedWitness {
     pub in_test_line: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub in_test_column: Option<usize>,
+}
+
+/// How a total number of survivors is written in JSON and SARIF.
+///
+/// A gap between two 64-bit values can let through more than `u64::MAX` mutants, and a
+/// JSON number that large is neither accepted by `serde_json::Value` nor read back
+/// exactly by most consumers. So the number stops at `u64::MAX`, its type never
+/// changes, and only when it has stopped short is the exact total given as well, as a
+/// decimal string: its presence says that the number is a lower bound.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SurvivorCountFields {
+    /// The total, or `u64::MAX` when the total is larger.
+    pub number: u64,
+    /// The total in decimal, present only when it is larger than `u64::MAX`.
+    pub exact: Option<String>,
+}
+
+impl SurvivorCountFields {
+    pub fn of(count: u128) -> Self {
+        match u64::try_from(count) {
+            Ok(number) => Self {
+                number,
+                exact: None,
+            },
+            Err(_) => Self {
+                number: u64::MAX,
+                exact: Some(count.to_string()),
+            },
+        }
+    }
+
+    /// Reads the total back from a finding in a JSON report: the exact string when
+    /// there is one, else the number.
+    pub fn read(finding: &serde_json::Value) -> Option<u128> {
+        finding
+            .get("survivor_count_exact")
+            .and_then(serde_json::Value::as_str)
+            .and_then(|text| text.parse::<u128>().ok())
+            .or_else(|| {
+                finding
+                    .get("survivor_count")
+                    .and_then(serde_json::Value::as_u64)
+                    .map(u128::from)
+            })
+    }
+}
+
+fn serialize_survivor_count<S: serde::Serializer>(
+    count: &u128,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    use serde::ser::SerializeMap as _;
+    let fields = SurvivorCountFields::of(*count);
+    let mut map = serializer.serialize_map(Some(1 + usize::from(fields.exact.is_some())))?;
+    map.serialize_entry("survivor_count", &fields.number)?;
+    if let Some(exact) = &fields.exact {
+        map.serialize_entry("survivor_count_exact", exact)?;
+    }
+    map.end()
 }
 
 impl Finding {
@@ -2615,10 +2677,11 @@ fn sarif_finding_properties(finding: &Finding) -> serde_json::Value {
             likely_equivalent,
             ..
         } => {
-            props.insert(
-                "survivorCount".to_string(),
-                serde_json::json!(survivor_count),
-            );
+            let count = SurvivorCountFields::of(*survivor_count);
+            props.insert("survivorCount".to_string(), serde_json::json!(count.number));
+            if let Some(exact) = count.exact {
+                props.insert("survivorCountExact".to_string(), serde_json::json!(exact));
+            }
             props.insert("verified".to_string(), serde_json::json!(verified));
             if let Some(obs) = observed {
                 props.insert("observed".to_string(), serde_json::json!(obs));
@@ -6798,5 +6861,70 @@ mod tests {
             ),
             (0, 0, 0, 0)
         );
+    }
+
+    fn input_gap_with_count(survivor_count: u128) -> Finding {
+        Finding::InputGap {
+            at: Location {
+                file: "src/lib.rs".into(),
+                line: 1,
+                column: 5,
+                code: "len < cap".into(),
+                item: "fits".into(),
+                id: "input_gap|src/lib.rs|fits|len < cap|0".into(),
+            },
+            survivors: vec!["`len < cap + 1`".into(), "`len < cap + 2`".into()],
+            survivor_count,
+            add_tests: vec!["`len` equal to `cap`".into()],
+            observed: None,
+            tests: vec![],
+            verified: true,
+            likely_equivalent: None,
+        }
+    }
+
+    #[test]
+    fn survivor_count_serialises_the_same_way_as_text_and_as_a_value_at_every_magnitude() {
+        let above = u128::from(u64::MAX) + 1;
+        for (count, number, exact) in [
+            (1u128, 1u64, None),
+            (24, 24, None),
+            (u128::from(u64::MAX), u64::MAX, None),
+            (above, u64::MAX, Some(above.to_string())),
+            (u128::MAX, u64::MAX, Some(u128::MAX.to_string())),
+        ] {
+            let finding = input_gap_with_count(count);
+            let streamed: serde_json::Value =
+                serde_json::from_str(&serde_json::to_string(&finding).unwrap()).unwrap();
+            let built = serde_json::to_value(&finding)
+                .unwrap_or_else(|err| panic!("count {count} as a value: {err}"));
+            assert_eq!(streamed, built, "count {count}");
+            assert_eq!(built["survivor_count"], serde_json::json!(number));
+            assert!(built["survivor_count"].is_u64(), "count {count}: {built}");
+            assert_eq!(
+                built.get("survivor_count_exact").and_then(|v| v.as_str()),
+                exact.as_deref(),
+                "count {count}: {built}"
+            );
+            // The other fields keep their places around it.
+            assert_eq!(built["kind"], "input_gap");
+            assert_eq!(built["file"], "src/lib.rs");
+            assert_eq!(built["survivors"].as_array().map(Vec::len), Some(2));
+
+            let report = Report {
+                package: "p".into(),
+                sites: 1,
+                findings: vec![finding],
+                ..Report::default()
+            };
+            let sarif: serde_json::Value = serde_json::from_str(&render_sarif(&report)).unwrap();
+            let props = &sarif["runs"][0]["results"][0]["properties"];
+            assert_eq!(props["survivorCount"], serde_json::json!(number), "{props}");
+            assert_eq!(
+                props.get("survivorCountExact").and_then(|v| v.as_str()),
+                exact.as_deref(),
+                "{props}"
+            );
+        }
     }
 }
