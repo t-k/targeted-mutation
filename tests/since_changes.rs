@@ -725,9 +725,9 @@ fn the_packages_of_a_workspace_share_one_diff_and_a_file_edited_after_it_is_name
         "ws-a",
         "pub fn limit(n: u32) -> bool {\n    n > 3\n}\n\
          #[cfg(test)]\nmod tests {\n    #[test]\n    fn t() {\n        assert!(super::limit(9));\n        assert!(!super::limit(1));\n    }\n\
-         \x20   #[test]\n    fn edits_meanwhile() {\n        if let Some(b) = std::env::var_os(\"SINCE_EDIT_B\") {\n            let b = std::path::Path::new(&b);\n            let lib = std::fs::read_to_string(b.join(\"src/lib.rs\")).unwrap();\n            if !lib.starts_with(\"// edited\") {\n                std::fs::write(b.join(\"src/lib.rs\"), format!(\"// edited\\n{lib}\")).unwrap();\n            }\n            let other = std::fs::read_to_string(b.join(\"src/other.rs\")).unwrap();\n            std::fs::write(b.join(\"src/other.rs\"), other.replace(\"n > 7\", \"n > 8\")).unwrap();\n        }\n    }\n}\n",
+         \x20   #[test]\n    fn edits_meanwhile() {\n        if let Some(b) = std::env::var_os(\"SINCE_EDIT_B\") {\n            let b = std::path::Path::new(&b);\n            let lib = std::fs::read_to_string(b.join(\"src/lib.rs\")).unwrap();\n            if !lib.starts_with(\"// edited\") {\n                std::fs::write(b.join(\"src/lib.rs\"), format!(\"// edited\\n{lib}\")).unwrap();\n            }\n            let other = std::fs::read_to_string(b.join(\"src/other.rs\")).unwrap();\n            std::fs::write(b.join(\"src/other.rs\"), other.replace(\"n > 7\", \"n > 8\")).unwrap();\n            std::fs::write(b.join(\"src/extra.rs\"), \"pub fn extra() {}\\n\").unwrap();\n        }\n    }\n}\n",
     );
-    let guarded = "pub mod other;\n\
+    let guarded = "pub mod other;\npub mod extra;\n\
                    pub fn limit(n: u32) -> bool {\n    if n == 100 {\n        return false;\n    }\n    n > 3\n}\n\
                    #[cfg(test)]\nmod tests {\n    #[test]\n    fn t() {\n        assert!(super::limit(9));\n        assert!(!super::limit(1));\n        assert!(super::other::other(9));\n    }\n}\n";
     package(&dir.join("ws-b"), "ws-b", guarded);
@@ -736,6 +736,7 @@ fn the_packages_of_a_workspace_share_one_diff_and_a_file_edited_after_it_is_name
         "pub fn other(n: u32) -> bool {\n    n > 7\n}\n",
     )
     .unwrap();
+    fs::write(dir.join("ws-b/src/extra.rs"), "").unwrap();
     commit_all(&dir, "base");
     // At the start: a changed line in the first package; a guard removed in the second
     // (a hunk with no new lines).
@@ -757,6 +758,8 @@ fn the_packages_of_a_workspace_share_one_diff_and_a_file_edited_after_it_is_name
             "--rebuild",
             "--since",
             "HEAD",
+            "--exclude-file",
+            "src/extra.rs",
         ],
         &[("SINCE_EDIT_B", &b)],
     );
@@ -787,7 +790,8 @@ fn the_packages_of_a_workspace_share_one_diff_and_a_file_edited_after_it_is_name
     );
     // The second: its files are not the text the diff of the start was taken of. The
     // guard is not put back above the line put in, and the line of the file that had
-    // not changed is not taken for a change; both are named.
+    // not changed is not taken for a change; both are named (and the file the user
+    // excluded is not).
     let second = of("ws-b");
     assert!(
         second["findings"]
@@ -808,7 +812,10 @@ fn the_packages_of_a_workspace_share_one_diff_and_a_file_edited_after_it_is_name
     assert_eq!(second["mutants_not_evaluated"], 2, "{second:#}");
     assert_eq!(run.code, 3, "{json:#}");
     // A workspace report has a gate for each package.
-    assert_eq!(second["gate"]["reason"], "unevaluated_changes", "{second:#}");
+    assert_eq!(
+        second["gate"]["reason"], "unevaluated_changes",
+        "{second:#}"
+    );
     fs::remove_dir_all(dir).unwrap();
 }
 
