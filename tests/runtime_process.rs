@@ -214,3 +214,98 @@ fn a_mutant_inside_the_global_allocator_is_applied_and_the_run_ends() {
     assert!(!lines_of(&trace, "R", 3).is_empty(), "{trace}");
     assert!(lines_of(&trace, "R", 7).is_empty(), "{trace}");
 }
+
+/// `x.abs()` as the instrumenter renders it (site 7), for a width and a kind of value
+/// named by the arguments.
+const ABS: &str = r#"
+macro_rules! abs_of {
+    ($ty:ty, $value:expr) => {{
+        let x: $ty = match $value {
+            "min" => <$ty>::MIN,
+            "negative" => -5,
+            "zero" => 0,
+            _ => 5,
+        };
+        let x = std::hint::black_box(x);
+        let result = (match (&(x)) { __tmt_a => {
+            #[allow(unused_imports)] use crate::__tmt_rt::{AnyAbs as _, AbsPrim as _};
+            (&crate::__tmt_rt::AbsWrap(__tmt_a)).tmt_abs(7u32, || (*__tmt_a).abs()) } });
+        // What the mutant `x` would give in place of `x.abs()`.
+        println!("{}", if result == x { "same" } else { "differs" });
+    }};
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    let value = args[2].as_str();
+    match args[1].as_str() {
+        "i8" => abs_of!(i8, value),
+        "i16" => abs_of!(i16, value),
+        "i32" => abs_of!(i32, value),
+        "i64" => abs_of!(i64, value),
+        "i128" => abs_of!(i128, value),
+        "isize" => abs_of!(isize, value),
+        other => panic!("unknown width {other}"),
+    }
+}
+"#;
+
+#[test]
+fn abs_of_the_least_value_differs_from_its_mutant_in_every_profile() {
+    const SAME: &str = "1";
+    const DIFFERS: &str = "2";
+    let dir = work_dir("abs-overflow");
+    let mut built = std::collections::HashMap::new();
+    for row in include_str!("data/abs-overflow.pict.tsv").lines().skip(1) {
+        let fields: Vec<&str> = row.trim_end().split('\t').collect();
+        let [width, value, overflow_checks, debug_assertions] = fields.as_slice() else {
+            panic!("bad PICT row: {row}");
+        };
+        let exe = built
+            .entry((*overflow_checks, *debug_assertions))
+            .or_insert_with(|| {
+                build(
+                    &dir,
+                    &format!("abs-{overflow_checks}-{debug_assertions}"),
+                    &[
+                        "-C",
+                        &format!("overflow-checks={overflow_checks}"),
+                        "-C",
+                        &format!("debug-assertions={debug_assertions}"),
+                    ],
+                    ABS,
+                )
+            });
+        let trace = dir.join("trace");
+        let _ = fs::remove_file(&trace);
+        let ended = run(exe, &[width, value], &[("TMT_TRACE", &trace)], LIMIT).expect(row);
+        // The original: it panics on the least value exactly where overflow is checked,
+        // whatever the other flag says, and gives the value back where it is not.
+        let (panics, original) = match (*value, *overflow_checks) {
+            ("min", "on") => (true, ""),
+            ("min", "off") | ("zero", _) | ("positive", _) => (false, "same\n"),
+            ("negative", _) => (false, "differs\n"),
+            other => panic!("unknown row {other:?}"),
+        };
+        assert_eq!(ended.code != Some(0), panics, "{row}: {}", ended.stderr);
+        assert_eq!(
+            ended.stderr.contains("attempt to negate with overflow"),
+            panics,
+            "{row}: {}",
+            ended.stderr
+        );
+        assert_eq!(ended.stdout, original, "{row}");
+        // What the probe recorded. A test that feeds the least value is taken to tell the
+        // mutant apart in every profile: where overflow is not checked that asks for a run
+        // the mutant passes, and never hides one it would fail.
+        let expected = match *value {
+            "min" | "negative" => DIFFERS,
+            _ => SAME,
+        };
+        let recorded = fs::read_to_string(&trace).unwrap();
+        let bits = lines_of(&recorded, "A", 7);
+        assert_eq!(bits.len(), 1, "{row}: {recorded}");
+        assert_eq!(bits[0][1], expected, "{row}: {recorded}");
+    }
+    assert_eq!(built.len(), 4);
+}

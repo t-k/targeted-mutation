@@ -3008,13 +3008,14 @@ macro_rules! tmt_abs_signed {
                     return x;
                 }
                 if !bits_known(b'A', site, ARITH_SAME | ARITH_DIFFERS) {
-                    // `MIN.abs()` panics with overflow checks enabled, and wraps back to
-                    // `MIN` (matching `x`) when overflow checks are disabled.
-                    let differs = if x == <$t>::MIN {
-                        cfg!(debug_assertions)
-                    } else {
-                        x < 0
-                    };
+                    // `MIN.abs()` panics where overflow is checked and gives `MIN` back
+                    // (what the mutant gives) where it is not. Which of the two this
+                    // build does cannot be asked: `cfg!(overflow_checks)` is not stable,
+                    // and `cfg!(debug_assertions)` is another setting (a profile may
+                    // check overflow without it). So `MIN` counts as telling the mutant
+                    // apart: where overflow is not checked that costs a run the mutant
+                    // passes, and it never hides a run the mutant would fail.
+                    let differs = x < 0;
                     record_bits(b'A', site, if differs { ARITH_DIFFERS } else { ARITH_SAME });
                 }
                 orig()

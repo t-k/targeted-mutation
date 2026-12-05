@@ -1,0 +1,10 @@
+# `x.abs()` against its mutant `x` on a signed integer (src/runtime/tmt_rt.rs, `tmt_abs`).
+# The probe says whether the mutant gives another result for the value a test fed it.
+# `MIN.abs()` panics where overflow is checked and gives `MIN` back where it is not; the
+# two flags below are set apart from each other by profiles such as
+# `overflow-checks = true` with `debug-assertions = false`.
+# Replayed by `tests/runtime_process.rs` (`abs_of_the_least_value_differs_from_its_mutant_in_every_profile`).
+Width:           i8, i16, i32, i64, i128, isize
+Value:           min, negative, zero, positive
+OverflowChecks:  on, off
+DebugAssertions: on, off
