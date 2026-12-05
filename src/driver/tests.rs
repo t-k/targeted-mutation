@@ -5589,6 +5589,24 @@ fn a_pipe_is_read_a_bounded_amount_at_a_time_and_to_its_last_byte() {
     assert_eq!(lines, [b"a\n".to_vec(), b"b".to_vec()]);
 }
 
+/// A long line without its end is searched for the end once per byte, not once per
+/// chunk over all of it.
+#[test]
+fn a_long_unended_line_is_scanned_once() {
+    let long = std::io::Cursor::new(vec![b'x'; 8 << 20]);
+    let mut reader = super::runner::PipeReader::spawn(Some(long));
+    while !reader.ended {
+        reader.receive(Duration::from_millis(50), |_| {}).unwrap();
+    }
+    assert_eq!(reader.bytes.len(), 8 << 20);
+    assert!(
+        reader.scanned <= reader.bytes.len(),
+        "{} bytes scanned for {}",
+        reader.scanned,
+        reader.bytes.len()
+    );
+}
+
 /// A mutant can make the compiler itself loop; cargo and all it started are stopped.
 #[cfg(unix)]
 #[test]
