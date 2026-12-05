@@ -51,6 +51,7 @@ Combinatorial covering arrays generated from PICT models (with mandatory seed ro
 | `report_destinations.pict` | 2-way | `--emit-todos` and `--json-out` destination states checked before the run (`tests::report_destinations_pict_table` in `main.rs`) |
 | `markdown_escaping.pict` | 2-way | Markup payloads from analysed source in each Markdown report field and mode (`report::tests::markdown_escaping_pict_table`) |
 | `config_package_sections.pict` | 2-way | `[package.<name>]` sections against workspace members by config location (`config::tests::package_sections_pict_table`) |
+| `since_changes.pict` | 2-way | Where a change lies (plain module, macro-declared module, include, submodule, untracked) × inherited git environment × diff configuration under `--since` (`tests/since_changes.rs`) |
 
 ```sh
 pict formal/pict/planner.pict /o:3 /e:formal/pict/planner.seed.tsv > tests/data/planner.pict.tsv
@@ -78,6 +79,7 @@ Each table under `tests/data` is exactly what its model generates at the order g
 | `TestPoll.tla` | Incremental test output polling and timeout termination |
 | `PositionWitness.tla`, `CompoundWitness.tla`, `SharedWitness.tla` | Witness discovery, verification ordering, and shared-build binary preservation |
 | `WeakenedPrecheck.tla` | Lazy earlier-test precheck, `SavedExecutable` preservation, build-count bound (`<=` baseline builds), pure-test-failure exit gating, and SIGINT survivor accounting |
+| `SinceDiff.tla` | `--since`: REV resolved to one commit once, the diff taken once, hunks undone only in the text they were computed from, and no changed file left silently unevaluated |
 
 ```sh
 # -metadir keeps TLC's states/ directory out of the repository.

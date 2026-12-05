@@ -256,6 +256,8 @@ In-place assertion replay runs a copy of the test beside the original and record
 
 ### PR-scoped analysis (`--since REV`)
 
+`REV` must name a single commit (or tree): pass `$(git merge-base origin/main HEAD)` rather than a range. It is resolved once when the run starts, so commits made while it runs do not change what is compared. Changes inside git submodules are read in the submodule against the commit the outer repository records at `REV`. A changed `*.rs` file of the package that no module declaration or include leads to is reported as not evaluated (`change_not_evaluated` in `skipped`, counted in `mutants_not_evaluated`); exclude files that are deliberately outside the build, such as compile-fail fixtures, with `--exclude-file`.
+
 Pass `--since "$(git merge-base origin/main HEAD)"` to scope analysis to lines changed in a pull request plus untracked files.
 
 #### Untested changes (`--since` + `--rebuild` / `--source-only`)
@@ -401,7 +403,7 @@ Every JSON report satisfies three exact accounting identities:
 | `mutants_not_built` | Source-only mutants skipped because `--rebuild` was not passed. |
 | `mutants_not_evaluated` | Mutants that could not be evaluated (including `mutants_not_compiled`, unrepresentable probe ranges, unable runs, or unconfirmed timeouts). |
 | `unviable_mutants` | Candidate mutants rejected by the compiler (never counted in `mutants_run`). |
-| `evaluation` | Omitted (`null`) when every discovered mutant was evaluated (note: `--no-verify` still omits `evaluation` when all scheduled mutants ran; check `analysis.verified` if verification is required); `"partial"` when `mutants_run > 0` and any of `mutants_not_built`, `mutants_not_evaluated`, `skipped_sites`, `unparseable_source` in `skipped`, `survivor_breakdown.unchanged_not_compared`, `timeout_rechecks.unconfirmed`, or `--source-only` `mutants_timed_out` is non-zero; `"no_sites"` when there is nothing to mutate; `"no_mutants_executed"` when no mutant ran despite sites, skipped files/sites, unbuilt mutants, or unevaluated mutants (exits `3`). |
+| `evaluation` | Omitted (`null`) when every discovered mutant was evaluated (note: `--no-verify` still omits `evaluation` when all scheduled mutants ran; check `analysis.verified` if verification is required); `"partial"` when `mutants_run > 0` and any of `mutants_not_built`, `mutants_not_evaluated` (which includes changed files reported as `change_not_evaluated` in `skipped` under `--since`), `skipped_sites`, `unparseable_source` in `skipped`, `survivor_breakdown.unchanged_not_compared`, `timeout_rechecks.unconfirmed`, or `--source-only` `mutants_timed_out` is non-zero; `"no_sites"` when there is nothing to mutate; `"no_mutants_executed"` when no mutant ran despite sites, skipped files/sites, unbuilt mutants, or unevaluated mutants (exits `3`). |
 
 > **CI tip:** Running without `--rebuild` exits `0` when all evaluated probe mutants are killed, even if `mutants_not_built > 0`. Check `evaluation == null` (or pass `--rebuild`) when you want a CI gate to require that no mutants were left unbuilt.
 
