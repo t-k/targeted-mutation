@@ -95,7 +95,8 @@ struct Finder<'s> {
     source: &'s str,
     next_id: u32,
     found: Discovery,
-    /// How many `const fn` the visitor is inside of.
+    /// How many `const fn` (or other code that cannot ask at run time which mutant is
+    /// on: a constant, the `impl` of a global allocator) the visitor is inside of.
     const_depth: usize,
     /// Whether the visitor is directly inside a loop body (reset across functions/closures).
     in_loop: bool,
@@ -1781,7 +1782,14 @@ impl<'ast> Visit<'ast> for Finder<'_> {
 
     fn visit_item_impl(&mut self, node: &'ast syn::ItemImpl) {
         if !is_test_only(&node.attrs) && !is_skipped(&node.attrs) {
+            // The allocator runs while the runtime allocates, and a probe there would be
+            // entered from inside the runtime (it stands aside then, so that what the
+            // tests show of the site would depend on who allocated). Like the code of a
+            // `const fn`, the code of a global allocator is mutated by building.
+            let allocator = is_global_alloc_impl(node) as usize;
+            self.const_depth += allocator;
             visit::visit_item_impl(self, node);
+            self.const_depth -= allocator;
         }
     }
 
@@ -3238,6 +3246,18 @@ fn strip_parens_ref(mut expr: &syn::Expr) -> &syn::Expr {
         expr = inner;
     }
     expr
+}
+
+/// `unsafe impl GlobalAlloc for T`, by whatever path the trait is named.
+fn is_global_alloc_impl(node: &syn::ItemImpl) -> bool {
+    node.unsafety.is_some()
+        && node.trait_.as_ref().is_some_and(|(not, path, _)| {
+            not.is_none()
+                && path
+                    .segments
+                    .last()
+                    .is_some_and(|last| last.ident == "GlobalAlloc")
+        })
 }
 
 fn is_pure_guard_operand(expr: &syn::Expr) -> bool {

@@ -185,6 +185,7 @@ pub const CANNOT_EVALUATE: i32 = 86;
 /// which is taken away here. Taking a file away needs no room on the disk, so a full
 /// one cannot turn a run that was given up into a mutant found out.
 fn cannot_evaluate() -> ! {
+    let _inside = Inside::enter();
     if let Some(path) = std::env::var_os("TMT_UNABLE") {
         let _ = std::fs::remove_file(path);
     }
@@ -569,14 +570,59 @@ const MODE_IDLE: u8 = 1;
 const MODE_ALL: u8 = 2;
 const MODE_ONE: u8 = 3;
 
+thread_local! {
+    /// Whether this thread is at work inside the runtime: reading the settings, recording,
+    /// writing the trace. The runtime allocates there, with a table of the thread borrowed
+    /// or the tracer's lock held, and the allocator of the crate (`#[global_allocator]`)
+    /// may run instrumented code of its own. A probe entered then would wait for what its
+    /// own thread holds (`formal/tla/ProbeReentrancy.tla`).
+    ///
+    /// A plain flag: it needs no initialisation and has no destructor, so reading it
+    /// allocates nothing and it is there for as long as the thread is.
+    static INSIDE: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Marks this thread as at work inside the runtime, until it is dropped. Work inside of
+/// work keeps the mark: each puts back what it found.
+pub struct Inside(bool);
+
+impl Inside {
+    #[inline]
+    pub fn enter() -> Inside {
+        Inside(
+            INSIDE
+                .try_with(|inside| inside.replace(true))
+                .unwrap_or(true),
+        )
+    }
+}
+
+impl Drop for Inside {
+    #[inline]
+    fn drop(&mut self) {
+        let _ = INSIDE.try_with(|inside| inside.set(self.0));
+    }
+}
+
+/// Whether a probe entered now was entered from inside the runtime. Where the flag cannot
+/// be read nothing says that it was not: such a probe stands aside too.
+#[inline]
+pub fn inside() -> bool {
+    INSIDE.try_with(|inside| inside.get()).unwrap_or(true)
+}
+
 /// Whether the probe at `site` has nothing to do but what the code it stands for does.
 /// Most probes are asked most of the time: a run with a mutant concerns one site.
+///
+/// A probe entered from inside the runtime has nothing to do either: it neither records
+/// nor applies the mutant. The flag that says so is only read by a probe that would
+/// otherwise have work.
 #[inline(always)]
 pub fn idle(site: u32) -> bool {
     match MODE.load(Atomic::Acquire) {
         MODE_IDLE => true,
-        MODE_ONE => TARGET.load(Atomic::Relaxed) != site,
-        MODE_ALL => false,
+        MODE_ONE => TARGET.load(Atomic::Relaxed) != site || inside(),
+        MODE_ALL => inside(),
         _ => first_look(site),
     }
 }
@@ -584,6 +630,10 @@ pub fn idle(site: u32) -> bool {
 #[cold]
 #[inline(never)]
 fn first_look(site: u32) -> bool {
+    // The settings are being read by this very thread: they are not there to ask.
+    if inside() {
+        return true;
+    }
     state(); // sets `MODE`
     idle(site)
 }
@@ -598,6 +648,12 @@ fn mode_of(state: &State) -> u8 {
 
 fn state() -> &'static State {
     static STATE: OnceLock<State> = OnceLock::new();
+    if let Some(state) = STATE.get() {
+        return state;
+    }
+    // Inside the runtime for the thread that reads the settings and for one that waits
+    // for them: both may allocate.
+    let _inside = Inside::enter();
     STATE.get_or_init(|| {
         let mutant = std::env::var("TMT_MUTANT")
             .ok()
@@ -698,17 +754,24 @@ pub fn record_cast(site: u32, slot: u32, bounds: Option<(i128, i128)>) {
         MODE_IDLE | MODE_ONE => return,
         MODE_ALL => {}
         _ => {
+            if inside() {
+                return;
+            }
             state();
             if MODE.load(Atomic::Acquire) != MODE_ALL {
                 return;
             }
         }
     }
+    if inside() {
+        return;
+    }
     record_cast_busy(site, slot, bounds);
 }
 
 #[inline(never)]
 fn record_cast_busy(site: u32, slot: u32, bounds: Option<(i128, i128)>) {
+    let _inside = Inside::enter();
     let key = (site, slot, bounds);
     let fresh = SEEN_CAST
         .try_with(|seen| seen.borrow_mut().insert(key))
@@ -744,6 +807,8 @@ pub fn bits_known(kind: u8, site: u32, bits: u8) -> bool {
 }
 
 fn bits_known_u16(kind: u8, site: u32, bits: u16) -> bool {
+    // The first look at the table of a thread may allocate (its end is registered).
+    let _inside = Inside::enter();
     let slot = bits_slot(kind, site);
     SEEN_BITS
         .try_with(|seen| {
@@ -786,6 +851,7 @@ fn locked<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 /// Writes what the threads have kept back; `leaving` is the backlog of a thread that ends.
 /// Locks are taken in one order everywhere: the tracer, then a backlog.
 fn flush_backlogs(leaving: Option<&Arc<Mutex<Backlog>>>) {
+    let _inside = Inside::enter();
     let Some(tracer) = tracer() else {
         return;
     };
@@ -847,6 +913,7 @@ thread_local! {
 }
 
 fn with_tracer(f: impl FnOnce(&mut Tracer, u32)) {
+    let _inside = Inside::enter();
     let Some(tracer) = tracer() else {
         return;
     };
@@ -879,6 +946,7 @@ fn record_bits(kind: u8, site: u32, bits: u8) {
 
 /// Records up to 16 observation bits of a site (e.g. `S` literal-set sites).
 fn record_bits_u16(kind: u8, site: u32, bits: u16) {
+    let _inside = Inside::enter();
     if state().tracer.is_none() || !bits_are_news_u16(kind, site, bits) || tracer().is_none() {
         return;
     }
@@ -898,6 +966,7 @@ fn record_bits_u16(kind: u8, site: u32, bits: u16) {
 }
 
 fn record_cmp(site: u32, rel: u8, d: Diff, av: Val, bv: Val) {
+    let _inside = Inside::enter();
     // The summary this thread has built so far says whether the observation is news.
     let seen = SEEN_CMP.try_with(|seen| {
         let mut seen = seen.borrow_mut();

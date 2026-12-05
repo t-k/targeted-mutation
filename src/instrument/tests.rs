@@ -4410,3 +4410,68 @@ pub fn with_arg(x: bool) -> bool { x }
         .collect();
     assert_eq!(return_names, vec!["with_arg"]);
 }
+
+#[test]
+fn code_of_a_global_allocator_gets_no_probe_and_is_mutated_by_building() {
+    let source = r#"
+use std::alloc::{GlobalAlloc, Layout, System};
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+pub static LIVE: AtomicUsize = AtomicUsize::new(0);
+pub struct Counting;
+
+unsafe impl GlobalAlloc for Counting {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        if layout.size() > 64 {
+            LIVE.fetch_add(layout.size(), Ordering::Relaxed);
+        }
+        unsafe { System.alloc(layout) }
+    }
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        unsafe { System.dealloc(ptr, layout) }
+    }
+}
+
+impl Counting {
+    pub fn large(size: usize) -> bool {
+        size > 64
+    }
+}
+"#;
+    let found = discover(source, 0).unwrap();
+    // The allocator runs while the runtime allocates: a probe there would be entered
+    // from inside the runtime. Its sites are kept, as those of a `const fn` are.
+    let in_allocator: Vec<&str> = found
+        .rebuild_sites
+        .iter()
+        .map(|site| site.text.as_str())
+        .collect();
+    assert!(
+        in_allocator.contains(&"layout.size() > 64"),
+        "{in_allocator:?}"
+    );
+    assert!(found.rebuild_sites.iter().all(|site| site.id == NO_ID));
+    assert!(
+        found.rebuild_sites.iter().all(|site| site.line < 20),
+        "{:?}",
+        found.rebuild_sites
+    );
+    // The other `impl` of the type is probed as ever.
+    let probed: Vec<&str> = found.sites.iter().map(|site| site.text.as_str()).collect();
+    assert!(probed.contains(&"size > 64"), "{probed:?}");
+    assert!(found.sites.iter().all(|site| site.line > 20), "{probed:?}");
+    let rendered = render(source, &found.sites, &|_| true);
+    let allocator = &rendered.text[..rendered.text.find("impl Counting").unwrap()];
+    assert!(!allocator.contains("__tmt_rt"), "{allocator}");
+
+    // A path to the trait, and a trait of that name that is not `unsafe`: only an
+    // `unsafe impl` can be the allocator.
+    let by_path = "unsafe impl core::alloc::GlobalAlloc for A { unsafe fn alloc(&self, l: Layout) -> *mut u8 { if l.size() > 1 { hook(); } inner(l) } }";
+    let found = discover(by_path, 0).unwrap();
+    assert!(found.sites.is_empty(), "{:?}", found.sites);
+    assert!(!found.rebuild_sites.is_empty());
+    let safe = "impl GlobalAlloc for A { fn alloc(&self, l: usize) -> bool { l > 1 } }";
+    let found = discover(safe, 0).unwrap();
+    assert!(found.rebuild_sites.is_empty(), "{:?}", found.rebuild_sites);
+    assert!(!found.sites.is_empty());
+}
