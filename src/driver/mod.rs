@@ -2572,6 +2572,13 @@ fn run_package_inner(
     // directory shared with others (the temporary one, between containers that count
     // their processes alike) could hand one run's mark to another.
     let marks = marks_dir(&work)?;
+    // The files by which the runs' leftovers are found: this user's alone.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&marks, fs::Permissions::from_mode(0o700))
+            .with_context(|| format!("making {} private", marks.display()))?;
+    }
     let baseline_jobs = if selection.enabled() {
         options.baseline_jobs
     } else {
