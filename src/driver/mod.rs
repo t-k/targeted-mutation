@@ -976,16 +976,52 @@ fn run_package_inner(
     // starting, or while an earlier package of the run went on): its hunks are not used
     // on it, none of its lines is a changed one, and the report says so.
     let mut since_misfits = match &since {
-        Some(since) => since.misfits(
-            SinceChanges::package_rust_files(&copy, &package_dir)
-                .into_iter()
-                .chain(analysed_graph.iter().filter_map(|path| {
-                    let relative = path.strip_prefix(&copy).ok()?;
-                    Some(relative.to_string_lossy().replace('\\', "/"))
-                })),
-            |file| state.copied(&copy.join(file), &workspace),
-            &|file| analysed_graph.contains(&copy.join(file)),
-        )?,
+        Some(since) => {
+            // What the package's own targets lead to, tests included: a test of the
+            // package kept outside its directory (`#[path]` into a shared directory) is
+            // checked like one inside it.
+            let package_manifest_dir = package
+                .manifest_path
+                .parent()
+                .and_then(|dir| in_copy(dir).ok());
+            let package_graph: HashSet<PathBuf> = source_graph_with_non_test(
+                package
+                    .targets
+                    .iter()
+                    .filter_map(|target| in_copy(&target.src_path).ok())
+                    .filter(|path| path.is_file())
+                    .map(|root| (root, false, true, package_manifest_dir.clone())),
+                &copy,
+                |path| path.is_file(),
+                |path| state.original(path, &workspace),
+            )?
+            .into_iter()
+            // Rust files only: what `include_str!` reads is data, and its changes are not
+            // hunks of the diff of Rust files.
+            .filter(|(path, owners)| {
+                !owners.raw_included && path.extension().is_some_and(|ext| ext == "rs")
+            })
+            .map(|(path, _)| path)
+            .collect();
+            since.misfits(
+                SinceChanges::package_rust_files(&copy, &package_dir)
+                    .into_iter()
+                    .chain(
+                        analysed_graph
+                            .iter()
+                            .chain(&package_graph)
+                            .filter_map(|path| {
+                                let relative = path.strip_prefix(&copy).ok()?;
+                                Some(relative.to_string_lossy().replace('\\', "/"))
+                            }),
+                    ),
+                |file| state.copied(&copy.join(file), &workspace),
+                &|file| {
+                    let path = copy.join(file);
+                    analysed_graph.contains(&path) || package_graph.contains(&path)
+                },
+            )?
+        }
         None => BTreeSet::new(),
     };
     let scope = match &since {
@@ -1097,7 +1133,9 @@ fn run_package_inner(
             }
         };
 
-        let mut rev_ws_roots: BTreeMap<PathBuf, (bool, bool, Option<PathBuf>)> = BTreeMap::new();
+        // A root shared by packages is a root of each, with its own `CARGO_MANIFEST_DIR`,
+        // at the revision as now.
+        let mut rev_ws_roots: BTreeMap<(PathBuf, Option<PathBuf>), (bool, bool)> = BTreeMap::new();
         let mut rev_integration_roots: HashSet<PathBuf> = HashSet::new();
         for owner in &metadata.packages {
             let pkg_copy_dir = owner.manifest_path.parent().and_then(|d| in_copy(d).ok());
@@ -1109,8 +1147,8 @@ fn run_package_inner(
                     && rev_exists(&path)
                 {
                     let entry = rev_ws_roots
-                        .entry(path.clone())
-                        .or_insert_with(|| (false, false, pkg_copy_dir.clone()));
+                        .entry((path.clone(), pkg_copy_dir.clone()))
+                        .or_insert((false, false));
                     entry.0 |= prod;
                     entry.1 |= non_test;
                     if is_test_pkg && target.is_integration_test() {
@@ -1150,8 +1188,8 @@ fn run_package_inner(
                     let p = normalize(&copy_pkg_dir.join(lib_path));
                     if rev_exists(&p) {
                         let entry = rev_ws_roots
-                            .entry(p)
-                            .or_insert_with(|| (false, false, Some(copy_pkg_dir.clone())));
+                            .entry((p, Some(copy_pkg_dir.clone())))
+                            .or_insert((false, false));
                         entry.0 |= owner.name == package.name;
                         entry.1 = true;
                     }
@@ -1187,8 +1225,8 @@ fn run_package_inner(
                             };
                             if let Some(found) = candidates.into_iter().find(|p| rev_exists(p)) {
                                 let entry = rev_ws_roots
-                                    .entry(found.clone())
-                                    .or_insert_with(|| (false, false, Some(copy_pkg_dir.clone())));
+                                    .entry((found.clone(), Some(copy_pkg_dir.clone())))
+                                    .or_insert((false, false));
                                 entry.0 |= prod_eligible;
                                 entry.1 |= non_test_flag;
                                 if section == "test" && is_test_pkg {
@@ -1219,8 +1257,8 @@ fn run_package_inner(
                             && copy_path.file_name().is_some_and(|n| n == "main.rs"));
                     if is_autodiscovered_it && rev_exists(&copy_path) {
                         rev_ws_roots
-                            .entry(copy_path.clone())
-                            .or_insert_with(|| (false, false, Some(copy_pkg_dir.clone())));
+                            .entry((copy_path.clone(), Some(copy_pkg_dir.clone())))
+                            .or_insert((false, false));
                         if is_test_pkg {
                             rev_integration_roots.insert(copy_path);
                         }
@@ -1231,7 +1269,7 @@ fn run_package_inner(
         let rev_ws_graph = source_graph_with_non_test(
             rev_ws_roots
                 .iter()
-                .map(|(p, (prod, non_test, mdir))| (p.clone(), *prod, *non_test, mdir.clone())),
+                .map(|((p, mdir), (prod, non_test))| (p.clone(), *prod, *non_test, mdir.clone())),
             &copy,
             rev_exists,
             rev_original,
@@ -1618,7 +1656,7 @@ fn run_package_inner(
     // accounts for is named, and counted as not evaluated.
     let mut unevaluated_changes: Vec<UnevaluatedChange> = vec![];
     if let Some(since) = &since {
-        let mut workspace_files: Option<HashSet<PathBuf>> = None;
+        let mut workspace_files: Option<std::collections::HashMap<PathBuf, bool>> = None;
         let excluded_in_copy = |path: &Path| {
             scope::matches_any_exclude(
                 &options.exclude_files,
@@ -1648,10 +1686,10 @@ fn run_package_inner(
                         |path| state.original(path, &workspace),
                     )?);
                 }
-                Ok(in_copy(full).is_ok_and(|path| {
+                Ok(in_copy(full).ok().and_then(|path| {
                     workspace_files
                         .as_ref()
-                        .is_some_and(|files| files.contains(&path))
+                        .and_then(|files| files.get(&path).copied())
                 }))
             },
         )?;

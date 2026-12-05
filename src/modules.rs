@@ -18,6 +18,9 @@ pub(crate) struct Module {
     pub(crate) non_test: bool,
     /// True for `mod` and `include!` (whose contents can declare further Rust submodules); false for `include_str!`/`include_bytes!`.
     pub(crate) is_module: bool,
+    /// The file is named where it is used, by a `#[path]` or an include, rather than found
+    /// by the name of a module: what an include elsewhere could also name.
+    pub(crate) named: bool,
 }
 
 fn production(attrs: &[Attribute]) -> bool {
@@ -40,10 +43,25 @@ pub(crate) struct ExternalScan {
     pub(crate) unresolved_production_include: bool,
 }
 
-/// Whether an `include!` that cannot be followed could include a source file: not one
-/// whose argument starts from `OUT_DIR`.
+/// Whether an include that cannot be followed could include a source file: not one whose
+/// argument starts from `OUT_DIR`.
 fn may_include_a_source(tokens: &proc_macro2::TokenStream) -> bool {
     !tokens.to_string().contains("\"OUT_DIR\"")
+}
+
+/// The name of the built-in include macro a macro path names: `include`, `include_str` or
+/// `include_bytes`, by itself or by its path in `std` or `core` (`std::include!`,
+/// `::core::include!`).
+fn builtin_include(path: &syn::Path) -> Option<String> {
+    let name = path.segments.last()?.ident.to_string();
+    if !matches!(name.as_str(), "include" | "include_str" | "include_bytes") {
+        return None;
+    }
+    match path.segments.len() {
+        1 if path.leading_colon.is_none() => Some(name),
+        2 if matches!(path.segments[0].ident.to_string().as_str(), "std" | "core") => Some(name),
+        _ => None,
+    }
 }
 
 fn eval_include_tokens(
@@ -116,6 +134,7 @@ impl Place<'_> {
             }
             base
         };
+        let by_path = named.is_some();
         let (paths, directory) = if let Some(relative) = named {
             let file = base.join(relative);
             let directory = file.parent().unwrap_or(&base).to_path_buf();
@@ -133,6 +152,7 @@ impl Place<'_> {
             production: self.active && alt_non_test,
             non_test: self.non_test_active && alt_non_test,
             is_module: true,
+            named: by_path,
         }
     }
 
@@ -190,6 +210,13 @@ fn scan_macro_tokens(
                 let name = ident.to_string();
                 let after_path =
                     i >= 2 && is_punct(trees.get(i - 1), ':') && is_punct(trees.get(i - 2), ':');
+                // `std::include!`, `::core::include!`: the built-in macros by their paths.
+                let of_std = after_path
+                    && i >= 3
+                    && matches!(trees.get(i - 3), Some(TokenTree::Ident(root)) if root == "std" || root == "core")
+                    && !(i >= 6
+                        && is_punct(trees.get(i - 4), ':')
+                        && matches!(trees.get(i - 6), Some(TokenTree::Ident(_))));
                 match name.as_str() {
                     // A visibility between the attributes and the declaration.
                     "pub" => {
@@ -252,7 +279,7 @@ fn scan_macro_tokens(
                         }
                     }
                     "include" | "include_str" | "include_bytes"
-                        if !after_path && is_punct(trees.get(i + 1), '!') =>
+                        if (!after_path || of_std) && is_punct(trees.get(i + 1), '!') =>
                     {
                         if let Some(TokenTree::Group(group)) = trees.get(i + 2) {
                             let is_mod = name == "include";
@@ -269,12 +296,13 @@ fn scan_macro_tokens(
                                     production: is_mod && place.active,
                                     non_test: place.non_test_active,
                                     is_module: is_mod,
+                                    named: true,
                                 });
-                            } else {
+                            } else if may_include_a_source(&group.stream()) {
                                 if place.non_test_active {
                                     *has_unresolvable_non_test_include = true;
                                 }
-                                if is_mod && place.active && may_include_a_source(&group.stream()) {
+                                if is_mod && place.active {
                                     place.unresolved_production_include = true;
                                 }
                             }
@@ -474,7 +502,8 @@ pub(crate) fn external_with_manifest(
         }
 
         fn visit_macro(&mut self, node: &'ast syn::Macro) {
-            if node.path.is_ident("include") {
+            let builtin = builtin_include(&node.path);
+            if builtin.as_deref() == Some("include") {
                 if let Some(file) = eval_include_arg(node, self.file_dir, self.manifest_dir) {
                     let directory = file.parent().unwrap_or(self.file_dir).to_path_buf();
                     self.result.push(Module {
@@ -483,16 +512,17 @@ pub(crate) fn external_with_manifest(
                         production: self.active,
                         non_test: self.non_test_active,
                         is_module: true,
+                        named: true,
                     });
-                } else {
+                } else if may_include_a_source(&node.tokens) {
                     if self.non_test_active {
                         self.has_unresolvable_non_test_include = true;
                     }
-                    if self.active && may_include_a_source(&node.tokens) {
+                    if self.active {
                         self.unresolved_production_include = true;
                     }
                 }
-            } else if node.path.is_ident("include_str") || node.path.is_ident("include_bytes") {
+            } else if builtin.is_some() {
                 if let Some(file) = eval_include_arg(node, self.file_dir, self.manifest_dir) {
                     let directory = file.parent().unwrap_or(self.file_dir).to_path_buf();
                     self.result.push(Module {
@@ -501,8 +531,9 @@ pub(crate) fn external_with_manifest(
                         production: false,
                         non_test: self.non_test_active,
                         is_module: false,
+                        named: true,
                     });
-                } else if self.non_test_active {
+                } else if self.non_test_active && may_include_a_source(&node.tokens) {
                     self.has_unresolvable_non_test_include = true;
                 }
             } else if !node.path.is_ident("macro_rules") {
@@ -770,6 +801,71 @@ pub const B: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/data.
             "{source}"
         );
     }
+    // Generated code is not a source file of the package, for the older flag either.
+    let generated = external_with_manifest(
+        r#"include!(concat!(env!("OUT_DIR"), "/generated.rs"));"#,
+        Path::new("/ws/src/lib.rs"),
+        Path::new("/ws/src"),
+        Some(Path::new("/ws")),
+    );
+    assert!(!generated.has_unresolvable_non_test_include);
+}
+
+#[cfg(test)]
+#[test]
+fn the_include_macros_are_followed_by_their_full_paths_too() {
+    for source in [
+        r#"std::include!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/rules.rs"));"#,
+        r#"::std::include!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/rules.rs"));"#,
+        r#"core::include!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/rules.rs"));"#,
+        r#"cfg_if::cfg_if! { if #[cfg(unix)] { ::core::include!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/rules.rs")); } }"#,
+    ] {
+        let scan = external_with_manifest(
+            source,
+            Path::new("/ws/src/lib.rs"),
+            Path::new("/ws/src"),
+            Some(Path::new("/ws")),
+        );
+        assert_eq!(scan.modules.len(), 1, "{source}");
+        assert_eq!(
+            scan.modules[0].paths,
+            [PathBuf::from("/ws/src/rules.rs")],
+            "{source}"
+        );
+        assert!(
+            scan.modules[0].production && scan.modules[0].is_module,
+            "{source}"
+        );
+    }
+    for source in [
+        r#"pub const D: &str = std::include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/data.txt"));"#,
+        r#"pub const D: &[u8] = ::core::include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/data.txt"));"#,
+    ] {
+        let scan = external_with_manifest(
+            source,
+            Path::new("/ws/src/lib.rs"),
+            Path::new("/ws/src"),
+            Some(Path::new("/ws")),
+        );
+        assert_eq!(scan.modules.len(), 1, "{source}");
+        assert!(!scan.modules[0].is_module, "{source}");
+    }
+    // An unresolved one by its full path counts as one.
+    let scan = external_with_manifest(
+        r#"std::include!(env!("RULES"));"#,
+        Path::new("/ws/src/lib.rs"),
+        Path::new("/ws/src"),
+        Some(Path::new("/ws")),
+    );
+    assert!(scan.unresolved_production_include);
+    // Another crate's macro of the same name is not the built-in one.
+    let scan = external_with_manifest(
+        r#"other::include!("rules.rs");"#,
+        Path::new("/ws/src/lib.rs"),
+        Path::new("/ws/src"),
+        Some(Path::new("/ws")),
+    );
+    assert!(scan.modules.is_empty());
 }
 
 #[cfg(test)]

@@ -604,13 +604,20 @@ impl SinceChanges {
         )?;
         changes.read_submodules(&git_top, Some(&base), "", &mut diff)?;
         changes.hunks = scope::hunks(&diff);
-        // An untracked file is all new: what is new is the text it has now.
+        // An untracked file is all new: what is new is the text it has now. Only regular
+        // files of the workspace are read: a pipe (or a link to one) would wait for a
+        // writer, and another project of the repository is not this run's.
         changes.untracked_texts = changes
             .untracked
             .iter()
             .filter(|git_rel| git_rel.ends_with(".rs"))
+            .filter(|git_rel| changes.in_workspace(git_rel).is_some())
             .filter_map(|git_rel| {
-                let bytes = fs::read(git_top.join(git_rel)).ok()?;
+                let path = git_top.join(git_rel);
+                if !fs::metadata(&path).is_ok_and(|meta| meta.is_file()) {
+                    return None;
+                }
+                let bytes = fs::read(path).ok()?;
                 Some((git_rel.clone(), String::from_utf8(bytes).ok()))
             })
             .collect();
@@ -762,13 +769,17 @@ impl SinceChanges {
         let plain = |text: &str| text.replace("\r\n", "\n");
         let mut misfits = BTreeSet::new();
         let mut asked = vec![];
-        for file in files.into_iter().collect::<BTreeSet<_>>() {
+        // A file reached through a link (to a file, or under a linked directory) is
+        // checked where it is: that is the path git and the changes know it by. One that
+        // leads out of the workspace is not checked.
+        let files: BTreeSet<String> = files
+            .into_iter()
+            .filter_map(|file| self.where_it_is(&file))
+            .collect();
+        for file in files {
             let Some(git_rel) = self.git_rel(&file) else {
                 continue;
             };
-            if fs::symlink_metadata(self.workspace.join(&file)).is_ok_and(|m| m.is_symlink()) {
-                continue;
-            }
             let status = self.statuses.get(&git_rel).copied();
             let changed = status.is_some()
                 || untracked.contains(&file)
@@ -961,6 +972,21 @@ impl SinceChanges {
         Some(git_rel.to_string_lossy().replace('\\', "/"))
     }
 
+    /// The path from the workspace root of the file `file` is, through any links on the
+    /// way; `None` if that is out of the workspace or it cannot be told. A file that is not
+    /// there is where its name says.
+    fn where_it_is(&self, file: &str) -> Option<String> {
+        let named = self.workspace.join(file);
+        let Ok(real) = named.canonicalize() else {
+            return Some(file.to_string());
+        };
+        if real == named {
+            return Some(file.to_string());
+        }
+        let within = real.strip_prefix(&self.workspace).ok()?;
+        Some(within.to_string_lossy().replace('\\', "/"))
+    }
+
     /// A path from `git_top` as a path from the workspace root, if it is in the workspace.
     fn in_workspace(&self, git_rel: &str) -> Option<String> {
         let within = self.git_top.join(git_rel);
@@ -1033,9 +1059,12 @@ pub(super) struct UnevaluatedChange {
 /// that crate's, and a file the user excluded is not asked about.
 ///
 /// `reached` are the files of the user's tree that are analysed: a submodule that one of
-/// them is in is the package's, wherever it is. With `unresolved_include` (the analysed
-/// code has an `include!` that cannot be followed and may be of any source file), a file
-/// that other targets compile is not taken for theirs alone.
+/// them is in is the package's, wherever it is. `known` tells a file some other target
+/// compiles (`Some`), and whether an include that cannot be followed may be that file too
+/// (`Some(true)`: the package reaches it by a `#[path]` or an include, and it is no
+/// target's root). With `unresolved_include` (the analysed code has an `include!` that
+/// cannot be followed and may be of any source file), such a file is not taken for the
+/// other targets' alone, inside the package's directory or out of it.
 pub(super) fn unattributed_changes(
     since: &SinceChanges,
     package_orig_dir: &Path,
@@ -1043,7 +1072,7 @@ pub(super) fn unattributed_changes(
     unresolved_include: bool,
     excluded: &dyn Fn(&Path) -> bool,
     analysed: &dyn Fn(&Path) -> bool,
-    known: &mut dyn FnMut(&Path) -> Result<bool>,
+    known: &mut dyn FnMut(&Path) -> Result<Option<bool>>,
 ) -> Result<Vec<UnevaluatedChange>> {
     let package_dir = package_orig_dir
         .canonicalize()
@@ -1070,9 +1099,65 @@ pub(super) fn unattributed_changes(
         .chain(since.untracked_in_workspace())
         .filter(|file| file.ends_with(".rs"))
         .collect();
+    let may_be_included = "changed since the revision; the code of the package includes a \
+                           file named by an expression that cannot be followed (such as a \
+                           variable a build script sets), which may be this one: it was not \
+                           analysed";
+    // The files the package compiles through a link, by another path than git knows them
+    // by: their changes are not in the scope of the path they are analysed at.
+    let linked: BTreeSet<PathBuf> = reached
+        .iter()
+        .filter(|file| file.starts_with(&since.workspace))
+        .filter_map(|file| {
+            let real = file.canonicalize().ok()?;
+            (real != *file).then_some(real)
+        })
+        .collect();
     for file in changed {
         let full = since.workspace.join(&file);
-        if !full.starts_with(&package_dir) || !full.is_file() {
+        if excluded(&full) || analysed(&full) {
+            continue;
+        }
+        if !full.is_file() {
+            // There when the changes were read, gone from the copy: deleted since. What it
+            // was is not analysed, nor can it be told whose it was, but in the package's
+            // directory it is the package's.
+            let deleted_then = since
+                .git_rel(&file)
+                .is_some_and(|git_rel| since.statuses.get(&git_rel) == Some(&'D'));
+            let in_package = full.starts_with(&package_dir)
+                && !full
+                    .ancestors()
+                    .skip(1)
+                    .take_while(|dir| *dir != package_dir)
+                    .any(|dir| dir.join("Cargo.toml").is_file());
+            if !deleted_then && in_package {
+                found.push(UnevaluatedChange {
+                    path: file,
+                    why: "changed since the revision, and deleted after the run read those \
+                          changes: it was not analysed; run again"
+                        .to_string(),
+                });
+            }
+            continue;
+        }
+        if linked.contains(&full) {
+            found.push(UnevaluatedChange {
+                path: file,
+                why: "changed since the revision; the package compiles this file through a \
+                      symbolic link, by another path: it was not analysed"
+                    .to_string(),
+            });
+            continue;
+        }
+        if !full.starts_with(&package_dir) {
+            // Of another package, unless the package may include it.
+            if unresolved_include && known(&full)? == Some(true) {
+                found.push(UnevaluatedChange {
+                    path: file,
+                    why: may_be_included.to_string(),
+                });
+            }
             continue;
         }
         let of_another_crate = full
@@ -1080,17 +1165,14 @@ pub(super) fn unattributed_changes(
             .skip(1)
             .take_while(|dir| *dir != package_dir)
             .any(|dir| dir.join("Cargo.toml").is_file());
-        if of_another_crate || excluded(&full) || analysed(&full) {
+        if of_another_crate {
             continue;
         }
-        if known(&full)? {
-            if unresolved_include {
+        if let Some(may) = known(&full)? {
+            if unresolved_include && may {
                 found.push(UnevaluatedChange {
                     path: file,
-                    why: "changed since the revision; the code of the package includes a file \
-                          named by an expression that cannot be followed (such as a variable a \
-                          build script sets), which may be this one: it was not analysed"
-                        .to_string(),
+                    why: may_be_included.to_string(),
                 });
             }
             continue;
@@ -1361,6 +1443,92 @@ mod since_tests {
         assert!(scope::fits("one\nTWO\nthree\n", &before.hunks));
         assert!(!scope::fits("zero\none\nTWO\nthree\n", &before.hunks));
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_file_reached_through_a_link_is_checked_where_it_is() {
+        let (top, _) = repository("links");
+        // The workspace is a directory of the repository, beside another project.
+        let dir = top.join("ws");
+        fs::create_dir_all(dir.join("src/real")).unwrap();
+        fs::create_dir_all(top.join("sibling")).unwrap();
+        fs::write(dir.join("src/real/leaf.rs"), "leaf\n").unwrap();
+        fs::write(dir.join("src/target.rs"), "target\n").unwrap();
+        std::os::unix::fs::symlink("real", dir.join("src/alias")).unwrap();
+        std::os::unix::fs::symlink("target.rs", dir.join("src/link.rs")).unwrap();
+        git(&top, &["add", "-A"]);
+        git(&top, &["commit", "-q", "-m", "links"]);
+        // Untracked at the diff: a link to a pipe, and a file of the other project.
+        let pipe = dir.join("pipe");
+        let made = Command::new("mkfifo").arg(&pipe).status().unwrap();
+        assert!(made.success());
+        std::os::unix::fs::symlink("../pipe", dir.join("src/pipe.rs")).unwrap();
+        fs::write(top.join("sibling/other.rs"), "other\n").unwrap();
+        // Reading the pipe would wait for a writer that never comes.
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let workspace = dir.clone();
+        std::thread::spawn(move || {
+            let _ = sender.send(SinceChanges::take(&workspace, "HEAD"));
+        });
+        let taken = receiver
+            .recv_timeout(std::time::Duration::from_secs(30))
+            .expect("the changes are taken without reading a pipe")
+            .unwrap();
+        assert!(
+            taken
+                .untracked_texts
+                .keys()
+                .all(|file| file.starts_with("ws/")),
+            "{:?}",
+            taken.untracked_texts.keys()
+        );
+        assert!(!taken.untracked_texts.contains_key("ws/src/pipe.rs"));
+        let files = || ["src/alias/leaf.rs", "src/link.rs"].map(str::to_string);
+        let copy_of = |edits: &'static [(&'static str, &'static str)]| {
+            let dir = dir.clone();
+            move |file: &str| -> Result<Copied> {
+                Ok(match edits.iter().find(|(name, _)| *name == file) {
+                    Some((_, text)) => Copied::Text(text.to_string()),
+                    None => {
+                        fs::read_to_string(dir.join(file)).map_or(Copied::Missing, Copied::Text)
+                    }
+                })
+            }
+        };
+        // A tree as it was committed: nothing to name, and git is not asked about a path
+        // under a link (it refuses to answer).
+        assert!(
+            taken
+                .misfits(files(), copy_of(&[]), &|_| true)
+                .unwrap()
+                .is_empty()
+        );
+        // What a link leads to, edited after the diff, is named where it is.
+        assert_eq!(
+            taken
+                .misfits(
+                    files(),
+                    copy_of(&[("src/real/leaf.rs", "edited\n")]),
+                    &|_| true
+                )
+                .unwrap()
+                .into_iter()
+                .collect::<Vec<_>>(),
+            ["src/real/leaf.rs"]
+        );
+        assert_eq!(
+            taken
+                .misfits(files(), copy_of(&[("src/target.rs", "edited\n")]), &|_| {
+                    true
+                })
+                .unwrap()
+                .into_iter()
+                .collect::<Vec<_>>(),
+            ["src/target.rs"]
+        );
+        let _ = fs::remove_file(&pipe);
+        fs::remove_dir_all(&top).unwrap();
     }
 
     #[test]
