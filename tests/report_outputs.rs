@@ -1,0 +1,365 @@
+//! What a run writes and where: every output format on a report at the edge of what JSON
+//! numbers hold, the files a run writes at its end, and configuration that names no
+//! package.
+
+mod common;
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Output;
+
+fn bin() -> &'static str {
+    env!("CARGO_BIN_EXE_cargo-tmt")
+}
+
+fn scratch(label: &str) -> PathBuf {
+    static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!(
+        "tmt-report-outputs-{label}-{}-{n}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    // The directory is the project's boundary, whatever lies above the temporary directory.
+    fs::canonicalize(&dir).unwrap()
+}
+
+fn write(path: &Path, content: &str) {
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(path, content).unwrap();
+}
+
+/// A crate named `name` with one function and one test of it.
+fn package(dir: &Path, name: &str, lib: &str) {
+    write(
+        &dir.join("Cargo.toml"),
+        &format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2021\"\n"),
+    );
+    write(&dir.join("src/lib.rs"), lib);
+}
+
+/// `len < cap` on two `u64`, tested far from the boundary on one side: the gap lets
+/// through 2^64 mutants, one more than `u64::MAX`.
+const WIDE_GAP: &str = "pub fn fits(len: u64, cap: u64) -> bool {
+    len < cap
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fits_or_not() {
+        assert!(fits(0, u64::MAX));
+        assert!(!fits(5, 3));
+    }
+}
+";
+
+const TWO_POW_64: &str = "18446744073709551616";
+
+fn tmt_in(cwd: &Path, args: &[&str]) -> Output {
+    common::fixture_command(bin())
+        .current_dir(cwd)
+        .args(args)
+        .output()
+        .unwrap()
+}
+
+fn text(bytes: &[u8]) -> String {
+    String::from_utf8_lossy(bytes).into_owned()
+}
+
+fn assert_count_fields(finding: &serde_json::Value, number: &str, exact: &str) {
+    assert_eq!(finding[number], serde_json::json!(u64::MAX), "{finding:#}");
+    assert_eq!(finding[exact], TWO_POW_64, "{finding:#}");
+}
+
+#[test]
+fn a_gap_wider_than_u64_is_reported_in_every_format() {
+    let dir = scratch("wide-gap");
+    package(&dir, "fits", WIDE_GAP);
+    fs::create_dir_all(dir.join("out")).unwrap();
+    let run = |args: &[&str]| {
+        let mut all = vec![".", "--quiet", "--work-dir", "work"];
+        all.extend_from_slice(args);
+        let out = tmt_in(&dir, &all);
+        assert_eq!(
+            out.status.code(),
+            Some(2),
+            "{args:?}: stderr: {}",
+            text(&out.stderr)
+        );
+        text(&out.stdout)
+    };
+    let json = |stdout: &str| -> serde_json::Value {
+        serde_json::from_str(stdout).unwrap_or_else(|err| panic!("{err}: {stdout}"))
+    };
+
+    // For people: the exact number of the mutants that are not listed.
+    for format in ["text", "markdown", "markdown-summary"] {
+        let stdout = run(&["--format", format]);
+        assert!(
+            stdout.contains("more)") && stdout.contains("184467440737095516"),
+            "{format}: {stdout}"
+        );
+    }
+
+    // For programs: a number that stops at u64::MAX and the exact total beside it.
+    let single = json(&run(&["--format", "json", "--json-out", "out/single.json"]));
+    assert_count_fields(
+        &single["findings"][0],
+        "survivor_count",
+        "survivor_count_exact",
+    );
+    // `--json-out` holds what `--format json` prints.
+    let written = json(&fs::read_to_string(dir.join("out/single.json")).unwrap());
+    assert_eq!(written, single);
+
+    let jsonl = run(&["--format", "jsonl", "--json-out", "out/jsonl.json"]);
+    let record = json(jsonl.lines().next().unwrap());
+    assert_count_fields(
+        &record["report"]["findings"][0],
+        "survivor_count",
+        "survivor_count_exact",
+    );
+    let written = json(&fs::read_to_string(dir.join("out/jsonl.json")).unwrap());
+    assert_count_fields(
+        &written["findings"][0],
+        "survivor_count",
+        "survivor_count_exact",
+    );
+
+    let workspace = json(&run(&[
+        "--workspace",
+        "--format",
+        "json",
+        "--json-out",
+        "out/workspace.json",
+    ]));
+    assert_count_fields(
+        &workspace["packages"][0]["findings"][0],
+        "survivor_count",
+        "survivor_count_exact",
+    );
+    let written = json(&fs::read_to_string(dir.join("out/workspace.json")).unwrap());
+    assert_eq!(written, workspace);
+
+    for args in [
+        &["--format", "sarif"][..],
+        &["--workspace", "--format", "sarif"][..],
+    ] {
+        let sarif = json(&run(args));
+        assert_count_fields(
+            &sarif["runs"][0]["results"][0]["properties"],
+            "survivorCount",
+            "survivorCountExact",
+        );
+    }
+
+    // `explain` reads the exact total back from each of the files.
+    for file in ["out/single.json", "out/jsonl.json", "out/workspace.json"] {
+        let out = tmt_in(&dir, &["explain", "src/lib.rs:2:5", "--from", file]);
+        assert!(out.status.success(), "{file}: {}", text(&out.stderr));
+        let stdout = text(&out.stdout);
+        assert!(
+            stdout.contains(&format!("survivors ({TWO_POW_64} total, showing ")),
+            "{file}: {stdout}"
+        );
+        let out = tmt_in(
+            &dir,
+            &[
+                "explain",
+                "src/lib.rs:2:5",
+                "--from",
+                file,
+                "--format",
+                "json",
+            ],
+        );
+        assert!(out.status.success(), "{file}: {}", text(&out.stderr));
+        assert_count_fields(
+            &json(&text(&out.stdout)),
+            "survivor_count",
+            "survivor_count_exact",
+        );
+    }
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_package_section_that_names_no_package_stops_the_run() {
+    let dir = scratch("package-section");
+    package(&dir, "my-crate", WIDE_GAP);
+    write(
+        &dir.join("tmt.toml"),
+        "[package.my_crate]\nrebuild = true\n",
+    );
+    let out = tmt_in(&dir, &[".", "--quiet", "--work-dir", "work"]);
+    let stderr = text(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "stderr: {stderr}");
+    assert!(
+        stderr.contains("`[package.my_crate]` matches no package")
+            && stderr.contains("did you mean `[package.my-crate]`?")
+            && stderr.contains("tmt.toml"),
+        "stderr: {stderr}"
+    );
+    assert!(out.stdout.is_empty(), "stdout: {}", text(&out.stdout));
+    assert!(!dir.join("work").exists(), "the run had started");
+
+    // Spelt as the package is, the section is applied: with `--list` there is nothing to
+    // run, and the configuration is accepted.
+    write(
+        &dir.join("tmt.toml"),
+        "[package.my-crate]\nrebuild = true\n",
+    );
+    let out = tmt_in(&dir, &[".", "--quiet", "--list", "--work-dir", "work"]);
+    assert_eq!(out.status.code(), Some(0), "stderr: {}", text(&out.stderr));
+
+    // `--no-config` reads no sections at all.
+    write(
+        &dir.join("tmt.toml"),
+        "[package.my_crate]\nrebuild = true\n",
+    );
+    let out = tmt_in(
+        &dir,
+        &[
+            ".",
+            "--quiet",
+            "--list",
+            "--no-config",
+            "--work-dir",
+            "work",
+        ],
+    );
+    assert_eq!(out.status.code(), Some(0), "stderr: {}", text(&out.stderr));
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_shared_config_above_the_workspace_only_warns_about_other_packages() {
+    // A repository of several independent crates with one config at its root.
+    let repo = scratch("shared-config");
+    fs::create_dir_all(repo.join(".git")).unwrap();
+    package(&repo.join("a"), "a", WIDE_GAP);
+    write(
+        &repo.join("tmt.toml"),
+        "[package.a]\njobs = 1\n[package.b]\njobs = 2\n",
+    );
+    let out = tmt_in(&repo.join("a"), &[".", "--list", "--work-dir", "work"]);
+    let stderr = text(&out.stderr);
+    assert_eq!(out.status.code(), Some(0), "stderr: {stderr}");
+    assert!(
+        stderr.contains("tmt: warning:")
+            && stderr.contains("`[package.b]` matches no package of this workspace and is ignored"),
+        "stderr: {stderr}"
+    );
+    // A near miss is refused there too.
+    write(&repo.join("tmt.toml"), "[package.A]\njobs = 1\n");
+    let out = tmt_in(&repo.join("a"), &[".", "--list", "--work-dir", "work"]);
+    assert_eq!(out.status.code(), Some(1), "stderr: {}", text(&out.stderr));
+    assert!(
+        text(&out.stderr).contains("did you mean `[package.a]`?"),
+        "stderr: {}",
+        text(&out.stderr)
+    );
+    let _ = fs::remove_dir_all(&repo);
+}
+
+#[test]
+fn destinations_are_refused_before_the_campaign_starts() {
+    let dir = scratch("destinations-early");
+    package(&dir, "fits", WIDE_GAP);
+    write(&dir.join("todo.rs"), "// from the run before\n");
+    for (args, message) in [
+        (
+            &["--emit-todos", "todo.rs"][..],
+            "refusing to overwrite existing path `todo.rs`",
+        ),
+        (
+            &["--json-out", "missing/out.json"][..],
+            "--json-out missing/out.json: directory missing does not exist",
+        ),
+        (
+            &["--emit-todos", "missing/todo.rs", "--format", "jsonl"][..],
+            "--emit-todos missing/todo.rs: directory missing does not exist",
+        ),
+        (
+            &["--json-out", "src", "--workspace"][..],
+            "--json-out src is a directory",
+        ),
+    ] {
+        let mut all = vec![".", "--quiet", "--work-dir", "work"];
+        all.extend_from_slice(args);
+        let out = tmt_in(&dir, &all);
+        let stderr = text(&out.stderr);
+        assert_eq!(out.status.code(), Some(1), "{args:?}: stderr: {stderr}");
+        assert!(stderr.contains(message), "{args:?}: stderr: {stderr}");
+        assert!(out.stdout.is_empty(), "{args:?}: {}", text(&out.stdout));
+        assert!(!dir.join("work").exists(), "{args:?}: the run had started");
+    }
+    assert_eq!(
+        fs::read_to_string(dir.join("todo.rs")).unwrap(),
+        "// from the run before\n"
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn the_report_is_printed_when_json_out_cannot_be_written_at_the_end() {
+    for workspace in [false, true] {
+        let dir = scratch("json-out-late");
+        let out_dir = dir.join("reports");
+        fs::create_dir_all(&out_dir).unwrap();
+        // The directory is there when the run starts; a test of the crate removes it
+        // while the campaign runs.
+        let lib = WIDE_GAP.replace(
+            "assert!(fits(0, u64::MAX));",
+            &format!(
+                "let _ = std::fs::remove_dir_all({:?});\n        assert!(fits(0, u64::MAX));",
+                out_dir.to_str().unwrap()
+            ),
+        );
+        package(&dir, "fits", &lib);
+        let mut args = vec![
+            ".",
+            "--quiet",
+            "--work-dir",
+            "work",
+            "--json-out",
+            "reports/out.json",
+        ];
+        if workspace {
+            args.push("--workspace");
+        }
+        let out = tmt_in(&dir, &args);
+        let (stdout, stderr) = (text(&out.stdout), text(&out.stderr));
+        assert_eq!(out.status.code(), Some(1), "stderr: {stderr}");
+        assert!(
+            stdout.contains("INPUT GAP  src/lib.rs:2:5") && stdout.contains("fits: 4 sites"),
+            "workspace {workspace}: the report is missing from stdout: {stdout}\nstderr: {stderr}"
+        );
+        assert!(
+            stderr.contains("tmt: error: writing --json-out reports/out.json"),
+            "workspace {workspace}: stderr: {stderr}"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+}
+
+#[test]
+fn a_jsonl_failure_is_reported_on_stderr_as_well_as_in_the_record() {
+    let dir = scratch("jsonl-error");
+    // No manifest: the run fails before it has a report.
+    let out = tmt_in(&dir, &[".", "--quiet", "--format", "jsonl"]);
+    let (stdout, stderr) = (text(&out.stdout), text(&out.stderr));
+    assert_eq!(out.status.code(), Some(1), "stderr: {stderr}");
+    let record: serde_json::Value = serde_json::from_str(stdout.lines().next().unwrap()).unwrap();
+    let message = record["error"].as_str().expect("an error record");
+    assert!(
+        stderr.contains("tmt: error: ") && stderr.contains(message.lines().next().unwrap()),
+        "stderr: {stderr}\nrecord: {record}"
+    );
+    let _ = fs::remove_dir_all(&dir);
+}

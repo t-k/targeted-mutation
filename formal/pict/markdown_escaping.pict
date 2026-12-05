@@ -1,0 +1,9 @@
+# Text taken from the analysed project, placed in each field a Markdown report prints,
+# must not become markup. Replayed by `markdown_escaping_pict_table` in src/report.rs.
+field: package, file, code, survivor, observed, test_name, add_test, effect, witness_call, advice, likely_reason, skip_diagnostic, list_into, package_error
+payload: backtick, backtick_run, details_close, link, image, html_img, pipe, backslash_pipe, autolink, mention, heading, emphasis, comment_open
+mode: markdown, markdown_summary
+scope: single, workspace
+
+# A package error is only printed for a workspace run.
+IF [field] = "package_error" THEN [scope] = "workspace";

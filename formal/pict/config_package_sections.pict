@@ -1,0 +1,6 @@
+# A `[package.<name>]` section of tmt.toml against the packages of the analysed
+# workspace. Replayed by `package_sections_pict_table` in src/config.rs.
+section: exact, dash_for_underscore, underscore_for_dash, other_case, with_version, unrelated
+config_home: workspace_root, member_dir, above_workspace, elsewhere
+members: one, several
+other_sections: none, matching

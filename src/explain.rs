@@ -445,10 +445,7 @@ pub fn render_explanation_text(finding: &ExplainedFinding) -> String {
             .filter_map(Value::as_str)
             .map(report::sanitize_inline)
             .collect();
-        let total = finding
-            .raw
-            .get("survivor_count")
-            .and_then(|v| v.as_u64().map(u128::from))
+        let total = report::SurvivorCountFields::read(&finding.raw)
             .unwrap_or(list.len() as u128)
             .max(list.len() as u128);
         if !list.is_empty() {

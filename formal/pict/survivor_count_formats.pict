@@ -1,0 +1,13 @@
+# How a finding's total survivor count is represented in every output, for counts
+# on both sides of u64::MAX. Replayed by `survivor_count_pict_table` in src/main.rs.
+format: text, json, json_out, jsonl, workspace_json, sarif, markdown, markdown_summary, explain_text, explain_json
+magnitude: one, small, u64_max, two_pow_64, u128_max
+scope: single, workspace
+listed: none, some
+
+# A workspace document only exists for a workspace run.
+IF [format] = "workspace_json" THEN [scope] = "workspace";
+# `explain` reads one finding; the scope of the run that produced it does not reach it.
+IF [format] IN {"explain_text", "explain_json"} THEN [scope] = "single";
+# Nothing can be listed beyond the total.
+IF [magnitude] = "one" THEN [listed] = "none";

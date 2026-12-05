@@ -37,7 +37,9 @@ Exit codes:
   3  Incomplete evaluation (unconfirmed timeouts, no mutants executed, or source-only timeout/unevaluated)
 
 Config file:
-  Auto-discovered from the target directory upward to the workspace or Git root:
+  Auto-discovered from the target directory upward to the nearest workspace root
+  (`[workspace]` in Cargo.toml) or directory holding `.git`, that directory included;
+  with neither above the target directory, only the target directory is searched:
     tmt.toml, .config/tmt.toml, .cargo/tmt.toml
   Precedence: built-in defaults < top-level config < [package.<name>] < CLI flags.
   Use --config FILE to load a specific file, or --no-config to disable discovery.
@@ -107,8 +109,8 @@ struct ExplainCli {
     #[arg(long, value_name = "FILE")]
     from: Option<PathBuf>,
 
-    /// Output format (default: text).
-    #[arg(long, value_enum, default_value_t = ExplainFormat::Text)]
+    /// Output format.
+    #[arg(long, value_enum, value_name = "FORMAT", default_value_t = ExplainFormat::Text)]
     format: ExplainFormat,
 }
 
@@ -1007,6 +1009,17 @@ fn main() -> ExitCode {
         Ok(cli) => cli,
         Err(code) => return code,
     };
+    if let Err(err) = check_destinations(
+        cli.emit_todos.as_deref(),
+        cli.json_out.as_deref(),
+        std::path::Path::new(""),
+    ) {
+        eprintln!(
+            "tmt: error: {}",
+            report::sanitize_terminal(&format!("{err:#}"))
+        );
+        return ExitCode::FAILURE;
+    }
     let target_dir = cli.target_dir();
     let loaded = match config::load_for_dir(&target_dir, cli.config.as_deref(), cli.no_config) {
         Ok(loaded) => loaded,
@@ -1018,6 +1031,25 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    // A `[package.<name>]` section that names no package would be a run with defaults.
+    if let Some(cfg) = loaded.as_ref().filter(|cfg| !cfg.file.package.is_empty())
+        && let Some(workspace) = config::workspace_packages(&target_dir)
+    {
+        match cfg.check_package_sections(&workspace) {
+            Ok(warnings) => {
+                for warning in warnings {
+                    eprintln!("tmt: warning: {}", report::sanitize_terminal(&warning));
+                }
+            }
+            Err(err) => {
+                eprintln!(
+                    "tmt: error: {}",
+                    report::sanitize_terminal(&format!("{err:#}"))
+                );
+                return ExitCode::FAILURE;
+            }
+        }
+    }
     let cli_settings = cli.to_settings();
     let is_workspace = cli.workspace || cli.package.len() > 1;
     let mut single_package = if is_workspace {
@@ -1166,20 +1198,27 @@ fn main() -> ExitCode {
             if result.mutants.is_none() {
                 result.record_gate(default_ignore_likely_equivalent, exit_code, gate_reason);
             }
-            if let Some(json_path) = cli.json_out.as_deref()
-                && let Err(err) = write_json_out(json_path, &report_json(&result))
-            {
-                eprintln!(
-                    "tmt: error: {}",
-                    report::sanitize_terminal(&format!("{err:#}"))
-                );
-                return ExitCode::FAILURE;
-            }
-            if let Err(err) = show_report(&result, output_format, show_unreached) {
+            // The report on stdout comes first, so that a `--json-out` file that can no
+            // longer be written does not cost the run its report as well. Each is
+            // attempted whatever became of the other.
+            let shown = show_report(&result, output_format, show_unreached);
+            let json_written = cli
+                .json_out
+                .as_deref()
+                .map_or(Ok(()), |path| write_json_out(path, &report_json(&result)));
+            if let Err(err) = &shown {
                 eprintln!(
                     "tmt: error: failed to write report: {}",
                     report::sanitize_terminal(&err.to_string())
                 );
+            }
+            if let Err(err) = &json_written {
+                eprintln!(
+                    "tmt: error: {}",
+                    report::sanitize_terminal(&format!("{err:#}"))
+                );
+            }
+            if shown.is_err() || json_written.is_err() {
                 return ExitCode::FAILURE;
             }
             if result.interrupted || targeted_mutation::interrupt::is_interrupted() {
@@ -1278,6 +1317,121 @@ fn report_exit(result: &report::Report, ignore_likely_equivalent: bool) -> u8 {
     report_exit_with_reason(result, ignore_likely_equivalent).0
 }
 
+/// Checks, before any work starts, that the files this run is to write at its end can
+/// be written: a campaign that takes an hour should not end on "refusing to overwrite".
+///
+/// - `--emit-todos FILE` must not exist (it is never overwritten) and its directory
+///   must exist and be writable.
+/// - `--json-out FILE` must not be a symlink or a directory; an existing regular file
+///   must be writable, and where there is nothing yet its directory must exist and be
+///   writable.
+///
+/// Nothing is left behind: a directory is tried with a file that is removed again, and
+/// an existing file is opened without being changed. The writes at the end keep their
+/// own checks (`--emit-todos` creates its file exclusively), since the destination can
+/// change while the campaign runs.
+///
+/// Relative paths are taken from `cwd`.
+fn check_destinations(
+    emit_todos: Option<&std::path::Path>,
+    json_out: Option<&std::path::Path>,
+    cwd: &std::path::Path,
+) -> Result<()> {
+    if let (Some(todos), Some(json)) = (emit_todos, json_out)
+        && cwd.join(todos) == cwd.join(json)
+    {
+        bail!(
+            "--emit-todos and --json-out name the same file `{}`",
+            todos.display()
+        );
+    }
+    if let Some(path) = emit_todos {
+        check_destination("--emit-todos", path, cwd, false)?;
+    }
+    if let Some(path) = json_out {
+        check_destination("--json-out", path, cwd, true)?;
+    }
+    Ok(())
+}
+
+fn check_destination(
+    flag: &str,
+    path: &std::path::Path,
+    cwd: &std::path::Path,
+    may_overwrite: bool,
+) -> Result<()> {
+    use anyhow::Context as _;
+    let full = cwd.join(path);
+    if let Ok(meta) = std::fs::symlink_metadata(&full) {
+        if !may_overwrite {
+            bail!(
+                "refusing to overwrite existing path `{}` (choose a new file path for {flag})",
+                path.display()
+            );
+        }
+        if meta.file_type().is_symlink() {
+            bail!(
+                "refusing to write {flag} through symlink {}",
+                path.display()
+            );
+        }
+        if meta.is_dir() {
+            bail!("{flag} {} is a directory", path.display());
+        }
+        if meta.is_file() {
+            // Opened for appending and closed: the file is as it was.
+            std::fs::OpenOptions::new()
+                .append(true)
+                .open(&full)
+                .with_context(|| format!("{flag} {} is not writable", path.display()))?;
+        }
+        // A device or a pipe (`/dev/null`, a process substitution) is left to the write
+        // itself: opening one here could block or consume it.
+        return Ok(());
+    }
+    let parent = match full.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent.to_path_buf(),
+        _ => std::path::PathBuf::from("."),
+    };
+    match std::fs::metadata(&parent) {
+        Ok(meta) if meta.is_dir() => {}
+        Ok(_) => bail!(
+            "{flag} {}: {} is not a directory",
+            path.display(),
+            parent.display()
+        ),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => bail!(
+            "{flag} {}: directory {} does not exist",
+            path.display(),
+            parent.display()
+        ),
+        Err(err) => bail!(
+            "{flag} {}: cannot use directory {}: {err}",
+            path.display(),
+            parent.display()
+        ),
+    }
+    static PROBES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let probe = parent.join(format!(
+        ".tmt-write-check-{}-{}",
+        std::process::id(),
+        PROBES.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    ));
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&probe)
+        .with_context(|| {
+            format!(
+                "{flag} {}: directory {} is not writable",
+                path.display(),
+                parent.display()
+            )
+        })?;
+    let _ = std::fs::remove_file(&probe);
+    Ok(())
+}
+
 fn write_json_out(path: &std::path::Path, value: &serde_json::Value) -> Result<()> {
     use anyhow::Context as _;
     if let Ok(meta) = std::fs::symlink_metadata(path)
@@ -1308,6 +1462,18 @@ fn report_json(result: &report::Report) -> serde_json::Value {
     }
 }
 
+/// The single-package `--format json` document. A campaign report is written field by
+/// field in the order of [`report::Report`]; `--json-out`, JSONL and workspace JSON go
+/// through [`report_json`] instead, and `survivor_count_pict_table` holds the two to the
+/// same content.
+fn report_json_text(result: &report::Report) -> String {
+    if result.mutants.is_some() {
+        format!("{:#}", report_json(result))
+    } else {
+        serde_json::to_string_pretty(result).expect("report serialises")
+    }
+}
+
 fn show_report(
     result: &report::Report,
     format: OutputFormat,
@@ -1318,17 +1484,7 @@ fn show_report(
     let mut stdout = std::io::BufWriter::new(std::io::stdout().lock());
     match format {
         OutputFormat::Sarif => writeln!(stdout, "{}", report::render_sarif(result))?,
-        OutputFormat::Json => {
-            if result.mutants.is_some() {
-                writeln!(stdout, "{:#}", report_json(result))?;
-            } else {
-                writeln!(
-                    stdout,
-                    "{}",
-                    serde_json::to_string_pretty(result).expect("report serialises")
-                )?;
-            }
-        }
+        OutputFormat::Json => writeln!(stdout, "{}", report_json_text(result))?,
         OutputFormat::Text => {
             if result.mutants.is_some() {
                 report::write_list_text(result, &mut stdout)?;
@@ -1411,6 +1567,14 @@ fn stream_reports(
                     || targeted_mutation::interrupt::is_interrupted_err(&err)
                 {
                     return Err(targeted_mutation::interrupt::Interrupted.into());
+                }
+                // The record on stdout is for the program that reads it; with stdout
+                // redirected, a person looking at the job log has only stderr.
+                let message = report::sanitize_terminal(&format!("{err:#}"));
+                if workspace {
+                    eprintln!("tmt: {}: {message}", report::sanitize_inline(&name));
+                } else {
+                    eprintln!("tmt: error: {message}");
                 }
                 let record = if let Some(baseline_err) = err.downcast_ref::<driver::BaselineError>()
                 {
@@ -1580,15 +1744,6 @@ fn show_workspace(
         }
     }
     let has_errors = !errors.is_empty();
-    if let Some(json_path) = json_out
-        && let Err(err) = write_json_out(json_path, &workspace_json(&reports, &errors, interrupted))
-    {
-        eprintln!(
-            "tmt: error: {}",
-            report::sanitize_terminal(&format!("{err:#}"))
-        );
-        return ExitCode::FAILURE;
-    }
     let write_res: std::io::Result<()> = match format {
         OutputFormat::Json => {
             let combined = workspace_json(&reports, &errors, interrupted);
@@ -1644,11 +1799,23 @@ fn show_workspace(
         }
         OutputFormat::Jsonl => unreachable!("jsonl output is streamed by stream_reports"),
     };
-    if let Err(err) = write_res {
+    // After the report on stdout, and whatever became of it: see the single-package run.
+    let json_written = json_out.map_or(Ok(()), |path| {
+        write_json_out(path, &workspace_json(&reports, &errors, interrupted))
+    });
+    if let Err(err) = &write_res {
         eprintln!(
             "tmt: error: failed to write report: {}",
             report::sanitize_terminal(&err.to_string())
         );
+    }
+    if let Err(err) = &json_written {
+        eprintln!(
+            "tmt: error: {}",
+            report::sanitize_terminal(&format!("{err:#}"))
+        );
+    }
+    if write_res.is_err() || json_written.is_err() {
         return ExitCode::FAILURE;
     }
     if !interrupted && let Err(err) = emit_todos_if_requested(emit_todos, &reports) {
@@ -1926,6 +2093,9 @@ mod tests {
         assert!(long_help.contains("--config <FILE>"));
         assert!(long_help.contains("--no-config"));
         assert!(long_help.contains("Config file:"));
+        assert!(long_help.contains(
+            "with neither above the target directory, only the target directory is searched"
+        ));
         assert!(long_help.contains("Examples:"));
         assert!(long_help.contains("Exit codes:"));
     }
@@ -2114,5 +2284,378 @@ mod tests {
             };
             assert_eq!(report_exit(&rep, false), expected, "row: {line}");
         }
+    }
+
+    fn report_with_survivor_count(count: u128, listed: usize) -> report::Report {
+        report::Report {
+            package: "demo".into(),
+            sites: 1,
+            findings: vec![report::Finding::InputGap {
+                at: report::Location {
+                    file: "src/lib.rs".into(),
+                    line: 1,
+                    column: 5,
+                    code: "len < cap".into(),
+                    item: "fits".into(),
+                    id: "input_gap|src/lib.rs|fits|len < cap|0".into(),
+                },
+                survivors: (1..=listed).map(|n| format!("`len < cap + {n}`")).collect(),
+                survivor_count: count,
+                add_tests: vec!["`len` equal to `cap`".into()],
+                observed: None,
+                tests: vec![],
+                verified: true,
+                likely_equivalent: None,
+            }],
+            ..report::Report::default()
+        }
+    }
+
+    /// Every output of a report, for every size of `survivor_count`: none may fail, the
+    /// JSON ones agree on the representation, and the ones for people give the exact total.
+    #[test]
+    fn survivor_count_pict_table() {
+        // formal/pict/survivor_count_formats.pict, with its seed rows.
+        let table = include_str!("../tests/data/survivor_count_formats.pict.tsv");
+        let mut lines = table.lines();
+        assert_eq!(lines.next(), Some("format\tmagnitude\tscope\tlisted"));
+        let mut rows = 0;
+        for line in lines.filter(|line| !line.trim().is_empty()) {
+            rows += 1;
+            let cols: Vec<&str> = line.split('\t').collect();
+            let [format, magnitude, scope, listed] = cols[..] else {
+                panic!("row: {line}");
+            };
+            let count: u128 = match magnitude {
+                "one" => 1,
+                "small" => 24,
+                "u64_max" => u128::from(u64::MAX),
+                "two_pow_64" => u128::from(u64::MAX) + 1,
+                "u128_max" => u128::MAX,
+                other => panic!("magnitude {other}"),
+            };
+            let listed = match listed {
+                "none" => 0,
+                "some" => 2,
+                other => panic!("listed {other}"),
+            };
+            let workspace = match scope {
+                "single" => false,
+                "workspace" => true,
+                other => panic!("scope {other}"),
+            };
+            let rep = report_with_survivor_count(count, listed);
+            let reports = std::slice::from_ref(&rep);
+            let expected = report::SurvivorCountFields::of(count);
+            let more = count - listed as u128;
+            let more_note = format!("(+{more} more)");
+
+            // The finding as a consumer of each machine-readable output finds it.
+            let check_json = |finding: &serde_json::Value| {
+                assert_eq!(
+                    finding["survivor_count"],
+                    serde_json::json!(expected.number),
+                    "row: {line}"
+                );
+                assert_eq!(
+                    finding
+                        .get("survivor_count_exact")
+                        .and_then(serde_json::Value::as_str),
+                    expected.exact.as_deref(),
+                    "row: {line}"
+                );
+                assert_eq!(
+                    report::SurvivorCountFields::read(finding),
+                    Some(count),
+                    "row: {line}"
+                );
+            };
+            let parse = |text: &str| -> serde_json::Value {
+                serde_json::from_str(text).unwrap_or_else(|err| panic!("row: {line}: {err}"))
+            };
+            match format {
+                "text" => {
+                    let text = report::render_text(&rep, false);
+                    assert_eq!(text.contains(&more_note), more > 0, "row: {line}\n{text}");
+                }
+                "markdown" | "markdown_summary" => {
+                    let compact = format == "markdown_summary";
+                    let md = match (workspace, compact) {
+                        (false, false) => report::render_markdown(&rep, false),
+                        (false, true) => report::render_markdown_summary(&rep, false),
+                        (true, false) => {
+                            report::render_workspace_markdown(reports, &[], false, false)
+                        }
+                        (true, true) => {
+                            report::render_workspace_markdown_summary(reports, &[], false, false)
+                        }
+                    };
+                    assert_eq!(md.contains(&more_note), more > 0, "row: {line}\n{md}");
+                }
+                "json" => {
+                    if workspace {
+                        let doc = parse(&format!("{:#}", workspace_json(reports, &[], false)));
+                        check_json(&doc["packages"][0]["findings"][0]);
+                    } else {
+                        let doc = parse(&report_json_text(&rep));
+                        check_json(&doc["findings"][0]);
+                        // The two ways a single report becomes JSON hold the same.
+                        assert_eq!(doc, report_json(&rep), "row: {line}");
+                    }
+                }
+                "json_out" => {
+                    let value = if workspace {
+                        workspace_json(reports, &[], false)
+                    } else {
+                        report_json(&rep)
+                    };
+                    let doc = parse(&serde_json::to_string_pretty(&value).unwrap());
+                    let finding = if workspace {
+                        &doc["packages"][0]["findings"][0]
+                    } else {
+                        &doc["findings"][0]
+                    };
+                    check_json(finding);
+                }
+                "jsonl" => {
+                    let mut record = serde_json::json!({
+                        "schema_version": report::SCHEMA_VERSION,
+                        "package": rep.package,
+                    });
+                    record["report"] = report_json(&rep);
+                    let doc = parse(&serde_json::to_string(&record).unwrap());
+                    check_json(&doc["report"]["findings"][0]);
+                }
+                "workspace_json" => {
+                    let doc = parse(&format!("{:#}", workspace_json(reports, &[], false)));
+                    check_json(&doc["packages"][0]["findings"][0]);
+                }
+                "sarif" => {
+                    let doc = if workspace {
+                        parse(&format!(
+                            "{:#}",
+                            report::workspace_sarif_interrupted(reports, &[], false)
+                        ))
+                    } else {
+                        parse(&report::render_sarif(&rep))
+                    };
+                    let props = &doc["runs"][0]["results"][0]["properties"];
+                    assert_eq!(
+                        props["survivorCount"],
+                        serde_json::json!(expected.number),
+                        "row: {line}"
+                    );
+                    assert_eq!(
+                        props
+                            .get("survivorCountExact")
+                            .and_then(serde_json::Value::as_str),
+                        expected.exact.as_deref(),
+                        "row: {line}"
+                    );
+                }
+                "explain_text" | "explain_json" => {
+                    let findings = explain::parse_findings(&report_json_text(&rep)).unwrap();
+                    let found = explain::resolve_finding(&findings, "src/lib.rs:1:5").unwrap();
+                    if format == "explain_json" {
+                        check_json(&parse(&explain::render_explanation_json(found)));
+                    } else {
+                        let text = explain::render_explanation_text(found);
+                        if listed == 0 {
+                            // Without a list there is no survivors block to total.
+                            assert!(!text.contains("survivors ("), "row: {line}\n{text}");
+                        } else if more > 0 {
+                            assert!(
+                                text.contains(&format!("survivors ({count} total, showing 2)"))
+                                    && text.contains(&format!("(+{more} more)")),
+                                "row: {line}\n{text}"
+                            );
+                        } else {
+                            assert!(text.contains("survivors (2)"), "row: {line}\n{text}");
+                        }
+                    }
+                }
+                other => panic!("format {other}"),
+            }
+        }
+        assert_eq!(rows, 51);
+    }
+
+    #[test]
+    fn report_destinations_pict_table() {
+        use std::fs;
+        // formal/pict/report_destinations.pict, with its seed rows.
+        let table = include_str!("../tests/data/report_destinations.pict.tsv");
+        let mut lines = table.lines();
+        assert_eq!(lines.next(), Some("flag\tstate\tspelling\tother_flag"));
+        let base = std::env::temp_dir().join(format!("tmt-destinations-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        // Whoever may write anywhere (root in a container) cannot be refused by a mode.
+        let modes_hold = {
+            let dir = base.join("modes");
+            fs::create_dir_all(&dir).unwrap();
+            set_read_only(&dir, true);
+            let refused = fs::write(dir.join("x"), "").is_err();
+            set_read_only(&dir, false);
+            refused
+        };
+        let mut rows = 0;
+        for (idx, line) in lines.filter(|line| !line.trim().is_empty()).enumerate() {
+            rows += 1;
+            let cols: Vec<&str> = line.split('\t').collect();
+            let [flag, state, spelling, other_flag] = cols[..] else {
+                panic!("row: {line}");
+            };
+            let root = base.join(format!("row-{idx}"));
+            // `dir` is the directory the file would be created in.
+            let (cwd, given, dir) = match spelling {
+                "bare_relative" => (
+                    root.join("here"),
+                    PathBuf::from("out.file"),
+                    root.join("here"),
+                ),
+                "nested_relative" => (
+                    root.clone(),
+                    PathBuf::from("sub/out.file"),
+                    root.join("sub"),
+                ),
+                "absolute" => (
+                    root.join("unrelated"),
+                    root.join("sub/out.file"),
+                    root.join("sub"),
+                ),
+                other => panic!("spelling {other}"),
+            };
+            fs::create_dir_all(&root).unwrap();
+            if spelling == "absolute" {
+                fs::create_dir_all(&cwd).unwrap();
+            }
+            let target = dir.join("out.file");
+            let elsewhere = root.join("kept.txt");
+            fs::write(&elsewhere, "kept").unwrap();
+            match state {
+                "parent_missing" => {}
+                "parent_is_file" => fs::write(&dir, "a file").unwrap(),
+                _ => fs::create_dir_all(&dir).unwrap(),
+            }
+            match state {
+                "absent" | "parent_missing" | "parent_is_file" | "parent_read_only" => {}
+                "regular_file" => fs::write(&target, "before").unwrap(),
+                "directory" => fs::create_dir_all(&target).unwrap(),
+                #[cfg(unix)]
+                "symlink_to_file" => std::os::unix::fs::symlink(&elsewhere, &target).unwrap(),
+                #[cfg(unix)]
+                "dangling_symlink" => {
+                    std::os::unix::fs::symlink(root.join("nowhere"), &target).unwrap()
+                }
+                #[cfg(not(unix))]
+                "symlink_to_file" | "dangling_symlink" => continue,
+                other => panic!("state {other}"),
+            }
+            if state == "parent_read_only" {
+                if !modes_hold {
+                    continue;
+                }
+                set_read_only(&dir, true);
+            }
+            let listing = |dir: &std::path::Path| -> Vec<std::ffi::OsString> {
+                let mut names: Vec<_> = fs::read_dir(dir)
+                    .map(|entries| entries.map(|e| e.unwrap().file_name()).collect())
+                    .unwrap_or_default();
+                names.sort();
+                names
+            };
+            let before = listing(&dir);
+
+            // The other flag, where given, points at a file that can be written.
+            let other_dir = root.join("other");
+            fs::create_dir_all(&other_dir).unwrap();
+            let other = (other_flag == "valid").then(|| other_dir.join("other.file"));
+            let (emit_todos, json_out) = match flag {
+                "emit_todos" => (Some(given.as_path()), other.as_deref()),
+                "json_out" => (other.as_deref(), Some(given.as_path())),
+                other => panic!("flag {other}"),
+            };
+            let outcome =
+                check_destinations(emit_todos, json_out, &cwd).map_err(|err| format!("{err:#}"));
+
+            let name = if flag == "emit_todos" {
+                "--emit-todos"
+            } else {
+                "--json-out"
+            };
+            let expected: Result<(), &str> = match (state, flag) {
+                ("absent", _) | ("regular_file", "json_out") => Ok(()),
+                (
+                    "regular_file" | "symlink_to_file" | "dangling_symlink" | "directory",
+                    "emit_todos",
+                ) => Err("refusing to overwrite existing path"),
+                ("symlink_to_file" | "dangling_symlink", _) => Err("through symlink"),
+                ("directory", _) => Err("is a directory"),
+                ("parent_missing", _) => Err("does not exist"),
+                ("parent_is_file", _) => Err("is not a directory"),
+                ("parent_read_only", _) => Err("is not writable"),
+                other => panic!("no expectation for {other:?}"),
+            };
+            match (&outcome, expected) {
+                (Ok(()), Ok(())) => {}
+                (Err(message), Err(part)) => assert!(
+                    message.contains(part) && message.contains(name),
+                    "row: {line}: {message}"
+                ),
+                _ => panic!("row: {line}: expected {expected:?}, got {outcome:?}"),
+            }
+            // Checking leaves everything as it was.
+            if state == "parent_read_only" {
+                set_read_only(&dir, false);
+            }
+            assert_eq!(listing(&dir), before, "row: {line}");
+            assert_eq!(
+                listing(&other_dir),
+                Vec::<std::ffi::OsString>::new(),
+                "row: {line}"
+            );
+            assert_eq!(
+                fs::read_to_string(&elsewhere).unwrap(),
+                "kept",
+                "row: {line}"
+            );
+            if state == "regular_file" {
+                assert_eq!(
+                    fs::read_to_string(&target).unwrap(),
+                    "before",
+                    "row: {line}"
+                );
+            }
+        }
+        assert_eq!(rows, 26);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    fn set_read_only(dir: &std::path::Path, read_only: bool) {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = if read_only { 0o555 } else { 0o755 };
+            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(mode)).unwrap();
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = (dir, read_only);
+        }
+    }
+
+    #[test]
+    fn one_file_cannot_be_both_destinations() {
+        let dir = std::env::temp_dir().join(format!("tmt-same-destination-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = std::path::Path::new("out.file");
+        let message = format!(
+            "{:#}",
+            check_destinations(Some(path), Some(path), &dir).unwrap_err()
+        );
+        assert!(message.contains("name the same file"), "{message}");
+        assert!(check_destinations(None, None, &dir).is_ok());
+        assert!(std::fs::read_dir(&dir).unwrap().next().is_none());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

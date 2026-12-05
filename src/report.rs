@@ -49,7 +49,10 @@ pub enum Finding {
         at: Location,
         /// Source-level form of mutants that pass every test.
         survivors: Vec<String>,
-        /// How many mutants the gap lets through in total.
+        /// How many mutants the gap lets through in total. In JSON this is the number
+        /// `survivor_count`, which stops at `u64::MAX`; a larger total is given in full
+        /// by the string `survivor_count_exact` beside it (see [`SurvivorCountFields`]).
+        #[serde(flatten, serialize_with = "serialize_survivor_count")]
         survivor_count: u128,
         /// Inputs to add, in words.
         add_tests: Vec<String>,
@@ -127,6 +130,65 @@ pub struct VerifiedWitness {
     pub in_test_line: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub in_test_column: Option<usize>,
+}
+
+/// How a total number of survivors is written in JSON and SARIF.
+///
+/// A gap between two 64-bit values can let through more than `u64::MAX` mutants, and a
+/// JSON number that large is neither accepted by `serde_json::Value` nor read back
+/// exactly by most consumers. So the number stops at `u64::MAX`, its type never
+/// changes, and only when it has stopped short is the exact total given as well, as a
+/// decimal string: its presence says that the number is a lower bound.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SurvivorCountFields {
+    /// The total, or `u64::MAX` when the total is larger.
+    pub number: u64,
+    /// The total in decimal, present only when it is larger than `u64::MAX`.
+    pub exact: Option<String>,
+}
+
+impl SurvivorCountFields {
+    pub fn of(count: u128) -> Self {
+        match u64::try_from(count) {
+            Ok(number) => Self {
+                number,
+                exact: None,
+            },
+            Err(_) => Self {
+                number: u64::MAX,
+                exact: Some(count.to_string()),
+            },
+        }
+    }
+
+    /// Reads the total back from a finding in a JSON report: the exact string when
+    /// there is one, else the number.
+    pub fn read(finding: &serde_json::Value) -> Option<u128> {
+        finding
+            .get("survivor_count_exact")
+            .and_then(serde_json::Value::as_str)
+            .and_then(|text| text.parse::<u128>().ok())
+            .or_else(|| {
+                finding
+                    .get("survivor_count")
+                    .and_then(serde_json::Value::as_u64)
+                    .map(u128::from)
+            })
+    }
+}
+
+fn serialize_survivor_count<S: serde::Serializer>(
+    count: &u128,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    use serde::ser::SerializeMap as _;
+    let fields = SurvivorCountFields::of(*count);
+    let mut map = serializer.serialize_map(Some(1 + usize::from(fields.exact.is_some())))?;
+    map.serialize_entry("survivor_count", &fields.number)?;
+    if let Some(exact) = &fields.exact {
+        map.serialize_entry("survivor_count_exact", exact)?;
+    }
+    map.end()
 }
 
 impl Finding {
@@ -2615,10 +2677,11 @@ fn sarif_finding_properties(finding: &Finding) -> serde_json::Value {
             likely_equivalent,
             ..
         } => {
-            props.insert(
-                "survivorCount".to_string(),
-                serde_json::json!(survivor_count),
-            );
+            let count = SurvivorCountFields::of(*survivor_count);
+            props.insert("survivorCount".to_string(), serde_json::json!(count.number));
+            if let Some(exact) = count.exact {
+                props.insert("survivorCountExact".to_string(), serde_json::json!(exact));
+            }
             props.insert("verified".to_string(), serde_json::json!(verified));
             if let Some(obs) = observed {
                 props.insert("observed".to_string(), serde_json::json!(obs));
@@ -3670,8 +3733,15 @@ fn finding_counts(report: &Report) -> (usize, usize, usize) {
     (input, assertion, survivors)
 }
 
+/// Project text as a Markdown code span that it cannot leave: the span is delimited by
+/// a run of backticks one longer than any run in the text (CommonMark 6.1).
 fn md_code(text: &str) -> String {
     let clean = sanitize_inline(text);
+    if clean.is_empty() {
+        // Two backticks with nothing between them are not a span, and would be left
+        // free to pair with a later run.
+        return "` `".to_string();
+    }
     let max_run = clean.split(|c| c != '`').map(str::len).max().unwrap_or(0);
     let fence = "`".repeat(max_run + 1);
     if clean.starts_with('`') || clean.ends_with('`') {
@@ -3681,8 +3751,115 @@ fn md_code(text: &str) -> String {
     }
 }
 
+/// A table cell. GFM cuts a row at its pipes before it reads code spans, so each pipe
+/// is escaped, and escaped in a way that holds however the backslashes before it are
+/// read: in pairs from the left, or by the one character before the pipe. An odd number
+/// of them satisfies both, so a backslash is added only where the number is even. (Where
+/// it is already odd the cell shows one backslash fewer than the source has.)
 fn md_table_cell(text: &str) -> String {
-    sanitize_inline(text).replace('|', "\\|")
+    let clean = sanitize_inline(text);
+    let mut out = String::with_capacity(clean.len() + 4);
+    let mut backslashes = 0usize;
+    for ch in clean.chars() {
+        if ch == '|' && backslashes.is_multiple_of(2) {
+            out.push('\\');
+        }
+        backslashes = if ch == '\\' { backslashes + 1 } else { 0 };
+        out.push(ch);
+    }
+    out
+}
+
+/// A line of report prose as inline Markdown in which nothing but its code spans is
+/// markup.
+///
+/// The lines of a finding are sentences of the tool's with project text set in
+/// backticks (`describe` and the witness lines write them so), and that text is what a
+/// pull request's author controls: a backtick in a string literal ends the span early
+/// and leaves the rest of the literal outside it. So the line is read the way
+/// CommonMark reads it (a run of N backticks opens a span that the next run of exactly
+/// N closes), the spans are kept, and everything outside them is escaped: HTML, links
+/// and images, emphasis, table pipes, stray backticks, and what would open a block at
+/// the start of the line.
+///
+/// Escaping cannot stop a renderer from linking a bare URL or notifying an `@name`
+/// (GitHub does both after it has read the Markdown). A line with either outside its
+/// spans is therefore given whole as one code span.
+fn md_text(text: &str) -> String {
+    let clean = sanitize_inline(text);
+    let chars: Vec<char> = clean.trim_start().chars().collect();
+    let mut out = String::with_capacity(chars.len() + 8);
+    let mut outside = String::new();
+    let mut links = false;
+    let flush = |outside: &mut String, out: &mut String, links: &mut bool| {
+        let lower = outside.to_ascii_lowercase();
+        *links |= lower.contains('@') || lower.contains("://") || lower.contains("www.");
+        let at_start = out.is_empty();
+        let digits = outside.chars().take_while(char::is_ascii_digit).count();
+        for (idx, ch) in outside.chars().enumerate() {
+            match ch {
+                '<' => out.push_str("&lt;"),
+                '>' => out.push_str("&gt;"),
+                '&' => out.push_str("&amp;"),
+                '\\' | '`' | '*' | '_' | '[' | ']' | '~' | '|' => {
+                    out.push('\\');
+                    out.push(ch);
+                }
+                // A heading, a nested list, or a rule under the line before.
+                '#' | '+' | '-' | '=' if at_start && idx == 0 => {
+                    out.push('\\');
+                    out.push(ch);
+                }
+                // An ordered list.
+                '.' | ')' if at_start && digits > 0 && idx == digits => {
+                    out.push('\\');
+                    out.push(ch);
+                }
+                _ => out.push(ch),
+            }
+        }
+        outside.clear();
+    };
+    let mut i = 0;
+    while i < chars.len() {
+        if chars[i] != '`' {
+            outside.push(chars[i]);
+            i += 1;
+            continue;
+        }
+        let run = chars[i..].iter().take_while(|c| **c == '`').count();
+        let mut j = i + run;
+        let mut close = None;
+        while j < chars.len() {
+            if chars[j] == '`' {
+                let len = chars[j..].iter().take_while(|c| **c == '`').count();
+                if len == run {
+                    close = Some(j + len);
+                    break;
+                }
+                j += len;
+            } else {
+                j += 1;
+            }
+        }
+        match close {
+            Some(end) => {
+                flush(&mut outside, &mut out, &mut links);
+                out.extend(&chars[i..end]);
+                i = end;
+            }
+            None => {
+                // Nothing closes this run: its backticks are text.
+                outside.extend(&chars[i..i + run]);
+                i += run;
+            }
+        }
+    }
+    flush(&mut outside, &mut out, &mut links);
+    if links {
+        return md_code(clean.trim());
+    }
+    out
 }
 
 /// Renders a single package report as GitHub-flavored Markdown.
@@ -3690,62 +3867,6 @@ fn md_table_cell(text: &str) -> String {
 /// Covers normal runs, `--list`, `--show-unreached`, `partial`/`no_sites`/`no_mutants_executed`,
 /// `interrupted`, `unstable`, `audit`, `skipped`, and `unreached_files`, keeping every count
 /// identical to [`render_text`] and JSON output.
-fn md_escape_html_tags(text: &str) -> String {
-    // Neutralize raw HTML tags (such as `</details>` in source literals) inside folded
-    // Markdown `<details>` blocks while preserving properly closed CommonMark code spans.
-    let mut out = String::with_capacity(text.len());
-    let bytes = text.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'`' {
-            let start = i;
-            while i < bytes.len() && bytes[i] == b'`' {
-                i += 1;
-            }
-            let tick_len = i - start;
-            // Find a matching closing run of exact length `tick_len`.
-            let mut j = i;
-            let mut matched_end = None;
-            while j < bytes.len() {
-                if bytes[j] == b'`' {
-                    let close_start = j;
-                    while j < bytes.len() && bytes[j] == b'`' {
-                        j += 1;
-                    }
-                    if j - close_start == tick_len {
-                        matched_end = Some(j);
-                        break;
-                    }
-                } else {
-                    j += 1;
-                }
-            }
-            if let Some(end) = matched_end {
-                out.push_str(&text[start..end]);
-                i = end;
-            } else {
-                // Unmatched backticks are literal text, not a code span.
-                out.push_str(&text[start..i]);
-            }
-            continue;
-        }
-        if bytes[i] == b'<' {
-            out.push_str("&lt;");
-            i += 1;
-            continue;
-        }
-        if bytes[i] == b'>' {
-            out.push_str("&gt;");
-            i += 1;
-            continue;
-        }
-        let ch = text[i..].chars().next().unwrap();
-        out.push(ch);
-        i += ch.len_utf8();
-    }
-    out
-}
-
 pub fn render_markdown(report: &Report, show_unreached: bool) -> String {
     render_markdown_impl(report, show_unreached, false)
 }
@@ -3842,7 +3963,7 @@ fn render_markdown_impl(report: &Report, show_unreached: bool, compact: bool) ->
                 let detail = skip
                     .diagnostic
                     .as_deref()
-                    .map(|d| format!(" ({})", sanitize_inline(d)))
+                    .map(|d| format!(" ({})", md_text(d)))
                     .unwrap_or_default();
                 out.push_str(&format!(
                     "- {} — `{:?}`{detail}\n",
@@ -3891,7 +4012,7 @@ fn render_markdown_impl(report: &Report, show_unreached: bool, compact: bool) ->
         ));
         out.push_str(&format!(
             "- **Weakened-test checks**: {}\n",
-            sanitize_inline(&format_weakened_checks_summary(wc))
+            md_text(&format_weakened_checks_summary(wc))
         ));
     }
     if report.suppressed > 0 {
@@ -3984,12 +4105,7 @@ fn render_markdown_impl(report: &Report, show_unreached: bool, compact: bool) ->
             }
             out.push_str(&format!("- **Code**: {}\n", md_code(&at.code)));
             for line in finding_body(finding, true) {
-                let rendered_line = if compact {
-                    md_escape_html_tags(&line)
-                } else {
-                    line
-                };
-                out.push_str(&format!("- {rendered_line}\n"));
+                out.push_str(&format!("- {}\n", md_text(&line)));
             }
             if report.is_weakened(at) {
                 out.push_str(&format!(
@@ -4183,7 +4299,7 @@ fn render_workspace_markdown_impl(
         }
         out.push_str("## Package Errors\n\n");
         for (pkg, err) in errors {
-            out.push_str(&format!("- {}: {}\n", md_code(pkg), sanitize_inline(err)));
+            out.push_str(&format!("- {}: {}\n", md_code(pkg), md_text(err)));
         }
     }
     sanitize_terminal(&out)
@@ -6798,5 +6914,421 @@ mod tests {
             ),
             (0, 0, 0, 0)
         );
+    }
+
+    fn input_gap_with_count(survivor_count: u128) -> Finding {
+        Finding::InputGap {
+            at: Location {
+                file: "src/lib.rs".into(),
+                line: 1,
+                column: 5,
+                code: "len < cap".into(),
+                item: "fits".into(),
+                id: "input_gap|src/lib.rs|fits|len < cap|0".into(),
+            },
+            survivors: vec!["`len < cap + 1`".into(), "`len < cap + 2`".into()],
+            survivor_count,
+            add_tests: vec!["`len` equal to `cap`".into()],
+            observed: None,
+            tests: vec![],
+            verified: true,
+            likely_equivalent: None,
+        }
+    }
+
+    #[test]
+    fn survivor_count_serialises_the_same_way_as_text_and_as_a_value_at_every_magnitude() {
+        let above = u128::from(u64::MAX) + 1;
+        for (count, number, exact) in [
+            (1u128, 1u64, None),
+            (24, 24, None),
+            (u128::from(u64::MAX), u64::MAX, None),
+            (above, u64::MAX, Some(above.to_string())),
+            (u128::MAX, u64::MAX, Some(u128::MAX.to_string())),
+        ] {
+            let finding = input_gap_with_count(count);
+            let streamed: serde_json::Value =
+                serde_json::from_str(&serde_json::to_string(&finding).unwrap()).unwrap();
+            let built = serde_json::to_value(&finding)
+                .unwrap_or_else(|err| panic!("count {count} as a value: {err}"));
+            assert_eq!(streamed, built, "count {count}");
+            assert_eq!(built["survivor_count"], serde_json::json!(number));
+            assert!(built["survivor_count"].is_u64(), "count {count}: {built}");
+            assert_eq!(
+                built.get("survivor_count_exact").and_then(|v| v.as_str()),
+                exact.as_deref(),
+                "count {count}: {built}"
+            );
+            // The other fields keep their places around it.
+            assert_eq!(built["kind"], "input_gap");
+            assert_eq!(built["file"], "src/lib.rs");
+            assert_eq!(built["survivors"].as_array().map(Vec::len), Some(2));
+
+            let report = Report {
+                package: "p".into(),
+                sites: 1,
+                findings: vec![finding],
+                ..Report::default()
+            };
+            let sarif: serde_json::Value = serde_json::from_str(&render_sarif(&report)).unwrap();
+            let props = &sarif["runs"][0]["results"][0]["properties"];
+            assert_eq!(props["survivorCount"], serde_json::json!(number), "{props}");
+            assert_eq!(
+                props.get("survivorCountExact").and_then(|v| v.as_str()),
+                exact.as_deref(),
+                "{props}"
+            );
+        }
+    }
+
+    // ── Markdown: project text must not become markup ────────────────────────────
+
+    /// A Markdown line without its code spans, as CommonMark delimits them: a run of N
+    /// backticks opens a span that the next run of exactly N closes, and outside a span a
+    /// backslash takes the next character out of play. Runs that nothing closes stay.
+    fn outside_code_spans(line: &str) -> String {
+        let chars: Vec<char> = line.chars().collect();
+        let mut out = String::new();
+        let mut i = 0;
+        while i < chars.len() {
+            if chars[i] == '\\' && i + 1 < chars.len() {
+                out.push(chars[i]);
+                out.push(chars[i + 1]);
+                i += 2;
+                continue;
+            }
+            if chars[i] != '`' {
+                out.push(chars[i]);
+                i += 1;
+                continue;
+            }
+            let run = chars[i..].iter().take_while(|c| **c == '`').count();
+            let mut j = i + run;
+            let mut close = None;
+            while j < chars.len() {
+                if chars[j] == '`' {
+                    let len = chars[j..].iter().take_while(|c| **c == '`').count();
+                    if len == run {
+                        close = Some(j + len);
+                        break;
+                    }
+                    j += len;
+                } else {
+                    j += 1;
+                }
+            }
+            match close {
+                Some(end) => i = end,
+                None => {
+                    out.extend(std::iter::repeat_n('`', run));
+                    i += run;
+                }
+            }
+        }
+        out
+    }
+
+    /// What a Markdown document amounts to as markup, apart from the words in it: per
+    /// line, how it opens a block, which characters are live outside its code spans, how
+    /// many places would turn into links or mentions, and how a table row splits.
+    fn markup_shape(markdown: &str) -> Vec<String> {
+        markdown
+            .lines()
+            .map(|line| {
+                if matches!(line, "<details>" | "</details>" | "---")
+                    || (line.starts_with("<summary>") && line.ends_with("</summary>"))
+                {
+                    return line.to_string();
+                }
+                let (opener, rest) = if let Some(rest) = line.strip_prefix("- ") {
+                    ("- ", rest)
+                } else if let Some(rest) = line.strip_prefix("> ") {
+                    ("> ", rest)
+                } else if let Some(rest) = line.strip_prefix("| ") {
+                    ("| ", rest)
+                } else {
+                    let hashes = line.chars().take_while(|c| *c == '#').count();
+                    if hashes > 0 && line[hashes..].starts_with(' ') {
+                        line.split_at(hashes + 1)
+                    } else {
+                        ("", line)
+                    }
+                };
+                let plain = outside_code_spans(rest);
+                let mut live = String::new();
+                let mut escaped = false;
+                for ch in plain.chars() {
+                    if escaped {
+                        escaped = false;
+                    } else if ch == '\\' {
+                        escaped = true;
+                    } else if "<>[]*_~`".contains(ch) || (ch == '|' && opener != "| ") {
+                        live.push(ch);
+                    }
+                }
+                let lower = plain.to_ascii_lowercase();
+                let linked = lower.matches('@').count()
+                    + lower.matches("://").count()
+                    + lower.matches("www.").count();
+                // What would open a block of its own right after the opener.
+                let first = plain.chars().next();
+                let digits = plain.chars().take_while(char::is_ascii_digit).count();
+                let starts_block = matches!(first, Some('#' | '>' | '+' | '-' | '=' | ' '))
+                    || (digits > 0 && plain[digits..].starts_with(['.', ')']));
+                // A table row is cut at its pipes before anything else is read. Both ways
+                // of reading `\\|` are counted: in pairs from the left, and by the one
+                // character before the pipe.
+                let (mut by_pairs, mut by_last) = (0, 0);
+                if opener == "| " {
+                    let raw: Vec<char> = rest.chars().collect();
+                    let mut k = 0;
+                    while k < raw.len() {
+                        if raw[k] == '\\' && k + 1 < raw.len() {
+                            k += 2;
+                            continue;
+                        }
+                        by_pairs += usize::from(raw[k] == '|');
+                        k += 1;
+                    }
+                    by_last = (0..raw.len())
+                        .filter(|&k| raw[k] == '|' && (k == 0 || raw[k - 1] != '\\'))
+                        .count();
+                }
+                format!(
+                    "{opener}live={live} linked={linked} block={starts_block} cells={by_pairs}/{by_last}"
+                )
+            })
+            .collect()
+    }
+
+    const MARKDOWN_FIELDS: [&str; 14] = [
+        "package",
+        "file",
+        "code",
+        "survivor",
+        "observed",
+        "test_name",
+        "add_test",
+        "effect",
+        "witness_call",
+        "advice",
+        "likely_reason",
+        "skip_diagnostic",
+        "list_into",
+        "package_error",
+    ];
+
+    /// A report, rendered, in which `text` stands in one field that comes from the
+    /// analysed project.
+    fn markdown_with(field: &str, text: &str, compact: bool, workspace: bool) -> String {
+        let at = |code: &str| Location {
+            file: if field == "file" { text } else { "src/lib.rs" }.into(),
+            line: 3,
+            column: 5,
+            code: code.into(),
+            item: "fee".into(),
+            id: "survivor|src/lib.rs|fee|amount * rate|0".into(),
+        };
+        let pick = |name: &str, otherwise: &str| -> String {
+            if field == name { text } else { otherwise }.to_string()
+        };
+        let witness = VerifiedWitness {
+            call: pick("witness_call", "fee(2, 3)"),
+            original: "6".into(),
+            mutant: "5".into(),
+            assertion: "assert_eq!(fee(2, 3), 6)".into(),
+            field: None,
+            guidance: None,
+            individually_killed: None,
+            in_test: None,
+            in_test_line: None,
+            in_test_column: None,
+        };
+        let mut report = Report {
+            package: pick("package", "demo"),
+            sites: 4,
+            findings: vec![
+                Finding::InputGap {
+                    at: at(&pick("code", "age >= 18")),
+                    survivors: vec![format!("`{}`", pick("survivor", "age >= 19"))],
+                    survivor_count: 3,
+                    add_tests: vec![pick("add_test", "`age` = 18 (the original gives true)")],
+                    observed: Some(pick(
+                        "observed",
+                        "nearest values the tests passed: `age` = 17, 20",
+                    )),
+                    tests: vec![pick("test_name", "tests::adult_is_eligible")],
+                    verified: true,
+                    likely_equivalent: None,
+                },
+                Finding::AssertionGap {
+                    at: at("amount * rate"),
+                    survivors: vec!["`amount + rate`".into(), "`amount - rate`".into()],
+                    tests: vec![pick("test_name", "tests::fee_runs")],
+                    effects: vec![pick("effect", "`total` is 6 where the original has 5")],
+                    effects_of: Some("`amount + rate`".into()),
+                    witness: Some(witness.clone()),
+                    likely_equivalent: None,
+                },
+                Finding::Survivor {
+                    at: at("x.floor()"),
+                    survivors: vec!["`x.trunc()`".into()],
+                    witness: None,
+                    change_since: None,
+                    advice: Some(pick("advice", "add a test with a negative `x`")),
+                    likely_equivalent: None,
+                },
+                Finding::Survivor {
+                    at: at("y.floor()"),
+                    survivors: vec!["`y.trunc()`".into()],
+                    witness: None,
+                    change_since: None,
+                    advice: None,
+                    likely_equivalent: Some(LikelyEquivalent {
+                        reason: pick("likely_reason", "`y` is never negative here"),
+                        ignore_comment: "// tmt:ignore[survivor@5:trunc] <reason>".into(),
+                    }),
+                },
+            ],
+            ..Report::default()
+        };
+        if matches!(field, "skip_diagnostic" | "list_into") {
+            report.findings.clear();
+            report.mutants = Some(vec![Candidate {
+                what: "amount * rate".into(),
+                into: pick("list_into", "amount + rate"),
+                requires_rebuild: false,
+                edits: vec![CandidateEdit {
+                    file: "src/lib.rs".into(),
+                    line: 3,
+                    column: 5,
+                    start: 10,
+                    end: 23,
+                    before: "amount * rate".into(),
+                    replacement: "amount + rate".into(),
+                }],
+            }]);
+            report.skipped = vec![SkippedSite {
+                at: at("macro_rules! m"),
+                end_line: 3,
+                end_column: 9,
+                reason: SkipReason::UnparseableSource,
+                diagnostic: Some(pick("skip_diagnostic", "expected one of `!` or `::`")),
+            }];
+        }
+        let errors = vec![(
+            "other".to_string(),
+            pick("package_error", "baseline tests failed"),
+        )];
+        match (workspace, compact) {
+            (false, false) => render_markdown(&report, true),
+            (false, true) => render_markdown_summary(&report, true),
+            (true, false) => render_workspace_markdown(&[report], &errors, true, false),
+            (true, true) => render_workspace_markdown_summary(&[report], &errors, true, false),
+        }
+    }
+
+    /// The text is rendered three ways: as it is, after a backtick that would close a
+    /// span the report opened, and before one that would open a span of its own.
+    fn assert_text_stays_text(field: &str, text: &str, compact: bool, workspace: bool) {
+        let plain = markup_shape(&markdown_with(field, "benign", compact, workspace));
+        for given in [text.to_string(), format!("a` {text}"), format!("{text} `b")] {
+            let rendered = markdown_with(field, &given, compact, workspace);
+            let shape = markup_shape(&rendered);
+            assert_eq!(
+                shape, plain,
+                "{given:?} in `{field}` (compact {compact}, workspace {workspace}) is read as markup:\n{rendered}"
+            );
+        }
+    }
+
+    #[test]
+    fn markdown_escaping_pict_table() {
+        // formal/pict/markdown_escaping.pict, with its seed rows.
+        let table = include_str!("../tests/data/markdown_escaping.pict.tsv");
+        let mut lines = table.lines();
+        assert_eq!(lines.next(), Some("field\tpayload\tmode\tscope"));
+        let mut rows = 0;
+        for line in lines.filter(|line| !line.trim().is_empty()) {
+            rows += 1;
+            let cols: Vec<&str> = line.split('\t').collect();
+            let [field, payload, mode, scope] = cols[..] else {
+                panic!("row: {line}");
+            };
+            assert!(MARKDOWN_FIELDS.contains(&field), "row: {line}");
+            let text = match payload {
+                "backtick" => "PWNED`x",
+                "backtick_run" => "PWNED``` x ``",
+                "details_close" => "</details>PWNED",
+                "link" => "[PWNED](https://e.example/x)",
+                "image" => "![PWNED](https://e.example/p.png)",
+                "html_img" => "<img src=https://e.example/p.png>PWNED",
+                "pipe" => "PWNED | a | b",
+                "backslash_pipe" => "PWNED\\| a \\\\| b \\\\\\| c",
+                "autolink" => "PWNED https://e.example/x www.e.example <https://e.example>",
+                "mention" => "@PWNED",
+                "heading" => "# PWNED",
+                "emphasis" => "**PWNED** _x_ ~~y~~",
+                "comment_open" => "<!-- PWNED",
+                other => panic!("payload {other}"),
+            };
+            let compact = match mode {
+                "markdown" => false,
+                "markdown_summary" => true,
+                other => panic!("mode {other}"),
+            };
+            let workspace = match scope {
+                "single" => false,
+                "workspace" => true,
+                other => panic!("scope {other}"),
+            };
+            assert_text_stays_text(field, text, compact, workspace);
+        }
+        assert_eq!(rows, 182);
+    }
+
+    #[test]
+    fn markdown_keeps_the_look_of_a_finding_without_markup_in_it() {
+        let md = markdown_with("none", "", false, false);
+        for expected in [
+            "- passes every test as: `age >= 19` (+2 more)  \\[re-run: tests pass\\]",
+            "- nearest values the tests passed: `age` = 17, 20",
+            "- reached by: tests::adult\\_is\\_eligible",
+            "- add a test with `age` = 18 (the original gives true)",
+            "- verified on `fee(2, 3)`: original returned 6, mutant returned 5",
+            "- add a test with `assert_eq!(fee(2, 3), 6)`",
+            // Whatever would mention someone or become a link is shown as code, whole.
+            "- `suppress with: // tmt:ignore[survivor@5:trunc] <reason>`",
+        ] {
+            assert!(md.contains(expected), "missing {expected:?} in:\n{md}");
+        }
+    }
+
+    proptest::proptest! {
+        // A failing case is in the message; no seed file is written into the repository.
+        #![proptest_config(proptest::prelude::ProptestConfig {
+            cases: 256,
+            failure_persistence: None,
+            ..proptest::prelude::ProptestConfig::default()
+        })]
+        #[test]
+        fn markdown_reads_no_project_text_as_markup(
+            field in proptest::sample::select(&MARKDOWN_FIELDS[..]),
+            pieces in proptest::collection::vec(
+                proptest::sample::select(&[
+                    "`", "``", "```", " ", "\\", "|", "\\|", "<", ">", "</details>", "<details>",
+                    "<img src=x>", "<!--", "-->", "[", "]", "(", ")", "![", "](https://e.example)",
+                    "*", "**", "_", "~~", "#", "# ", "- ", "> ", "1. ", "@you", "https://e.example",
+                    "www.e.example", "&lt;", "&#60;", "a", "B", "0", "é", "\n", "    ",
+                ][..]),
+                0..12,
+            ),
+            compact in proptest::bool::ANY,
+            workspace in proptest::bool::ANY,
+        ) {
+            let text: String = pieces.concat();
+            let workspace = workspace || field == "package_error";
+            assert_text_stays_text(field, &text, compact, workspace);
+        }
     }
 }
