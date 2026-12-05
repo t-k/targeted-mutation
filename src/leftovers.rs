@@ -40,9 +40,16 @@
 //! private file by its name and locks it (or, on macOS, locked it at some point) can be
 //! stopped with the run's leftovers. Nothing but a deliberate use of this run's file
 //! does that.
+//!
+//! The run's start is read before it is spawned, from the clock that process starts are
+//! told by (`CLOCK_BOOTTIME` in clock ticks on Linux, the time of day on macOS), so it
+//! is known even when its process is gone at once. Starts are only as exact as that
+//! clock: on Linux an older process started within the same tick as the run counts as
+//! started with it, and on macOS a clock set back during the run makes what the run
+//! starts afterwards look older, so it is left running (and the run says so).
 
 use std::collections::{BTreeSet, VecDeque};
-use std::fs::{self, File};
+use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
@@ -161,11 +168,17 @@ impl Watch {
                 }
             }
         }
+        // The start of the run, from the clock that process starts are told by, read
+        // before it starts: never unknown because its process was gone at once (macOS
+        // does not tell the start of a zombie).
+        let before = now_as_process_start();
         let child = command.spawn();
         self.started = watched && child.is_ok();
         if let Ok(ref spawned) = child {
-            // Not yet waited for: there, if only as a zombie.
-            self.run_start = process_start(spawned.id());
+            self.run_start = match (before, process_start(spawned.id())) {
+                (Some(before), Some(own)) => Some(before.min(own)),
+                (before, own) => before.or(own),
+            };
         }
         if let Ok(ref spawned) = child {
             let pid = spawned.id();
@@ -346,6 +359,55 @@ fn process_start(pid: u32) -> Option<u64> {
 
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
 fn process_start(_: u32) -> Option<u64> {
+    None
+}
+
+/// Now, as `process_start` tells a start: no later than the start of a process started
+/// after this. Linux counts in clock ticks of `CLOCK_BOOTTIME` (whole ticks, as the
+/// kernel rounds a start down); macOS records the time of day (`microtime`).
+#[cfg(target_os = "linux")]
+fn now_as_process_start() -> Option<u64> {
+    use std::ffi::{c_int, c_long};
+    #[repr(C)]
+    struct Timespec {
+        tv_sec: c_long,
+        tv_nsec: c_long,
+    }
+    unsafe extern "C" {
+        fn clock_gettime(clock: c_int, now: *mut Timespec) -> c_int;
+        fn sysconf(name: c_int) -> c_long;
+    }
+    const CLOCK_BOOTTIME: c_int = 7;
+    const SC_CLK_TCK: c_int = 2;
+    let mut now = Timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: `now` is a `struct timespec` for the call to fill.
+    if unsafe { clock_gettime(CLOCK_BOOTTIME, &mut now) } != 0 {
+        return None;
+    }
+    // SAFETY: no arguments but the name.
+    let hz = u64::try_from(unsafe { sysconf(SC_CLK_TCK) })
+        .ok()
+        .filter(|&hz| hz > 0)?;
+    let seconds = u64::try_from(now.tv_sec).ok()?;
+    let nanos = u64::try_from(now.tv_nsec).ok()?;
+    seconds
+        .checked_mul(hz)?
+        .checked_add(nanos * hz / 1_000_000_000)
+}
+
+#[cfg(target_os = "macos")]
+fn now_as_process_start() -> Option<u64> {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?;
+    u64::try_from(now.as_micros()).ok()
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn now_as_process_start() -> Option<u64> {
     None
 }
 
@@ -908,15 +970,27 @@ fn is_subreaper(me: u32) -> bool {
 
 #[cfg(target_os = "linux")]
 fn start_token(pid: u32) -> Option<String> {
-    let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-    start_in_stat(&stat).map(str::to_owned)
+    let stat = fs::read(format!("/proc/{pid}/stat")).ok()?;
+    start_in_stat(&stat).map(|start| start.to_string())
+}
+
+/// A field of `/proc/<pid>/stat` after the name, which may hold anything (it is cut at
+/// a byte count, within a character too) but ends at the last parenthesis. `nth` 0 is
+/// `state` (field 3).
+#[cfg(any(test, target_os = "linux"))]
+fn field_after_name(stat: &[u8], nth: usize) -> Option<&str> {
+    let after_name = &stat[stat.iter().rposition(|&byte| byte == b')')? + 1..];
+    let field = after_name
+        .split(|byte| byte.is_ascii_whitespace())
+        .filter(|field| !field.is_empty())
+        .nth(nth)?;
+    std::str::from_utf8(field).ok()
 }
 
 #[cfg(any(test, target_os = "linux"))]
-fn start_in_stat(stat: &str) -> Option<&str> {
-    let after_name = &stat[stat.rfind(')')? + 1..];
-    // Field 22 in `/proc/<pid>/stat` (starttime) is index 19 after `state` (field 3).
-    after_name.split_whitespace().nth(19)
+fn start_in_stat(stat: &[u8]) -> Option<u64> {
+    // Field 22 (starttime).
+    field_after_name(stat, 19)?.parse().ok()
 }
 
 #[cfg(all(unix, not(target_os = "linux")))]
@@ -936,14 +1010,13 @@ fn start_token(pid: u32) -> Option<String> {
 fn parent_of(pid: u32) -> Option<u32> {
     // "pid (name) state ppid ...", where the name may contain anything but ends at the
     // last parenthesis.
-    let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let stat = fs::read(format!("/proc/{pid}/stat")).ok()?;
     parent_in_stat(&stat)
 }
 
 #[cfg(any(test, target_os = "linux"))]
-fn parent_in_stat(stat: &str) -> Option<u32> {
-    let after_name = &stat[stat.rfind(')')? + 1..];
-    after_name.split_whitespace().nth(1)?.parse().ok()
+fn parent_in_stat(stat: &[u8]) -> Option<u32> {
+    field_after_name(stat, 1)?.parse().ok()
 }
 
 #[cfg(all(unix, not(target_os = "linux")))]
@@ -965,7 +1038,8 @@ fn sweep(_: &Path, _: Option<u64>) -> Swept {
 /// Whether some process has the file open through the description that was locked.
 #[cfg(unix)]
 fn held(path: &Path) -> io::Result<bool> {
-    let file = File::open(path)?;
+    // For writing too: NFS gives an exclusive lock only to such a description (EBADF).
+    let file = fs::OpenOptions::new().read(true).write(true).open(path)?;
     match crate::work_lock::lock_open_file(&file) {
         Ok(()) => Ok(false),
         // tmt:ignore a lock that fails for another reason on a file that was just opened cannot be provoked in a test
@@ -1373,6 +1447,53 @@ mod tests {
         assert!(!started_since(std::process::id(), None));
     }
 
+    /// The clock read before a start is that of process starts: no later than the start
+    /// of the process started after it.
+    #[test]
+    fn the_time_before_a_start_is_no_later_than_the_start() {
+        for _ in 0..20 {
+            let before = now_as_process_start();
+            let mut child = Command::new("sleep").arg("1").spawn().unwrap();
+            let start = process_start(child.id());
+            let _ = child.kill();
+            let _ = child.wait();
+            if cfg!(any(target_os = "linux", target_os = "macos")) {
+                let (Some(before), Some(start)) = (before, start) else {
+                    panic!("{before:?} {start:?}")
+                };
+                assert!(before <= start, "{before} {start}");
+            }
+        }
+    }
+
+    /// A run whose own process is gone before its start could be read still has a start:
+    /// the time taken before it was started.
+    #[test]
+    fn a_run_that_ends_at_once_still_has_a_start() {
+        let scratch = Scratch::new();
+        let mut watch = Watch::new(scratch.file());
+        let mut child = watch
+            .spawn(Command::new("true").stdin(Stdio::null()))
+            .unwrap();
+        let _ = child.wait();
+        if cfg!(any(target_os = "linux", target_os = "macos")) {
+            assert!(watch.run_start.is_some());
+        }
+        watch.finish(false);
+    }
+
+    /// The name in `/proc/<pid>/stat` is cut at a byte count, possibly within a
+    /// character: the fields after it are read all the same.
+    #[test]
+    fn a_stat_whose_name_is_not_text_is_read_after_the_name() {
+        let mut stat =
+            b"12 (na\xc3) S 7 12 12 0 -1 4194304 1 0 0 0 0 0 0 0 20 0 1 0 987654 0 0".to_vec();
+        assert_eq!(start_in_stat(&stat), Some(987654));
+        assert_eq!(parent_in_stat(&stat), Some(7));
+        stat.truncate(8);
+        assert_eq!(start_in_stat(&stat), None);
+    }
+
     /// The file of a run, and the directory of such files, are of this user alone.
     #[cfg(unix)]
     #[test]
@@ -1445,10 +1566,10 @@ mod tests {
 
     #[test]
     fn the_parent_is_read_after_a_name_that_may_contain_anything() {
-        assert_eq!(parent_in_stat("12 (sh) S 7 12 12 0"), Some(7));
-        assert_eq!(parent_in_stat("12 (a) b) 3 (x) R 1 12"), Some(1));
-        assert_eq!(parent_in_stat("12 (sh"), None);
-        assert_eq!(parent_in_stat("12 (sh) S"), None);
+        assert_eq!(parent_in_stat(b"12 (sh) S 7 12 12 0"), Some(7));
+        assert_eq!(parent_in_stat(b"12 (a) b) 3 (x) R 1 12"), Some(1));
+        assert_eq!(parent_in_stat(b"12 (sh"), None);
+        assert_eq!(parent_in_stat(b"12 (sh) S"), None);
     }
 
     #[test]
@@ -1533,9 +1654,9 @@ mod tests {
 
     #[test]
     fn start_token_parses_stat_and_matches_live_process() {
-        let stat = "12 (a) b) S 7 12 12 0 -1 4194304 1 0 0 0 0 0 0 0 20 0 1 0 987654 0 0";
-        assert_eq!(start_in_stat(stat), Some("987654"));
-        assert_eq!(start_in_stat("12 (sh) S 7"), None);
+        let stat = b"12 (a) b) S 7 12 12 0 -1 4194304 1 0 0 0 0 0 0 0 20 0 1 0 987654 0 0";
+        assert_eq!(start_in_stat(stat), Some(987654));
+        assert_eq!(start_in_stat(b"12 (sh) S 7"), None);
         assert!(start_token(std::process::id()).is_some());
         assert_eq!(start_token(u32::MAX - 7), None);
     }
