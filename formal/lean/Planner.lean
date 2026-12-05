@@ -375,10 +375,15 @@ equal. `never_equal` drops two things, and each is covered here:
   operator and the original answer alike for every relation but "equal", the one without
   an order (NaN) included (`gt_ge_same_unless_equal`, `lt_le_same_unless_equal`).
 
-A gap of floats that names a float shift is not dropped: between two float differences
-there are others, and a threshold moved by a float inside the gap is told apart by one
-of them (the differences -2 and 2 leave a shift by 1, which 0.5 finds out). Nothing here
-says otherwise, and the code keeps such a gap whole. -/
+Float shifts are not covered here: "a difference other than zero is at least one" does
+not hold for floats, and nothing below is about them. The differences -2 and 2 leave a
+shift by 1, which 0.5 finds out; the differences of plus and minus the least subnormal
+leave no float between them but zero. The code (`float_shift_witness` in `src/plan.rs`)
+names a float shift only when it computes, in `f64` as the runtime does, a difference
+strictly between those the tests gave (not zero where the operands are never equal) that
+tells the shift apart, and drops a guarded gap that has none. That is checked against
+every float between the differences given on the smallest subnormals in the tests of
+`src/plan.rs`, not proved here. -/
 
 /-- The relation "equal" is `1` (`lt = 0`, `eq = 1`, `gt = 2`, unordered `= 3`). -/
 theorem gt_ge_same_unless_equal (r : Fin 4) (h : r ≠ 1) :
