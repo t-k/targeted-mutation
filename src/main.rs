@@ -37,7 +37,9 @@ Exit codes:
   3  Incomplete evaluation (unconfirmed timeouts, no mutants executed, or source-only timeout/unevaluated)
 
 Config file:
-  Auto-discovered from the target directory upward to the workspace or Git root:
+  Auto-discovered from the target directory upward to the nearest workspace root
+  (`[workspace]` in Cargo.toml) or directory holding `.git`, that directory included;
+  with neither above the target directory, only the target directory is searched:
     tmt.toml, .config/tmt.toml, .cargo/tmt.toml
   Precedence: built-in defaults < top-level config < [package.<name>] < CLI flags.
   Use --config FILE to load a specific file, or --no-config to disable discovery.
@@ -1928,6 +1930,9 @@ mod tests {
         assert!(long_help.contains("--config <FILE>"));
         assert!(long_help.contains("--no-config"));
         assert!(long_help.contains("Config file:"));
+        assert!(long_help.contains(
+            "with neither above the target directory, only the target directory is searched"
+        ));
         assert!(long_help.contains("Examples:"));
         assert!(long_help.contains("Exit codes:"));
     }

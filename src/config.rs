@@ -195,8 +195,12 @@ pub fn load_explicit(path: &Path) -> Result<LoadedConfig> {
     load_from_path(path, base_dir, None)
 }
 
-/// Discovers a configuration file starting at `dir` and walking upward until a workspace root
-/// (`Cargo.toml` containing `[workspace]`), `.git`, or filesystem root is reached.
+/// Discovers a configuration file starting at `dir` and walking upward to the nearest
+/// directory that is a workspace root (`Cargo.toml` containing `[workspace]`) or holds
+/// `.git`, that directory included. Where there is no such directory above `dir`, only
+/// `dir` itself is searched: a config can set `error` (Rust code compiled into the test
+/// build), `work_dir` and `baseline`, so one that happens to lie in a parent directory
+/// outside any project boundary is not picked up.
 pub fn discover(dir: &Path) -> Result<Option<LoadedConfig>> {
     if !dir.exists() {
         return Ok(None);
@@ -210,6 +214,13 @@ pub fn discover(dir: &Path) -> Result<Option<LoadedConfig>> {
     } else {
         start
     };
+
+    let is_boundary =
+        |dir: &Path| is_workspace_manifest(&dir.join("Cargo.toml")) || dir.join(".git").exists();
+    let boundary = start_dir
+        .ancestors()
+        .find(|dir| is_boundary(dir))
+        .unwrap_or(start_dir.as_path());
 
     let mut current: Option<&Path> = Some(start_dir.as_path());
     while let Some(dir) = current {
@@ -238,7 +249,7 @@ pub fn discover(dir: &Path) -> Result<Option<LoadedConfig>> {
             let canonical_dir = fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
             return load_from_path(&path, canonical_dir.clone(), Some(&canonical_dir)).map(Some);
         }
-        if is_workspace_manifest(&dir.join("Cargo.toml")) || dir.join(".git").exists() {
+        if dir == boundary {
             break;
         }
         current = dir.parent();
@@ -1108,6 +1119,58 @@ mod tests {
         assert_eq!(eff.work_dir, Some(ws_canon.join("custom-work")));
         assert_eq!(eff.baseline, Some(ws_canon.join("a-base.json")));
 
+        let _ = fs::remove_dir_all(&outer);
+    }
+
+    #[test]
+    fn discovery_without_a_boundary_stays_in_the_start_directory() {
+        const PACKAGE: &str = "[package]\nname = \"p\"\nversion = \"0.1.0\"\nedition = \"2021\"\n";
+        let found = |dir: &Path| {
+            discover(dir)
+                .unwrap()
+                .and_then(|loaded| loaded.file.defaults.jobs)
+        };
+
+        // Neither a workspace root nor `.git` above the package: a config in a parent
+        // directory (which anyone may have left in a shared temporary directory) is not
+        // this project's.
+        let outer = temp_dir("no-boundary");
+        write(&outer.join("tmt.toml"), "jobs = 9\n");
+        let alone = outer.join("mid/alone");
+        write(&alone.join("Cargo.toml"), PACKAGE);
+        assert_eq!(found(&alone), None);
+        write(&outer.join("mid/tmt.toml"), "jobs = 8\n");
+        assert_eq!(found(&alone), None);
+        // Its own is.
+        write(&alone.join(".config/tmt.toml"), "jobs = 7\n");
+        assert_eq!(found(&alone), Some(7));
+        let _ = fs::remove_dir_all(&outer);
+
+        // With a `.git` above, the walk goes up to it and no further, through the
+        // directories between.
+        let outer = temp_dir("git-boundary");
+        write(&outer.join("tmt.toml"), "jobs = 9\n");
+        let repo = outer.join("repo");
+        fs::create_dir_all(repo.join(".git")).unwrap();
+        let nested = repo.join("crates/deep");
+        write(&nested.join("Cargo.toml"), PACKAGE);
+        assert_eq!(found(&nested), None);
+        write(&repo.join("tmt.toml"), "jobs = 6\n");
+        assert_eq!(found(&nested), Some(6));
+        write(&repo.join("crates/tmt.toml"), "jobs = 5\n");
+        assert_eq!(found(&nested), Some(5));
+        let _ = fs::remove_dir_all(&outer);
+
+        // The same with a workspace root above.
+        let outer = temp_dir("workspace-boundary");
+        write(&outer.join("tmt.toml"), "jobs = 9\n");
+        let ws = outer.join("ws");
+        write(&ws.join("Cargo.toml"), "[workspace]\nmembers = [\"crates/*\"]\n");
+        let member = ws.join("crates/m");
+        write(&member.join("Cargo.toml"), PACKAGE);
+        assert_eq!(found(&member), None);
+        write(&ws.join("tmt.toml"), "jobs = 4\n");
+        assert_eq!(found(&member), Some(4));
         let _ = fs::remove_dir_all(&outer);
     }
 
