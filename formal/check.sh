@@ -1,0 +1,81 @@
+#!/usr/bin/env bash
+# Checks every formal artifact: TLC on each TLA+ model, Lean on the planner proofs, and
+# each PICT table against what its model generates.
+#
+# Needs java, pict and elan (or lean) on the machine, and:
+#   TLA_JAR         path of tla2tools.jar (required)
+#   LEAN_TOOLCHAIN  toolchain to run Lean with (default: leanprover/lean4:v4.36.0)
+#   TLC_WORKERS     TLC worker threads (default: 2)
+set -euo pipefail
+cd "$(dirname "$0")/.."
+
+: "${TLA_JAR:?set TLA_JAR to the path of tla2tools.jar}"
+[ -f "$TLA_JAR" ] || { echo "no file at TLA_JAR=$TLA_JAR" >&2; exit 1; }
+LEAN_TOOLCHAIN="${LEAN_TOOLCHAIN:-leanprover/lean4:v4.36.0}"
+tmp="$(mktemp -d)"
+trap 'rm -rf "$tmp"' EXIT
+failed=0
+
+# TLC, in a copy, so that its states/ and trace files stay out of the repository.
+cp -R formal/tla "$tmp/tla"
+for tla in "$tmp"/tla/*.tla; do
+  name="$(basename "$tla" .tla)"
+  if [ ! -f "$tmp/tla/$name.cfg" ]; then
+    echo "TLC $name: no $name.cfg" >&2; failed=1; continue
+  fi
+  # A configuration without an invariant or a property checks nothing.
+  if ! grep -Eq '^(INVARIANTS?|PROPERT(Y|IES))' "$tmp/tla/$name.cfg"; then
+    echo "TLC $name: $name.cfg names no invariant and no property" >&2; failed=1; continue
+  fi
+  if (cd "$tmp/tla" && java -XX:+UseParallelGC -cp "$TLA_JAR" tlc2.TLC -workers "${TLC_WORKERS:-2}" \
+        -config "$name.cfg" "$name.tla") > "$tmp/$name.log" 2>&1 \
+      && grep -q 'No error has been found' "$tmp/$name.log"; then
+    echo "TLC $name: ok ($(sed -n 's/^\([0-9]* states generated, [0-9]* distinct states found\).*/\1/p' "$tmp/$name.log" | tail -1))"
+  else
+    echo "TLC $name: FAILED" >&2; tail -30 "$tmp/$name.log" >&2; failed=1
+  fi
+done
+
+# Lean: no proof is left open, and the file checks.
+for lean in formal/lean/*.lean; do
+  if grep -nE '\b(sorry|admit|native_decide)\b|^axiom ' "$lean"; then
+    echo "Lean $lean: has an open proof or an axiom" >&2; failed=1
+  fi
+  if command -v elan >/dev/null; then run=(elan run "$LEAN_TOOLCHAIN" lean)
+  elif [ -x "$HOME/.elan/bin/elan" ]; then run=("$HOME/.elan/bin/elan" run "$LEAN_TOOLCHAIN" lean)
+  else run=(lean); fi
+  if "${run[@]}" "$lean"; then echo "Lean $(basename "$lean"): ok"
+  else echo "Lean $lean: FAILED" >&2; failed=1; fi
+done
+
+# PICT: a table under tests/data is exactly what its model generates, seed rows included.
+# The order of a model under formal/pict is the one formal/README.md lists; the models
+# kept beside their tables under tests/data are pairwise.
+check_table() { # model seed order table
+  local out
+  out="$tmp/$(basename "$4").new"
+  if [ -f "$2" ]; then pict "$1" "/o:$3" "/e:$2" > "$out" 2>/dev/null
+  else pict "$1" "/o:$3" > "$out" 2>/dev/null; fi
+  if cmp -s "$out" "$4"; then
+    echo "PICT $(basename "$1"): ok (order $3, $(($(wc -l < "$4") - 1)) rows)"
+  else
+    echo "PICT $(basename "$1"): $4 is not what the model generates" >&2; failed=1
+  fi
+}
+for model in formal/pict/*.pict; do
+  name="$(basename "$model" .pict)"
+  order="$(sed -n "s/^| \`$name\.pict\` | \([0-9]\)-way.*/\1/p" formal/README.md | head -1)"
+  if [ -z "$order" ]; then echo "PICT $name: formal/README.md lists no order" >&2; failed=1; continue; fi
+  if [ ! -f "tests/data/$name.pict.tsv" ]; then echo "PICT $name: no tests/data/$name.pict.tsv" >&2; failed=1; continue; fi
+  check_table "$model" "formal/pict/$name.seed.tsv" "$order" "tests/data/$name.pict.tsv"
+done
+for model in tests/data/*.pict; do
+  name="$(basename "$model" .pict)"
+  table="tests/data/$name.pict.tsv"
+  [ -f "$table" ] || table="tests/data/$name.tsv"
+  if [ ! -f "$table" ]; then echo "PICT $name: no table" >&2; failed=1; continue; fi
+  check_table "$model" "tests/data/$name.seed.tsv" 2 "$table"
+done
+
+if [ "$failed" -ne 0 ]; then echo "formal checks failed" >&2; exit 1; fi
+echo "formal checks passed"

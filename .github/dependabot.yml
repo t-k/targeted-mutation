@@ -5,3 +5,8 @@ updates:
     directory: /
     schedule:
       interval: weekly
+  # Proposes updates of the dependencies in Cargo.lock, security fixes among them.
+  - package-ecosystem: cargo
+    directory: /
+    schedule:
+      interval: weekly

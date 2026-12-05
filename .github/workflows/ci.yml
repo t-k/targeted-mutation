@@ -33,11 +33,57 @@ jobs:
       - name: Format
         run: cargo fmt --check
       - name: Lint
-        run: cargo clippy --all-targets -- -D warnings
-      - name: Unit tests, the parity check and the doc tests
+        run: cargo clippy --all-targets --locked -- -D warnings
+      - name: Unit tests, the parity check, the documents and the doc tests
         run: |
-          cargo test --lib --bins --test parity
-          cargo test --doc
+          cargo test --locked --lib --bins --test parity --test docs
+          cargo test --locked --doc
+      # The published crate has no fixtures/ and only part of tests/: its unit tests
+      # must build and pass from what is packaged.
+      - name: Unit tests of the packaged crate
+        shell: bash
+        run: |
+          cargo package --locked --no-verify
+          mkdir "$RUNNER_TEMP/package"
+          tar -xzf target/package/targeted-mutation-*.crate -C "$RUNNER_TEMP/package"
+          cd "$RUNNER_TEMP"/package/targeted-mutation-*
+          cargo test --locked --lib --bins
+
+  # The process handling differs by platform (kqueue on macOS, pidfd on Linux), and
+  # nothing but this job builds or runs the macOS side.
+  macos:
+    name: Unit tests on macOS
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v6.1.0
+        with:
+          persist-credentials: false
+      - name: Install the stable toolchain
+        run: |
+          rustup toolchain install stable --profile minimal --component clippy
+          rustup default stable
+          rustc --version
+      - name: Lint
+        run: cargo clippy --all-targets --locked -- -D warnings
+      - name: Unit tests and the parity check
+        run: cargo test --locked --lib --bins --test parity
+
+  # Windows is not a supported platform (there is no process-tree handling for it), but
+  # the code that is compiled there has to keep compiling.
+  windows:
+    name: Builds on Windows
+    runs-on: windows-2025
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v6.1.0
+        with:
+          persist-credentials: false
+      - name: Check
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+          cargo check --all-targets --locked
 
   # The integration tests build and analyse the crates under fixtures/, each with many
   # test runs of its own. They are spread over several runners, and on each of them only
@@ -60,40 +106,126 @@ jobs:
         run: |
           rustup toolchain install stable --profile minimal
           rustup default stable
+      # Some tests run the fixtures under cargo-nextest, and pass without checking
+      # anything where it is not installed.
+      - name: Install cargo-nextest
+        shell: bash
+        env:
+          NEXTEST_VERSION: 0.9.143
+          NEXTEST_SHA256: 66786b9abe23920d022a182d1416b1bbc8130dd4872a9553d76985a1708dcd1e
+        run: |
+          curl --proto '=https' --tlsv1.2 -fsSL -o "$RUNNER_TEMP/nextest.tar.gz" \
+            "https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-$NEXTEST_VERSION/cargo-nextest-$NEXTEST_VERSION-x86_64-unknown-linux-gnu.tar.gz"
+          echo "$NEXTEST_SHA256  $RUNNER_TEMP/nextest.tar.gz" | sha256sum --check
+          tar -xzf "$RUNNER_TEMP/nextest.tar.gz" -C "$HOME/.cargo/bin"
+          cargo nextest --version
       - name: Build the tests
-        run: cargo test --tests --no-run
+        run: cargo test --locked --tests --no-run
+      # `shell: bash` runs with pipefail: a target whose tests cannot be listed fails the
+      # step, where it would otherwise drop out of every part unnoticed.
       - name: Choose the tests of this part
+        shell: bash
+        env:
+          PART: ${{ matrix.part }}
         run: |
           for file in tests/*.rs; do
             target="$(basename "$file" .rs)"
-            if [ "$target" != parity ]; then
-              cargo test --test "$target" -- --list --format terse \
-                | sed -n 's/: test$//p' | sed "s/^/$target /"
+            if [ "$target" != parity ] && [ "$target" != docs ]; then
+              cargo test --locked --test "$target" -- --list --format terse > listed.txt
+              sed -n 's/: test$//p' listed.txt | sed "s/^/$target /" > of-target.txt
+              test -s of-target.txt || { echo "no tests listed for $target" >&2; exit 1; }
+              cat of-target.txt
             fi
           done > all-tests.txt
-          awk -v part=${{ matrix.part }} 'NR % 6 == part % 6' all-tests.txt > tests-of-this-part.txt
+          awk -v part="$PART" 'NR % 6 == part % 6' all-tests.txt > tests-of-this-part.txt
           wc -l < all-tests.txt
           cat tests-of-this-part.txt
           test -s tests-of-this-part.txt
       - name: Run them
+        shell: bash
         run: |
+          status=0
           while IFS= read -r target; do
             awk -v target="$target" '$1 == target { print $2 }' tests-of-this-part.txt \
-              | xargs cargo test --test "$target" -- --exact --test-threads=2
+              | xargs cargo test --locked --test "$target" -- --exact --test-threads=2 || status=1
           done < <(cut -d' ' -f1 tests-of-this-part.txt | sort -u)
+          exit "$status"
+
+  # The comparison of the probes with source mutants on the larger fixtures takes
+  # several minutes and is `#[ignore]`d for everyday runs. `--exact` in the job above
+  # leaves ignored tests out, so they are run here.
+  ignored:
+    name: Ignored (slow) tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v6.1.0
+        with:
+          persist-credentials: false
+      - name: Install the stable toolchain
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+      - name: Run the ignored tests
+        run: cargo test --locked -- --ignored --test-threads=2
+
+  # The TLA+ models, the Lean proofs and the PICT tables are checked on every change:
+  # a model that no longer passes, or a table that its model no longer generates, would
+  # otherwise go unnoticed. The tools are fetched at fixed versions and verified.
+  formal:
+    name: Formal models (TLC, Lean, PICT)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v6.1.0
+        with:
+          persist-credentials: false
+      - name: Install TLC, PICT and Lean
+        shell: bash
+        env:
+          TLA_VERSION: v1.7.4
+          TLA_SHA256: 936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88
+          PICT_TAG: v3.7.4
+          PICT_COMMIT: d529bb1535b725c8f29704f183b23dd344895d02
+          ELAN_VERSION: v4.5.0
+          ELAN_SHA256: 797beeb1244d07a6887942f85b32b5c03339c5a69adbb24ffa6ca747eb6bd5e4
+          LEAN_TOOLCHAIN: leanprover/lean4:v4.36.0
+        run: |
+          mkdir -p "$RUNNER_TEMP/tools" "$HOME/.local/bin"
+          cd "$RUNNER_TEMP/tools"
+          curl --proto '=https' --tlsv1.2 -fsSL -o tla2tools.jar \
+            "https://github.com/tlaplus/tlaplus/releases/download/$TLA_VERSION/tla2tools.jar"
+          echo "$TLA_SHA256  tla2tools.jar" | sha256sum --check
+          git clone --quiet --depth 1 --branch "$PICT_TAG" https://github.com/microsoft/pict.git
+          test "$(git -C pict rev-parse HEAD)" = "$PICT_COMMIT"
+          make -C pict pict
+          cp pict/pict "$HOME/.local/bin/pict"
+          curl --proto '=https' --tlsv1.2 -fsSL -o elan.tar.gz \
+            "https://github.com/leanprover/elan/releases/download/$ELAN_VERSION/elan-x86_64-unknown-linux-gnu.tar.gz"
+          echo "$ELAN_SHA256  elan.tar.gz" | sha256sum --check
+          tar -xzf elan.tar.gz
+          ./elan-init -y --no-modify-path --default-toolchain none
+          "$HOME/.elan/bin/elan" toolchain install "$LEAN_TOOLCHAIN"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+      - name: Check the models
+        env:
+          LEAN_TOOLCHAIN: leanprover/lean4:v4.36.0
+        run: TLA_JAR="$RUNNER_TEMP/tools/tla2tools.jar" formal/check.sh
 
   msrv:
-    name: Builds with the oldest supported Rust (1.88)
+    name: Builds and passes its unit tests with the oldest supported Rust (1.88)
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v6.1.0
         with:
           persist-credentials: false
-      - name: Check with Rust 1.88
+      - name: Check and run the unit tests with Rust 1.88
         run: |
           rustup toolchain install 1.88.0 --profile minimal
-          cargo +1.88.0 check --all-targets
+          cargo +1.88.0 check --all-targets --locked
+          cargo +1.88.0 test --locked --lib --bins
 
   lockfile:
     name: The lockfile of the actions is current
