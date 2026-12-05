@@ -1368,8 +1368,8 @@ fn check_destinations(
         && destination_identity(todos, cwd) == destination_identity(json, cwd)
     {
         bail!(
-            "--emit-todos and --json-out name the same file `{}`",
-            todos.display()
+            "--emit-todos and --json-out name the same file {}",
+            report::code_span(&todos.display().to_string())
         );
     }
     if let Some(path) = emit_todos {
@@ -1409,8 +1409,8 @@ fn check_destination(
     if let Ok(meta) = std::fs::symlink_metadata(&full) {
         if !may_overwrite {
             bail!(
-                "refusing to overwrite existing path `{}` (choose a new file path for {flag})",
-                path.display()
+                "refusing to overwrite existing path {} (choose a new file path for {flag})",
+                report::code_span(&path.display().to_string())
             );
         }
         if meta.file_type().is_symlink() {

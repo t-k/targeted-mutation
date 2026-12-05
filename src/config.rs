@@ -736,14 +736,20 @@ impl Settings {
         if let Some(fixtures) = &self.copy_output_fixture {
             for spec in fixtures {
                 Fixture::from_str(spec).with_context(|| {
-                    format!("{context}: invalid `copy_output_fixture` entry `{spec}`")
+                    format!(
+                        "{context}: invalid `copy_output_fixture` entry {}",
+                        crate::report::code_span(spec)
+                    )
                 })?;
             }
         }
         if let Some(externals) = &self.stage_external {
             for spec in externals {
                 StageExternal::from_str(spec).with_context(|| {
-                    format!("{context}: invalid `stage_external` entry `{spec}`")
+                    format!(
+                        "{context}: invalid `stage_external` entry {}",
+                        crate::report::code_span(spec)
+                    )
                 })?;
             }
         }
