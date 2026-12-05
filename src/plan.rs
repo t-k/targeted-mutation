@@ -587,8 +587,8 @@ impl InputGap {
             }
             InputGap::EqualNeverObserved {
                 flipped,
-                float_gap,
                 never_equal,
+                ..
             } => {
                 if *never_equal {
                     self.survivors().first().copied()
