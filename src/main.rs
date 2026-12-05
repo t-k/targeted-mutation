@@ -1525,6 +1525,8 @@ const O_NOFOLLOW: i32 = 0o400000;
     )
 ))]
 const O_NOFOLLOW: i32 = 0o100000;
+// The negation of the three predicates above, arch for arch: a target named in one of
+// them and missing here would define the constant twice and not compile.
 #[cfg(not(any(
     target_os = "macos",
     target_os = "ios",
@@ -1534,7 +1536,16 @@ const O_NOFOLLOW: i32 = 0o100000;
     target_os = "dragonfly",
     all(
         target_os = "linux",
-        any(target_arch = "x86_64", target_arch = "x86", target_arch = "aarch64")
+        any(
+            target_arch = "x86_64",
+            target_arch = "x86",
+            target_arch = "riscv64",
+            target_arch = "loongarch64",
+            target_arch = "s390x",
+            target_arch = "aarch64",
+            target_arch = "arm",
+            target_arch = "powerpc64"
+        )
     )
 )))]
 const O_NOFOLLOW: i32 = 0;
