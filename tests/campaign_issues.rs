@@ -2010,3 +2010,187 @@ fn a_mutant_is_never_judged_by_a_binary_that_cargo_did_not_rebuild() {
     );
     assert_eq!(run.status.code(), Some(3), "{stderr}");
 }
+
+/// A `cargo` on `PATH` that runs the real one after `prepare` (a shell command run in
+/// the working copy before every `cargo test`): `PATH` for the run and the directory.
+#[cfg(unix)]
+fn cargo_shim(path: &Path, prepare: &str) -> std::ffi::OsString {
+    use std::os::unix::fs::PermissionsExt;
+
+    let shim = path.join("shim");
+    write(
+        &shim,
+        "cargo",
+        &format!(
+            "#!/bin/sh\n\
+             if [ \"$1\" = test ]; then\n\
+               {prepare}\n\
+             fi\n\
+             exec \"$TMT_TEST_REAL_CARGO\" \"$@\"\n"
+        ),
+    );
+    fs::set_permissions(shim.join("cargo"), fs::Permissions::from_mode(0o755)).unwrap();
+    std::env::join_paths(
+        std::iter::once(shim).chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())),
+    )
+    .unwrap()
+}
+
+#[cfg(unix)]
+fn git_in(path: &Path, args: &[&str]) {
+    let run = Command::new("git")
+        .arg("-C")
+        .arg(path)
+        .args(["-c", "user.name=Test", "-c", "user.email=test@example.com"])
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(
+        run.status.success(),
+        "git {args:?}: {}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+}
+
+/// `--since` undoes each change and builds it: that build is judged by the binary cargo
+/// produced, as a mutant's is. Here no source the tool writes ever becomes newer than the
+/// last build, so cargo answers the change undone with the binary of the change, whose
+/// tests pass: an `UNTESTED CHANGE` that the tests in fact catch.
+#[cfg(unix)]
+#[test]
+fn a_change_undone_is_never_judged_by_a_binary_that_cargo_did_not_rebuild() {
+    let path = package("stale-revert");
+    write(&path, ".gitignore", "target/\nCargo.lock\nwork/\nshim/\n");
+    write(
+        &path,
+        "src/lib.rs",
+        "pub fn limit(n: u32) -> bool {\n    n > 3\n}\n",
+    );
+    git_in(&path, &["init", "-q"]);
+    git_in(&path, &["add", "-A"]);
+    git_in(&path, &["commit", "-q", "-m", "base"]);
+    // The change, and tests that tell it from what was there.
+    write(
+        &path,
+        "src/lib.rs",
+        "pub fn limit(n: u32) -> bool {\n    n > 4\n}\n\
+         #[test] fn edge() { assert!(limit(5)); assert!(!limit(4)); }\n",
+    );
+    let search = cargo_shim(
+        &path,
+        "find . -name '*.rs' -exec touch -t 200001010000 {} +",
+    );
+    let work = path.join("work");
+    let run = command(
+        &path,
+        &[
+            "--source-only",
+            "--since",
+            "HEAD",
+            "--json",
+            "--work-dir",
+            work.to_str().unwrap(),
+        ],
+    )
+    .env("PATH", search)
+    .env("TMT_TEST_REAL_CARGO", env!("CARGO"))
+    .output()
+    .unwrap();
+    let stderr = String::from_utf8_lossy(&run.stderr);
+    let report: Value =
+        serde_json::from_slice(&run.stdout).unwrap_or_else(|err| panic!("{err}\n{stderr}"));
+    let untested: Vec<&Value> = report["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|finding| !finding["change_since"].is_null())
+        .collect();
+    assert!(untested.is_empty(), "{report:#}\n{stderr}");
+    assert_eq!(report["mutants_killed"], 0, "{report:#}\n{stderr}");
+    assert!(
+        report["mutants_not_evaluated"].as_u64().unwrap() > 0,
+        "{report:#}\n{stderr}"
+    );
+    assert!(
+        stderr.contains("the change undone is not evaluated: cargo reused an earlier compilation"),
+        "{stderr}"
+    );
+    assert_ne!(run.status.code(), Some(0), "{stderr}");
+}
+
+/// With `--also-test`, the tests of another package can compile the mutated file
+/// (through `#[path]`). Each of its units is a unit of the file: if cargo reuses it, the
+/// tests of that package ran the original, whatever the tested package's units did.
+#[cfg(unix)]
+#[test]
+fn a_mutant_is_never_judged_by_another_package_whose_unit_cargo_reused() {
+    let path = Path::new(env!("CARGO_TARGET_TMPDIR")).join("stale-other-package");
+    if path.exists() {
+        fs::remove_dir_all(&path).unwrap();
+    }
+    write(
+        &path,
+        "Cargo.toml",
+        "[workspace]\nmembers = [\"a\", \"b\"]\nresolver = \"2\"\n",
+    );
+    for name in ["a", "b"] {
+        write(
+            &path,
+            &format!("{name}/Cargo.toml"),
+            &format!("[package]\nname = \"{name}\"\nversion = \"0.0.0\"\nedition = \"2021\"\n"),
+        );
+    }
+    write(
+        &path,
+        "a/src/rule.rs",
+        "pub fn limit(n: u32) -> bool {\n    n > 3\n}\n",
+    );
+    write(&path, "a/src/lib.rs", "pub mod rule;\n");
+    write(
+        &path,
+        "b/src/lib.rs",
+        "#[path = \"../../a/src/rule.rs\"]\npub mod rule;\n\
+         #[test] fn edge() { assert!(rule::limit(4)); assert!(!rule::limit(3)); }\n",
+    );
+    // Package `a` is always compiled anew, `b` never: its unit of the file is reused.
+    let search = cargo_shim(
+        &path,
+        "find . -name '*.rs' -exec touch -t 200001010000 {} + ; touch a/src/lib.rs",
+    );
+    let work = path.join("work");
+    let run = command(
+        &path,
+        &[
+            "--package",
+            "a",
+            "--also-test",
+            "b",
+            "--source-only",
+            "--json",
+            "--work-dir",
+            work.to_str().unwrap(),
+        ],
+    )
+    .env("PATH", search)
+    .env("TMT_TEST_REAL_CARGO", env!("CARGO"))
+    .output()
+    .unwrap();
+    let stderr = String::from_utf8_lossy(&run.stderr);
+    let report: Value =
+        serde_json::from_slice(&run.stdout).unwrap_or_else(|err| panic!("{err}\n{stderr}"));
+    // The tests of `b` kill every mutant of the rule: a survivor can only come from a
+    // binary of `b` that holds the original.
+    assert_eq!(
+        report["findings"].as_array().map(Vec::len),
+        Some(0),
+        "{report:#}\n{stderr}"
+    );
+    assert!(
+        report["mutants_not_evaluated"].as_u64().unwrap() > 0,
+        "{report:#}\n{stderr}"
+    );
+    assert!(
+        stderr.contains("cargo reused an earlier compilation"),
+        "{stderr}"
+    );
+}

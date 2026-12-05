@@ -9,3 +9,6 @@ two_seconds	other_mutant	dependency	built
 nanoseconds	original	tested_package	refused
 nanoseconds	original	tested_package	timed_out
 one_second	other_mutant	second_unit_without_the_file	built
+one_second	other_mutant	another_package	built
+clock_set_back	other_mutant	another_package	built
+one_second	original	another_package	timed_out
