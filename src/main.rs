@@ -241,6 +241,10 @@ struct Cli {
     #[arg(long, value_name = "REV", help_heading = HEADING_TARGET)]
     since: Option<String>,
 
+    /// Skip weakened-test checks in unchanged lines of files whose unit tests changed (`--since`).
+    #[arg(long, help_heading = HEADING_TARGET)]
+    no_weakened_tests: bool,
+
     /// Analyse only these lines: FILE:FROM-TO, FILE:LINE, or FILE (repeatable).
     ///
     /// Paths may be relative to the analysed package or the workspace root.
@@ -710,6 +714,7 @@ impl Cli {
             literal_operators: self.literal_operators.then_some(true),
             verify: self.no_verify.then_some(false),
             effects: self.no_effects.then_some(false),
+            weakened_tests: self.no_weakened_tests.then_some(false),
             audit: self.audit,
             also_test: non_empty_vec(&self.also_test),
             dependents: self.dependents.then_some(true),
@@ -821,6 +826,7 @@ fn build_driver_options(
         work_dir: effective.work_dir.clone(),
         progress: !effective.quiet.unwrap_or(false),
         since: cli.since.clone(),
+        weakened_tests: effective.weakened_tests.unwrap_or(true),
         lines: cli.lines.clone(),
         exclude_files: effective.exclude_file.clone().unwrap_or_default(),
         baseline: if cli.list {

@@ -154,6 +154,8 @@ pub struct Options {
     pub progress: bool,
     /// Analyse only code changed since this git revision (plus untracked files).
     pub since: Option<String>,
+    /// Check unchanged lines of files whose inline unit tests changed since `--since`.
+    pub weakened_tests: bool,
     /// Analyse only these lines: `FILE:FROM-TO`, with `FILE` relative to the package.
     pub lines: Vec<String>,
     /// Package-relative glob patterns of files to exclude from mutation.
@@ -1068,6 +1070,7 @@ fn run_package_inner(
         _ => vec![],
     };
     let mut tests_changed: Vec<(PathBuf, Vec<scope::Hunk>)> = vec![];
+    let mut saw_skipped_test_hunks = false;
     // Files with a change that is tried undone: they are looked at even with no site.
     let mut undo_paths: HashSet<PathBuf> = HashSet::new();
     let mut not_built_reverts: usize = 0;
@@ -1101,6 +1104,16 @@ fn run_package_inner(
             }
             let of_tests = reverts::test_hunks(&file.original, &of_file);
             if of_tests.is_empty() {
+                file.sites.retain(in_scope);
+            } else if !options.weakened_tests || options.source_only {
+                if file
+                    .sites
+                    .iter()
+                    .chain(&file.rebuild_sites)
+                    .any(|site| !in_scope(site))
+                {
+                    saw_skipped_test_hunks = true;
+                }
                 file.sites.retain(in_scope);
             } else {
                 beyond_places.extend(
@@ -1167,6 +1180,7 @@ fn run_package_inner(
 
     let unassessed_test_changes: Vec<String> = if let Some(revision) = options.since.as_deref()
         && !options.list
+        && options.weakened_tests
     {
         let integration_prefixes: Vec<String> = test_packages
             .iter()
@@ -1315,7 +1329,7 @@ fn run_package_inner(
         analysis: report::Analysis {
             package_path: report_path,
             since: options.since.clone(),
-            no_weakened_tests: false,
+            no_weakened_tests: !options.weakened_tests,
             lines: options.lines.clone(),
             exclude_files: options.exclude_files.clone(),
             tests_of: test_packages.iter().map(|p| p.name.clone()).collect(),
@@ -1368,6 +1382,16 @@ fn run_package_inner(
             options.baseline.clone()
         },
         unassessed_test_changes,
+        weakened_checks: (!options.list && saw_skipped_test_hunks).then(|| {
+            report::WeakenedChecks {
+                skipped_reason: Some(if !options.weakened_tests {
+                    report::WeakenedSkipReason::Disabled
+                } else {
+                    report::WeakenedSkipReason::SourceOnly
+                }),
+                ..report::WeakenedChecks::default()
+            }
+        }),
         ..Report::default()
     };
     if options.list {
@@ -2473,6 +2497,7 @@ fn run_package_inner(
         for site in &file.sites {
             if disabled.contains(&site.id) {
                 let fallback = options.rebuild
+                    && !beyond.contains(&site.id)
                     && !matches!(site.kind, SiteKind::Body { .. })
                     && !instrument::source_mutants(site).is_empty();
                 match site.kind {
@@ -2707,7 +2732,7 @@ fn run_package_inner(
                         }
                         // The trace says no test can notice. Confirm by running every test
                         // that reaches the site against the listed survivors.
-                        let confirm = if options.verify {
+                        let confirm = if options.verify || beyond.contains(&site.id) {
                             survivors
                                 .into_iter()
                                 .map(|m| add(m, &*plan.reaching))
@@ -2932,7 +2957,11 @@ fn run_package_inner(
             report.interrupted = true;
         }
     }
-    let pre_job_not_evaluated = not_evaluated.len();
+    let scoped_pre_job_not_evaluated = not_evaluated
+        .iter()
+        .filter(|id| !beyond.contains(id))
+        .count();
+    let beyond_pre_job_not_evaluated = not_evaluated.len() - scoped_pre_job_not_evaluated;
     let unable = results
         .iter()
         .filter(|r| r.unable || r.unconfirmed_timeout)
@@ -2944,7 +2973,15 @@ fn run_package_inner(
             .map(|(job, _)| job.site),
     );
     if !options.rebuild || report.interrupted {
-        report.mutants_not_evaluated = pre_job_not_evaluated + unable;
+        report.mutants_not_evaluated =
+            scoped_pre_job_not_evaluated + beyond_pre_job_not_evaluated + unable;
+    } else {
+        let beyond_unable = jobs
+            .iter()
+            .zip(&results)
+            .filter(|(job, r)| beyond.contains(&job.site) && (r.unable || r.unconfirmed_timeout))
+            .count();
+        report.mutants_not_evaluated = beyond_pre_job_not_evaluated + beyond_unable;
     }
     report.mutants_run = results.len() - unable;
     report.mutants_killed = results.iter().filter(|r| r.survived.is_none()).count() - unable;
@@ -2968,9 +3005,22 @@ fn run_package_inner(
             .iter()
             .all(|(_, confirm, _)| confirm.iter().all(|j| results[*j].survived.is_some()))
     };
+    let beyond_emitted = |w: &SiteWork| {
+        w.gaps.iter().any(|(_, confirm, _)| {
+            confirm.iter().all(|j| results[*j].survived.is_some())
+                && confirm
+                    .iter()
+                    .any(|j| earlier_verdict.get(j) == Some(&EarlierVerdict::Killed))
+        })
+    };
     let constants: BTreeSet<(&str, usize, usize)> = site_work
         .iter()
-        .filter(|w| w.cannot_differ || (w.constant && confirmed(w)))
+        .filter(|w| {
+            w.cannot_differ
+                || (w.constant
+                    && confirmed(w)
+                    && (!beyond.contains(&w.site.id) || beyond_emitted(w)))
+        })
         .map(|w| (w.file, w.site.start, w.site.end))
         .collect();
     for item in &site_work {
@@ -3140,8 +3190,9 @@ fn run_package_inner(
         // Tried again as the source says them: what did not compile as a probe, and
         // what a probe could not be (a range that ends at the top of its type).
         let retried = file.sites.iter().filter(|site| {
-            (disabled.contains(&site.id) && !matches!(site.kind, SiteKind::Body { .. }))
-                || not_evaluated.contains(&site.id)
+            !beyond.contains(&site.id)
+                && ((disabled.contains(&site.id) && !matches!(site.kind, SiteKind::Body { .. }))
+                    || not_evaluated.contains(&site.id))
         });
         for site in file.rebuild_sites.iter().chain(retried) {
             let mutants = source_mutants(file, site, true);

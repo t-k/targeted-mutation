@@ -60,6 +60,7 @@ pub struct Settings {
     pub literal_operators: Option<bool>,
     pub verify: Option<bool>,
     pub effects: Option<bool>,
+    pub weakened_tests: Option<bool>,
     pub audit: Option<usize>,
 
     // ── Test Execution & Selection ────────────────────────────────────────────
@@ -671,6 +672,7 @@ impl Settings {
             literal_operators: upper.literal_operators.or(self.literal_operators),
             verify: upper.verify.or(self.verify),
             effects: upper.effects.or(self.effects),
+            weakened_tests: upper.weakened_tests.or(self.weakened_tests),
             audit: upper.audit.or(self.audit),
             also_test: upper.also_test.clone().or_else(|| self.also_test.clone()),
             dependents: upper.dependents.or(self.dependents),
@@ -1424,5 +1426,51 @@ exclude_file = []
         assert!(parse_config("exclude_file = [\"\"]\n", "tmt.toml").is_err());
         assert!(parse_config("exclude_file = [\"   \"]\n", "tmt.toml").is_err());
         assert!(parse_config("exclude_file = [\"src/\\u0000.rs\"]\n", "tmt.toml").is_err());
+    }
+
+    #[test]
+    fn weakened_tests_layers_across_defaults_package_and_cli() {
+        let cfg = parse_config(
+            r#"
+weakened_tests = false
+
+[package.strict]
+weakened_tests = true
+"#,
+            "tmt.toml",
+        )
+        .unwrap();
+        let loaded = LoadedConfig {
+            path: PathBuf::from("tmt.toml"),
+            base_dir: PathBuf::from("."),
+            file: cfg,
+        };
+        assert_eq!(
+            loaded
+                .resolve(None, &Settings::default())
+                .unwrap()
+                .weakened_tests,
+            Some(false)
+        );
+        assert_eq!(
+            loaded
+                .resolve(Some("strict"), &Settings::default())
+                .unwrap()
+                .weakened_tests,
+            Some(true)
+        );
+        assert_eq!(
+            loaded
+                .resolve(
+                    Some("strict"),
+                    &Settings {
+                        weakened_tests: Some(false),
+                        ..Settings::default()
+                    },
+                )
+                .unwrap()
+                .weakened_tests,
+            Some(false)
+        );
     }
 }
