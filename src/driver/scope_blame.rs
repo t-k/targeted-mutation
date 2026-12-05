@@ -1,8 +1,8 @@
 //! Diff scope resolution, compile-error site blaming, domain inference, and audit verdicts.
 
+use anyhow::{Context, Result, anyhow, bail};
 use std::collections::HashSet;
 use std::path::Path;
-use anyhow::{Context, Result, anyhow, bail};
 
 use crate::instrument::{self, LiteralSide};
 use crate::scope::Scope;
@@ -340,7 +340,10 @@ fn rust_diff(dir: &Path, base: &str, within: Option<&str>) -> Result<String> {
     // custom diff driver cannot hide changed Rust lines, and no large binary asset is
     // read into memory. The prefixes are given, whatever `diff.noprefix` says.
     let (source, destination) = match within {
-        Some(within) => (format!("--src-prefix=a/{within}/"), format!("--dst-prefix=b/{within}/")),
+        Some(within) => (
+            format!("--src-prefix=a/{within}/"),
+            format!("--dst-prefix=b/{within}/"),
+        ),
         None => ("--src-prefix=a/".to_string(), "--dst-prefix=b/".to_string()),
     };
     let mut args = vec!["diff"];
@@ -349,7 +352,14 @@ fn rust_diff(dir: &Path, base: &str, within: Option<&str>) -> Result<String> {
     if within.is_none() {
         args.push("--relative");
     }
-    args.extend([&source, &destination, "--end-of-options", base, "--", "*.rs"]);
+    args.extend([
+        &source,
+        &destination,
+        "--end-of-options",
+        base,
+        "--",
+        "*.rs",
+    ]);
     git_output(dir, &args)
 }
 
@@ -523,7 +533,13 @@ impl SinceChanges {
                 .to_string(),
         };
         let (mut statuses, mut untracked) = (BTreeMap::new(), BTreeSet::new());
-        changed_names(dir, &base, &format!("{git_rel}/"), &mut statuses, &mut untracked)?;
+        changed_names(
+            dir,
+            &base,
+            &format!("{git_rel}/"),
+            &mut statuses,
+            &mut untracked,
+        )?;
         let within = self
             .git_top
             .join(git_rel)
@@ -577,7 +593,9 @@ impl SinceChanges {
             .submodules
             .iter()
             .filter_map(|submodule| {
-                let path = git_rel.strip_prefix(&submodule.git_rel)?.strip_prefix('/')?;
+                let path = git_rel
+                    .strip_prefix(&submodule.git_rel)?
+                    .strip_prefix('/')?;
                 Some((submodule, path))
             })
             .max_by_key(|(submodule, _)| submodule.git_rel.len());

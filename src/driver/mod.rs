@@ -1513,11 +1513,17 @@ fn run_package_inner(
                     // A function is in scope by its signature line too.
                     || scope.touches(&relative, site.line, site.line)
             };
-            let of_file: Vec<scope::Hunk> = since_hunks
+            let mut of_file: Vec<scope::Hunk> = since_hunks
                 .iter()
                 .filter(|hunk| hunk.file == relative)
                 .cloned()
                 .collect();
+            // The text that the changes are undone in is this one: it has to be the one
+            // the hunks are of.
+            if !scope::fits(&file.original, &of_file) {
+                since_misfits.insert(relative.replace('\\', "/"));
+                of_file.clear();
+            }
             let changes_count = reverts::changes(&file.original, &of_file).len();
             let mixed_count = reverts::mixed(&file.original, &of_file);
             if !raw_included_copy_files.contains(&file.path)
@@ -1572,6 +1578,66 @@ fn run_package_inner(
                 || undo_paths.contains(&f.path)
                 || tests_changed.iter().any(|(p, _)| *p == f.path)
         });
+    }
+    since_hunks.retain(|hunk| !since_misfits.contains(&hunk.file));
+    // No change since the revision is passed over in silence: one that nothing above
+    // accounts for is named, and counted as not evaluated.
+    let mut unevaluated_changes: Vec<UnevaluatedChange> = vec![];
+    if let Some(since) = &since {
+        let mut workspace_files: Option<HashSet<PathBuf>> = None;
+        unevaluated_changes = unattributed_changes(
+            since,
+            package_orig_dir,
+            &|full| {
+                in_copy(full).is_ok_and(|path| {
+                    scope::matches_any_exclude(
+                        &options.exclude_files,
+                        &relative_source(&path, &package_dir).display().to_string(),
+                        Some(&package_dir),
+                        Some(&copy),
+                    )
+                })
+            },
+            &|full| in_copy(full).is_ok_and(|path| analysed_graph.contains(&path)),
+            &mut |full| {
+                if workspace_files.is_none() {
+                    workspace_files =
+                        Some(workspace_source_files(metadata, &in_copy, &copy, |path| {
+                            state.original(path, &workspace)
+                        })?);
+                }
+                Ok(in_copy(full).is_ok_and(|path| {
+                    workspace_files
+                        .as_ref()
+                        .is_some_and(|files| files.contains(&path))
+                }))
+            },
+        )?;
+        unevaluated_changes.extend(since_misfits.iter().map(|file| {
+            UnevaluatedChange {
+                path: file.clone(),
+                why: "edited while the run was starting: its changes since the revision are not \
+                  tried undone; run again"
+                    .to_string(),
+            }
+        }));
+    }
+    for change in &unevaluated_changes {
+        let display = relative_source(&copy.join(&change.path), &package_dir)
+            .display()
+            .to_string();
+        note(&format!("not evaluated: {display}: {}", change.why));
+        skipped.push(report::SkippedSite::new(
+            report::Location {
+                file: display,
+                line: 1,
+                column: 1,
+                ..Default::default()
+            },
+            (1, 1),
+            report::SkipReason::ChangeNotEvaluated,
+            Some(change.why.clone()),
+        ));
     }
     if !options.list {
         for candidate in witness_candidates.iter().filter(|c| !c.existing) {
@@ -1812,6 +1878,7 @@ fn run_package_inner(
         }),
         ..Report::default()
     };
+    report.mutants_not_evaluated += unevaluated_changes.len();
     if options.list {
         if catalogue.is_none() {
             state.settle(&workspace)?;
@@ -6851,10 +6918,9 @@ fn workspace_report_prefix(relative: &Path) -> String {
 /// and outside of any. The files of a report are named from the package; this in front
 /// of them names them from the repository, as a code-scanning service wants them.
 fn repository_prefix(dir: &Path) -> String {
-    let shown = Command::new("git")
-        .arg("-C")
-        .arg(dir)
+    let shown = git_index::user_repository(dir)
         .args(["rev-parse", "--show-prefix"])
+        .stdin(Stdio::null())
         .stderr(Stdio::null())
         .output();
     match shown {

@@ -818,10 +818,9 @@ pub(super) fn copy_fixture_entry(
 /// to say about which files matter.
 pub(super) fn git_visible_files(dir: &Path) -> Result<Option<Vec<PathBuf>>> {
     let git = |args: &[&str]| {
-        Command::new("git")
-            .arg("-C")
-            .arg(dir)
+        git_index::user_repository(dir)
             .args(args)
+            .stdin(Stdio::null())
             .stderr(Stdio::null())
             .output()
     };
@@ -1022,6 +1021,40 @@ pub(super) fn source_graph_with_non_test(
         }
     }
     Ok(files)
+}
+
+/// Every source file that some target of some package of the workspace is known to
+/// compile, in tests or out of them: what the module declarations and includes that can
+/// be followed lead to.
+pub(super) fn workspace_source_files(
+    metadata: &Metadata,
+    in_copy: &dyn Fn(&Path) -> Result<PathBuf>,
+    copy: &Path,
+    original: impl FnMut(&Path) -> Result<Option<String>>,
+) -> Result<HashSet<PathBuf>> {
+    let mut roots: BTreeMap<PathBuf, Option<PathBuf>> = BTreeMap::new();
+    for owner in &metadata.packages {
+        let manifest_dir = owner
+            .manifest_path
+            .parent()
+            .and_then(|dir| in_copy(dir).ok());
+        for target in &owner.targets {
+            if let Ok(path) = in_copy(&target.src_path)
+                && path.is_file()
+            {
+                roots.entry(path).or_insert_with(|| manifest_dir.clone());
+            }
+        }
+    }
+    let graph = source_graph_with_non_test(
+        roots
+            .into_iter()
+            .map(|(root, manifest_dir)| (root, false, true, manifest_dir)),
+        copy,
+        |path| path.is_file(),
+        original,
+    )?;
+    Ok(graph.into_keys().collect())
 }
 
 /// Resolves `.` and `..` without touching the file system.

@@ -63,59 +63,231 @@ fn eval_include_arg(
     eval_include_tokens(mac.tokens.clone(), file_dir, manifest_dir)
 }
 
-fn scan_nested_includes_in_tokens(
-    tokens: proc_macro2::TokenStream,
-    file_dir: &Path,
-    manifest_dir: Option<&Path>,
+/// The files a module declaration can name, each with whether a non-test build can
+/// select it: one per `#[path]` (also inside `cfg_attr`), and the default ones unless a
+/// `#[path]` replaces them in every build.
+fn module_alternatives(attrs: &[Attribute]) -> Vec<(Option<PathBuf>, bool)> {
+    let mut alternatives = Vec::new();
+    let mut default = true;
+    let mut defaults_in_production = true;
+    for attr in attrs {
+        default &= !attr.path().is_ident("path");
+        defaults_in_production &= !path_alternatives(&attr.meta, true, true, &mut alternatives);
+    }
+    if default {
+        alternatives.push((None, defaults_in_production));
+    }
+    alternatives
+}
+
+/// Where a file reads its modules from, and what is known of the place a declaration
+/// is at: the inline modules around it, and whether it is production code.
+struct Place<'a> {
+    file_dir: &'a Path,
+    manifest_dir: Option<&'a Path>,
+    directory: &'a Path,
+    inline: Vec<PathBuf>,
     active: bool,
     non_test_active: bool,
+}
+
+impl Place<'_> {
+    /// The module `mod name;` declares here, for one of its alternatives.
+    fn external(&self, name: &str, named: Option<PathBuf>, alt_non_test: bool) -> Module {
+        let base = if named.is_some() && self.inline.is_empty() {
+            self.file_dir.to_path_buf()
+        } else {
+            let mut base = self.directory.to_path_buf();
+            for part in &self.inline {
+                base.push(part);
+            }
+            base
+        };
+        let (paths, directory) = if let Some(relative) = named {
+            let file = base.join(relative);
+            let directory = file.parent().unwrap_or(&base).to_path_buf();
+            (vec![file], directory)
+        } else {
+            let directory = base.join(name);
+            (
+                vec![base.join(format!("{name}.rs")), directory.join("mod.rs")],
+                directory,
+            )
+        };
+        Module {
+            paths,
+            directory,
+            production: self.active && alt_non_test,
+            non_test: self.non_test_active && alt_non_test,
+            is_module: true,
+        }
+    }
+
+    fn within<T>(&mut self, attrs: &[Attribute], child: impl FnOnce(&mut Self) -> T) -> T {
+        let (active, non_test_active) = (self.active, self.non_test_active);
+        self.active &= production(attrs);
+        self.non_test_active &= non_test(attrs);
+        let result = child(self);
+        self.active = active;
+        self.non_test_active = non_test_active;
+        result
+    }
+}
+
+/// The modules and includes in the tokens of a macro invocation.
+///
+/// What a macro makes of its tokens is not known here, but a `mod name;` in them is a
+/// module declaration in every macro that passes its items through (`cfg_if!`, a macro
+/// that wraps items in attributes), and the file it names is resolved from the file of
+/// the invocation, like one written outside of any macro. Taking the tokens for a
+/// declaration that the macro does not make costs little: a file that no build compiles
+/// is reported as not built. Missing one that it does make hides the file's changes.
+///
+/// Attributes are read where they can be: before the declaration, and before a block
+/// (`if #[cfg(test)] { mod tests; }`). A condition that cannot be evaluated (`cfg(unix)`)
+/// leaves the module as production code, as it does outside of a macro.
+fn scan_macro_tokens(
+    tokens: proc_macro2::TokenStream,
+    place: &mut Place<'_>,
     out: &mut Vec<Module>,
     has_unresolvable_non_test_include: &mut bool,
 ) {
-    use proc_macro2::TokenTree;
+    use proc_macro2::{Delimiter, TokenTree};
     let trees: Vec<TokenTree> = tokens.into_iter().collect();
+    let is_punct = |tree: Option<&TokenTree>, wanted: char| matches!(tree, Some(TokenTree::Punct(p)) if p.as_char() == wanted);
+    // Outer attributes read just before the token at hand.
+    let mut attrs: Vec<Attribute> = Vec::new();
     let mut i = 0;
     while i < trees.len() {
-        if i + 2 < trees.len()
-            && let TokenTree::Ident(ident) = &trees[i]
-            && let TokenTree::Punct(bang) = &trees[i + 1]
-            && bang.as_char() == '!'
-            && let TokenTree::Group(group) = &trees[i + 2]
-        {
-            let name = ident.to_string();
-            let preceded_by_colon = i >= 2
-                && matches!(&trees[i - 1], TokenTree::Punct(p) if p.as_char() == ':')
-                && matches!(&trees[i - 2], TokenTree::Punct(p) if p.as_char() == ':');
-            if !preceded_by_colon
-                && matches!(name.as_str(), "include" | "include_str" | "include_bytes")
-            {
-                let is_mod = name == "include";
-                if let Some(file) = eval_include_tokens(group.stream(), file_dir, manifest_dir) {
-                    let directory = file.parent().unwrap_or(file_dir).to_path_buf();
-                    out.push(Module {
-                        paths: vec![file],
-                        directory,
-                        production: is_mod && active,
-                        non_test: non_test_active,
-                        is_module: is_mod,
-                    });
-                } else if non_test_active {
-                    *has_unresolvable_non_test_include = true;
+        match &trees[i] {
+            TokenTree::Punct(hash) if hash.as_char() == '#' => {
+                if let Some(TokenTree::Group(group)) = trees.get(i + 1)
+                    && group.delimiter() == Delimiter::Bracket
+                {
+                    let attr: proc_macro2::TokenStream = trees[i..i + 2].iter().cloned().collect();
+                    if let Ok(parsed) = syn::parse::Parser::parse2(Attribute::parse_outer, attr) {
+                        attrs.extend(parsed);
+                    }
+                    i += 2;
+                    continue;
                 }
-                i += 3;
-                continue;
+                attrs.clear();
             }
-        }
-        if let TokenTree::Group(group) = &trees[i] {
-            scan_nested_includes_in_tokens(
-                group.stream(),
-                file_dir,
-                manifest_dir,
-                active,
-                non_test_active,
-                out,
-                has_unresolvable_non_test_include,
-            );
+            TokenTree::Ident(ident) => {
+                let name = ident.to_string();
+                let after_path =
+                    i >= 2 && is_punct(trees.get(i - 1), ':') && is_punct(trees.get(i - 2), ':');
+                match name.as_str() {
+                    // A visibility between the attributes and the declaration.
+                    "pub" => {
+                        i += 1;
+                        if matches!(trees.get(i), Some(TokenTree::Group(g)) if g.delimiter() == Delimiter::Parenthesis)
+                        {
+                            i += 1;
+                        }
+                        continue;
+                    }
+                    // The rules of a macro are resolved where it is used, not here.
+                    "macro_rules" if is_punct(trees.get(i + 1), '!') => {
+                        let body = trees[i + 2..]
+                            .iter()
+                            .position(|tree| matches!(tree, TokenTree::Group(_)));
+                        i += 2 + body.map_or(0, |at| at + 1);
+                        attrs.clear();
+                        continue;
+                    }
+                    "mod" => {
+                        if let Some(TokenTree::Ident(module)) = trees.get(i + 1) {
+                            let module = module.unraw().to_string();
+                            if is_punct(trees.get(i + 2), ';') {
+                                let declared = std::mem::take(&mut attrs);
+                                place.within(&declared, |place| {
+                                    for (named, alt_non_test) in module_alternatives(&declared) {
+                                        out.push(place.external(&module, named, alt_non_test));
+                                    }
+                                });
+                                i += 3;
+                                continue;
+                            }
+                            if let Some(TokenTree::Group(body)) = trees.get(i + 2)
+                                && body.delimiter() == Delimiter::Brace
+                            {
+                                let declared = std::mem::take(&mut attrs);
+                                place.within(&declared, |place| {
+                                    for (named, alt_non_test) in module_alternatives(&declared) {
+                                        place
+                                            .inline
+                                            .push(named.unwrap_or_else(|| PathBuf::from(&module)));
+                                        let (active, non_test_active) =
+                                            (place.active, place.non_test_active);
+                                        place.active &= alt_non_test;
+                                        place.non_test_active &= alt_non_test;
+                                        scan_macro_tokens(
+                                            body.stream(),
+                                            place,
+                                            out,
+                                            has_unresolvable_non_test_include,
+                                        );
+                                        place.active = active;
+                                        place.non_test_active = non_test_active;
+                                        place.inline.pop();
+                                    }
+                                });
+                                i += 3;
+                                continue;
+                            }
+                        }
+                    }
+                    "include" | "include_str" | "include_bytes"
+                        if !after_path && is_punct(trees.get(i + 1), '!') =>
+                    {
+                        if let Some(TokenTree::Group(group)) = trees.get(i + 2) {
+                            let is_mod = name == "include";
+                            if let Some(file) = eval_include_tokens(
+                                group.stream(),
+                                place.file_dir,
+                                place.manifest_dir,
+                            ) {
+                                let directory =
+                                    file.parent().unwrap_or(place.file_dir).to_path_buf();
+                                out.push(Module {
+                                    paths: vec![file],
+                                    directory,
+                                    production: is_mod && place.active,
+                                    non_test: place.non_test_active,
+                                    is_module: is_mod,
+                                });
+                            } else if place.non_test_active {
+                                *has_unresolvable_non_test_include = true;
+                            }
+                            attrs.clear();
+                            i += 3;
+                            continue;
+                        }
+                    }
+                    _ => {}
+                }
+                attrs.clear();
+            }
+            TokenTree::Group(group) => {
+                // Attributes before a block are the condition of what is in it
+                // (`cfg_if!`); before anything else in a group they are not read.
+                let of_block = if group.delimiter() == Delimiter::Brace {
+                    std::mem::take(&mut attrs)
+                } else {
+                    attrs.clear();
+                    Vec::new()
+                };
+                place.within(&of_block, |place| {
+                    scan_macro_tokens(
+                        group.stream(),
+                        place,
+                        out,
+                        has_unresolvable_non_test_include,
+                    )
+                });
+            }
+            _ => attrs.clear(),
         }
         i += 1;
     }
@@ -206,7 +378,18 @@ pub(crate) fn external_with_manifest(
         has_unresolvable_non_test_include: bool,
     }
 
-    impl Modules<'_> {
+    impl<'a> Modules<'a> {
+        fn place(&self) -> Place<'a> {
+            Place {
+                file_dir: self.file_dir,
+                manifest_dir: self.manifest_dir,
+                directory: self.directory,
+                inline: self.inline.clone(),
+                active: self.active,
+                non_test_active: self.non_test_active,
+            }
+        }
+
         fn visit_in(&mut self, attrs: &[Attribute], child: impl FnOnce(&mut Self)) {
             let prev_active = self.active;
             let prev_non_test = self.non_test_active;
@@ -244,17 +427,7 @@ pub(crate) fn external_with_manifest(
         visit_with_attrs!(visit_field_value, FieldValue);
 
         fn visit_item_mod(&mut self, node: &'ast syn::ItemMod) {
-            let mut alternatives = Vec::new();
-            let mut default = true;
-            let mut defaults_in_production = true;
-            for attr in &node.attrs {
-                default &= !attr.path().is_ident("path");
-                defaults_in_production &=
-                    !path_alternatives(&attr.meta, true, true, &mut alternatives);
-            }
-            if default {
-                alternatives.push((None, defaults_in_production));
-            }
+            let alternatives = module_alternatives(&node.attrs);
             let name = node.ident.unraw().to_string();
             self.visit_in(&node.attrs, |finder| {
                 for (named, alt_non_test) in alternatives {
@@ -272,34 +445,8 @@ pub(crate) fn external_with_manifest(
                         finder.inline.pop();
                         continue;
                     }
-
-                    let base = if named.is_some() && finder.inline.is_empty() {
-                        finder.file_dir.to_path_buf()
-                    } else {
-                        let mut base = finder.directory.to_path_buf();
-                        for part in &finder.inline {
-                            base.push(part);
-                        }
-                        base
-                    };
-                    let (paths, directory) = if let Some(relative) = named {
-                        let file = base.join(relative);
-                        let directory = file.parent().unwrap_or(&base).to_path_buf();
-                        (vec![file], directory)
-                    } else {
-                        let directory = base.join(&name);
-                        (
-                            vec![base.join(format!("{name}.rs")), directory.join("mod.rs")],
-                            directory,
-                        )
-                    };
-                    finder.result.push(Module {
-                        paths,
-                        directory,
-                        production: finder.active && alt_non_test,
-                        non_test: finder.non_test_active && alt_non_test,
-                        is_module: true,
-                    });
+                    let module = finder.place().external(&name, named, alt_non_test);
+                    finder.result.push(module);
                 }
             });
         }
@@ -332,12 +479,10 @@ pub(crate) fn external_with_manifest(
                     self.has_unresolvable_non_test_include = true;
                 }
             } else if !node.path.is_ident("macro_rules") {
-                scan_nested_includes_in_tokens(
+                let mut place = self.place();
+                scan_macro_tokens(
                     node.tokens.clone(),
-                    self.file_dir,
-                    self.manifest_dir,
-                    self.active,
-                    self.non_test_active,
+                    &mut place,
                     &mut self.result,
                     &mut self.has_unresolvable_non_test_include,
                 );
@@ -567,4 +712,133 @@ pub const B: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/data.
         Some(Path::new("/ws")),
     );
     assert!(unres_scan.has_unresolvable_non_test_include);
+}
+
+#[cfg(test)]
+#[test]
+fn modules_declared_in_the_tokens_of_a_macro_are_followed() {
+    // (paths, production, non_test) of each edge.
+    type Edge<'a> = (&'a [&'a str], bool, bool);
+    let child = ["src/nested/child.rs", "src/nested/child/mod.rs"];
+    let unix = ["src/nested/unix.rs", "src/nested/unix/mod.rs"];
+    let windows = ["src/nested/windows.rs", "src/nested/windows/mod.rs"];
+    let rows: &[(&str, &[Edge])] = &[
+        // The shape of `cfg_if!`: both arms, since the condition is not evaluated.
+        (
+            "cfg_if::cfg_if! { if #[cfg(unix)] { mod unix; } else { mod windows; } }",
+            &[(&unix, true, true), (&windows, true, true)],
+        ),
+        // Items passed through a macro, with a visibility and a use beside them.
+        (
+            "items! { pub(crate) mod child; pub use child::limit; }",
+            &[(&child, true, true)],
+        ),
+        ("items!(mod r#child;);", &[(&child, true, true)]),
+        // A condition on the arm, or on the declaration, that only tests meet.
+        (
+            "cfg_if! { if #[cfg(test)] { mod child; } else { mod unix; } }",
+            &[(&child, false, false), (&unix, true, true)],
+        ),
+        (
+            "items! { #[cfg(test)] mod child; }",
+            &[(&child, false, false)],
+        ),
+        (
+            "items! { #[cfg(test)] pub mod child; mod unix; }",
+            &[(&child, false, false), (&unix, true, true)],
+        ),
+        // Not to be mutated is not production code, and is still part of the program.
+        (
+            "items! { #[mutants::skip] mod child; }",
+            &[(&child, false, true)],
+        ),
+        // A test-only invocation holds for everything in it.
+        (
+            "#[cfg(test)] items! { mod child; }",
+            &[(&child, false, false)],
+        ),
+        // `#[path]` is from the file's directory, as it is outside of a macro.
+        (
+            r#"items! { #[path = "other.rs"] mod child; }"#,
+            &[(&["src/other.rs"], true, true)],
+        ),
+        (
+            r#"items! { #[cfg_attr(test, path = "t.rs")] mod child; }"#,
+            &[(&["src/t.rs"], false, false), (&child, true, true)],
+        ),
+        // An inline module in the tokens gives its directory to what it declares.
+        (
+            "items! { mod outer { mod child; } }",
+            &[(
+                &["src/nested/outer/child.rs", "src/nested/outer/child/mod.rs"],
+                true,
+                true,
+            )],
+        ),
+        (
+            "items! { #[cfg(test)] mod outer { mod child; } mod unix; }",
+            &[
+                (
+                    &["src/nested/outer/child.rs", "src/nested/outer/child/mod.rs"],
+                    false,
+                    false,
+                ),
+                (&unix, true, true),
+            ],
+        ),
+        // An invocation inside an inline module, and one inside another.
+        (
+            "mod outer { items! { mod child; } }",
+            &[(
+                &["src/nested/outer/child.rs", "src/nested/outer/child/mod.rs"],
+                true,
+                true,
+            )],
+        ),
+        ("outer! { inner! { mod child; } }", &[(&child, true, true)]),
+        // An include beside a module, as before.
+        (
+            r#"items! { mod child; include!("extra.rs"); }"#,
+            &[(&child, true, true), (&["src/extra.rs"], true, true)],
+        ),
+        // Not declarations: a name spliced in, a path, a field, and the rules of a macro
+        // (resolved where the macro is used), also when defined inside an invocation.
+        ("quote! { mod #name; }", &[]),
+        ("call!(crate::r#mod::child, x.r#mod);", &[]),
+        ("macro_rules! m { () => { mod child; } }", &[]),
+        (
+            "items! { macro_rules! m { () => { mod child; } } mod unix; }",
+            &[(&unix, true, true)],
+        ),
+        // An attribute that is not of the declaration does not reach it.
+        (
+            "items! { #[cfg(test)] fn only() {} mod child; }",
+            &[(&child, true, true)],
+        ),
+        (
+            "items! { #[cfg(test)] const A: u8 = 1; mod child; }",
+            &[(&child, true, true)],
+        ),
+    ];
+    for (source, expected) in rows {
+        let edges: Vec<(Vec<PathBuf>, bool, bool)> =
+            external(source, Path::new("src/nested.rs"), Path::new("src/nested"))
+                .into_iter()
+                .map(|module| {
+                    assert!(module.is_module, "{source}");
+                    (module.paths, module.production, module.non_test)
+                })
+                .collect();
+        let expected: Vec<(Vec<PathBuf>, bool, bool)> = expected
+            .iter()
+            .map(|(paths, production, non_test)| {
+                (
+                    paths.iter().map(PathBuf::from).collect(),
+                    *production,
+                    *non_test,
+                )
+            })
+            .collect();
+        assert_eq!(edges, expected, "{source}");
+    }
 }
