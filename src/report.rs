@@ -7681,11 +7681,13 @@ fn g(s: &str) -> Option<&str> {
                 let linked = lower.matches('@').count()
                     + lower.matches("://").count()
                     + lower.matches("www.").count();
-                // What would open a block of its own right after the opener.
-                let first = plain.chars().next();
-                let digits = plain.chars().take_while(char::is_ascii_digit).count();
+                // What would open a block of its own right after the opener. Read from
+                // the line as it is: a code span there comes first, and what follows it
+                // opens nothing.
+                let first = rest.chars().next();
+                let digits = rest.chars().take_while(char::is_ascii_digit).count();
                 let starts_block = matches!(first, Some('#' | '>' | '+' | '-' | '=' | ' '))
-                    || (digits > 0 && plain[digits..].starts_with(['.', ')']));
+                    || (digits > 0 && rest[digits..].starts_with(['.', ')']));
                 // A table row is cut at its pipes before anything else is read. Both ways
                 // of reading `\\|` are counted: in pairs from the left, and by the one
                 // character before the pipe.
@@ -7912,6 +7914,17 @@ fn g(s: &str) -> Option<&str> {
             "- `suppress with: // tmt:ignore[survivor@5:trunc] <reason>`",
         ] {
             assert!(md.contains(expected), "missing {expected:?} in:\n{md}");
+        }
+    }
+
+    /// Text that starts with a code span of spaces is no block: the span is read
+    /// before anything after it (a case the property test found).
+    #[test]
+    fn a_code_span_of_spaces_at_the_start_opens_no_block() {
+        for field in MARKDOWN_FIELDS {
+            for compact in [false, true] {
+                assert_text_stays_text(field, "` `", compact, field == "package_error");
+            }
         }
     }
 
