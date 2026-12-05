@@ -1129,3 +1129,57 @@ fn a_shared_file_an_unresolved_include_may_reach_is_named_outside_the_package_to
     assert_eq!(not_evaluated, ["../shared/rules.rs"], "{}", run.stdout);
     fs::remove_dir_all(dir).unwrap();
 }
+
+#[cfg(unix)]
+#[test]
+fn a_linked_directory_of_sources_does_not_stop_the_run() {
+    let dir = scratch("since-linked-directory");
+    repository(&dir);
+    package(
+        &dir,
+        "since-linked-directory",
+        "#[path = \"alias/leaf.rs\"]\nmod leaf;\npub use leaf::limit;\n",
+    );
+    fs::create_dir_all(dir.join("src/real")).unwrap();
+    fs::write(dir.join("src/real/leaf.rs"), UNCHANGED).unwrap();
+    std::os::unix::fs::symlink("real", dir.join("src/alias")).unwrap();
+    commit_all(&dir, "base");
+
+    let run = tmt(&dir, &["--list", "--json", "--quiet", "--since", "HEAD"]);
+    assert_eq!(run.code, 0, "{}", run.stderr);
+    let (_, not_evaluated) = listed(&report(&run), "src/alias/leaf.rs");
+    assert!(not_evaluated.is_empty(), "{}", run.stdout);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn a_change_to_what_a_linked_module_leads_to_is_never_dropped() {
+    let dir = scratch("since-linked-module");
+    repository(&dir);
+    fs::write(
+        dir.join("Cargo.toml"),
+        "[workspace]\nmembers = [\"pkg\"]\nresolver = \"2\"\n",
+    )
+    .unwrap();
+    fs::write(dir.join(".gitignore"), "target/\nCargo.lock\n").unwrap();
+    let pkg = dir.join("pkg");
+    package(
+        &pkg,
+        "since-linked-module",
+        "mod foo;\npub use foo::limit;\n",
+    );
+    fs::create_dir_all(dir.join("shared")).unwrap();
+    fs::write(dir.join("shared/foo.rs"), UNCHANGED).unwrap();
+    std::os::unix::fs::symlink("../../shared/foo.rs", pkg.join("src/foo.rs")).unwrap();
+    commit_all(&dir, "base");
+    // Git names the change where the file is; the package compiles it by its link.
+    fs::write(dir.join("shared/foo.rs"), CHANGED).unwrap();
+
+    let run = tmt(&dir, &["--list", "--json", "--quiet", "--since", "HEAD"]);
+    assert_eq!(run.code, 0, "{}", run.stderr);
+    // Named: the package compiles it by another path than the one its change is at.
+    let (_, not_evaluated) = listed(&report(&run), "src/foo.rs");
+    assert_eq!(not_evaluated, ["../shared/foo.rs"], "{}", run.stdout);
+    fs::remove_dir_all(dir).unwrap();
+}
