@@ -122,7 +122,10 @@ impl WorkCopy {
         if fs::read_to_string(path).is_ok_and(|existing| existing == content) {
             return Ok(()); // keep the modification time: nothing to rebuild
         }
-        fs::write(path, content).with_context(|| format!("writing {}", path.display()))
+        fs::write(path, content).with_context(|| format!("writing {}", path.display()))?;
+        // Newer than every build so far, also where timestamps are coarse.
+        super::cargo::written_after_builds(path);
+        Ok(())
     }
 
     /// Writes a temporary file inside the working copy (such as a deleted `#[cfg(test)]`
