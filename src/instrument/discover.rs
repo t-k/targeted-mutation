@@ -119,8 +119,9 @@ struct Finder<'s> {
     /// Lexical stack of static float / non-negative value bindings for rounding-gap hints
     /// and `likely_equivalent` annotations. `Other` explicitly shadows outer bindings.
     non_negative_scopes: Vec<HashMap<String, StaticFloatKind>>,
-    /// Primitive type names shadowed anywhere in this file by type aliases, structs,
-    /// enums, unions, traits, or explicit `use` imports.
+    /// Primitive type names (integers, floats, `bool`, `char`) shadowed anywhere in this
+    /// file by type aliases, structs, enums, unions, traits, explicit `use` imports, or
+    /// type parameters.
     shadowed_prims: Vec<String>,
     /// What names the global allocator's trait and its type in this file.
     allocators: Allocators,
@@ -741,8 +742,8 @@ impl Finder<'_> {
         rhs: &syn::Expr,
     ) -> Vec<(u32, usize, usize)> {
         let mut raw = Vec::new();
-        collect_cast_expr_spans(lhs, &mut raw);
-        collect_cast_expr_spans(rhs, &mut raw);
+        collect_cast_expr_spans(lhs, &self.shadowed_prims, &mut raw);
+        collect_cast_expr_spans(rhs, &self.shadowed_prims, &mut raw);
         let mut out = Vec::new();
         for span in raw {
             let Some((start, end)) = self.range(span) else {
@@ -767,7 +768,7 @@ fn strip_expr_parens(mut expr: &syn::Expr) -> &syn::Expr {
     }
 }
 
-fn is_prim_from_call(call: &syn::ExprCall) -> bool {
+fn is_prim_from_call(call: &syn::ExprCall, shadowed_prims: &[String]) -> bool {
     if call.args.len() != 1 {
         return false;
     }
@@ -782,11 +783,16 @@ fn is_prim_from_call(call: &syn::ExprCall) -> bool {
         return false;
     }
     match segs.as_slice() {
-        [ty, method] if method.ident == "from" => is_prim_type_name(&ty.ident.to_string()),
+        [ty, method] if method.ident == "from" => {
+            let name = ty.ident.to_string();
+            is_prim_type_name(&name) && !shadowed_prims.contains(&name)
+        }
         [root, prim, ty, method]
             if (root.ident == "core" || root.ident == "std")
                 && prim.ident == "primitive"
-                && method.ident == "from" =>
+                && method.ident == "from"
+                && (path.path.leading_colon.is_some()
+                    || !shadowed_prims.contains(&root.ident.to_string())) =>
         {
             is_prim_type_name(&ty.ident.to_string())
         }
@@ -794,7 +800,7 @@ fn is_prim_from_call(call: &syn::ExprCall) -> bool {
     }
 }
 
-fn is_prim_cast_target(ty: &syn::Type) -> bool {
+fn is_prim_cast_target(ty: &syn::Type, shadowed_prims: &[String]) -> bool {
     let syn::Type::Path(path) = strip_type_wrappers(ty) else {
         return false;
     };
@@ -806,9 +812,15 @@ fn is_prim_cast_target(ty: &syn::Type) -> bool {
         return false;
     }
     match segs.as_slice() {
-        [only] => is_prim_type_name(&only.ident.to_string()),
+        [only] => {
+            let name = only.ident.to_string();
+            is_prim_type_name(&name) && !shadowed_prims.contains(&name)
+        }
         [root, prim, name]
-            if (root.ident == "core" || root.ident == "std") && prim.ident == "primitive" =>
+            if (root.ident == "core" || root.ident == "std")
+                && prim.ident == "primitive"
+                && (path.path.leading_colon.is_some()
+                    || !shadowed_prims.contains(&root.ident.to_string())) =>
         {
             is_prim_type_name(&name.ident.to_string())
         }
@@ -816,14 +828,14 @@ fn is_prim_cast_target(ty: &syn::Type) -> bool {
     }
 }
 
-fn collect_cast_expr_spans(expr: &syn::Expr, out: &mut Vec<Span>) {
-    struct CastSpans<'a>(&'a mut Vec<Span>);
+fn collect_cast_expr_spans(expr: &syn::Expr, shadowed_prims: &[String], out: &mut Vec<Span>) {
+    struct CastSpans<'a>(&'a mut Vec<Span>, &'a [String]);
     impl<'ast> Visit<'ast> for CastSpans<'_> {
         fn visit_expr_cast(&mut self, node: &'ast syn::ExprCast) {
             // Only observe casts to primitive type names (`as u32`, `as usize`, etc.),
             // never pointer casts (`as *mut u8` or `type Ptr = *mut u8; p as Ptr`) where
             // wrapping `p: &mut T` in a value binding would turn a reborrow into a move.
-            if is_prim_cast_target(&node.ty) {
+            if is_prim_cast_target(&node.ty, self.1) {
                 let inner = strip_expr_parens(&node.expr);
                 if !matches!(inner, syn::Expr::Lit(_)) {
                     self.0.push(inner.span());
@@ -832,7 +844,7 @@ fn collect_cast_expr_spans(expr: &syn::Expr, out: &mut Vec<Span>) {
             }
         }
         fn visit_expr_call(&mut self, node: &'ast syn::ExprCall) {
-            if is_prim_from_call(node)
+            if is_prim_from_call(node, self.1)
                 && let Some(arg) = node.args.first()
             {
                 let inner = strip_expr_parens(arg);
@@ -850,7 +862,7 @@ fn collect_cast_expr_spans(expr: &syn::Expr, out: &mut Vec<Span>) {
         fn visit_expr_const(&mut self, _: &'ast syn::ExprConst) {}
         fn visit_type(&mut self, _: &'ast syn::Type) {}
     }
-    CastSpans(out).visit_expr(expr);
+    CastSpans(out, shadowed_prims).visit_expr(expr);
 }
 
 fn strip_type_wrappers(mut ty: &syn::Type) -> &syn::Type {
@@ -902,7 +914,9 @@ fn collect_shadowed_prim_types(file: &syn::File) -> Vec<String> {
     impl Shadowed {
         fn record(&mut self, ident: &syn::Ident) {
             let name = ident.to_string();
-            if is_prim_type_name(&name) || matches!(name.as_str(), "core" | "std" | "From") {
+            if is_prim_type_name(&name)
+                || matches!(name.as_str(), "f32" | "f64" | "core" | "std" | "From")
+            {
                 self.0.insert(name);
             }
         }
@@ -952,6 +966,11 @@ fn collect_shadowed_prim_types(file: &syn::File) -> Vec<String> {
         fn visit_item_use(&mut self, node: &'ast syn::ItemUse) {
             self.record_use_tree(&node.tree);
             visit::visit_item_use(self, node);
+        }
+        // `fn f<u32: Ord>(a: u32)`: the parameter is the type of `a`.
+        fn visit_type_param(&mut self, node: &'ast syn::TypeParam) {
+            self.record(&node.ident);
+            visit::visit_type_param(self, node);
         }
     }
     let mut found = Shadowed(BTreeSet::new());
