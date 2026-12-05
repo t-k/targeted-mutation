@@ -9,9 +9,22 @@ repository = "https://github.com/t-k/targeted-mutation"
 readme = "README.md"
 keywords = ["mutation-testing", "testing", "cargo", "subcommand", "mutants"]
 categories = ["development-tools::testing", "development-tools::cargo-plugins", "command-line-utilities"]
-# The tests need the crates under fixtures/, which cargo leaves out of a package (each is
-# a package of its own): they are run from the repository, not from the published crate.
-exclude = ["fixtures", "formal", "docs.local", "tests", "eval", ".github"]
+# The integration tests need the crates under fixtures/, which cargo leaves out of a
+# package (each is a package of its own): they are run from the repository, not from the
+# published crate. The unit tests in src/ read the tables under tests/data, so those are
+# packaged, and `cargo test --lib` works on the published crate.
+exclude = [
+    "fixtures",
+    "formal",
+    "docs.local",
+    "eval",
+    ".github",
+    "tests/*.rs",
+    "tests/common",
+    "tests/data/cargo-mutants",
+    "tests/data/*.pict",
+    "tests/data/*.seed.tsv",
+]
 
 [[bin]]
 name = "cargo-tmt"

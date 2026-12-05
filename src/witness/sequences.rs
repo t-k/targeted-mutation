@@ -662,7 +662,14 @@ mod tests {
 
     #[test]
     fn a_rejected_batch_can_be_observed_with_a_read_from_a_sibling_test() {
-        let source = include_str!("../../fixtures/batch-store/src/lib.rs");
+        // The fixture crates are not part of the published package, where this test has
+        // nothing to read. In the repository a missing file is an error.
+        let fixtures = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures");
+        if !fixtures.exists() {
+            return;
+        }
+        let source = &std::fs::read_to_string(fixtures.join("batch-store/src/lib.rs"))
+            .expect("fixtures/batch-store/src/lib.rs is readable");
         let found = candidates(source);
         assert_eq!(found.len(), 1);
         let candidate = &found[0];
