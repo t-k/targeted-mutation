@@ -1,0 +1,4 @@
+Text: ascii, unicode
+Break: lf, crlf
+Ending: none, newline, empty
+Query: first, boundary, beyond, zero

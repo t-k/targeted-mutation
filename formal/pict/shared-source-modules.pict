@@ -1,0 +1,3 @@
+Kind: absent, default, raw, path, include, macro
+Visible: production, test-only
+Location: top, inline, function

@@ -1,0 +1,3 @@
+Limit: default, explicit
+Baseline: below, equal, above
+Selection: full, all-names, filtered

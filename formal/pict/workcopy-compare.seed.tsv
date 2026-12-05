@@ -1,0 +1,7 @@
+Size	Relation	Read
+empty	equal	regular
+boundary	equal	regular
+after	late	split
+multi	equal	interrupted
+boundary	suffix	interrupted
+empty	equal	failed

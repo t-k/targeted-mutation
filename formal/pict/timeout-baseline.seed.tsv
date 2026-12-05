@@ -1,0 +1,5 @@
+Limit	Baseline	Selection
+default	above	full
+explicit	equal	full
+explicit	above	filtered
+explicit	above	all-names

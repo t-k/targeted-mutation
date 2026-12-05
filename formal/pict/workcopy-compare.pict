@@ -1,0 +1,4 @@
+Size: empty, before, boundary, after, multi
+Relation: equal, early, late, suffix, shorter
+Read: regular, split, interrupted, failed
+IF [Size] = "empty" THEN [Relation] <> "early" AND [Relation] <> "late" AND [Relation] <> "shorter";

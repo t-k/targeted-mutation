@@ -1,0 +1,11 @@
+Op	IntType	LhsShape	RhsShape	RuntimeDiffers
+bitor	u8	shl4	shr4	same
+bitor	u8	shl2	shr4	same
+bitor	u8	shl4	mask_lo	same
+bitor	u8	mask_hi	mask_lo	same
+bitor	i8	shl4	shr4	same
+bitor	u16	cast_u8_shl8	mask_lo	same
+bitxor	u8	shl4	shr4	same
+bitor_assign	u8	shl4	shr4	same
+bitor	unknown	mask_hi	mask_lo	same
+bitor	u8	shl4	rem_4	same

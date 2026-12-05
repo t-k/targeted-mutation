@@ -1,0 +1,11 @@
+ConfigSource: none, auto_root, auto_dot_config, auto_dot_cargo, auto_workspace_parent, explicit, disabled
+PackageOverride: none, matching, other_only
+CliOverride: none, scalar, array, conflicting_mode
+PathBase: absent, relative, absolute
+Validity: valid, unknown_key, invalid_value, duplicate_candidates, missing_explicit
+
+IF [Validity] = "missing_explicit" THEN [ConfigSource] = "explicit";
+IF [Validity] = "duplicate_candidates" THEN [ConfigSource] IN {"auto_root", "auto_dot_config", "auto_dot_cargo"};
+IF [ConfigSource] IN {"none", "disabled"} THEN [PackageOverride] = "none" AND [PathBase] = "absent" AND [Validity] = "valid";
+IF [Validity] <> "valid" THEN [PackageOverride] = "none" AND [CliOverride] = "none" AND [PathBase] = "absent";
+IF [CliOverride] = "conflicting_mode" THEN [ConfigSource] NOT IN {"none", "disabled"};

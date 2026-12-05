@@ -1,0 +1,7 @@
+RuntimeType: u8, u16, i8, bool, char, polymorphic, none
+DstType: u32, i32, alias_word
+CastKind: as_cast, from_call
+Shift: shl0, shl8, shl16
+RhsKind: u8_cast, u8_shl8, lit_1
+
+IF [CastKind] = "from_call" THEN [RuntimeType] IN {"u8", "u16", "bool", "polymorphic", "none"};

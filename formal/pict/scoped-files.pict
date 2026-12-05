@@ -1,0 +1,3 @@
+Scope: root, leaf, both
+Peer: valid, malformed, disabled
+Copy: fresh, warm

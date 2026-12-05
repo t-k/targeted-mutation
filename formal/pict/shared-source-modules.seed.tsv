@@ -1,0 +1,6 @@
+Kind	Visible	Location
+absent	production	top
+raw	production	inline
+path	test-only	inline
+include	production	function
+macro	production	top

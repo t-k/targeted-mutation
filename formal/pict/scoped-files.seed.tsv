@@ -1,0 +1,5 @@
+Scope	Peer	Copy
+leaf	malformed	fresh
+both	malformed	warm
+root	disabled	warm
+leaf	valid	warm

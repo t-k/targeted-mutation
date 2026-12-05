@@ -1,0 +1,5 @@
+Baseline: one,two
+Workers: one,two
+Recheck: serial,none
+Result: pass,timeout,recovered,unable
+IF [Workers] = "one" THEN [Result] in {"pass","timeout"};

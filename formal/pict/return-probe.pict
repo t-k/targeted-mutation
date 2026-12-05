@@ -1,0 +1,4 @@
+Result: Bool, Option
+Callable: Free, Method, Default
+Path: Fallthrough, Return, Question, Macro, Closure, Async, NestedItem, InlineConst
+IF [Path] = "Question" THEN [Result] = "Option";

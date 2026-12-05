@@ -1,0 +1,8 @@
+# Repair cache + non-probe error skip + staging combinations
+StageExternal: none, shorthand_parent, explicit_mapping
+ErrorKind: none, probe_error, include_str_missing, env_missing, mod_missing
+CacheState: miss, hit_exact, hit_stale_partial, corrupt
+SourceChanged: false, true
+
+IF [ErrorKind] = "none" THEN [CacheState] <> "hit_stale_partial";
+IF [SourceChanged] = "true" THEN [CacheState] <> "hit_exact";

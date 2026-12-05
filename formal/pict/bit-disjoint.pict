@@ -1,0 +1,5 @@
+Op: bitor, bitxor, bitor_assign
+IntType: u8, u16, i8, unknown
+LhsShape: shl4, shl2, mask_hi, cast_u8_shl8, plain
+RhsShape: shr4, shr2, mask_lo, lit_low, rem_4, plain
+RuntimeDiffers: same, differs

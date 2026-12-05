@@ -1,0 +1,9 @@
+ConfigSource	PackageOverride	CliOverride	PathBase	Validity
+none	none	none	absent	valid
+auto_root	matching	scalar	relative	valid
+auto_dot_config	none	none	relative	valid
+auto_workspace_parent	matching	conflicting_mode	absolute	valid
+disabled	none	none	absent	valid
+auto_root	none	none	absent	duplicate_candidates
+auto_root	none	none	absent	unknown_key
+explicit	none	none	absent	missing_explicit

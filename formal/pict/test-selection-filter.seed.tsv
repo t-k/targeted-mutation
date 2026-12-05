@@ -1,0 +1,9 @@
+TargetSelector	NameFilter	IncludeExact	ExcludeExact	Ignored
+none	none	none	none	false
+lib	matching_prefix	none	none	false
+test_target_bin	none	none	none	false
+lib	none	unmatched	none	false
+lib	matching_prefix	matching	matching	false
+bins	none	none	none	false
+integration_test	none	none	none	false
+lib	matching_multi	none	none	true

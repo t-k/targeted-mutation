@@ -1,0 +1,6 @@
+Phase: WitnessEval, WitnessDistinguish, AuditRerun, SourceOnly, WorkspaceEarly, WorkspaceMid
+Format: Json, Jsonl, Sarif, Text
+Checkpoint: Off, On
+Signal: SIGTERM, SIGINT
+
+IF [Phase] IN {"WorkspaceEarly", "WorkspaceMid"} THEN [Checkpoint] = "Off";

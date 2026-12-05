@@ -1,0 +1,5 @@
+Text	Break	Ending	Query
+ascii	lf	none	first
+unicode	crlf	newline	boundary
+unicode	lf	none	beyond
+ascii	lf	empty	zero

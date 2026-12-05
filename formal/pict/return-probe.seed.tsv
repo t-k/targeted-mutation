@@ -1,0 +1,5 @@
+Result	Callable	Path
+Bool	Free	Fallthrough
+Bool	Free	Return
+Option	Free	Question
+Option	Default	Macro

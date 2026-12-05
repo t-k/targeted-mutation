@@ -1,0 +1,8 @@
+# Test selection combinations: target flags + filter + exact include/exclude + ignored
+TargetSelector: none, lib, bins, integration_test, test_target_lib, test_target_bin
+NameFilter: none, matching_prefix, matching_multi, unmatched
+IncludeExact: none, matching, unmatched
+ExcludeExact: none, matching
+Ignored: false, true
+
+IF [TargetSelector] = "test_target_bin" THEN [NameFilter] <> "matching_multi";

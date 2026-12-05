@@ -1,0 +1,5 @@
+Stage: BeforeMutants, DuringProbe, DuringSourceOnly, DuringRebuild
+Format: Text, Json, Jsonl, Sarif
+Signal: SIGINT, SIGTERM
+WriteBaseline: Off, On
+Workspace: Single, Multi

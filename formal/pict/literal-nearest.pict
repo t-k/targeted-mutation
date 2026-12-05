@@ -1,0 +1,6 @@
+LitKind: byte_ascii, byte_escape, byte_non_ascii, char_ascii, char_unicode, int, none
+LitSide: rhs, lhs
+CmpOp: eq, ge, lt
+ObsKind: pos_only, neg_only, both_sides, eq_only
+
+IF [LitKind] = "none" THEN [LitSide] = "rhs";

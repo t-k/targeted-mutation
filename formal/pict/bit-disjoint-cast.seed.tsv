@@ -1,0 +1,14 @@
+DstType	SrcType	CastForm	Shift	RhsKind
+u32	u8	as_cast	shl16	u8_shl8
+u32	u8	as_cast	shl8	u8_cast
+u32	u8	as_cast	shl4	u8_cast
+u32	i8	as_cast	shl16	u8_cast
+u32	u8	from_call	shl16	u8_shl8
+u32	u8	nested_cast	shl8	u8_cast
+u32	u8	slice_index	shl16	u8_shl8
+u32	u8	shadowed	shl16	u8_cast
+usize	u8	as_cast	shl8	u8_cast
+i32	u8	as_cast	shl8	u8_cast
+u32	bool	as_cast	shl8	u8_cast
+u32	unknown	as_cast	shl16	u8_cast
+unknown	u8	as_cast	shl16	u8_cast

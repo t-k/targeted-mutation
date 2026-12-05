@@ -1,0 +1,5 @@
+LogicOp: or, and
+ObsShort: false, true
+ObsRhsTrue: false, true
+ObsRhsFalse: false, true
+ObsRhsStarted: false, true

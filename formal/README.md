@@ -20,19 +20,39 @@ Combinatorial covering arrays generated from PICT models (with mandatory seed ro
 |---|---|---|
 | `planner.pict` | 3-way | Comparison operator, observation shape, literal position, and type range (`plan::tests::pict_table`) |
 | `workcopy.pict` | 3-way | Previous file state, user edits, and instrumentation decisions (`driver::tests::work_copy_table`) |
-| `reverts.pict` | 3-way | Diff hunks, test-only edits, and `cfg`-disabled code (`reverts::tests`) |
+| `reverts.pict` | 3-way | Diff hunks, test-only edits, and `cfg`-disabled code (`scope::tests`) |
 | `output-fixture.pict` | 3-way | Staged output fixture ownership and crash recovery (`output_fixture::tests`) |
 | `proptest_persistence.pict` | 3-way | Proptest persistence suppression policy (`driver::tests::proptest_persistence_policy_matches_pict_table`) |
 | `slice_ends.pict` | 2-way | Sequence receiver shapes and observed lengths (`tests/e2e.rs::slice_end_table`) |
 | `unpinned_calls.pict` | 2-way | Test call contexts, argument shapes, and function kinds (`witness::assertions::tests::pict_table`) |
 | `output-destinations.pict` | 2-way | Staged output fixture destination conflicts (`output_fixture::tests`) |
-| `dogfooding.pict` | 2-way | Suppression and exclusion matrix (`tests/e2e.rs`) |
+| `dogfooding.pict` | 2-way | Suppression and exclusion matrix (`tests/dogfooding_improvements.rs`) |
 | `report_evaluation.pict` | 2-way | Report evaluation and exit code matrix (`report::tests`, `tests`) |
 | `weakened_audit.pict` | 2-way | `--since` weakened-test precheck, production-diff boundary, interruption, and summary formatting (`tests/weakened_audit.rs`) |
+| `return-probe.pict` | 3-way | Return-value probes by result type, callable kind, and return path (`tests/return_probe.rs`) |
+| `campaign-phases.pict` | 3-way | Baseline and mutant worker counts, recheck mode, and the resulting phase plan (`driver::tests`) |
+| `timeout-baseline.pict` | 3-way | Timeout diagnostics by explicit limit, baseline state, and test selection (`driver::tests`) |
+| `bit-disjoint.pict` | 2-way | Disjoint-bit operator equivalence by operator, integer type, and operand shapes (`instrument::tests`) |
+| `bit-disjoint-cast.pict` | 2-way | Disjoint-bit detection through casts, shifts, and right-hand side kinds (`instrument::tests`) |
+| `runtime-cast-disjoint.pict` | 2-way | Runtime-typed cast probes for disjoint-bit operands (`instrument::tests`) |
+| `logic-swap.pict` | 2-way | `&&`/`||` swap planning from short-circuit observations (`plan::tests`) |
+| `literal-nearest.pict` | 2-way | Nearest-value wording by literal kind, side, operator, and observation (`report::tests`) |
+| `config-file.pict` | 2-way | Config source, package override, CLI override, path base, and validity (`config::tests`) |
+| `repair-cache.pict` | 2-way | Repair cache by staged externals, error kind, cache state, and source change (`driver::tests`) |
+| `repair-reuse.pict` | 2-way | Repair reuse by cache presence, opt-out, and on-disk state (`driver::tests`) |
+| `test-selection-filter.pict` | 2-way | Target selectors, name filters, exact includes/excludes, and ignored tests (`driver::tests`) |
+| `workcopy-compare.pict` | 2-way | Work copy content comparison by size, relation, and read outcome (`driver::tests`) |
+| `scoped-files.pict` | 2-way | File scope, sibling files, and copy mode (`tests/e2e.rs`) |
+| `shared-source-modules.pict` | 2-way | Module kinds, visibility, and location for sources shared between targets (`modules::tests`) |
+| `source-positions.pict` | 2-way | Line/column lookup over text shapes, line breaks, and endings (`scope::tests`) |
+| `dogfooding_v020.pict` | 2-way | Interruption by stage, format, signal, baseline writing, and workspace mode (`tests/dogfooding_v020.rs`) |
+| `dogfooding_v020_1.pict` | 2-way | Interruption by phase, format, checkpoint, and signal (`tests/dogfooding_v020_1.rs`) |
 
 ```sh
 pict formal/pict/planner.pict /o:3 /e:formal/pict/planner.seed.tsv > tests/data/planner.pict.tsv
 ```
+
+Each table under `tests/data` is exactly what its model generates at the order given above, with the seed rows passed by `/e:`. A few later models are kept beside their tables as `tests/data/<name>.pict` with `<name>.seed.tsv` (pairwise). `tests/data/probe-lowering.pict.tsv` and `tests/data/probe-v14.pict.tsv` are maintained by hand: their models were not kept.
 
 ## TLA+ models (`formal/tla/`)
 
@@ -56,7 +76,8 @@ pict formal/pict/planner.pict /o:3 /e:formal/pict/planner.seed.tsv > tests/data/
 | `WeakenedPrecheck.tla` | Lazy earlier-test precheck, `SavedExecutable` preservation, build-count bound (`<=` baseline builds), pure-test-failure exit gating, and SIGINT survivor accounting |
 
 ```sh
-java -jar tla2tools.jar -config formal/tla/Leftovers.cfg formal/tla/Leftovers.tla
+# -metadir keeps TLC's states/ directory out of the repository.
+java -cp tla2tools.jar tlc2.TLC -metadir "$(mktemp -d)" -config formal/tla/Leftovers.cfg formal/tla/Leftovers.tla
 ```
 
 ## Property tests (`tests/properties.rs`)

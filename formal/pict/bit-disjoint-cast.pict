@@ -1,0 +1,10 @@
+DstType: u16, u32, i32, usize, unknown
+SrcType: u8, u16, i8, bool, unknown
+CastForm: as_cast, from_call, nested_cast, slice_index, shadowed
+Shift: shl8, shl16, shl4
+RhsKind: u8_cast, u8_shl8, mask_lo, plain
+
+IF [CastForm] = "from_call" THEN [DstType] <> "unknown" AND [SrcType] <> "unknown";
+IF [CastForm] = "nested_cast" THEN [SrcType] IN {"u8", "i8"};
+IF [CastForm] = "slice_index" THEN [SrcType] IN {"u8", "u16", "i8"};
+IF [CastForm] = "shadowed" THEN [SrcType] = "u8";
