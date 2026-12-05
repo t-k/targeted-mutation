@@ -4480,7 +4480,7 @@ impl Counting {
 #[test]
 fn a_guard_of_unequal_operands_counts_for_primitive_operands_only() {
     let mut guarded_rows = 0;
-    for row in include_str!("../../tests/data/unequal-guard.pict.tsv")
+    for row in include_str!("../../tests/data/unequal_guard.pict.tsv")
         .lines()
         .skip(1)
     {

@@ -52,6 +52,9 @@ Combinatorial covering arrays generated from PICT models (with mandatory seed ro
 | `markdown_escaping.pict` | 2-way | Markup payloads from analysed source in each Markdown report field and mode (`report::tests::markdown_escaping_pict_table`) |
 | `config_package_sections.pict` | 2-way | `[package.<name>]` sections against workspace members by config location (`config::tests::package_sections_pict_table`) |
 | `since_changes.pict` | 2-way | Where a change lies (plain module, macro-declared module, include, submodule, untracked) × inherited git environment × diff configuration under `--since` (`tests/since_changes.rs`) |
+| `abs_overflow.pict` | 3-way | `iN::MIN.abs()` and its mutant by integer width, value class, overflow checks and debug assertions (`tests/runtime_process.rs`) |
+| `unequal_guard.pict` | 3-way | Which operand types let a `!=` guard drop the equal case of an inner comparison (`instrument::tests`) |
+| `source_rebuild.pict` | 2-way | Whether a source mutant's build compiled it: timestamp granularity, clock steps, previous file content and cargo's fresh flag (`driver::tests`) |
 
 ```sh
 pict formal/pict/planner.pict /o:3 /e:formal/pict/planner.seed.tsv > tests/data/planner.pict.tsv
@@ -72,14 +75,16 @@ Each table under `tests/data` is exactly what its model generates at the order g
 | `TargetCoverage.tla` | Uncompiled source targets remain unevaluated and mutated files are restored before recording verdicts |
 | `OutputFixture.tla` | Unowned output preservation and ownership journaling across interruptions |
 | `WorkLock.tla` | Exclusive cross-process work-directory locking and legacy sentinel isolation |
-| `InterruptReap.tla` | Cooperative SIGINT scheduling stop, bounded-grace SIGTERM→SIGKILL worker reaping, and follow-on work-lock reacquisition |
-| `Leftovers.tla` | Subreaper/PID-1 orphan sweeping (`is_left_candidate`) never stops active sibling children and always drains leftovers |
+| `InterruptReap.tla` | Cooperative stop on SIGINT, SIGTERM, SIGHUP and SIGQUIT (an inherited ignore stays ignored), bounded-grace SIGTERM→SIGKILL worker reaping, and follow-on work-lock reacquisition |
+| `Leftovers.tla` | Only holders of the run's locked description are stopped, never a process that merely opened the mark file; without the system's report of lock holders nobody is stopped; subreaper/PID-1 orphan sweeping (`is_left_candidate`) and draining of leftovers |
 | `NextestStop.tla` | Process-group reaping before publishing test verdicts |
 | `WorkspaceRun.tla` | Multi-package workspace scheduling and isolated member error handling |
 | `TestPoll.tla` | Incremental test output polling and timeout termination |
 | `PositionWitness.tla`, `CompoundWitness.tla`, `SharedWitness.tla` | Witness discovery, verification ordering, and shared-build binary preservation |
 | `WeakenedPrecheck.tla` | Lazy earlier-test precheck, `SavedExecutable` preservation, build-count bound (`<=` baseline builds), pure-test-failure exit gating, and SIGINT survivor accounting |
 | `SinceDiff.tla` | `--since`: REV resolved to one commit once, the diff taken once, hunks undone only in the text they were computed from, and no changed file left silently unevaluated |
+| `SourceRebuild.tla` | A verdict is recorded only for a binary built from this mutant's source, under coarse timestamps and clock steps; otherwise the mutant is not evaluated |
+| `ProbeReentrancy.tla` | A probe entered while the runtime is already working on the same thread (a global allocator, initialisation, recording) takes the original path, records nothing, and never deadlocks |
 
 ```sh
 # -metadir keeps TLC's states/ directory out of the repository.

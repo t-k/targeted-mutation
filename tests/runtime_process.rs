@@ -256,7 +256,7 @@ fn abs_of_the_least_value_differs_from_its_mutant_in_every_profile() {
     const DIFFERS: &str = "2";
     let dir = work_dir("abs-overflow");
     let mut built = std::collections::HashMap::new();
-    for row in include_str!("data/abs-overflow.pict.tsv").lines().skip(1) {
+    for row in include_str!("data/abs_overflow.pict.tsv").lines().skip(1) {
         let fields: Vec<&str> = row.trim_end().split('\t').collect();
         let [width, value, overflow_checks, debug_assertions] = fields.as_slice() else {
             panic!("bad PICT row: {row}");
