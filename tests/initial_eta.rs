@@ -113,3 +113,58 @@ fn e2e_initial_eta_emits_for_probe_and_source_only_and_respects_quiet() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn e2e_unmatched_lines_fails_before_creating_work_dir() {
+    let dir = temp_crate("unmatched-lines");
+    let work_dir = dir.join("should-not-exist-work");
+    let work_dir_str = work_dir.to_string_lossy().into_owned();
+
+    let (code, _, stderr) = run_tmt(
+        &dir,
+        &[
+            "--work-dir",
+            &work_dir_str,
+            "--lines",
+            "src/does_not_exist.rs:1",
+            "--quiet",
+        ],
+    );
+    assert_eq!(code, 1, "stderr:\n{stderr}");
+    assert!(
+        stderr.contains("did not match any file"),
+        "expected unmatched-file diagnostic, stderr:\n{stderr}"
+    );
+    assert!(
+        !work_dir.exists(),
+        "unmatched --lines should fail before creating work_dir: {}",
+        work_dir.display()
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn e2e_initial_eta_skips_fully_cached_checkpoint_resume() {
+    let dir = temp_crate("checkpoint-resume");
+    let work_dir = dir.join("work");
+    let work_dir_str = work_dir.to_string_lossy().into_owned();
+
+    // First run populates the checkpoint and emits the initial ETA.
+    let (code, _, stderr1) = run_tmt(&dir, &["--checkpoint", "--work-dir", &work_dir_str]);
+    assert_eq!(code, 0, "stderr1:\n{stderr1}");
+    assert!(
+        find_estimate_line(&stderr1, "mutant(s)").is_some(),
+        "expected initial ETA on first checkpoint run, stderr1:\n{stderr1}"
+    );
+
+    // Second run with the same checkpoint has 0 uncached mutants -> no initial ETA.
+    let (code, _, stderr2) = run_tmt(&dir, &["--checkpoint", "--work-dir", &work_dir_str]);
+    assert_eq!(code, 0, "stderr2:\n{stderr2}");
+    assert!(
+        !stderr2.contains("tmt: evaluating "),
+        "expected no initial ETA when all mutants are cached, stderr2:\n{stderr2}"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}

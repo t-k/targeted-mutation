@@ -37,6 +37,17 @@ pub(crate) fn format_approx_duration(duration: Duration) -> String {
     }
 }
 
+fn div_duration_usize(duration: Duration, divisor: usize) -> Duration {
+    let divisor = divisor.max(1);
+    if let Ok(d) = u32::try_from(divisor) {
+        return duration / d;
+    }
+    let total_nanos =
+        u128::from(duration.as_secs()) * 1_000_000_000 + u128::from(duration.subsec_nanos());
+    let q = total_nanos / (divisor as u128);
+    Duration::new((q / 1_000_000_000) as u64, (q % 1_000_000_000) as u32)
+}
+
 /// Formats the initial evaluation estimate emitted before running a batch of mutants.
 ///
 /// `total_work` is the estimated aggregate serial work across all `total` mutants
@@ -56,7 +67,7 @@ pub(crate) fn format_initial_estimate(
         return None;
     }
     let effective_jobs = jobs.max(1).min(total);
-    let est = total_work.div_f64(effective_jobs as f64);
+    let est = div_duration_usize(total_work, effective_jobs);
     Some(format!(
         "evaluating {total} {label} (jobs={effective_jobs}, baseline build={}, test={}, est. ~{})...",
         format_measured_duration(baseline_build),
@@ -390,6 +401,26 @@ mod tests {
             "1h0m"
         );
         assert_eq!(format_approx_duration(Duration::from_secs(3925)), "1h5m");
+    }
+
+    #[test]
+    fn initial_estimate_handles_duration_max_without_panicking() {
+        let msg = format_initial_estimate(
+            true,
+            "mutant(s)",
+            1,
+            1,
+            Duration::from_secs(2),
+            Duration::from_secs(3),
+            Duration::MAX,
+        )
+        .expect("non-empty estimate");
+        assert!(
+            msg.starts_with(
+                "evaluating 1 mutant(s) (jobs=1, baseline build=2.0s, test=3.0s, est. ~"
+            )
+        );
+        assert!(msg.ends_with(")..."));
     }
 
     #[test]

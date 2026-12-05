@@ -888,6 +888,18 @@ fn run_package_inner(
         .or_else(|| package.targets.iter().find(|t| is_kind(t, &["bin"])))
         .ok_or_else(|| anyhow!("package `{}` has no lib or bin target", package.name))?;
 
+    let package_orig_dir = package
+        .manifest_path
+        .parent()
+        .expect("manifest has a parent");
+    let scope = requested_scope(
+        options,
+        &metadata.workspace_root,
+        package_orig_dir,
+        &package.name,
+        batch.is_some(),
+    )?;
+
     // 2. Copy the workspace.
     let PreparedWorkCopy {
         workspace,
@@ -932,17 +944,6 @@ fn run_package_inner(
         }
     }
     let paths = source_graph(roots, &copy, |path| state.original(path, &workspace))?;
-    let package_orig_dir = package
-        .manifest_path
-        .parent()
-        .expect("manifest has a parent");
-    let scope = requested_scope(
-        options,
-        &workspace,
-        package_orig_dir,
-        &package.name,
-        batch.is_some(),
-    )?;
     let since_hunks = match options.since.as_deref() {
         Some(revision) if !options.list && options.shard.is_none() => {
             scope::hunks(&since_diff(&workspace, revision)?)
@@ -2874,14 +2875,6 @@ fn run_package_inner(
         .binaries
         .iter()
         .fold(Duration::ZERO, |acc, b| acc.saturating_add(b.baseline));
-    let probe_work = |batch: &[Job], binaries: &[TestBinary]| -> Duration {
-        batch.iter().fold(Duration::ZERO, |acc, job| {
-            let job_time = job.tests.iter().fold(Duration::ZERO, |sum, (bin, _)| {
-                sum.saturating_add(binaries.get(*bin).map_or(Duration::ZERO, |b| b.baseline))
-            });
-            acc.saturating_add(job_time)
-        })
-    };
     let source_work = |count: usize| -> Duration {
         baseline_build
             .saturating_add(baseline_test)
@@ -3469,19 +3462,49 @@ fn run_package_inner(
         .collect();
     let mut beyond_slots: Vec<Option<JobResult>> = vec![None; beyond_order.len()];
 
+    let emit_probe_estimate =
+        |batch: &[Job], cp: Option<&crate::checkpoint::Phase<'_>>, label: &str| -> Result<()> {
+            if !options.progress {
+                return Ok(());
+            }
+            let mut remaining = 0usize;
+            let mut total_work = Duration::ZERO;
+            for (idx, job) in batch.iter().enumerate() {
+                let cached = cp
+                    .map(|phase| phase.get::<JobResult>(idx))
+                    .transpose()?
+                    .flatten()
+                    .filter(|r| !r.unable);
+                if cached.is_none() {
+                    remaining += 1;
+                    let job_time = job.tests.iter().fold(Duration::ZERO, |sum, (bin, _)| {
+                        sum.saturating_add(
+                            session
+                                .binaries
+                                .get(*bin)
+                                .map_or(Duration::ZERO, |b| b.baseline),
+                        )
+                    });
+                    total_work = total_work.saturating_add(job_time);
+                }
+            }
+            if let Some(msg) = progress::format_initial_estimate(
+                true,
+                label,
+                remaining,
+                options.jobs,
+                baseline_build,
+                baseline_test,
+                total_work,
+            ) {
+                session.note(&msg);
+            }
+            Ok(())
+        };
+
     if beyond_order.is_empty() {
-        if let Some(msg) = progress::format_initial_estimate(
-            options.progress,
-            "mutant(s)",
-            jobs.len(),
-            options.jobs,
-            baseline_build,
-            baseline_test,
-            probe_work(&jobs, &session.binaries),
-        ) {
-            session.note(&msg);
-        }
         let probe_checkpoint = probe_phase("probe", &jobs)?;
+        emit_probe_estimate(&jobs, probe_checkpoint.as_ref(), "mutant(s)")?;
         results = session.run_jobs(&jobs, options.jobs, "mutants", probe_checkpoint.as_ref())?;
         if crate::interrupt::is_interrupted() {
             report.interrupted = true;
@@ -3505,18 +3528,8 @@ fn run_package_inner(
                     tests: jobs[j].tests.clone(),
                 })
                 .collect();
-            if let Some(msg) = progress::format_initial_estimate(
-                options.progress,
-                "scoped mutant(s)",
-                scoped_jobs.len(),
-                options.jobs,
-                baseline_build,
-                baseline_test,
-                probe_work(&scoped_jobs, &session.binaries),
-            ) {
-                session.note(&msg);
-            }
             let scoped_cp = probe_phase("probe", &scoped_jobs)?;
+            emit_probe_estimate(&scoped_jobs, scoped_cp.as_ref(), "scoped mutant(s)")?;
             let scoped_results = session.run_jobs(
                 &scoped_jobs,
                 options.jobs,
@@ -3541,18 +3554,12 @@ fn run_package_inner(
                     tests: jobs[j].tests.clone(),
                 })
                 .collect();
-            if let Some(msg) = progress::format_initial_estimate(
-                options.progress,
-                "unchanged mutant(s)",
-                beyond_jobs.len(),
-                options.jobs,
-                baseline_build,
-                baseline_test,
-                probe_work(&beyond_jobs, &session.binaries),
-            ) {
-                session.note(&msg);
-            }
             let beyond_cp = probe_phase("probe_beyond", &beyond_jobs)?;
+            emit_probe_estimate(
+                &beyond_jobs,
+                beyond_cp.as_ref(),
+                "unchanged mutant(s) against current tests",
+            )?;
 
             if !can_preserve_binaries {
                 session.run_jobs_resumable(
@@ -4431,16 +4438,28 @@ fn run_package_inner(
         } else {
             None
         };
-        if let Some(msg) = progress::format_initial_estimate(
-            options.progress,
-            "source mutant(s)",
-            built.len(),
-            1,
-            baseline_build,
-            baseline_test,
-            source_work(built.len()),
-        ) {
-            session.note(&msg);
+        if options.progress {
+            let mut remaining = 0usize;
+            for (index, (_, _, _, twin)) in built.iter().enumerate() {
+                let cached = match (source_checkpoint.as_ref(), source_cp_index[index]) {
+                    (Some(phase), Some(ci)) => phase.get::<Option<Outcome>>(ci)?,
+                    _ => None,
+                };
+                if twin.is_some() || cached.is_none() {
+                    remaining += 1;
+                }
+            }
+            if let Some(msg) = progress::format_initial_estimate(
+                true,
+                "source mutant(s)",
+                remaining,
+                1,
+                baseline_build,
+                baseline_test,
+                source_work(remaining),
+            ) {
+                session.note(&msg);
+            }
         }
         let instrumented = |file: &SourceFile, text: &str, suffix: &str| {
             if file.path == root_file {
@@ -5294,16 +5313,30 @@ fn run_package_inner(
             let mut survivors = vec![];
             let mut claimed = BTreeSet::new();
             let mut witness_loop_interrupted = false;
-            if let Some(msg) = progress::format_initial_estimate(
-                options.progress,
-                "source witness mutant(s)",
-                witness_candidates.len(),
-                1,
-                baseline_build,
-                baseline_test,
-                source_work(witness_candidates.len()),
-            ) {
-                session.note(&msg);
+            if options.progress {
+                let mut remaining = 0usize;
+                for index in 0..witness_candidates.len() {
+                    let cached = witness_checkpoint
+                        .as_ref()
+                        .map(|phase| phase.get::<WitnessTrial>(index))
+                        .transpose()?
+                        .flatten();
+                    if cached.is_none() {
+                        remaining += 1;
+                    }
+                }
+                let label = format!("source witness mutant(s) in {}", file.display);
+                if let Some(msg) = progress::format_initial_estimate(
+                    true,
+                    &label,
+                    remaining,
+                    1,
+                    baseline_build,
+                    baseline_test,
+                    source_work(remaining),
+                ) {
+                    session.note(&msg);
+                }
             }
             progress::track(
                 options.progress,
