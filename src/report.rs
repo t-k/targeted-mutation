@@ -799,6 +799,12 @@ pub struct Report {
     /// Of those, the mutants of code that is not part of this build (another target's
     /// file, or a `cfg` the features turn off).
     pub mutants_not_compiled: usize,
+    /// Builds of a mutant, a change undone (`--since`) or a witness that ended without
+    /// the compiler judging the code: stopped at their time limit, killed, failed in
+    /// cargo, or answered with a binary of other source even after the retry. Their
+    /// mutants are among `mutants_not_evaluated`, and the run cannot pass.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub failed_builds: usize,
     pub mutants_run: usize,
     pub mutants_killed: usize,
     /// Killed mutants that were stopped by the timeout (typically an endless loop).
@@ -861,6 +867,7 @@ impl Default for Report {
             mutants_not_built: 0,
             mutants_not_evaluated: 0,
             mutants_not_compiled: 0,
+            failed_builds: 0,
             mutants_run: 0,
             mutants_killed: 0,
             mutants_timed_out: 0,
@@ -4929,7 +4936,7 @@ fn g(s: &str) -> Option<&str> {
         let header = lines.next().expect("header");
         assert_eq!(
             header,
-            "sites\tmutants_run\tskipped_entries\tskipped_sites\tunparseable_source\tmutants_not_built\tmutants_not_evaluated\tunconfirmed_timeouts\tsource_only_timeout\thas_gaps\tsource_only\tchange_not_evaluated"
+            "sites\tmutants_run\tskipped_entries\tskipped_sites\tunparseable_source\tmutants_not_built\tmutants_not_evaluated\tunconfirmed_timeouts\tsource_only_timeout\thas_gaps\tsource_only\tchange_not_evaluated\tfailed_builds"
         );
         let dummy = || Location {
             file: "src/lib.rs".into(),
@@ -4942,8 +4949,9 @@ fn g(s: &str) -> Option<&str> {
         for line in lines.filter(|line| !line.trim().is_empty()) {
             rows += 1;
             let cols: Vec<&str> = line.split('\t').collect();
-            assert_eq!(cols.len(), 12, "row: {line}");
+            assert_eq!(cols.len(), 13, "row: {line}");
             let change_not_evaluated = cols[11] == "true";
+            let failed_builds = usize::from(cols[12] == "nonzero");
             let mut skipped = if cols[4] == "true" {
                 vec![SkippedSite::new(
                     dummy(),
@@ -4987,6 +4995,7 @@ fn g(s: &str) -> Option<&str> {
                 // evaluated; `cols[6]` is about mutants.
                 mutants_not_evaluated: usize::from(cols[6] == "nonzero")
                     + usize::from(change_not_evaluated),
+                failed_builds,
                 timeout_rechecks: TimeoutRechecks {
                     first_pass: usize::from(cols[7] == "nonzero"),
                     unconfirmed: usize::from(cols[7] == "nonzero"),
@@ -6280,6 +6289,7 @@ fn g(s: &str) -> Option<&str> {
             mutants_not_built: 0,
             mutants_not_evaluated: 0,
             mutants_not_compiled: 0,
+            failed_builds: 0,
             mutants_run: 3,
             mutants_killed: 2,
             mutants_timed_out: 0,

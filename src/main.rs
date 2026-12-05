@@ -1291,7 +1291,10 @@ fn main() -> ExitCode {
 }
 
 fn incomplete_source_run(result: &report::Report) -> bool {
-    result.timeout_rechecks.unconfirmed > 0
+    // A build of a mutant, a change undone or a witness that ended without a verdict,
+    // in every mode: the other mutants being run as probes does not make up for it.
+    result.failed_builds > 0
+        || result.timeout_rechecks.unconfirmed > 0
         || result.weakened_checks.as_ref().is_some_and(|wc| {
             wc.skipped_reason
                 .is_some_and(report::WeakenedSkipReason::is_baseline_failure)
@@ -2362,8 +2365,9 @@ mod tests {
         };
         for line in lines.filter(|line| !line.trim().is_empty()) {
             let cols: Vec<&str> = line.split('\t').collect();
-            assert_eq!(cols.len(), 12, "row: {line}");
+            assert_eq!(cols.len(), 13, "row: {line}");
             let change_not_evaluated = cols[11] == "true";
+            let failed_builds = usize::from(cols[12] == "nonzero");
             let mut skipped = if cols[4] == "true" {
                 vec![report::SkippedSite {
                     at: dummy(),
@@ -2405,6 +2409,7 @@ mod tests {
                 // evaluated; `cols[6]` is about mutants.
                 mutants_not_evaluated: usize::from(cols[6] == "nonzero")
                     + usize::from(change_not_evaluated),
+                failed_builds,
                 timeout_rechecks: report::TimeoutRechecks {
                     first_pass: usize::from(cols[7] == "nonzero"),
                     unconfirmed: usize::from(cols[7] == "nonzero"),
@@ -2448,7 +2453,10 @@ mod tests {
                 }
                 other => panic!("unexpected mutants_run value: {other}"),
             };
+            // A build that failed without a verdict keeps any run from passing, with
+            // probes or without.
             let expected = if cols[7] == "nonzero"
+                || failed_builds > 0
                 || (cols[10] == "true" && (source_only_timeout || cols[6] == "nonzero"))
             {
                 (3, "incomplete_evaluation")
