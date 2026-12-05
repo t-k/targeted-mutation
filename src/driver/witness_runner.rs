@@ -209,6 +209,19 @@ impl SavedExecutable {
         Self::copy_from_with_counter(exe, &NEXT)
     }
 
+    /// Atomically restores this saved executable back onto `dest` (preserving `dest`'s exact
+    /// path and filename via a temporary sibling + `rename`).
+    pub(super) fn restore_to(&self, dest: &Path) -> Result<()> {
+        let tmp = Self::copy_from(&self.path)?;
+        let staged = tmp.path.clone();
+        std::mem::forget(tmp);
+        if let Err(err) = fs::rename(&staged, dest) {
+            let _ = fs::remove_file(&staged);
+            return Err(err).with_context(|| format!("restoring executable {}", dest.display()));
+        }
+        Ok(())
+    }
+
     pub(super) fn copy_from_with_counter(
         exe: &Path,
         next: &std::sync::atomic::AtomicUsize,

@@ -125,6 +125,59 @@ impl WorkCopy {
         fs::write(path, content).with_context(|| format!("writing {}", path.display()))
     }
 
+    /// Writes a temporary file inside the working copy (such as a deleted `#[cfg(test)]`
+    /// module restored for `<REV>` comparison), creating missing parent directories inside
+    /// `self.root` after recording the path in `.tmt-written`.
+    pub(super) fn write_creating_dirs(&self, path: &Path, content: &str) -> Result<()> {
+        let root_canon = self.root.canonicalize()?;
+        let normalized = normalize(path);
+        if !normalized.starts_with(&self.root) && !normalized.starts_with(&root_canon) {
+            bail!(
+                "refusing to write outside the working copy: {}",
+                path.display()
+            );
+        }
+        if let Some(parent) = normalized.parent() {
+            let mut existing = parent;
+            while !existing.exists() {
+                let Some(up) = existing.parent() else {
+                    bail!(
+                        "refusing to write outside the working copy: {}",
+                        path.display()
+                    );
+                };
+                existing = up;
+            }
+            if !existing.canonicalize()?.starts_with(&root_canon) {
+                bail!(
+                    "refusing to write outside the working copy: {}",
+                    path.display()
+                );
+            }
+            self.record(&normalized)?;
+            fs::create_dir_all(parent)
+                .with_context(|| format!("creating directory {}", parent.display()))?;
+        }
+        self.write(&normalized, content)
+    }
+
+    /// Removes a temporary file inside the working copy if it exists.
+    pub(super) fn remove_if_exists(&self, path: &Path) -> Result<()> {
+        let root_canon = self.root.canonicalize()?;
+        let normalized = normalize(path);
+        if !normalized.starts_with(&self.root) && !normalized.starts_with(&root_canon) {
+            bail!(
+                "refusing to remove outside the working copy: {}",
+                path.display()
+            );
+        }
+        if fs::symlink_metadata(&normalized).is_ok() {
+            fs::remove_file(&normalized)
+                .with_context(|| format!("removing {}", normalized.display()))?;
+        }
+        Ok(())
+    }
+
     pub(super) fn record(&self, path: &Path) -> Result<()> {
         self.written.borrow_mut().insert(path.to_path_buf());
         if self.logged.borrow().contains(path) {
@@ -836,7 +889,9 @@ pub(super) fn copy_git_visible(
 #[derive(Default)]
 pub(super) struct ModuleOwners {
     pub(super) production: BTreeSet<PathBuf>,
+    pub(super) non_test: BTreeSet<PathBuf>,
     pub(super) consumers: BTreeSet<PathBuf>,
+    pub(super) raw_included: bool,
 }
 
 pub(super) fn source_graph(
@@ -844,25 +899,31 @@ pub(super) fn source_graph(
     copy: &Path,
     original: impl FnMut(&Path) -> Result<Option<String>>,
 ) -> Result<BTreeMap<PathBuf, ModuleOwners>> {
-    let mut files = source_graph_all(roots, copy, original)?;
+    let mut files = source_graph_with_non_test(
+        roots.into_iter().map(|(root, prod)| (root, prod, prod)),
+        copy,
+        |path| path.is_file(),
+        original,
+    )?;
     files.retain(|_, owners| !owners.production.is_empty());
     Ok(files)
 }
 
-pub(super) fn source_graph_all(
-    roots: impl IntoIterator<Item = (PathBuf, bool)>,
+pub(super) fn source_graph_with_non_test(
+    roots: impl IntoIterator<Item = (PathBuf, bool, bool)>,
     copy: &Path,
+    exists: impl Fn(&Path) -> bool,
     mut original: impl FnMut(&Path) -> Result<Option<String>>,
 ) -> Result<BTreeMap<PathBuf, ModuleOwners>> {
     use std::collections::{VecDeque, btree_map::Entry};
     let mut files: BTreeMap<PathBuf, ModuleOwners> = BTreeMap::new();
     let mut edges = BTreeMap::new();
-    for (root, production) in roots {
+    for (root, production, non_test_root) in roots {
         let directory = root.parent().expect("Cargo target directory").to_path_buf();
-        let mut pending = VecDeque::from([(root.clone(), directory, production)]);
+        let mut pending = VecDeque::from([(root.clone(), directory, production, non_test_root)]);
         let mut seen = HashSet::new();
-        while let Some((path, directory, active)) = pending.pop_front() {
-            if !seen.insert((path.clone(), directory.clone(), active)) {
+        while let Some((path, directory, active, non_test_active)) = pending.pop_front() {
+            if !seen.insert((path.clone(), directory.clone(), active, non_test_active)) {
                 continue;
             }
             // A file can resolve relative modules differently as a target root or a module.
@@ -878,8 +939,14 @@ pub(super) fn source_graph_all(
                                     .paths
                                     .iter()
                                     .map(|path| normalize(path))
-                                    .find(|path| path.starts_with(copy) && path.is_file())?;
-                                Some((file, normalize(&module.directory), module.production))
+                                    .find(|path| path.starts_with(copy) && exists(path))?;
+                                Some((
+                                    file,
+                                    normalize(&module.directory),
+                                    module.production,
+                                    module.non_test,
+                                    module.is_module,
+                                ))
                             })
                             .collect::<Vec<_>>()
                     });
@@ -894,9 +961,24 @@ pub(super) fn source_graph_all(
             if active {
                 record.production.insert(root.clone());
             }
-            pending.extend(children.iter().map(|(child, directory, production)| {
-                (child.clone(), directory.clone(), active && *production)
-            }));
+            if non_test_active {
+                record.non_test.insert(root.clone());
+            }
+            for (child, child_dir, mod_prod, mod_non_test, is_mod) in children {
+                if *is_mod {
+                    pending.push_back((
+                        child.clone(),
+                        child_dir.clone(),
+                        active && *mod_prod,
+                        non_test_active && *mod_non_test,
+                    ));
+                } else if non_test_active && *mod_non_test {
+                    let child_record = files.entry(child.clone()).or_default();
+                    child_record.consumers.insert(root.clone());
+                    child_record.non_test.insert(root.clone());
+                    child_record.raw_included = true;
+                }
+            }
         }
     }
     Ok(files)

@@ -12,11 +12,20 @@ use crate::instrument::{cfg_possible_without_test, is_skipped, is_test_only};
 pub(crate) struct Module {
     pub(crate) paths: Vec<PathBuf>,
     pub(crate) directory: PathBuf,
+    /// Eligible for mutation instrumentation (`!is_skipped && !is_test_only`, and an actual module/`include!`).
     pub(crate) production: bool,
+    /// Referenced by non-test compilation (`!is_test_only`, including `#[mutants::skip]` modules and `include_str!`/`include_bytes!`).
+    pub(crate) non_test: bool,
+    /// True for `mod` and `include!` (whose contents can declare further Rust submodules); false for `include_str!`/`include_bytes!`.
+    pub(crate) is_module: bool,
 }
 
 fn production(attrs: &[Attribute]) -> bool {
     !is_skipped(attrs) && !is_test_only(attrs)
+}
+
+fn non_test(attrs: &[Attribute]) -> bool {
+    !is_test_only(attrs)
 }
 
 pub(crate) fn external(source: &str, file: &Path, directory: &Path) -> Vec<Module> {
@@ -33,15 +42,19 @@ pub(crate) fn external(source: &str, file: &Path, directory: &Path) -> Vec<Modul
         inline: Vec<PathBuf>,
         directory: &'a Path,
         active: bool,
+        non_test_active: bool,
         result: Vec<Module>,
     }
 
     impl Modules<'_> {
         fn visit_in(&mut self, attrs: &[Attribute], child: impl FnOnce(&mut Self)) {
-            let previous = self.active;
+            let prev_active = self.active;
+            let prev_non_test = self.non_test_active;
             self.active &= production(attrs);
+            self.non_test_active &= non_test(attrs);
             child(self);
-            self.active = previous;
+            self.active = prev_active;
+            self.non_test_active = prev_non_test;
         }
     }
 
@@ -53,7 +66,7 @@ pub(crate) fn external(source: &str, file: &Path, directory: &Path) -> Vec<Modul
         };
     }
 
-    impl<'ast> Visit<'ast> for Modules<'_> {
+    impl<'ast> Visit<'ast> for Modules<'ast> {
         visit_with_attrs!(visit_item_const, ItemConst);
         visit_with_attrs!(visit_item_fn, ItemFn);
         visit_with_attrs!(visit_item_impl, ItemImpl);
@@ -64,6 +77,11 @@ pub(crate) fn external(source: &str, file: &Path, directory: &Path) -> Vec<Modul
         visit_with_attrs!(visit_impl_item_fn, ImplItemFn);
         visit_with_attrs!(visit_trait_item_const, TraitItemConst);
         visit_with_attrs!(visit_trait_item_fn, TraitItemFn);
+        visit_with_attrs!(visit_stmt_macro, StmtMacro);
+        visit_with_attrs!(visit_expr_macro, ExprMacro);
+        visit_with_attrs!(visit_local, Local);
+        visit_with_attrs!(visit_arm, Arm);
+        visit_with_attrs!(visit_field_value, FieldValue);
 
         fn visit_item_mod(&mut self, node: &'ast syn::ItemMod) {
             let mut alternatives = Vec::new();
@@ -79,15 +97,18 @@ pub(crate) fn external(source: &str, file: &Path, directory: &Path) -> Vec<Modul
             }
             let name = node.ident.unraw().to_string();
             self.visit_in(&node.attrs, |finder| {
-                for (named, production) in alternatives {
+                for (named, alt_non_test) in alternatives {
                     if node.content.is_some() {
                         finder
                             .inline
                             .push(named.unwrap_or_else(|| PathBuf::from(&name)));
                         let active = finder.active;
-                        finder.active &= production;
+                        let non_test_active = finder.non_test_active;
+                        finder.active &= alt_non_test;
+                        finder.non_test_active &= alt_non_test;
                         visit::visit_item_mod(finder, node);
                         finder.active = active;
+                        finder.non_test_active = non_test_active;
                         finder.inline.pop();
                         continue;
                     }
@@ -115,7 +136,9 @@ pub(crate) fn external(source: &str, file: &Path, directory: &Path) -> Vec<Modul
                     finder.result.push(Module {
                         paths,
                         directory,
-                        production: finder.active && production,
+                        production: finder.active && alt_non_test,
+                        non_test: finder.non_test_active && alt_non_test,
+                        is_module: true,
                     });
                 }
             });
@@ -131,6 +154,26 @@ pub(crate) fn external(source: &str, file: &Path, directory: &Path) -> Vec<Modul
                     paths: vec![file],
                     directory,
                     production: self.active,
+                    non_test: self.non_test_active,
+                    is_module: true,
+                });
+            } else if (node.path.is_ident("include_str") || node.path.is_ident("include_bytes"))
+                && let Ok(lit) = node.parse_body_with(
+                    |input: syn::parse::ParseStream<'_>| -> syn::Result<LitStr> {
+                        let s: LitStr = input.parse()?;
+                        let _ = input.parse::<Token![,]>();
+                        Ok(s)
+                    },
+                )
+            {
+                let file = self.file_dir.join(lit.value());
+                let directory = file.parent().unwrap_or(self.file_dir).to_path_buf();
+                self.result.push(Module {
+                    paths: vec![file],
+                    directory,
+                    production: false,
+                    non_test: self.non_test_active,
+                    is_module: false,
                 });
             }
         }
@@ -141,6 +184,7 @@ pub(crate) fn external(source: &str, file: &Path, directory: &Path) -> Vec<Modul
         inline: vec![],
         directory,
         active: production(&parsed.attrs),
+        non_test_active: non_test(&parsed.attrs),
         result: vec![],
     };
     modules.visit_file(&parsed);
@@ -311,4 +355,17 @@ fn attributes_decide_which_files_a_module_has_and_which_are_production() {
             .collect();
         assert_eq!(edges, expected, "{source}");
     }
+
+    // `#[mutants::skip]` disables instrumentation (`production == false`) while keeping
+    // `non_test == true` (`is_module == true`), and `include_str!`/`include_bytes!` track
+    // `non_test` (`is_module == false`) unless gated by `#[cfg(test)]`.
+    let skip_edges = external(
+        "#[mutants::skip] mod child;\npub const A: &str = include_str!(\"helpers.rs\");\n#[cfg(test)] const B: &[u8] = include_bytes!(\"test_only.bin\");",
+        Path::new("src/lib.rs"),
+        Path::new("src"),
+    );
+    assert_eq!(skip_edges.len(), 3);
+    assert!(!skip_edges[0].production && skip_edges[0].non_test && skip_edges[0].is_module);
+    assert!(!skip_edges[1].production && skip_edges[1].non_test && !skip_edges[1].is_module);
+    assert!(!skip_edges[2].production && !skip_edges[2].non_test && !skip_edges[2].is_module);
 }

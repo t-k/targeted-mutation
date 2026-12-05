@@ -943,6 +943,262 @@ fn run_package_inner(
         &package.name,
         batch.is_some(),
     )?;
+    let since_hunks = match options.since.as_deref() {
+        Some(revision) if !options.list && options.shard.is_none() => {
+            scope::hunks(&since_diff(&workspace, revision)?)
+        }
+        _ => vec![],
+    };
+    let mut curr_test_only_copy_files: HashSet<PathBuf> = HashSet::new();
+    let mut rev_test_only_copy_files: HashSet<PathBuf> = HashSet::new();
+    let mut raw_included_copy_files: HashSet<PathBuf> = HashSet::new();
+    let mut pure_test_only_copy_files: HashSet<PathBuf> = HashSet::new();
+    let mut integration_test_copy_files: HashSet<PathBuf> = HashSet::new();
+    let mut earlier_test_modules: Vec<(PathBuf, Option<String>, Option<String>)> = Vec::new();
+    let mut external_unit_tests_changed = false;
+    let mut rev_diff_info: Option<(PathBuf, BTreeMap<String, char>)> = None;
+
+    if let Some(revision) = options.since.as_deref()
+        && !options.list
+        && options.shard.is_none()
+    {
+        let (git_top, diff_statuses) = rev_diff_statuses(&workspace, revision)?;
+        let mut curr_ws_roots: BTreeMap<PathBuf, (bool, bool)> = BTreeMap::new();
+        for owner in &metadata.packages {
+            for target in &owner.targets {
+                let prod = owner.name == package.name && target.is_production();
+                let non_test = !target.kind.iter().all(|k| k == "test");
+                if let Ok(path) = in_copy(&target.src_path)
+                    && path.is_file()
+                {
+                    let entry = curr_ws_roots.entry(path).or_insert((false, false));
+                    entry.0 |= prod;
+                    entry.1 |= non_test;
+                }
+            }
+        }
+        let curr_integration_roots: HashSet<PathBuf> = test_packages
+            .iter()
+            .flat_map(|pkg| &pkg.targets)
+            .filter(|t| t.is_integration_test())
+            .filter_map(|t| in_copy(&t.src_path).ok())
+            .collect();
+        let curr_ws_graph = source_graph_with_non_test(
+            curr_ws_roots
+                .iter()
+                .map(|(p, &(prod, non_test))| (p.clone(), prod, non_test)),
+            &copy,
+            |p| p.is_file(),
+            |path| state.original(path, &workspace),
+        )?;
+
+        let rev_blob_cache: RefCell<BTreeMap<PathBuf, Option<String>>> =
+            RefCell::new(BTreeMap::new());
+        let git_rel_of_copy = |copy_path: &Path| -> Option<String> {
+            let ws_rel = copy_path.strip_prefix(&copy).ok()?;
+            let full = workspace.join(ws_rel);
+            let git_rel = full.strip_prefix(&git_top).ok()?;
+            Some(git_rel.to_string_lossy().replace('\\', "/"))
+        };
+        let rev_original = |copy_path: &Path| -> Result<Option<String>> {
+            if let Some(cached) = rev_blob_cache.borrow().get(copy_path) {
+                return Ok(cached.clone());
+            }
+            let Some(git_rel) = git_rel_of_copy(copy_path) else {
+                return Ok(None);
+            };
+            let val = match diff_statuses.get(&git_rel).copied() {
+                Some('A') => None,
+                Some(_) => git_show_at_rev(&git_top, revision, &git_rel)?,
+                None => {
+                    if copy_path.is_file() {
+                        state.original(copy_path, &workspace)?
+                    } else {
+                        None
+                    }
+                }
+            };
+            rev_blob_cache
+                .borrow_mut()
+                .insert(copy_path.to_path_buf(), val.clone());
+            Ok(val)
+        };
+        let rev_exists = |copy_path: &Path| -> bool {
+            let Some(git_rel) = git_rel_of_copy(copy_path) else {
+                return false;
+            };
+            match diff_statuses.get(&git_rel).copied() {
+                Some('A') => false,
+                Some(_) => rev_original(copy_path).ok().flatten().is_some(),
+                None => copy_path.is_file(),
+            }
+        };
+
+        let mut rev_ws_roots: BTreeMap<PathBuf, (bool, bool)> = BTreeMap::new();
+        let mut rev_integration_roots: HashSet<PathBuf> = curr_integration_roots.clone();
+        for owner in &metadata.packages {
+            for target in &owner.targets {
+                let prod = owner.name == package.name && target.is_production();
+                let non_test = !target.kind.iter().all(|k| k == "test");
+                if let Ok(path) = in_copy(&target.src_path)
+                    && rev_exists(&path)
+                {
+                    let entry = rev_ws_roots.entry(path).or_insert((false, false));
+                    entry.0 |= prod;
+                    entry.1 |= non_test;
+                }
+            }
+            // Include deleted auto-discovered integration tests (`<pkg>/tests/<name>.rs` or
+            // `<pkg>/tests/<name>/main.rs`) when the package's `Cargo.toml` was not modified.
+            let manifest_git_rel = owner.manifest_path.canonicalize().ok().and_then(|m| {
+                m.strip_prefix(&git_top)
+                    .ok()
+                    .map(|p| p.to_string_lossy().replace('\\', "/"))
+            });
+            let manifest_unchanged = manifest_git_rel
+                .as_deref()
+                .is_some_and(|rel| !diff_statuses.contains_key(rel));
+            if manifest_unchanged
+                && let Some(pkg_dir) = owner.manifest_path.parent()
+                && let Ok(copy_pkg_dir) = in_copy(pkg_dir)
+            {
+                let copy_tests_dir = copy_pkg_dir.join("tests");
+                let is_test_pkg = test_packages.iter().any(|tp| tp.name == owner.name);
+                for (git_rel, &st) in &diff_statuses {
+                    if st != 'D' || !git_rel.ends_with(".rs") {
+                        continue;
+                    }
+                    let full = git_top.join(git_rel);
+                    let Ok(ws_rel) = full.strip_prefix(&workspace) else {
+                        continue;
+                    };
+                    let copy_path = normalize(&copy.join(ws_rel));
+                    let Ok(under_tests) = copy_path.strip_prefix(&copy_tests_dir) else {
+                        continue;
+                    };
+                    let comps: Vec<_> = under_tests.components().collect();
+                    let is_autodiscovered_it = comps.len() == 1
+                        || (comps.len() == 2
+                            && copy_path.file_name().is_some_and(|n| n == "main.rs"));
+                    if is_autodiscovered_it && rev_exists(&copy_path) {
+                        rev_ws_roots
+                            .entry(copy_path.clone())
+                            .or_insert((false, false));
+                        if is_test_pkg {
+                            rev_integration_roots.insert(copy_path);
+                        }
+                    }
+                }
+            }
+        }
+        let rev_ws_graph = source_graph_with_non_test(
+            rev_ws_roots
+                .iter()
+                .map(|(p, &(prod, non_test))| (p.clone(), prod, non_test)),
+            &copy,
+            rev_exists,
+            rev_original,
+        )?;
+
+        for (path, owners) in &curr_ws_graph {
+            if owners.raw_included {
+                raw_included_copy_files.insert(path.clone());
+            }
+            let rel_str = path
+                .strip_prefix(&copy)
+                .unwrap_or(path)
+                .to_string_lossy()
+                .into_owned();
+            let of_file: Vec<scope::Hunk> = since_hunks
+                .iter()
+                .filter(|h| h.file == rel_str)
+                .cloned()
+                .collect();
+            if owners.non_test.is_empty() {
+                curr_test_only_copy_files.insert(path.clone());
+                if owners
+                    .consumers
+                    .iter()
+                    .any(|c| curr_integration_roots.contains(c))
+                {
+                    integration_test_copy_files.insert(path.clone());
+                }
+            } else if !owners.raw_included
+                && !of_file.is_empty()
+                && let Some(orig) = state.original(path, &workspace)?
+                && reverts::changes(&orig, &of_file).is_empty()
+                && reverts::mixed(&orig, &of_file) == 0
+            {
+                pure_test_only_copy_files.insert(path.clone());
+            }
+        }
+        for (path, owners) in &rev_ws_graph {
+            if owners.non_test.is_empty() {
+                rev_test_only_copy_files.insert(path.clone());
+                if owners
+                    .consumers
+                    .iter()
+                    .any(|c| rev_integration_roots.contains(c))
+                {
+                    integration_test_copy_files.insert(path.clone());
+                }
+            }
+        }
+
+        // Collect all external `#[cfg(test)]` modules of `root_file` (current or `<REV>`)
+        // that are not referenced by current non-test production code.
+        let mut candidate_unit_test_mods: BTreeSet<PathBuf> = BTreeSet::new();
+        for (path, owners) in &curr_ws_graph {
+            if owners.non_test.is_empty() && owners.consumers.contains(&root_file) {
+                candidate_unit_test_mods.insert(path.clone());
+            }
+        }
+        for (path, owners) in &rev_ws_graph {
+            let used_by_curr_non_test = curr_ws_graph
+                .get(path)
+                .is_some_and(|co| !co.non_test.is_empty());
+            if !used_by_curr_non_test
+                && owners.non_test.is_empty()
+                && owners.consumers.contains(&root_file)
+            {
+                candidate_unit_test_mods.insert(path.clone());
+            }
+        }
+        for path in candidate_unit_test_mods {
+            let curr_text = if path.is_file() {
+                state.original(&path, &workspace)?
+            } else {
+                None
+            };
+            let rev_text = rev_original(&path)?;
+            if curr_text != rev_text {
+                let rel_str = path
+                    .strip_prefix(&copy)
+                    .unwrap_or(&path)
+                    .to_string_lossy()
+                    .into_owned();
+                let of_file: Vec<scope::Hunk> = since_hunks
+                    .iter()
+                    .filter(|h| h.file == rel_str)
+                    .cloned()
+                    .collect();
+                let meaningful_change = match (&curr_text, &rev_text) {
+                    (Some(curr), Some(_)) if !of_file.is_empty() => {
+                        !reverts::changes(curr, &of_file).is_empty()
+                            || !reverts::test_hunks(curr, &of_file).is_empty()
+                            || reverts::mixed(curr, &of_file) > 0
+                    }
+                    _ => true,
+                };
+                if meaningful_change {
+                    external_unit_tests_changed = true;
+                }
+                earlier_test_modules.push((path, curr_text, rev_text));
+            }
+        }
+        rev_diff_info = Some((git_top, diff_statuses));
+    }
+
     let mut skipped = vec![];
     let mut files = vec![];
     let mut excluded_any = false;
@@ -966,7 +1222,9 @@ fn run_package_inner(
             let relative = path.strip_prefix(&copy).unwrap_or(&path).to_string_lossy();
             scope.touches(&relative, 1, usize::MAX)
         });
-        if !selected_file && path != root_file {
+        let keep_for_external_unit_tests =
+            external_unit_tests_changed && owners.production.contains(&root_file);
+        if !selected_file && path != root_file && !keep_for_external_unit_tests {
             continue;
         }
         match instrument::parse_source(&original) {
@@ -1063,14 +1321,7 @@ fn run_package_inner(
 
     // Where the tests of a file changed and nothing else says so, the whole program of
     // the file is looked at: what they found out before and let through now is theirs.
-    let since_hunks = match options.since.as_deref() {
-        Some(revision) if !options.list && options.shard.is_none() => {
-            scope::hunks(&since_diff(&workspace, revision)?)
-        }
-        _ => vec![],
-    };
     let mut tests_changed: Vec<(PathBuf, Vec<scope::Hunk>)> = vec![];
-    let mut pure_test_only_copy_files: HashSet<PathBuf> = HashSet::new();
     let mut saw_skipped_test_hunks = false;
     // Files with a change that is tried undone: they are looked at even with no site.
     let mut undo_paths: HashSet<PathBuf> = HashSet::new();
@@ -1097,7 +1348,11 @@ fn run_package_inner(
                 .collect();
             let changes_count = reverts::changes(&file.original, &of_file).len();
             let mixed_count = reverts::mixed(&file.original, &of_file);
-            if !of_file.is_empty() && changes_count == 0 && mixed_count == 0 {
+            if !raw_included_copy_files.contains(&file.path)
+                && !of_file.is_empty()
+                && changes_count == 0
+                && mixed_count == 0
+            {
                 pure_test_only_copy_files.insert(file.path.clone());
             }
             if options.rebuild || options.source_only {
@@ -1108,7 +1363,9 @@ fn run_package_inner(
                 not_built_reverts += changes_count;
             }
             let of_tests = reverts::test_hunks(&file.original, &of_file);
-            if of_tests.is_empty() {
+            let file_tests_changed = !of_tests.is_empty()
+                || (external_unit_tests_changed && file.owners.contains(&root_file));
+            if !file_tests_changed {
                 file.sites.retain(in_scope);
             } else if !options.weakened_tests || options.source_only {
                 if file
@@ -1127,7 +1384,9 @@ fn run_package_inner(
                         .filter(|site| !in_scope(site))
                         .map(|site| (file.path.clone(), site.start, site.end)),
                 );
-                tests_changed.push((file.path.clone(), of_tests));
+                if !of_tests.is_empty() {
+                    tests_changed.push((file.path.clone(), of_tests));
+                }
             }
             file.rebuild_sites.retain(in_scope);
         }
@@ -1184,90 +1443,10 @@ fn run_package_inner(
         .filter(|candidate| !candidate.existing)
         .count();
 
-    let mut test_only_copy_files: HashSet<PathBuf> = HashSet::new();
-    let mut integration_test_copy_files: HashSet<PathBuf> = HashSet::new();
-    let mut earlier_test_modules: Vec<(PathBuf, String, String)> = Vec::new();
-    let mut earlier_test_modules_valid = true;
-    if options.since.is_some() && !options.list {
-        let mut ws_roots = BTreeMap::new();
-        for owner in &metadata.packages {
-            for target in &owner.targets {
-                let non_test = !target.kind.iter().all(|k| k == "test");
-                if let Ok(path) = in_copy(&target.src_path)
-                    && path.is_file()
-                {
-                    let entry = ws_roots.entry(path).or_insert(false);
-                    *entry |= non_test;
-                }
-            }
-        }
-        let integration_roots: HashSet<PathBuf> = test_packages
-            .iter()
-            .flat_map(|pkg| &pkg.targets)
-            .filter(|t| t.is_integration_test())
-            .filter_map(|t| in_copy(&t.src_path).ok())
-            .collect();
-        let ws_graph = source_graph_all(ws_roots, &copy, |path| state.original(path, &workspace))?;
-        for (path, owners) in ws_graph {
-            let rel_str = path
-                .strip_prefix(&copy)
-                .unwrap_or(&path)
-                .to_string_lossy()
-                .into_owned();
-            let of_file: Vec<scope::Hunk> = since_hunks
-                .iter()
-                .filter(|h| h.file == rel_str)
-                .cloned()
-                .collect();
-            if owners.production.is_empty() {
-                test_only_copy_files.insert(path.clone());
-                if owners
-                    .consumers
-                    .iter()
-                    .any(|c| integration_roots.contains(c))
-                {
-                    integration_test_copy_files.insert(path.clone());
-                }
-                if !tests_changed.is_empty()
-                    && owners.consumers.contains(&root_file)
-                    && !of_file.is_empty()
-                {
-                    if let Some(orig) = state.original(&path, &workspace)? {
-                        let mut places: Vec<((usize, usize), &str)> = of_file
-                            .iter()
-                            .map(|hunk| (scope::range_of(&orig, hunk), hunk.old.as_str()))
-                            .collect();
-                        places.sort_by_key(|((from, _), _)| std::cmp::Reverse(*from));
-                        let mut restored = orig.clone();
-                        let mut ok = true;
-                        for ((from, to), old) in places {
-                            if from > to || to > restored.len() {
-                                ok = false;
-                                break;
-                            }
-                            restored.replace_range(from..to, old);
-                        }
-                        if ok {
-                            earlier_test_modules.push((path, orig, restored));
-                        } else {
-                            earlier_test_modules_valid = false;
-                        }
-                    } else {
-                        earlier_test_modules_valid = false;
-                    }
-                }
-            } else if !of_file.is_empty()
-                && !pure_test_only_copy_files.contains(&path)
-                && let Some(orig) = state.original(&path, &workspace)?
-                && reverts::changes(&orig, &of_file).is_empty()
-                && reverts::mixed(&orig, &of_file) == 0
-            {
-                pure_test_only_copy_files.insert(path);
-            }
-        }
-    }
-    let has_production_changes = match options.since.as_deref() {
-        Some(revision) if !tests_changed.is_empty() && !options.list => {
+    let has_production_changes = match &rev_diff_info {
+        Some((git_top, diff_statuses))
+            if (!tests_changed.is_empty() || external_unit_tests_changed) && !options.list =>
+        {
             let mut ignore_dirs: Vec<&Path> = vec![&work, &metadata.target_directory];
             if let Some(b) = batch {
                 ignore_dirs.push(b.work);
@@ -1276,16 +1455,18 @@ fn run_package_inner(
                 &workspace,
                 &copy,
                 &ignore_dirs,
-                revision,
+                git_top,
+                diff_statuses,
                 &pure_test_only_copy_files,
-                &test_only_copy_files,
+                &curr_test_only_copy_files,
+                &rev_test_only_copy_files,
             )?
         }
         _ => true,
     };
     let unassessed_test_changes: Vec<String> = if let Some(revision) = options.since.as_deref()
         && !options.list
-        && options.weakened_tests
+        && options.shard.is_none()
     {
         since_changed_files(&workspace, revision)?
             .into_iter()
@@ -2878,8 +3059,10 @@ fn run_package_inner(
         }
     };
     let build_earlier_sources = || -> Option<Vec<(&SourceFile, String)>> {
-        if !earlier_test_modules_valid {
-            return None;
+        for (_, _, rev_text) in &earlier_test_modules {
+            if let Some(src) = rev_text {
+                instrument::parse_source(src).ok()?;
+            }
         }
         tests_changed
             .iter()
@@ -3063,7 +3246,10 @@ fn run_package_inner(
             state.write(&file.path, &format!("{text}{}", suffix_for(file)))?;
         }
         for (path, _, earlier_text) in &earlier_test_modules {
-            state.write(path, earlier_text)?;
+            match earlier_text {
+                Some(text) => state.write_creating_dirs(path, text)?,
+                None => state.remove_if_exists(path)?,
+            }
         }
         Ok(())
     };
@@ -3076,7 +3262,10 @@ fn run_package_inner(
             )?;
         }
         for (path, current_text, _) in &earlier_test_modules {
-            state.write(path, current_text)?;
+            match current_text {
+                Some(text) => state.write_creating_dirs(path, text)?,
+                None => state.remove_if_exists(path)?,
+            }
         }
         Ok(())
     };
@@ -3237,36 +3426,20 @@ fn run_package_inner(
                 if !report.interrupted && has_asked_survivor(&beyond_slots) {
                     if let Some(earlier) = build_earlier_sources() {
                         let need_saved_current = beyond_slots.iter().any(Option::is_none);
-                        let mut saved_map: BTreeMap<PathBuf, Arc<SavedExecutable>> =
+                        let mut current_saved_map: BTreeMap<PathBuf, SavedExecutable> =
                             BTreeMap::new();
-                        let preserved_session = if need_saved_current {
+                        if need_saved_current {
                             for bin in &session.binaries {
                                 if let Some(exe) = bin.runner.executable()
-                                    && !saved_map.contains_key(exe)
+                                    && !current_saved_map.contains_key(exe)
                                 {
-                                    saved_map.insert(
+                                    current_saved_map.insert(
                                         exe.to_path_buf(),
-                                        Arc::new(SavedExecutable::copy_from(exe)?),
+                                        SavedExecutable::copy_from(exe)?,
                                     );
                                 }
                             }
-                            Some(Session {
-                                progress: options.progress,
-                                serial_timeout_rechecks: options.serial_timeout_rechecks,
-                                package_dir: session.package_dir.clone(),
-                                binaries: session
-                                    .binaries
-                                    .iter()
-                                    .map(|b| {
-                                        let exe =
-                                            b.runner.executable().expect("checked executable");
-                                        b.with_executable(saved_map[exe].path.clone())
-                                    })
-                                    .collect(),
-                            })
-                        } else {
-                            None
-                        };
+                        }
 
                         let precheck_and_compare = (|| -> Result<()> {
                             write_earlier_sources(&earlier)?;
@@ -3288,7 +3461,7 @@ fn run_package_inner(
                                     "no earlier tests matched the requested test selection: skipping weakened-test checks",
                                 );
                                 weakened_skip_reason =
-                                    Some(report::WeakenedSkipReason::IncompatiblePreviousTests);
+                                    Some(report::WeakenedSkipReason::NoMatchingPreviousTests);
                                 return Ok(());
                             }
                             let all_earlier: Vec<&TestBinary> =
@@ -3315,13 +3488,29 @@ fn run_package_inner(
                                 return Ok(());
                             }
 
-                            // Earlier tests built and passed baseline! Restore current sources in
-                            // the work copy (0 extra builds) while finishing remaining `beyond`
-                            // jobs against the preserved current binaries, then switch sources
-                            // back to `earlier` before running `earlier_session`.
-                            if let Some(curr_session) = &preserved_session {
+                            // Earlier tests built and passed baseline! If unstarted `beyond` jobs
+                            // remain, save `earlier_session` binaries, restore current sources AND
+                            // current binaries back onto their exact original `<exe>` paths (so
+                            // `current_exe()` and `--test-wrapper` see identical paths), finish
+                            // remaining `beyond` jobs, then restore `earlier` sources and binaries.
+                            let mut earlier_saved_map: BTreeMap<PathBuf, SavedExecutable> =
+                                BTreeMap::new();
+                            if need_saved_current {
+                                for bin in &earlier_session.binaries {
+                                    if let Some(exe) = bin.runner.executable()
+                                        && !earlier_saved_map.contains_key(exe)
+                                    {
+                                        earlier_saved_map.insert(
+                                            exe.to_path_buf(),
+                                            SavedExecutable::copy_from(exe)?,
+                                        );
+                                    }
+                                }
                                 write_current_sources(&earlier)?;
-                                curr_session.run_jobs_resumable(
+                                for (exe, saved) in &current_saved_map {
+                                    saved.restore_to(exe)?;
+                                }
+                                session.run_jobs_resumable(
                                     &beyond_jobs,
                                     &mut beyond_slots,
                                     options.jobs,
@@ -3335,9 +3524,13 @@ fn run_package_inner(
                                 report.interrupted = true;
                                 return Ok(());
                             }
-                            if preserved_session.is_some() {
+                            if need_saved_current {
                                 write_earlier_sources(&earlier)?;
+                                for (exe, saved) in &earlier_saved_map {
+                                    saved.restore_to(exe)?;
+                                }
                             }
+                            drop(earlier_saved_map);
 
                             let asked_positions: Vec<usize> = (0..beyond_order.len())
                                 .filter(|&pos| {
@@ -3372,6 +3565,7 @@ fn run_package_inner(
                                 None,
                             )?;
                             for (&pos, res) in asked_positions.iter().zip(again) {
+                                report.timeout_rechecks.include(&res);
                                 let orig = beyond_order[pos];
                                 let verdict = if res.unable || res.unconfirmed_timeout {
                                     EarlierVerdict::Unknown
@@ -3390,8 +3584,7 @@ fn run_package_inner(
                             Ok(())
                         })();
 
-                        drop(preserved_session);
-                        drop(saved_map);
+                        drop(current_saved_map);
                         restore_current_after_earlier(&earlier, &mut report.interrupted)?;
                         match precheck_and_compare {
                             Ok(()) => {}
@@ -3417,7 +3610,10 @@ fn run_package_inner(
             }
 
             if !report.interrupted
-                && beyond_slots.iter().all(Option::is_some)
+                && beyond_slots.iter().all(|slot| {
+                    slot.as_ref()
+                        .is_some_and(|r| !r.unable && !r.unconfirmed_timeout)
+                })
                 && let Some(phase) = beyond_cp.as_ref()
             {
                 phase.finish_if_complete()?;
@@ -3495,8 +3691,11 @@ fn run_package_inner(
                     }
                     let earlier_session = build_earlier_session(&build_out)?;
                     if earlier_session.binaries.is_empty() && selection.is_narrowing() {
+                        session.note(
+                            "no earlier tests matched the requested test selection: skipping weakened-test checks",
+                        );
                         weakened_skip_reason =
-                            Some(report::WeakenedSkipReason::IncompatiblePreviousTests);
+                            Some(report::WeakenedSkipReason::NoMatchingPreviousTests);
                         return Ok(None);
                     }
                     let all: Vec<&TestBinary> = earlier_session.binaries.iter().collect();
@@ -3535,6 +3734,7 @@ fn run_package_inner(
                 match attempted {
                     Ok(Some(again)) => {
                         for (job, result) in asked.iter().zip(again) {
+                            report.timeout_rechecks.include(&result);
                             let verdict = if result.unable || result.unconfirmed_timeout {
                                 EarlierVerdict::Unknown
                             } else if result.survived.is_none() {
@@ -3651,7 +3851,7 @@ fn run_package_inner(
                 beyond_evaluated += 1;
                 if r.survived.is_none() {
                     beyond_killed += 1;
-                } else if report.interrupted
+                } else if (report.interrupted || weakened_skip_reason.is_none())
                     && !redundant_beyond_jobs.contains(&orig)
                     && !compared_earlier_jobs.contains(&orig)
                 {

@@ -315,6 +315,7 @@ fn pict_weakened_audit_summary_reconciles_across_all_formats() {
                         WeakenedSkipReason::IncompatiblePreviousTests => {
                             "incompatible_previous_tests"
                         }
+                        WeakenedSkipReason::NoMatchingPreviousTests => "no_matching_previous_tests",
                         WeakenedSkipReason::PreviousTestsFailed => "previous_tests_failed",
                         WeakenedSkipReason::PreviousTestsTimedOut => "previous_tests_timed_out",
                         WeakenedSkipReason::PreviousTestsUnable => "previous_tests_unable",
@@ -1967,6 +1968,589 @@ fn assert_json_reconciles(json: &Value) {
         assert!(killed - wc_killed <= run - eval, "{json:#}");
         let beyond_survived = eval - wc_killed;
         assert!(wc_pending <= beyond_survived, "{json:#}");
-        assert!(wc_weakened + wc_suppressed <= beyond_survived, "{json:#}");
+        assert!(
+            wc_weakened + wc_suppressed + wc_pending <= beyond_survived,
+            "{json:#}"
+        );
+    }
+}
+
+#[test]
+fn round2_external_test_module_alone_deleted_renamed_and_deleted_integration() {
+    // 1. External `#[cfg(test)] mod helpers;` (`src/helpers/sub.rs`) edited ALONE without touching
+    // `src/lib.rs`: weakening assertion in `src/helpers/sub.rs` must expand `beyond` on `src/lib.rs`,
+    // restore `src/helpers/sub.rs`, and detect `[weakened]` (exit 2)!
+    let dir = temp_crate(
+        "weakened-ext-mod-alone",
+        r#"pub fn gate(x: i32) -> bool {
+    x >= 10
+}
+
+#[cfg(test)]
+mod helpers;
+"#,
+    );
+    fs::create_dir_all(dir.join("src/helpers")).unwrap();
+    fs::write(dir.join("src/helpers/mod.rs"), "pub mod sub;\n").unwrap();
+    fs::write(
+        dir.join("src/helpers/sub.rs"),
+        r#"#[test]
+fn check_gate() {
+    assert!(crate::gate(10));
+    assert!(!crate::gate(9));
+}
+"#,
+    )
+    .unwrap();
+    fs::create_dir_all(dir.join("tests")).unwrap();
+    fs::write(
+        dir.join("tests/old_it.rs"),
+        "#[test]\nfn it() { assert!(weakened_ext_mod_alone::gate(15)); }\n",
+    )
+    .unwrap();
+    git(&dir, &["add", "-A"]);
+    git(
+        &dir,
+        &[
+            "commit",
+            "-q",
+            "-m",
+            "add nested cfg(test) module and integration test",
+        ],
+    );
+    let base = git(&dir, &["rev-parse", "HEAD"]);
+
+    // Edit ONLY `src/helpers/sub.rs` (`gate(10)` -> `gate(20)`), leaving `src/lib.rs` untouched!
+    fs::write(
+        dir.join("src/helpers/sub.rs"),
+        r#"#[test]
+fn check_gate() {
+    assert!(crate::gate(20));
+    assert!(!crate::gate(9));
+}
+"#,
+    )
+    .unwrap();
+    let r_alone = tmt(
+        &dir,
+        &["--since", &base, "--json", "--quiet", "--no-effects"],
+    );
+    assert_eq!(
+        r_alone.code, 2,
+        "stderr: {}\nstdout: {}",
+        r_alone.stderr, r_alone.stdout
+    );
+    let j_alone: Value = serde_json::from_str(&r_alone.stdout).unwrap();
+    assert_json_reconciles(&j_alone);
+    assert_eq!(j_alone["weakened_checks"]["weakened"], 1, "{j_alone:#}");
+    assert_eq!(j_alone["findings"][0]["code"], "x >= 10", "{j_alone:#}");
+
+    // 2. Rename/delete external `#[cfg(test)] mod helpers;` (`src/helpers/` deleted completely,
+    // replaced by `#[cfg(test)] mod test_utils;` in `src/test_utils.rs` with weakened assertion)
+    // AND delete `tests/old_it.rs`:
+    // `<REV>` comparison must recreate `src/helpers/mod.rs` + `src/helpers/sub.rs`, detect
+    // `[weakened]`, clean up `src/helpers/` afterwards, AND report deleted `tests/old_it.rs` in
+    // `unassessed_test_changes` (even under `--no-weakened-tests`)!
+    fs::remove_dir_all(dir.join("src/helpers")).unwrap();
+    fs::remove_file(dir.join("tests/old_it.rs")).unwrap();
+    fs::write(
+        dir.join("src/lib.rs"),
+        r#"pub fn gate(x: i32) -> bool {
+    x >= 10
+}
+
+#[cfg(test)]
+mod test_utils;
+"#,
+    )
+    .unwrap();
+    fs::write(
+        dir.join("src/test_utils.rs"),
+        r#"#[test]
+fn check_gate() {
+    assert!(crate::gate(20));
+    assert!(!crate::gate(9));
+}
+"#,
+    )
+    .unwrap();
+
+    let r_renamed = tmt(
+        &dir,
+        &["--since", &base, "--json", "--quiet", "--no-effects"],
+    );
+    assert_eq!(
+        r_renamed.code, 2,
+        "stderr: {}\nstdout: {}",
+        r_renamed.stderr, r_renamed.stdout
+    );
+    let j_renamed: Value = serde_json::from_str(&r_renamed.stdout).unwrap();
+    assert_json_reconciles(&j_renamed);
+    assert_eq!(j_renamed["weakened_checks"]["weakened"], 1, "{j_renamed:#}");
+    assert_eq!(
+        j_renamed["unassessed_test_changes"],
+        serde_json::json!(["tests/old_it.rs"]),
+        "{j_renamed:#}"
+    );
+
+    let r_no_weak = tmt(
+        &dir,
+        &[
+            "--since",
+            &base,
+            "--no-weakened-tests",
+            "--json",
+            "--quiet",
+            "--no-effects",
+        ],
+    );
+    assert_eq!(r_no_weak.code, 0, "stderr: {}", r_no_weak.stderr);
+    let j_no_weak: Value = serde_json::from_str(&r_no_weak.stdout).unwrap();
+    assert_eq!(
+        j_no_weak["unassessed_test_changes"],
+        serde_json::json!(["tests/old_it.rs"]),
+        "{j_no_weak:#}"
+    );
+
+    // 3. External `#[cfg(test)] mod helpers;` failing at `<REV>` and fixed in `src/helpers.rs` ALONE
+    // (without touching `src/lib.rs`, zero production changes) must report `previous_tests_failed` (exit 3)!
+    let dir_fail = temp_crate(
+        "weakened-ext-mod-fail-alone",
+        r#"pub fn gate(x: i32) -> bool {
+    x >= 10
+}
+
+#[cfg(test)]
+mod helpers;
+"#,
+    );
+    fs::write(
+        dir_fail.join("src/helpers.rs"),
+        r#"#[test]
+fn broken_at_rev() {
+    assert!(false);
+    assert!(crate::gate(20));
+}
+"#,
+    )
+    .unwrap();
+    git(&dir_fail, &["add", "-A"]);
+    git(&dir_fail, &["commit", "-q", "-m", "broken helper at rev"]);
+    let base_fail = git(&dir_fail, &["rev-parse", "HEAD"]);
+
+    fs::write(
+        dir_fail.join("src/helpers.rs"),
+        r#"#[test]
+fn broken_at_rev() {
+    assert!(crate::gate(20));
+    assert!(!crate::gate(5));
+}
+"#,
+    )
+    .unwrap();
+    let r_fail = tmt(
+        &dir_fail,
+        &["--since", &base_fail, "--json", "--quiet", "--no-effects"],
+    );
+    assert_eq!(
+        r_fail.code, 3,
+        "stderr: {}\nstdout: {}",
+        r_fail.stderr, r_fail.stdout
+    );
+    let j_fail: Value = serde_json::from_str(&r_fail.stdout).unwrap();
+    assert_eq!(
+        j_fail["weakened_checks"]["skipped_reason"], "previous_tests_failed",
+        "{j_fail:#}"
+    );
+}
+
+#[test]
+fn round2_mutants_skip_module_and_include_str_rs_not_treated_as_test_only() {
+    let dir = temp_crate(
+        "weakened-skip-and-includestr",
+        r#"#[cfg_attr(any(), mutants::skip)]
+pub mod generated;
+
+#[cfg(test)]
+mod helpers;
+
+pub fn embedded_helper_source() -> &'static str {
+    include_str!("helpers.rs")
+}
+
+pub fn gate(x: i32) -> bool {
+    x >= 10
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn t() {
+        assert_eq!(generated::ver(), 1);
+        assert!(embedded_helper_source().contains("REV_HELPER_V1"));
+        assert!(gate(10));
+        assert!(!gate(9));
+    }
+}
+"#,
+    );
+    fs::write(dir.join("src/generated.rs"), "pub fn ver() -> i32 { 1 }\n").unwrap();
+    fs::write(
+        dir.join("src/helpers.rs"),
+        "// REV_HELPER_V1\npub fn tag() -> i32 { 1 }\n",
+    )
+    .unwrap();
+    git(&dir, &["add", "-A"]);
+    git(&dir, &["commit", "-q", "-m", "base"]);
+    let base = git(&dir, &["rev-parse", "HEAD"]);
+
+    // Case 1: Change `#[mutants::skip] pub mod generated;` (`1` -> `2`) + update inline test so old
+    // inline test fails on `generated::ver() == 1`. Must classify as `incompatible_previous_tests` (exit 0)!
+    fs::write(dir.join("src/generated.rs"), "pub fn ver() -> i32 { 2 }\n").unwrap();
+    fs::write(
+        dir.join("src/lib.rs"),
+        fs::read_to_string(dir.join("src/lib.rs"))
+            .unwrap()
+            .replace(
+                "assert_eq!(generated::ver(), 1);",
+                "assert_eq!(generated::ver(), 2);",
+            )
+            .replace("assert!(gate(10));", "assert!(gate(20));"),
+    )
+    .unwrap();
+    let r1 = tmt(
+        &dir,
+        &["--since", &base, "--json", "--quiet", "--no-effects"],
+    );
+    assert_eq!(r1.code, 0, "stderr: {}\nstdout: {}", r1.stderr, r1.stdout);
+    let j1: Value = serde_json::from_str(&r1.stdout).unwrap();
+    assert_eq!(
+        j1["weakened_checks"]["skipped_reason"], "incompatible_previous_tests",
+        "{j1:#}"
+    );
+
+    // Case 2: Reset `src/generated.rs`; change `src/helpers.rs` (which is `#[cfg(test)] mod helpers;`
+    // AND read by production `include_str!("helpers.rs")`!) from `REV_HELPER_V1` -> `CURR_HELPER_V2`.
+    // Must classify as `incompatible_previous_tests` (exit 0) AND must NOT revert `src/helpers.rs`
+    // during `earlier` (if it reverted `src/helpers.rs`, old `embedded_helper_source().contains("REV_HELPER_V1")`
+    // would have falsely PASSED!).
+    git(&dir, &["checkout", "--", "src/generated.rs", "src/lib.rs"]);
+    fs::write(
+        dir.join("src/helpers.rs"),
+        "// CURR_HELPER_V2\npub fn tag() -> i32 { 1 }\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.join("src/lib.rs"),
+        fs::read_to_string(dir.join("src/lib.rs"))
+            .unwrap()
+            .replace(
+                "assert!(embedded_helper_source().contains(\"REV_HELPER_V1\"));",
+                "assert!(embedded_helper_source().contains(\"CURR_HELPER_V2\"));",
+            )
+            .replace("assert!(gate(10));", "assert!(gate(20));"),
+    )
+    .unwrap();
+    let r2 = tmt(
+        &dir,
+        &["--since", &base, "--json", "--quiet", "--no-effects"],
+    );
+    assert_eq!(r2.code, 0, "stderr: {}\nstdout: {}", r2.stderr, r2.stdout);
+    let j2: Value = serde_json::from_str(&r2.stdout).unwrap();
+    assert_eq!(
+        j2["weakened_checks"]["skipped_reason"], "incompatible_previous_tests",
+        "{j2:#}"
+    );
+}
+
+#[test]
+fn round2_current_exe_preserved_no_matching_prev_indeterminate_earlier_and_checkpoint_unable() {
+    // 1. `current_exe()` filename must NOT start with `tmt-orig-` in any current `beyond` job
+    // (across both `-j 1` and `-j 4`), AND `--include-test brand_new` must report `no_matching_previous_tests`!
+    let dir = temp_crate(
+        "weakened-currexe-and-unable",
+        r#"pub fn first_fn(x: i32) -> bool {
+    x >= 10
+}
+
+pub fn second_fn(y: i32) -> bool {
+    let mut v = y + 1;
+    v += 0;
+    v > 0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn old_suite() {
+        assert!(first_fn(10));
+        assert!(!first_fn(9));
+        assert!(second_fn(0));
+        assert!(!second_fn(-1));
+    }
+}
+"#,
+    )
+    .canonicalize()
+    .unwrap();
+    let unable_flag = dir.join("force_beyond_unable.flag");
+    let unable_flag_str = unable_flag.to_str().unwrap();
+    fs::write(
+        dir.join(".gitignore"),
+        "target/\nCargo.lock\ntmt.toml\nforce_beyond_unable.flag\nwork-u/\n",
+    )
+    .unwrap();
+    git(&dir, &["add", ".gitignore"]);
+    git(&dir, &["commit", "-q", "-m", "gitignore"]);
+    let base = git(&dir, &["rev-parse", "HEAD"]);
+
+    fs::write(
+        dir.join("src/lib.rs"),
+        format!(
+            r#"pub fn first_fn(x: i32) -> bool {{
+    x >= 10
+}}
+
+pub fn second_fn(y: i32) -> bool {{
+    let mut v = y + 1;
+    v += 0;
+    v > 0
+}}
+
+#[cfg(test)]
+mod tests {{
+    use super::*;
+
+    #[test]
+    fn old_suite() {{
+        let exe_name = std::env::current_exe()
+            .unwrap()
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        assert!(
+            !exe_name.starts_with("tmt-orig-"),
+            "unexpected renamed executable: {{exe_name}}"
+        );
+        if std::env::var_os("TMT_MUTANT").is_some()
+            && std::path::Path::new({unable_flag_str:?}).is_file()
+        {{
+            if let Some(mark) = std::env::var_os("TMT_UNABLE") {{
+                let _ = std::fs::remove_file(mark);
+            }}
+        }}
+        assert!(first_fn(20));
+        assert!(!first_fn(5));
+        assert!(second_fn(100));
+    }}
+
+    #[test]
+    fn brand_new_test() {{
+        assert!(first_fn(20));
+    }}
+}}
+"#
+        ),
+    )
+    .unwrap();
+
+    for jobs in ["1", "4"] {
+        let r = tmt(
+            &dir,
+            &[
+                "--since",
+                &base,
+                "-j",
+                jobs,
+                "--json",
+                "--quiet",
+                "--no-effects",
+            ],
+        );
+        assert_eq!(r.code, 2, "jobs={jobs} stderr={}", r.stderr);
+        let j: Value = serde_json::from_str(&r.stdout).unwrap();
+        assert_json_reconciles(&j);
+        let items: Vec<&str> = j["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|f| f["item"].as_str().unwrap())
+            .collect();
+        assert!(
+            items.contains(&"first_fn") && items.contains(&"second_fn"),
+            "jobs={jobs} items={items:?}"
+        );
+    }
+
+    // 2. `--include-test brand_new_test` has 0 matching tests at `<REV>` -> `no_matching_previous_tests` (exit 0).
+    let r_new = tmt(
+        &dir,
+        &[
+            "--since",
+            &base,
+            "--include-test",
+            "tests::brand_new_test",
+            "--json",
+            "--quiet",
+            "--no-effects",
+        ],
+    );
+    assert_eq!(
+        r_new.code, 0,
+        "stderr: {}\nstdout: {}",
+        r_new.stderr, r_new.stdout
+    );
+    let j_new: Value = serde_json::from_str(&r_new.stdout).unwrap();
+    assert_eq!(
+        j_new["weakened_checks"]["skipped_reason"], "no_matching_previous_tests",
+        "{j_new:#}"
+    );
+
+    // 3. Transient `Unable` in `beyond` under `--checkpoint`: must NOT freeze `Unable` in
+    // `checkpoint.jsonl`, and once `force_beyond_unable.flag` is removed, resuming must re-evaluate!
+    let work_u = dir.join("work-u");
+    let work_u_str = work_u.to_str().unwrap();
+    fs::write(&unable_flag, "1").unwrap();
+    let cp_u1 = tmt(
+        &dir,
+        &[
+            "--since",
+            &base,
+            "--checkpoint",
+            "--work-dir",
+            work_u_str,
+            "--json",
+            "--quiet",
+            "--no-effects",
+        ],
+    );
+    let j_u1: Value = serde_json::from_str(&cp_u1.stdout).unwrap();
+    assert_json_reconciles(&j_u1);
+    assert!(
+        j_u1["weakened_checks"]["incomplete"].as_u64().unwrap() >= 1,
+        "{j_u1:#}"
+    );
+
+    fs::remove_file(&unable_flag).unwrap();
+    let cp_u2 = tmt(
+        &dir,
+        &[
+            "--since",
+            &base,
+            "--checkpoint",
+            "--work-dir",
+            work_u_str,
+            "--json",
+            "--quiet",
+            "--no-effects",
+        ],
+    );
+    assert_eq!(
+        cp_u2.code, 2,
+        "stderr: {}\nstdout: {}",
+        cp_u2.stderr, cp_u2.stdout
+    );
+    let j_u2: Value = serde_json::from_str(&cp_u2.stdout).unwrap();
+    assert_json_reconciles(&j_u2);
+    assert!(j_u2["weakened_checks"]["incomplete"].is_null(), "{j_u2:#}");
+    assert!(
+        j_u2["weakened_checks"]["weakened"].as_u64().unwrap() >= 1,
+        "{j_u2:#}"
+    );
+
+    // 4. Earlier baseline passes, then mutant run against earlier tests becomes `Unable`:
+    // must record `pending_comparison >= 1`, display `pending comparison` in text/Markdown, and exit 3!
+    let dir_unk = temp_crate(
+        "weakened-earlier-unable",
+        r#"pub fn gate(x: i32) -> bool {
+    x >= 10
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rev_unable_on_mutant() {
+        if std::env::var_os("TMT_MUTANT").is_some() {
+            if let Some(mark) = std::env::var_os("TMT_UNABLE") {
+                let _ = std::fs::remove_file(mark);
+            }
+        }
+        assert!(gate(10));
+        assert!(!gate(9));
+    }
+}
+"#,
+    );
+    let base_unk = git(&dir_unk, &["rev-parse", "HEAD"]);
+    fs::write(
+        dir_unk.join("src/lib.rs"),
+        r#"pub fn gate(x: i32) -> bool {
+    x >= 10
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rev_unable_on_mutant() {
+        assert!(gate(20));
+        assert!(!gate(5));
+    }
+}
+"#,
+    )
+    .unwrap();
+    for fmt in ["text", "json", "jsonl", "markdown", "markdown-summary"] {
+        let out = tmt(
+            &dir_unk,
+            &[
+                "--since",
+                &base_unk,
+                "--format",
+                fmt,
+                "--quiet",
+                "--no-effects",
+            ],
+        );
+        assert_eq!(
+            out.code, 3,
+            "indeterminate earlier-test mutant run must exit 3 (fmt={fmt}):\nstderr={}\nstdout={}",
+            out.stderr, out.stdout
+        );
+        match fmt {
+            "json" => {
+                let j: Value = serde_json::from_str(&out.stdout).unwrap();
+                assert_json_reconciles(&j);
+                assert!(
+                    j["weakened_checks"]["pending_comparison"].as_u64().unwrap() >= 1,
+                    "{j:#}"
+                );
+            }
+            "jsonl" => {
+                let rec: Value = serde_json::from_str(out.stdout.trim()).unwrap();
+                let j = &rec["report"];
+                assert_json_reconciles(j);
+                assert!(
+                    j["weakened_checks"]["pending_comparison"].as_u64().unwrap() >= 1,
+                    "{j:#}"
+                );
+            }
+            "text" | "markdown" | "markdown-summary" => {
+                assert!(
+                    out.stdout.contains("pending comparison"),
+                    "fmt={fmt} missing pending comparison:\n{}",
+                    out.stdout
+                );
+            }
+            _ => unreachable!(),
+        }
     }
 }

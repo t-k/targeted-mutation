@@ -243,32 +243,91 @@ pub(super) fn since_changed_files(workspace: &Path, revision: &str) -> Result<Ve
     Ok(files.into_iter().collect())
 }
 
+/// Returns `(git_top, status_by_git_rel)` from `git diff --no-renames --name-status -z <revision>`
+/// inspected from the Git top-level (`status` is `'A'`, `'M'`, `'D'`, etc.).
+pub(super) fn rev_diff_statuses(
+    workspace: &Path,
+    revision: &str,
+) -> Result<(PathBuf, std::collections::BTreeMap<String, char>)> {
+    let top_raw = git_output(workspace, &["rev-parse", "--show-toplevel"])?;
+    let git_top = PathBuf::from(top_raw.trim_end_matches(['\r', '\n']));
+    let git_top = git_top.canonicalize().unwrap_or(git_top);
+    let diff_out = git_output(
+        &git_top,
+        &[
+            "diff",
+            "--no-renames",
+            "--name-status",
+            "-z",
+            "--end-of-options",
+            revision,
+            "--",
+        ],
+    )?;
+    let mut statuses = std::collections::BTreeMap::new();
+    let mut iter = diff_out.split('\0').filter(|s| !s.is_empty());
+    while let Some(status) = iter.next() {
+        let code = status.chars().next().unwrap_or('M');
+        if matches!(code, 'R' | 'C') {
+            if let Some(old_path) = iter.next() {
+                statuses.insert(old_path.replace('\\', "/"), 'D');
+            }
+            if let Some(new_path) = iter.next() {
+                statuses.insert(new_path.replace('\\', "/"), 'A');
+            }
+        } else if let Some(path) = iter.next() {
+            statuses.insert(path.replace('\\', "/"), code);
+        }
+    }
+    Ok((git_top, statuses))
+}
+
+/// Reads the UTF-8 content of `git_rel` (relative to `git_top`) at `revision`, returning `Ok(None)`
+/// if the blob did not exist or was not UTF-8 text.
+pub(super) fn git_show_at_rev(
+    git_top: &Path,
+    revision: &str,
+    git_rel: &str,
+) -> Result<Option<String>> {
+    let spec = format!("{revision}:{git_rel}");
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(git_top)
+        .args(["cat-file", "-p", &spec])
+        .stderr(Stdio::null())
+        .output()
+        .with_context(|| format!("reading {spec} from git"))?;
+    if !out.status.success() {
+        return Ok(None);
+    }
+    Ok(String::from_utf8(out.stdout).ok())
+}
+
 /// Whether any production input, build/manifest/data file, external workspace file, or
-/// deleted/renamed file changed since `revision` (inspected from the Git top-level with
+/// non-test deleted/renamed file changed since `revision` (inspected from the Git top-level with
 /// `--no-renames` plus untracked files).
 ///
-/// Returns `false` only when every changed or untracked path in the repository (outside
-/// `ignore_dirs`) is an existing `.rs` file inside `workspace` that is either:
-/// - proven by the Cargo target + module graph to belong exclusively to test/non-production
-///   targets (`test_only_copy_files`, i.e. `owners.production.is_empty()`), or
-/// - a workspace production `.rs` file whose diff hunks are exclusively inline
-///   `#[cfg(test)]`/`#[test]` or whitespace/comment changes (`pure_test_only_copy_files`).
+/// Returns `false` only when every changed, deleted, or untracked path in the repository
+/// (outside `ignore_dirs`) is a `.rs` file inside `workspace` that is proven test-only:
+/// - untracked / newly added (`A`): in `curr_test_only_copy_files`,
+/// - deleted (`D`): in `rev_test_only_copy_files`,
+/// - modified (`M`): either in both `curr_test_only_copy_files` and `rev_test_only_copy_files`,
+///   or in `pure_test_only_copy_files` (inline `#[cfg(test)]`/`#[test]` or whitespace/comment changes only).
+#[allow(clippy::too_many_arguments)]
 pub(super) fn has_non_test_changes_since(
     workspace: &Path,
     copy: &Path,
     ignore_dirs: &[&Path],
-    revision: &str,
+    git_top: &Path,
+    diff_statuses: &std::collections::BTreeMap<String, char>,
     pure_test_only_copy_files: &HashSet<PathBuf>,
-    test_only_copy_files: &HashSet<PathBuf>,
+    curr_test_only_copy_files: &HashSet<PathBuf>,
+    rev_test_only_copy_files: &HashSet<PathBuf>,
 ) -> Result<bool> {
-    let top_raw = git_output(workspace, &["rev-parse", "--show-toplevel"])?;
-    let git_top = PathBuf::from(top_raw.trim_end_matches(['\r', '\n']));
-    let git_top = git_top.canonicalize().unwrap_or(git_top);
-
     let is_ignored_dir = |full: &Path| ignore_dirs.iter().any(|dir| full.starts_with(dir));
 
     let untracked_out = git_output(
-        &git_top,
+        git_top,
         &["ls-files", "-z", "--others", "--exclude-standard"],
     )?;
     for raw in untracked_out.split('\0').filter(|s| !s.is_empty()) {
@@ -284,40 +343,45 @@ pub(super) fn has_non_test_changes_since(
             return Ok(true);
         }
         let copy_path = normalize(&copy.join(ws_rel));
-        if !test_only_copy_files.contains(&copy_path) {
+        if !curr_test_only_copy_files.contains(&copy_path) {
             return Ok(true);
         }
     }
 
-    let diff_out = git_output(
-        &git_top,
-        &[
-            "diff",
-            "--no-renames",
-            "--name-only",
-            "-z",
-            "--end-of-options",
-            revision,
-            "--",
-        ],
-    )?;
-    for raw in diff_out.split('\0').filter(|s| !s.is_empty()) {
-        let rel = raw.replace('\\', "/");
-        let full = git_top.join(&rel);
+    for (rel, &status) in diff_statuses {
+        let full = git_top.join(rel);
         if is_ignored_dir(&full) {
             continue;
         }
         let Ok(ws_rel) = full.strip_prefix(workspace) else {
             return Ok(true);
         };
-        if !rel.ends_with(".rs") || !full.is_file() {
+        if !rel.ends_with(".rs") {
             return Ok(true);
         }
         let copy_path = normalize(&copy.join(ws_rel));
-        if !test_only_copy_files.contains(&copy_path)
-            && !pure_test_only_copy_files.contains(&copy_path)
-        {
-            return Ok(true);
+        match status {
+            'D' => {
+                if !rev_test_only_copy_files.contains(&copy_path) {
+                    return Ok(true);
+                }
+            }
+            'A' => {
+                if !full.is_file() || !curr_test_only_copy_files.contains(&copy_path) {
+                    return Ok(true);
+                }
+            }
+            'M' => {
+                if !full.is_file() {
+                    return Ok(true);
+                }
+                let both_test_only = curr_test_only_copy_files.contains(&copy_path)
+                    && rev_test_only_copy_files.contains(&copy_path);
+                if !both_test_only && !pure_test_only_copy_files.contains(&copy_path) {
+                    return Ok(true);
+                }
+            }
+            _ => return Ok(true),
         }
     }
 

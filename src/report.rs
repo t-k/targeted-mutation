@@ -625,6 +625,8 @@ pub enum WeakenedSkipReason {
     SourceOnly,
     /// Earlier tests failed to compile or failed on current code while production changes were present.
     IncompatiblePreviousTests,
+    /// Earlier tests built, but no earlier test matched the active narrowing test filter (e.g. `--include-test` on a newly added test).
+    NoMatchingPreviousTests,
     /// Earlier tests failed to compile or pass even though no production changes occurred since `--since`.
     PreviousTestsFailed,
     /// Earlier tests timed out on current unmutated code.
@@ -687,6 +689,7 @@ impl WeakenedChecks {
                 self.skipped_reason,
                 Some(
                     WeakenedSkipReason::IncompatiblePreviousTests
+                        | WeakenedSkipReason::NoMatchingPreviousTests
                         | WeakenedSkipReason::PreviousTestsFailed
                         | WeakenedSkipReason::PreviousTestsTimedOut
                         | WeakenedSkipReason::PreviousTestsUnable
@@ -882,10 +885,31 @@ impl Report {
             let Some(weakened_findings_total) = wc.weakened.checked_add(wc.suppressed) else {
                 return false;
             };
+            let Some(accounted_beyond_survived) =
+                weakened_findings_total.checked_add(wc.pending_comparison)
+            else {
+                return false;
+            };
+            let zero_sites_clean = wc.sites > 0
+                || (wc.evaluated == 0
+                    && wc.killed == 0
+                    && wc.weakened == 0
+                    && wc.suppressed == 0
+                    && wc.incomplete == 0
+                    && wc.pending_comparison == 0
+                    && wc.not_evaluated == 0);
+            let interrupted_not_eval_ok = !self.interrupted
+                || wc.skipped_reason.is_some()
+                || wc
+                    .incomplete
+                    .checked_add(wc.not_evaluated)
+                    .is_some_and(|n| n <= self.mutants_not_evaluated);
             wc.sites <= self.sites
+                && zero_sites_clean
                 && scoped_killed <= scoped_run
-                && wc.pending_comparison <= beyond_survived
-                && weakened_findings_total <= beyond_survived
+                && wc.incomplete <= self.mutants_not_evaluated
+                && interrupted_not_eval_ok
+                && accounted_beyond_survived <= beyond_survived
                 && wc.weakened <= self.findings.len()
                 && wc.suppressed <= self.suppressed
         });
@@ -3557,6 +3581,10 @@ fn format_weakened_checks_summary(wc: &WeakenedChecks) -> String {
             WeakenedSkipReason::SourceOnly => return "skipped (--source-only mode)".to_string(),
             WeakenedSkipReason::IncompatiblePreviousTests => (
                 "skipped (earlier tests did not pass against current code",
+                "skipped",
+            ),
+            WeakenedSkipReason::NoMatchingPreviousTests => (
+                "skipped (no earlier tests matched the active test filter",
                 "skipped",
             ),
             WeakenedSkipReason::PreviousTestsFailed => (
@@ -6448,9 +6476,17 @@ mod tests {
             WeakenedSkipReason::Disabled,
             WeakenedSkipReason::SourceOnly,
             WeakenedSkipReason::IncompatiblePreviousTests,
+            WeakenedSkipReason::NoMatchingPreviousTests,
         ] {
             assert!(!reason.is_baseline_failure());
         }
+        assert!(
+            WeakenedChecks {
+                skipped_reason: Some(WeakenedSkipReason::NoMatchingPreviousTests),
+                ..WeakenedChecks::default()
+            }
+            .is_incomplete()
+        );
         for reason in [
             WeakenedSkipReason::PreviousTestsFailed,
             WeakenedSkipReason::PreviousTestsTimedOut,
@@ -6595,11 +6631,45 @@ mod tests {
             .pending_comparison = 3;
         assert!(!bad_pending.counts_reconcile());
 
-        // `weakened + suppressed > beyond_survived`
+        // `weakened + suppressed + pending_comparison > beyond_survived`
         let mut bad_findings = valid.clone();
         bad_findings.suppressed = 2;
         bad_findings.weakened_checks.as_mut().unwrap().suppressed = 2;
         assert!(!bad_findings.counts_reconcile());
+
+        let mut bad_combined = valid.clone();
+        bad_combined
+            .weakened_checks
+            .as_mut()
+            .unwrap()
+            .pending_comparison = 1;
+        assert!(!bad_combined.counts_reconcile());
+
+        // `wc.incomplete > mutants_not_evaluated`
+        let mut bad_incomplete = valid.clone();
+        bad_incomplete.weakened_checks.as_mut().unwrap().incomplete = 1;
+        assert!(!bad_incomplete.counts_reconcile());
+
+        // `wc.sites == 0` with non-zero counts
+        let mut bad_zero_sites = valid.clone();
+        bad_zero_sites.weakened_checks = Some(WeakenedChecks {
+            sites: 0,
+            not_evaluated: 1,
+            ..WeakenedChecks::default()
+        });
+        assert!(!bad_zero_sites.counts_reconcile());
+
+        // Interrupted without `skipped_reason` requires `incomplete + not_evaluated <= mutants_not_evaluated`
+        let mut bad_interrupted = valid.clone();
+        bad_interrupted.interrupted = true;
+        bad_interrupted.mutants_not_evaluated = 1;
+        bad_interrupted.weakened_checks.as_mut().unwrap().incomplete = 1;
+        bad_interrupted
+            .weakened_checks
+            .as_mut()
+            .unwrap()
+            .not_evaluated = 1;
+        assert!(!bad_interrupted.counts_reconcile());
 
         // `wc.sites > sites`, `wc.evaluated > mutants_run`, `wc.killed > mutants_killed`
         let mut bad_sites = valid.clone();
@@ -6686,10 +6756,10 @@ mod tests {
 
         assert_eq!(
             format_weakened_checks_summary(&WeakenedChecks {
-                skipped_reason: Some(WeakenedSkipReason::IncompatiblePreviousTests),
+                skipped_reason: Some(WeakenedSkipReason::NoMatchingPreviousTests),
                 ..WeakenedChecks::default()
             }),
-            "skipped (earlier tests did not pass against current code)"
+            "skipped (no earlier tests matched the active test filter)"
         );
         assert_eq!(
             format_weakened_checks_summary(&WeakenedChecks {

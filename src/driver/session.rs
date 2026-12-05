@@ -1026,8 +1026,14 @@ impl Session {
             // parallel pool will use so timings are neither contended nor optimistic.
             let pending: Vec<usize> = (0..jobs.len())
                 .filter(|&index| {
-                    checkpoint
-                        .is_none_or(|phase| phase.get::<JobResult>(index).ok().flatten().is_none())
+                    checkpoint.is_none_or(|phase| {
+                        phase
+                            .get::<JobResult>(index)
+                            .ok()
+                            .flatten()
+                            .filter(|r| !r.unable && !r.unconfirmed_timeout)
+                            .is_none()
+                    })
                 })
                 .collect();
             if pending.len() > 1 {
@@ -1121,8 +1127,14 @@ impl Session {
                 .iter()
                 .copied()
                 .filter(|&index| {
-                    checkpoint
-                        .is_none_or(|phase| phase.get::<JobResult>(index).ok().flatten().is_none())
+                    checkpoint.is_none_or(|phase| {
+                        phase
+                            .get::<JobResult>(index)
+                            .ok()
+                            .flatten()
+                            .filter(|r| !r.unable && !r.unconfirmed_timeout)
+                            .is_none()
+                    })
                 })
                 .collect();
             if uncached.len() > 1 {
@@ -1177,11 +1189,9 @@ impl Session {
                                         .map(|phase| phase.get::<JobResult>(index))
                                         .transpose()?
                                         .flatten()
+                                        .filter(|r| !r.unable && !r.unconfirmed_timeout)
                                     {
-                                        if !cached.unable
-                                            && !cached.unconfirmed_timeout
-                                            && let Some(phase) = checkpoint
-                                        {
+                                        if let Some(phase) = checkpoint {
                                             phase.mark_reused();
                                         }
                                         progress.complete_cached(cached.progress_outcome());
@@ -1199,7 +1209,10 @@ impl Session {
                                     let pending =
                                         result.unconfirmed_timeout && self.serial_timeout_rechecks;
                                     if !pending {
-                                        if let Some(phase) = checkpoint {
+                                        if !result.unable
+                                            && !result.unconfirmed_timeout
+                                            && let Some(phase) = checkpoint
+                                        {
                                             phase.record(index, &result)?;
                                         }
                                         progress.complete(result.progress_outcome());
@@ -1239,12 +1252,9 @@ impl Session {
 
         let mut pending_indices = Vec::new();
         for (index, (result, pending)) in partial {
-            if pending {
-                if !crate::interrupt::is_interrupted() {
-                    pending_indices.push(index);
-                }
-            } else {
-                slots[index] = Some(result);
+            slots[index] = Some(result);
+            if pending && !crate::interrupt::is_interrupted() {
+                pending_indices.push(index);
             }
         }
         if crate::interrupt::is_interrupted() {
@@ -1281,7 +1291,10 @@ impl Session {
                         } else {
                             progress::Outcome::Survived
                         };
-                        if let Some(phase) = checkpoint {
+                        if !confirmed.unable
+                            && !confirmed.unconfirmed_timeout
+                            && let Some(phase) = checkpoint
+                        {
                             phase.record(index, &confirmed)?;
                         }
                         slots[index] = Some(confirmed);

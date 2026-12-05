@@ -1248,6 +1248,7 @@ fn incomplete_source_run(result: &report::Report) -> bool {
         || result.weakened_checks.as_ref().is_some_and(|wc| {
             wc.skipped_reason
                 .is_some_and(report::WeakenedSkipReason::is_baseline_failure)
+                || wc.pending_comparison > 0
                 || (wc.not_evaluated > 0 && wc.skipped_reason.is_none())
         })
         || (result.analysis.source_only
