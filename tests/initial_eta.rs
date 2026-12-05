@@ -168,3 +168,66 @@ fn e2e_initial_eta_skips_fully_cached_checkpoint_resume() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn e2e_source_only_eta_excludes_disabled_cfg_candidates() {
+    let dir = std::env::temp_dir().join(format!("tmt-initial-eta-cfg-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(dir.join("src")).unwrap();
+    fs::write(
+        dir.join("Cargo.toml"),
+        "[package]\nname = \"eta-cfg-demo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[features]\nextra = []\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.join("src/lib.rs"),
+        "pub fn always(x: i32) -> i32 { x + 1 }\n\
+         #[cfg(feature = \"extra\")]\n\
+         pub fn gated(a: i32, b: i32) -> i32 {\n\
+             if a > 10 { a + b } else { b }\n\
+         }\n\
+         #[cfg(test)]\n\
+         mod tests {\n\
+             use super::*;\n\
+             #[test]\n\
+             fn checks_always() {\n\
+                 assert_eq!(always(1), 2);\n\
+             }\n\
+             #[cfg(feature = \"extra\")]\n\
+             #[test]\n\
+             fn checks_gated() {\n\
+                 assert_eq!(gated(11, 3), 14);\n\
+                 assert_eq!(gated(10, 3), 3);\n\
+                 assert_eq!(gated(9, 3), 3);\n\
+             }\n\
+         }\n",
+    )
+    .unwrap();
+
+    // Selecting only disabled #[cfg(feature = "extra")] lines -> 0 built candidates -> no ETA.
+    let (code, _, stderr_disabled) = run_tmt(&dir, &["--source-only", "--lines", "src/lib.rs:3-5"]);
+    assert_eq!(code, 3, "stderr:\n{stderr_disabled}");
+    assert!(
+        !stderr_disabled.contains("tmt: evaluating "),
+        "expected no initial ETA for disabled cfg-only source candidates, stderr:\n{stderr_disabled}"
+    );
+
+    // Enabling --features extra -> source candidates are built -> ETA emitted.
+    let (code, _, stderr_enabled) = run_tmt(
+        &dir,
+        &[
+            "--source-only",
+            "--features",
+            "extra",
+            "--lines",
+            "src/lib.rs:3-5",
+        ],
+    );
+    assert_eq!(code, 0, "stderr:\n{stderr_enabled}");
+    assert!(
+        find_estimate_line(&stderr_enabled, "source mutant(s)").is_some(),
+        "expected source mutant initial ETA when feature is enabled, stderr:\n{stderr_enabled}"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}

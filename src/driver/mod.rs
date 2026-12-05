@@ -2871,10 +2871,14 @@ fn run_package_inner(
             Err(other) => return Err(other),
         },
     };
-    let baseline_test: Duration = session
-        .binaries
-        .iter()
-        .fold(Duration::ZERO, |acc, b| acc.saturating_add(b.baseline));
+    let baseline_test: Duration = if options.progress {
+        session
+            .binaries
+            .iter()
+            .fold(Duration::ZERO, |acc, b| acc.saturating_add(b.baseline))
+    } else {
+        Duration::ZERO
+    };
     let source_work = |count: usize| -> Duration {
         baseline_build
             .saturating_add(baseline_test)
@@ -3558,7 +3562,7 @@ fn run_package_inner(
             emit_probe_estimate(
                 &beyond_jobs,
                 beyond_cp.as_ref(),
-                "unchanged mutant(s) against current tests",
+                "unchanged mutant(s) against current tests (upper bound)",
             )?;
 
             if !can_preserve_binaries {
@@ -4438,9 +4442,20 @@ fn run_package_inner(
         } else {
             None
         };
+        // Per file, the code its builds leave out.
+        let mut left_out: BTreeMap<&PathBuf, Vec<(usize, usize)>> = BTreeMap::new();
         if options.progress {
             let mut remaining = 0usize;
-            for (index, (_, _, _, twin)) in built.iter().enumerate() {
+            for (index, (file, site, _, twin)) in built.iter().enumerate() {
+                let is_left_out = !built_sources.contains(file)
+                    || left_out
+                        .entry(&file.path)
+                        .or_insert_with(|| built_sources.left_out(file))
+                        .iter()
+                        .any(|(from, to)| *from <= site.start && site.end <= *to);
+                if is_left_out {
+                    continue;
+                }
                 let cached = match (source_checkpoint.as_ref(), source_cp_index[index]) {
                     (Some(phase), Some(ci)) => phase.get::<Option<Outcome>>(ci)?,
                     _ => None,
@@ -4471,8 +4486,6 @@ fn run_package_inner(
         // All tests are run against each of them; the quick ones first, since one
         // failure is enough.
         let mut skipped_targets = BTreeSet::new();
-        // Per file, the code its builds leave out.
-        let mut left_out: BTreeMap<&PathBuf, Vec<(usize, usize)>> = BTreeMap::new();
         let mut error_expr_stats: BTreeMap<String, (usize, usize, Option<String>)> =
             BTreeMap::new();
         let mut survivors: Vec<(report::Location, Vec<String>)> = vec![];
@@ -5313,9 +5326,17 @@ fn run_package_inner(
             let mut survivors = vec![];
             let mut claimed = BTreeSet::new();
             let mut witness_loop_interrupted = false;
-            if options.progress {
+            if options.progress && built_sources.contains(file) {
                 let mut remaining = 0usize;
-                for index in 0..witness_candidates.len() {
+                for (index, candidate) in witness_candidates.iter().copied().enumerate() {
+                    let is_left_out = candidate.edits.iter().any(|edit| {
+                        left_out_here
+                            .iter()
+                            .any(|(from, to)| *from <= edit.span.start && edit.span.end <= *to)
+                    });
+                    if is_left_out {
+                        continue;
+                    }
                     let cached = witness_checkpoint
                         .as_ref()
                         .map(|phase| phase.get::<WitnessTrial>(index))
