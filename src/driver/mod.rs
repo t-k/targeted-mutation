@@ -2193,7 +2193,7 @@ fn run_package_inner(
     // What changed in the working copy since a build compiled it, and how long a build
     // that compiles the crate takes (formal/tla/SourceRebuild.tla).
     let source_disk = OnDisk { copy: &copy };
-    let changed_sources = ChangedSources::new(&source_disk);
+    let changed_sources = ChangedSources::new(&source_disk).within(&copy);
     let build_test_binaries = |observer: bool,
                                limit: Option<Duration>|
      -> Result<std::process::Output> {

@@ -486,6 +486,11 @@ pub(super) struct PipeReader {
     pub(super) bytes: Vec<u8>,
     /// Where the line not yet handed out starts in `bytes`.
     line_start: usize,
+    /// How far `bytes` was searched for a line end: each byte is searched once.
+    search_from: usize,
+    /// How many bytes were searched in all (for the tests).
+    #[cfg(test)]
+    pub(super) scanned: usize,
     /// The pipe reached its end (or there was none).
     pub(super) ended: bool,
 }
@@ -525,6 +530,9 @@ impl PipeReader {
             chunks,
             bytes: Vec::new(),
             line_start: 0,
+            search_from: 0,
+            #[cfg(test)]
+            scanned: 0,
             ended,
         }
     }
@@ -553,20 +561,31 @@ impl PipeReader {
                     let chunk = chunk?;
                     taken += chunk.len();
                     self.bytes.extend_from_slice(&chunk);
-                    while let Some(at) = self.bytes[self.line_start..]
+                    while let Some(at) = self.bytes[self.search_from..]
                         .iter()
                         .position(|&byte| byte == b'\n')
                     {
-                        let end = self.line_start + at + 1;
+                        #[cfg(test)]
+                        {
+                            self.scanned += at + 1;
+                        }
+                        let end = self.search_from + at + 1;
                         each(&self.bytes[self.line_start..end]);
                         self.line_start = end;
+                        self.search_from = end;
                     }
+                    #[cfg(test)]
+                    {
+                        self.scanned += self.bytes.len() - self.search_from;
+                    }
+                    self.search_from = self.bytes.len();
                 }
                 None => {
                     self.ended = true;
                     if self.line_start < self.bytes.len() {
                         each(&self.bytes[self.line_start..]);
                         self.line_start = self.bytes.len();
+                        self.search_from = self.bytes.len();
                     }
                     return Ok(());
                 }

@@ -497,21 +497,27 @@ pub(super) enum SourceBuild {
     Failed(String),
 }
 
-pub(super) fn source_build(output: &std::process::Output) -> SourceBuild {
+/// `changed`: whether a file the compiler names (relative to the workspace, or by an
+/// absolute path) is one that this build changed.
+pub(super) fn source_build(
+    output: &std::process::Output,
+    changed: &dyn Fn(&Path) -> bool,
+) -> SourceBuild {
     if output.status.success() {
         return SourceBuild::Built;
     }
     let parsed = parse_build_output(&String::from_utf8_lossy(&output.stdout), &[]);
-    // The compiler refused the code only if one of its errors points at the code of the
-    // workspace: rustc names the files of workspace members relative to the workspace,
-    // and others (the standard library, a registry) by an absolute path. An error with
-    // no such span (the linker, a full disk while writing an output, a summary) says
-    // nothing against the code.
+    // The compiler refused the change only if one of its errors points at a file that
+    // was changed. An error with no span (the linker, a full disk while writing an
+    // output, a summary), or only in another file (a read that failed at an unchanged
+    // `include_bytes!`, the standard library, a registry), says nothing against the
+    // change. A change whose only error shows in another file (a caller of a function
+    // whose type it changed) is a failed build too: unevaluated, never a verdict.
     let refused = parsed.errors.iter().any(|error| {
         error
             .primary
             .iter()
-            .any(|span| !span.file.starts_with('<') && Path::new(&span.file).is_relative())
+            .any(|span| !span.file.starts_with('<') && changed(Path::new(&span.file)))
     });
     if refused {
         return SourceBuild::Refused;
@@ -733,6 +739,11 @@ pub(super) struct ChangedSources<'a> {
     pending: RefCell<BTreeMap<PathBuf, (BTreeSet<PathBuf>, bool)>>,
     /// The longest build so far in which the mutated target was compiled.
     longest_rebuild: std::cell::Cell<Option<std::time::Duration>>,
+    /// The files written since the last build: an error is a refusal of the change only
+    /// in one of them.
+    touched: RefCell<BTreeSet<PathBuf>>,
+    /// Where the files the compiler names relative to the workspace are.
+    root: Option<PathBuf>,
 }
 
 impl<'a> ChangedSources<'a> {
@@ -741,6 +752,24 @@ impl<'a> ChangedSources<'a> {
             disk,
             pending: RefCell::default(),
             longest_rebuild: std::cell::Cell::new(None),
+            touched: RefCell::default(),
+            root: None,
+        }
+    }
+
+    /// The copy of the workspace root, which the compiler names files relative to.
+    pub(super) fn within(mut self, root: &Path) -> Self {
+        self.root = Some(comparable_path(root));
+        self
+    }
+
+    /// Whether a file the compiler names is one written since the last build. Without
+    /// the root, a relative name is matched by its last components.
+    fn was_touched(&self, touched: &BTreeSet<PathBuf>, named: &Path) -> bool {
+        match (&self.root, named.is_relative()) {
+            (Some(root), true) => touched.contains(&comparable_path(&root.join(named))),
+            (None, true) => touched.iter().any(|file| file.ends_with(named)),
+            (_, false) => touched.contains(&comparable_path(named)),
         }
     }
 
@@ -769,6 +798,7 @@ impl<'a> ChangedSources<'a> {
     }
 
     fn note_change(&self, path: &Path, owners: &BTreeSet<PathBuf>, required: bool) {
+        self.touched.borrow_mut().insert(comparable_path(path));
         self.pending.borrow_mut().insert(
             comparable_path(path),
             (
@@ -792,6 +822,8 @@ impl<'a> ChangedSources<'a> {
         // Before the write: a write that fails halfway has changed the file too.
         if differs && built {
             self.changed(path, owners);
+        } else if differs {
+            self.touched.borrow_mut().insert(comparable_path(path));
         }
         state.write(path, content)
     }
@@ -884,6 +916,8 @@ impl<'a> ChangedSources<'a> {
         settles: bool,
         mut build: impl FnMut(std::time::Duration) -> Result<std::process::Output>,
     ) -> Result<(SourceBuild, Option<std::process::Output>)> {
+        let touched = self.touched.take();
+        let changed = |named: &Path| self.was_touched(&touched, named);
         let mut limited = || match build(self.build_limit()) {
             Ok(output) => Ok(Ok(output)),
             Err(err) => match (build_timed_out(&err), super::runner::output_kept_open(&err)) {
@@ -898,7 +932,7 @@ impl<'a> ChangedSources<'a> {
             Ok(output) => output,
             Err(stopped) => return Ok((stopped, None)),
         };
-        let mut built = source_build(&output);
+        let mut built = source_build(&output, &changed);
         if built == SourceBuild::Built {
             let mut compiled = BTreeSet::new();
             let reused = self.reused(&String::from_utf8_lossy(&output.stdout), &mut compiled);
@@ -910,7 +944,7 @@ impl<'a> ChangedSources<'a> {
                     Ok(output) => output,
                     Err(stopped) => return Ok((stopped, None)),
                 };
-                built = source_build(&output);
+                built = source_build(&output, &changed);
                 let again = self.reused(&String::from_utf8_lossy(&output.stdout), &mut compiled);
                 if built == SourceBuild::Built && !again.is_empty() {
                     let names: Vec<String> = again
