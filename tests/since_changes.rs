@@ -701,3 +701,105 @@ fn a_change_of_the_tests_alone_inside_a_submodule_is_one_of_the_tests() {
     assert_eq!(run.code, 3, "{json:#}");
     fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn the_packages_of_a_workspace_share_one_diff_and_a_file_edited_after_it_is_named() {
+    let dir = scratch("since-workspace-once");
+    repository(&dir);
+    fs::write(
+        dir.join("Cargo.toml"),
+        "[workspace]\nmembers = [\"ws-a\", \"ws-b\"]\nresolver = \"2\"\n",
+    )
+    .unwrap();
+    fs::write(dir.join(".gitignore"), "target/\nCargo.lock\n").unwrap();
+    // The tests of the first package edit the second one while the run goes on, as the
+    // user would.
+    package(
+        &dir.join("ws-a"),
+        "ws-a",
+        "pub fn limit(n: u32) -> bool {\n    n > 3\n}\n\
+         #[cfg(test)]\nmod tests {\n    #[test]\n    fn t() {\n        assert!(super::limit(9));\n        assert!(!super::limit(1));\n    }\n\
+         \x20   #[test]\n    fn edits_meanwhile() {\n        if let Some(b) = std::env::var_os(\"SINCE_EDIT_B\") {\n            let b = std::path::Path::new(&b);\n            let lib = std::fs::read_to_string(b.join(\"src/lib.rs\")).unwrap();\n            if !lib.starts_with(\"// edited\") {\n                std::fs::write(b.join(\"src/lib.rs\"), format!(\"// edited\\n{lib}\")).unwrap();\n            }\n            let other = std::fs::read_to_string(b.join(\"src/other.rs\")).unwrap();\n            std::fs::write(b.join(\"src/other.rs\"), other.replace(\"n > 7\", \"n > 8\")).unwrap();\n        }\n    }\n}\n",
+    );
+    let guarded = "pub mod other;\n\
+                   pub fn limit(n: u32) -> bool {\n    if n == 100 {\n        return false;\n    }\n    n > 3\n}\n\
+                   #[cfg(test)]\nmod tests {\n    #[test]\n    fn t() {\n        assert!(super::limit(9));\n        assert!(!super::limit(1));\n        assert!(super::other::other(9));\n    }\n}\n";
+    package(&dir.join("ws-b"), "ws-b", guarded);
+    fs::write(
+        dir.join("ws-b/src/other.rs"),
+        "pub fn other(n: u32) -> bool {\n    n > 7\n}\n",
+    )
+    .unwrap();
+    commit_all(&dir, "base");
+    // At the start: a changed line in the first package; a guard removed in the second
+    // (a hunk with no new lines).
+    let a = fs::read_to_string(dir.join("ws-a/src/lib.rs")).unwrap();
+    fs::write(dir.join("ws-a/src/lib.rs"), a.replace("n > 3", "n > 4")).unwrap();
+    fs::write(
+        dir.join("ws-b/src/lib.rs"),
+        guarded.replace("    if n == 100 {\n        return false;\n    }\n", ""),
+    )
+    .unwrap();
+
+    let b = dir.join("ws-b");
+    let run = tmt_with(
+        &dir,
+        &[
+            "--workspace",
+            "--json",
+            "--quiet",
+            "--rebuild",
+            "--since",
+            "HEAD",
+        ],
+        &[("SINCE_EDIT_B", &b)],
+    );
+    let json = report(&run);
+    assert!(
+        fs::read_to_string(b.join("src/lib.rs"))
+            .unwrap()
+            .starts_with("// edited"),
+        "{}",
+        run.stderr
+    );
+    let packages = json["packages"].as_array().unwrap();
+    let of = |name: &str| {
+        packages
+            .iter()
+            .find(|report| report["package"] == name)
+            .unwrap_or_else(|| panic!("{name}: {json:#}"))
+    };
+    // The first package: its change, tried undone.
+    let first = of("ws-a");
+    assert!(
+        first["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|finding| finding["change_since"] == "HEAD" && finding["code"] == "n > 4"),
+        "{first:#}"
+    );
+    // The second: its files are not the text the diff of the start was taken of. The
+    // guard is not put back above the line put in, and the line of the file that had
+    // not changed is not taken for a change; both are named.
+    let second = of("ws-b");
+    assert!(
+        second["findings"]
+            .as_array()
+            .is_none_or(|findings| findings.iter().all(|f| f["change_since"].is_null())),
+        "{second:#}"
+    );
+    let mut named: Vec<&str> = second["skipped"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|entry| entry["reason"] == "change_not_evaluated")
+        .map(|entry| entry["file"].as_str().unwrap())
+        .collect();
+    named.sort_unstable();
+    assert_eq!(named, ["src/lib.rs", "src/other.rs"], "{second:#}");
+    assert_eq!(second["sites"], 0, "{second:#}");
+    assert_eq!(second["mutants_not_evaluated"], 2, "{second:#}");
+    assert_ne!(run.code, 0, "{json:#}");
+    fs::remove_dir_all(dir).unwrap();
+}

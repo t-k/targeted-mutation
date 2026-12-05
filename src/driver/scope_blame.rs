@@ -149,17 +149,17 @@ pub(super) fn validate_workspace_lines(
     Ok(())
 }
 
-/// The lines to analyse, from `--since` and `--lines`; `None` for everything. File names
-/// are relative to the workspace root.
+/// The lines to analyse that `--lines` asks for; `None` for everything. File names are
+/// relative to the workspace root. The lines of `--since` are added once the copy is
+/// made (`SinceChanges::scope`).
 pub(super) fn requested_scope(
     options: &Options,
-    since: Option<&SinceChanges>,
     workspace: &Path,
     package_orig_dir: &Path,
     package_name: &str,
     allow_unmatched_lines: bool,
 ) -> Result<Option<Scope>> {
-    if since.is_none() && options.lines.is_empty() {
+    if options.lines.is_empty() {
         return Ok(None);
     }
     let workspace_canon = workspace
@@ -176,12 +176,6 @@ pub(super) fn requested_scope(
             None => {
                 bail!("`--lines {spec}` did not match any file in package `{package_name}`");
             }
-        }
-    }
-    if let Some(since) = since {
-        scope.merge(Scope::from_hunks(&since.hunks));
-        for file in since.untracked_in_workspace() {
-            scope.add_whole_file(&file);
         }
     }
     Ok(Some(scope))
@@ -329,6 +323,98 @@ fn text_at(top: &Path, base: &str, path: &str) -> Result<Option<String>> {
         );
     }
     Ok(String::from_utf8(output.stdout).ok())
+}
+
+/// What a path of a tree is.
+#[derive(Debug, PartialEq, Eq)]
+enum TextAt {
+    /// The tree has no file there.
+    Absent,
+    /// A file that is not UTF-8 text.
+    NotText,
+    Text(String),
+}
+
+/// `text_at` for many paths of the tree `base`, read by one `git cat-file --batch`.
+fn texts_at(top: &Path, base: &str, paths: &[&str]) -> Result<Vec<TextAt>> {
+    use std::io::{BufRead, Read, Write};
+    // A request is one line: a name with a line end in it is asked on its own.
+    if paths.iter().any(|path| path.contains(['\n', '\r'])) {
+        return paths
+            .iter()
+            .map(|path| {
+                Ok(match text_at(top, base, path)? {
+                    Some(text) => TextAt::Text(text),
+                    None => TextAt::Absent,
+                })
+            })
+            .collect();
+    }
+    let mut child = git_index::user_repository(top)
+        .args(["cat-file", "--batch"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .context("running git cat-file")?;
+    let mut input = child.stdin.take().expect("piped");
+    let requests: String = paths
+        .iter()
+        .map(|path| format!("{base}:{path}\n"))
+        .collect();
+    // Written while the answers are read: neither side waits on a full pipe.
+    let writer = std::thread::spawn(move || input.write_all(requests.as_bytes()));
+    let mut output = std::io::BufReader::new(child.stdout.take().expect("piped"));
+    let mut found = Vec::with_capacity(paths.len());
+    let read = (|| -> Result<()> {
+        for path in paths {
+            let mut header = String::new();
+            if output.read_line(&mut header)? == 0 {
+                bail!("git cat-file ended before `{path}` was read");
+            }
+            // `<object> <type> <size>` for an object, `<request> missing` (or
+            // `ambiguous`) for none.
+            let fields: Vec<&str> = header.trim_end_matches('\n').rsplitn(3, ' ').collect();
+            let object = match fields.as_slice() {
+                [size, kind, id] if object_id(id).is_some() => {
+                    size.parse::<usize>().ok().map(|size| (*kind, size))
+                }
+                _ => None,
+            };
+            let Some((kind, size)) = object else {
+                found.push(TextAt::Absent);
+                continue;
+            };
+            let mut content = vec![0; size + 1];
+            output.read_exact(&mut content)?;
+            content.pop(); // the line end after the content
+            found.push(if kind != "blob" {
+                TextAt::Absent
+            } else {
+                match String::from_utf8(content) {
+                    Ok(text) => TextAt::Text(text),
+                    Err(_) => TextAt::NotText,
+                }
+            });
+        }
+        Ok(())
+    })();
+    drop(output);
+    let written = writer.join();
+    let status = child.wait().context("waiting for git cat-file")?;
+    read.with_context(|| format!("reading files at {} from git", report::short_revision(base)))?;
+    if !matches!(written, Ok(Ok(()))) || !status.success() {
+        let mut stderr = String::new();
+        if let Some(mut err) = child.stderr.take() {
+            let _ = err.read_to_string(&mut stderr);
+        }
+        bail!(
+            "git could not read files at {}: {}",
+            report::short_revision(base),
+            stderr.trim()
+        );
+    }
+    Ok(found)
 }
 
 /// What changed in the Rust files of a repository since `base`, as `git diff -U0` says
@@ -566,6 +652,175 @@ impl SinceChanges {
         self.read_submodules(dir, recorded.as_deref(), &format!("{git_rel}/"), diff)
     }
 
+    /// The changes since `revision`, taken once for the whole process (like the revision
+    /// itself, `pinned_since`): every package of a workspace run, the preview of the
+    /// shards and their runs, all have the same ones, however the files change meanwhile.
+    pub(super) fn pinned(workspace: &Path, revision: &str) -> Result<std::sync::Arc<Self>> {
+        use std::sync::{Arc, Mutex, OnceLock};
+        type Taken = BTreeMap<(PathBuf, String), Arc<SinceChanges>>;
+        static TAKEN: OnceLock<Mutex<Taken>> = OnceLock::new();
+        let workspace = workspace
+            .canonicalize()
+            .unwrap_or_else(|_| workspace.to_path_buf());
+        let key = (workspace.clone(), revision.to_string());
+        let mut taken = TAKEN
+            .get_or_init(Default::default)
+            .lock()
+            .expect("no panic while held");
+        if let Some(found) = taken.get(&key) {
+            return Ok(Arc::clone(found));
+        }
+        let changes = Arc::new(Self::take(&workspace, revision)?);
+        taken.insert(key, Arc::clone(&changes));
+        Ok(changes)
+    }
+
+    /// The files among `files` (paths from the workspace root) whose text in the copy
+    /// (`text_of`; `None` for a file the copy does not have) is not the text the diff was
+    /// taken of: edited, replaced, deleted or brought back after the changes were taken
+    /// and before the copy was made (formal/tla/SinceDiff.tla). Their hunks undone there
+    /// would put old lines where they never were, and their lines are not the changed
+    /// ones: neither is used.
+    ///
+    /// A file is the text that was diffed when undoing its hunks in it gives its text at
+    /// the revision (`scope::is_diffed_text`): for a file with no hunks, when it is the
+    /// text at the revision. A file git does not track is all new whatever it says, and
+    /// one that is neither at the revision nor among the changes (one git ignores) is
+    /// not asked about.
+    pub(super) fn misfits(
+        &self,
+        files: impl IntoIterator<Item = String>,
+        mut text_of: impl FnMut(&str) -> Result<Option<String>>,
+    ) -> Result<BTreeSet<String>> {
+        let untracked: BTreeSet<String> = self.untracked_in_workspace().into_iter().collect();
+        let mut misfits = BTreeSet::new();
+        let mut asked = vec![];
+        for file in files.into_iter().collect::<BTreeSet<_>>() {
+            if untracked.contains(&file) {
+                continue;
+            }
+            let Some(git_rel) = self.git_rel(&file) else {
+                continue;
+            };
+            let Some(copied) = text_of(&file)? else {
+                continue;
+            };
+            match self.statuses.get(&git_rel).copied() {
+                Some('D') => {
+                    misfits.insert(file);
+                }
+                status => asked.push((file, git_rel, status, copied)),
+            }
+        }
+        let olds = self.texts_at_revision(asked.iter().map(|(_, git_rel, ..)| git_rel.as_str()))?;
+        for ((file, _, status, copied), old) in asked.into_iter().zip(olds) {
+            let old = match old {
+                TextAt::Text(text) => text,
+                TextAt::Absent if status == Some('A') => String::new(),
+                TextAt::Absent => continue,
+                TextAt::NotText => {
+                    misfits.insert(file);
+                    continue;
+                }
+            };
+            let hunks: Vec<&scope::Hunk> =
+                self.hunks.iter().filter(|hunk| hunk.file == file).collect();
+            if !scope::is_diffed_text(&copied, &hunks, &old) {
+                misfits.insert(file);
+            }
+        }
+        Ok(misfits)
+    }
+
+    /// `text_at_revision` for many files, with one git call for those of the repository
+    /// of the workspace.
+    fn texts_at_revision<'a>(
+        &self,
+        git_rels: impl Iterator<Item = &'a str>,
+    ) -> Result<Vec<TextAt>> {
+        let git_rels: Vec<&str> = git_rels.collect();
+        let in_submodule = |git_rel: &str| {
+            self.submodules.iter().any(|submodule| {
+                git_rel
+                    .strip_prefix(&submodule.git_rel)
+                    .is_some_and(|rest| rest.starts_with('/'))
+            })
+        };
+        let outer: Vec<&str> = git_rels
+            .iter()
+            .copied()
+            .filter(|git_rel| !in_submodule(git_rel))
+            .collect();
+        let mut outer_texts = texts_at(&self.git_top, &self.base, &outer)?.into_iter();
+        git_rels
+            .iter()
+            .map(|git_rel| {
+                if in_submodule(git_rel) {
+                    Ok(match self.text_at_revision(git_rel)? {
+                        Some(text) => TextAt::Text(text),
+                        None => TextAt::Absent,
+                    })
+                } else {
+                    Ok(outer_texts.next().expect("one text for each path asked"))
+                }
+            })
+            .collect()
+    }
+
+    /// The lines that changed, of the files that are the text the diff was taken of (not
+    /// one of `misfits`): those of the hunks, and all of a file git does not track.
+    pub(super) fn scope(&self, misfits: &BTreeSet<String>) -> Scope {
+        let hunks: Vec<scope::Hunk> = self
+            .hunks
+            .iter()
+            .filter(|hunk| !misfits.contains(&hunk.file))
+            .cloned()
+            .collect();
+        let mut scope = Scope::from_hunks(&hunks);
+        for file in self.untracked_in_workspace() {
+            if !misfits.contains(&file) {
+                scope.add_whole_file(&file);
+            }
+        }
+        scope
+    }
+
+    /// The Rust files of the package in its copy (`package_dir`), and of no crate of its
+    /// own inside it, as paths from the root of the copy (`copy`).
+    pub(super) fn package_rust_files(copy: &Path, package_dir: &Path) -> Vec<String> {
+        let mut found = vec![];
+        let mut pending = vec![package_dir.to_path_buf()];
+        while let Some(dir) = pending.pop() {
+            let Ok(entries) = fs::read_dir(&dir) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                let Ok(kind) = entry.file_type() else {
+                    continue;
+                };
+                if kind.is_dir() {
+                    if !path.join("Cargo.toml").is_file() {
+                        pending.push(path);
+                    }
+                } else if kind.is_file()
+                    && path.extension().is_some_and(|ext| ext == "rs")
+                    && let Ok(relative) = path.strip_prefix(copy)
+                {
+                    found.push(relative.to_string_lossy().replace('\\', "/"));
+                }
+            }
+        }
+        found
+    }
+
+    /// A path from the workspace root as a path from `git_top`.
+    fn git_rel(&self, file: &str) -> Option<String> {
+        let full = self.workspace.join(file);
+        let git_rel = full.strip_prefix(&self.git_top).ok()?;
+        Some(git_rel.to_string_lossy().replace('\\', "/"))
+    }
+
     /// A path from `git_top` as a path from the workspace root, if it is in the workspace.
     fn in_workspace(&self, git_rel: &str) -> Option<String> {
         let within = self.git_top.join(git_rel);
@@ -614,29 +869,6 @@ impl SinceChanges {
             None => text_at(&self.git_top, &self.base, git_rel),
         }
     }
-}
-
-/// The files whose text in the copy (`text_of`; `None` for a file the copy does not have)
-/// is not the text their hunks were taken from: edited, or replaced, between the diff and
-/// the copy. Their hunks are not used: undone there, they would put old lines where they
-/// never were.
-pub(super) fn misfit_files(
-    hunks: &[scope::Hunk],
-    mut text_of: impl FnMut(&str) -> Result<Option<String>>,
-) -> Result<BTreeSet<String>> {
-    let files: BTreeSet<&str> = hunks.iter().map(|hunk| hunk.file.as_str()).collect();
-    let mut misfits = BTreeSet::new();
-    for file in files {
-        let of_file: Vec<scope::Hunk> = hunks
-            .iter()
-            .filter(|hunk| hunk.file == file)
-            .cloned()
-            .collect();
-        if text_of(file)?.is_some_and(|text| !scope::fits(&text, &of_file)) {
-            misfits.insert(file.to_string());
-        }
-    }
-    Ok(misfits)
 }
 
 /// A change since the revision that the run says nothing about, and why: named in the
@@ -972,29 +1204,89 @@ mod since_tests {
     }
 
     #[test]
-    fn hunks_are_not_used_on_a_file_that_was_edited_after_the_diff() {
+    fn a_copy_is_the_text_the_diff_was_taken_of_or_its_files_are_named() {
         let (dir, _) = repository("misfit");
-        fs::write(dir.join("src/other.rs"), "a\nb\n").unwrap();
+        let base_other = "a\nb\nc\n";
+        fs::write(dir.join("src/other.rs"), base_other).unwrap();
+        fs::write(dir.join("src/gone.rs"), "gone\n").unwrap();
+        fs::write(
+            dir.join("src/guard.rs"),
+            "fn f() {\n    guard;\n    n > 3\n}\n",
+        )
+        .unwrap();
         git(&dir, &["add", "-A"]);
         git(&dir, &["commit", "-q", "-m", "other"]);
+        // At the diff: one line changed, one guard removed (a hunk with no new lines), a
+        // file deleted, a new file git does not track; `other.rs` as it was.
         fs::write(dir.join("src/lib.rs"), "one\nTWO\nthree\n").unwrap();
-        fs::write(dir.join("src/other.rs"), "a\nB\n").unwrap();
+        fs::write(dir.join("src/guard.rs"), "fn f() {\n    n > 3\n}\n").unwrap();
+        fs::remove_file(dir.join("src/gone.rs")).unwrap();
+        fs::write(dir.join("src/new.rs"), "new\n").unwrap();
         let taken = SinceChanges::take(&dir, "HEAD").unwrap();
-        let read = |file: &str| Ok(fs::read_to_string(dir.join(file)).ok());
-        assert!(misfit_files(&taken.hunks, read).unwrap().is_empty());
-
-        // One of the files is edited before it is copied; another is not copied at all.
-        fs::write(dir.join("src/lib.rs"), "zero\none\nTWO\nthree\n").unwrap();
-        assert_eq!(
-            misfit_files(&taken.hunks, read)
+        let files = || {
+            ["lib", "other", "guard", "gone", "new", "ignored", "absent"]
+                .map(|name| format!("src/{name}.rs"))
+        };
+        let copy_of = |edits: &[(&str, Option<&str>)]| {
+            let edits: BTreeMap<String, Option<String>> = edits
+                .iter()
+                .map(|(file, text)| (file.to_string(), text.map(str::to_string)))
+                .collect();
+            let dir = dir.clone();
+            move |file: &str| -> Result<Option<String>> {
+                match edits.get(file) {
+                    Some(text) => Ok(text.clone()),
+                    None => Ok(fs::read_to_string(dir.join(file)).ok()),
+                }
+            }
+        };
+        let misfits = |edits: &[(&str, Option<&str>)]| {
+            taken
+                .misfits(files(), copy_of(edits))
                 .unwrap()
                 .into_iter()
-                .collect::<Vec<_>>(),
+                .collect::<Vec<_>>()
+        };
+        // Copied as diffed; a file git ignores is not asked about.
+        assert!(misfits(&[("src/ignored.rs", Some("anything\n"))]).is_empty());
+        // A line put above the removed guard, or a line of a changed file moved.
+        assert_eq!(
+            misfits(&[("src/guard.rs", Some("// edited\nfn f() {\n    n > 3\n}\n"))]),
+            ["src/guard.rs"]
+        );
+        assert_eq!(
+            misfits(&[("src/lib.rs", Some("zero\none\nTWO\nthree\n"))]),
             ["src/lib.rs"]
         );
-        fs::remove_file(dir.join("src/other.rs")).unwrap();
-        assert_eq!(misfit_files(&taken.hunks, read).unwrap().len(), 1);
-        assert!(misfit_files(&taken.hunks, |_| bail!("unreadable")).is_err());
+        // A file that had not changed at the diff, edited before the copy.
+        assert_eq!(
+            misfits(&[("src/other.rs", Some("a\nB\nc\n"))]),
+            ["src/other.rs"]
+        );
+        // A deleted file back in the copy; a new one with other text is still all new.
+        assert_eq!(misfits(&[("src/gone.rs", Some("gone\n"))]), ["src/gone.rs"]);
+        assert!(misfits(&[("src/new.rs", Some("newer\n"))]).is_empty());
+        // Edited and put back before the copy: the copy is the text that was diffed.
+        assert!(misfits(&[("src/other.rs", Some(base_other))]).is_empty());
+        // A file the copy does not have is not used.
+        assert!(misfits(&[("src/lib.rs", None)]).is_empty());
+        assert!(taken.misfits(files(), |_| bail!("unreadable")).is_err());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn the_changes_are_taken_once_for_the_whole_process() {
+        let (dir, _) = repository("once");
+        fs::write(dir.join("src/lib.rs"), "one\nTWO\nthree\n").unwrap();
+        let first = SinceChanges::pinned(&dir, "HEAD").unwrap();
+        // Edited while an earlier package of the run goes on: the same changes for all.
+        fs::write(dir.join("src/lib.rs"), "one\nTWO\nTHREE\n").unwrap();
+        let again = SinceChanges::pinned(&dir, "HEAD").unwrap();
+        assert!(std::sync::Arc::ptr_eq(&first, &again));
+        assert_eq!(again.hunks.len(), 1);
+        assert_eq!(again.hunks[0].new, "TWO\n");
+        // Taken anew, the diff would differ.
+        assert_ne!(SinceChanges::take(&dir, "HEAD").unwrap().hunks, first.hunks);
         fs::remove_dir_all(dir).unwrap();
     }
 

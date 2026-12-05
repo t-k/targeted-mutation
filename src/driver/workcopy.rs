@@ -923,6 +923,7 @@ pub(super) struct ModuleOwners {
     pub(super) unresolvable_non_test_include: bool,
 }
 
+#[cfg(test)]
 pub(super) fn source_graph(
     roots: impl IntoIterator<Item = (PathBuf, bool)>,
     copy: &Path,
