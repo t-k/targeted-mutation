@@ -1013,6 +1013,15 @@ pub fn float_shift_witness(
     })
 }
 
+/// The float literal `literal` moved by the shift `s` the way the mutant is written (up
+/// on the right of the comparison, down on the left), in the literal's type (`f32` when
+/// `single`): the value the program compares with.
+pub fn moved_literal(literal: f64, s: f64, literal_is_rhs: bool, single: bool) -> f64 {
+    let round = |v: f64| if single { f64::from(v as f32) } else { v };
+    let k = round(literal);
+    round(if literal_is_rhs { k + s } else { k - s })
+}
+
 /// Where one operand is the float literal `literal` (on the right of the comparison when
 /// `literal_is_rhs`), the value of the other operand that tells apart the literal moved by
 /// the shift `s` (the mutant as it is written) from the original: `None` when the moved
@@ -1033,7 +1042,7 @@ pub fn literal_shift_witness(
 ) -> Option<f64> {
     let round = |v: f64| if single { f64::from(v as f32) } else { v };
     let k = round(literal);
-    let toward = |d: f64| round(if literal_is_rhs { k + d } else { k - d });
+    let toward = |d: f64| moved_literal(literal, d, literal_is_rhs, single);
     let moved = toward(s);
     if !s.is_finite() || !moved.is_finite() || moved == k {
         return None;

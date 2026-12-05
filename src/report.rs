@@ -1427,6 +1427,16 @@ fn is_f32_literal(text: &str) -> bool {
     text.trim().replace('_', "").ends_with("f32")
 }
 
+/// A float of an `f32` literal's type (`single`) as the shortest text that reads back as
+/// the same `f32`; else as `show_float`.
+fn show_float_as(v: f64, single: bool) -> String {
+    if single {
+        format!("{:?}", v as f32)
+    } else {
+        show_float(v)
+    }
+}
+
 /// Floats in reports: the shortest text that reads back as the same value, so nothing is
 /// rounded away.
 fn show_float(v: f64) -> String {
@@ -1744,9 +1754,19 @@ pub fn describe(site: &Site, m: Mutation) -> String {
                         },
                     }
                 }
+                // The moved literal is the value the witness of the gap was checked with,
+                // in the literal's type.
                 Mutation::ShiftF(d) => match (float_literal(&lhs), float_literal(&rhs)) {
-                    (None, Some(k)) => code_span(&format!("{lhs} {sym} {}", show_float(k + d))),
-                    (Some(k), None) => code_span(&format!("{} {sym} {rhs}", show_float(k - d))),
+                    (None, Some(k)) => {
+                        let single = is_f32_literal(&rhs);
+                        let moved = crate::plan::moved_literal(k, d, true, single);
+                        code_span(&format!("{lhs} {sym} {}", show_float_as(moved, single)))
+                    }
+                    (Some(k), None) => {
+                        let single = is_f32_literal(&lhs);
+                        let moved = crate::plan::moved_literal(k, d, false, single);
+                        code_span(&format!("{} {sym} {rhs}", show_float_as(moved, single)))
+                    }
                     // tmt:ignore a shift of 0 is never planned, so any threshold near it is the same
                     _ if d > 0.0 => code_span(&format!("{lhs} {sym} {rhs} + {}", show_float(d))),
                     _ => code_span(&format!("{lhs} {sym} {rhs} - {}", show_float(-d))),
@@ -2014,14 +2034,22 @@ pub fn input_gap_finding(
                             Some((k, true, single)) => {
                                 let k = if single { f64::from(k as f32) } else { k };
                                 (
-                                    format!("{} = {}", code_span(&lhs_text), show_float(w)),
+                                    format!(
+                                        "{} = {}",
+                                        code_span(&lhs_text),
+                                        show_float_as(w, single)
+                                    ),
                                     w - k,
                                 )
                             }
                             Some((k, false, single)) => {
                                 let k = if single { f64::from(k as f32) } else { k };
                                 (
-                                    format!("{} = {}", code_span(&rhs_text), show_float(w)),
+                                    format!(
+                                        "{} = {}",
+                                        code_span(&rhs_text),
+                                        show_float_as(w, single)
+                                    ),
                                     k - w,
                                 )
                             }
@@ -5717,6 +5745,133 @@ fn g(s: &str) -> Option<&str> {
             panic!()
         };
         assert_eq!(survivors, ["`x >= 1.0_f32`"]);
+    }
+
+    /// The value of a printed float threshold or suggestion, read back in the type of the
+    /// literal (`f32` for an `f32` literal), as a user who copies it would.
+    fn read_back(text: &str, single: bool) -> f64 {
+        if single {
+            f64::from(text.parse::<f32>().expect(text))
+        } else {
+            text.parse::<f64>().expect(text)
+        }
+    }
+
+    /// What is printed is what was checked: the moved literal of each survivor and the
+    /// value asked for, read back in the literal's type, are told apart as the check
+    /// said, for every literal and every pair of tested values a few steps around it.
+    #[test]
+    fn a_printed_float_survivor_is_told_apart_by_the_printed_value() {
+        let mut checked = 0u32;
+        for single in [true, false] {
+            let step = |v: f64, n: i64| {
+                if single {
+                    f64::from(f32::from_bits(((v as f32).to_bits() as i64 + n) as u32))
+                } else {
+                    f64::from_bits((v.to_bits() as i64 + n) as u64)
+                }
+            };
+            for literal in ["0.3", "1.0", "0.1", "250.75", "1e-3"] {
+                let text = if single {
+                    format!("{literal}_f32")
+                } else {
+                    literal.to_string()
+                };
+                let k = read_back(literal, single);
+                for (op, sym, flipped) in
+                    [(CmpOp::Ge, ">=", CmpOp::Gt), (CmpOp::Gt, ">", CmpOp::Ge)]
+                {
+                    for below in 1..=4_i64 {
+                        for above in 1..=4_i64 {
+                            let (lo, hi) = (step(k, -below) - k, step(k, above) - k);
+                            let mut obs = Obs::of_f(lo);
+                            obs.merge(&Obs::of_f(hi));
+                            let gap = InputGap::EqualNeverObserved {
+                                flipped,
+                                float_gap: Some((lo, hi)),
+                                never_equal: true,
+                            };
+                            let ty = if single { "f32" } else { "f64" };
+                            let site =
+                                site_of(&format!("fn f(x: {ty}) -> bool {{ x {sym} {text} }}"));
+                            let ctx = format!("x {sym} {text} -{below} +{above}");
+                            let Some(Finding::InputGap {
+                                survivors,
+                                add_tests,
+                                ..
+                            }) = input_gap_finding("f.rs", &site, &gap, &obs, true)
+                            else {
+                                continue;
+                            };
+                            assert_eq!(
+                                survivors.len(),
+                                add_tests.len(),
+                                "{ctx}: {survivors:?} {add_tests:?}"
+                            );
+                            for (survivor, asked) in survivors.iter().zip(&add_tests) {
+                                let threshold = survivor
+                                    .trim_matches('`')
+                                    .rsplit(' ')
+                                    .next()
+                                    .map(|t| read_back(t, single))
+                                    .expect(survivor);
+                                let value = asked
+                                    .split(" = ")
+                                    .nth(1)
+                                    .and_then(|rest| rest.split(' ').next())
+                                    .map(|t| read_back(t, single))
+                                    .expect(asked);
+                                let original = op.eval_rel(rel_f(value - k));
+                                let mutant = op.eval_rel(rel_f(value - threshold));
+                                assert!(value != k, "{ctx}: {asked}");
+                                assert_ne!(original, mutant, "{ctx}: {survivor} by {asked}");
+                                assert!(
+                                    asked.contains(&format!("the original gives {original}")),
+                                    "{ctx}: {asked}"
+                                );
+                                checked += 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert!(checked > 50, "{checked}");
+        // The case of the review: `x >= 0.3_f32`, tested one step below and three above.
+        let k = f64::from(0.3_f32);
+        let step = |n: i64| f64::from(f32::from_bits((0.3_f32.to_bits() as i64 + n) as u32));
+        let (lo, hi) = (step(-1) - k, step(3) - k);
+        let mut obs = Obs::of_f(lo);
+        obs.merge(&Obs::of_f(hi));
+        let gap = InputGap::EqualNeverObserved {
+            flipped: CmpOp::Gt,
+            float_gap: Some((lo, hi)),
+            never_equal: true,
+        };
+        let site = site_of("fn f(x: f32) -> bool { x >= 0.3_f32 }");
+        let Some(Finding::InputGap {
+            survivors,
+            add_tests,
+            ..
+        }) = input_gap_finding("f.rs", &site, &gap, &obs, true)
+        else {
+            panic!("a shift by two steps is a mutant")
+        };
+        assert_eq!(survivors, ["`x >= 0.30000007`"]);
+        assert_eq!(add_tests, ["`x` = 0.30000004 (the original gives true)"]);
+    }
+
+    fn rel_f(d: f64) -> crate::plan::Rel {
+        use crate::plan::Rel;
+        if d < 0.0 {
+            Rel::Less
+        } else if d == 0.0 {
+            Rel::Equal
+        } else if d > 0.0 {
+            Rel::Greater
+        } else {
+            Rel::Unordered
+        }
     }
 
     #[test]
