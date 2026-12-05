@@ -609,6 +609,29 @@ impl SinceChanges {
     }
 }
 
+/// The files whose text in the copy (`text_of`; `None` for a file the copy does not have)
+/// is not the text their hunks were taken from: edited, or replaced, between the diff and
+/// the copy. Their hunks are not used: undone there, they would put old lines where they
+/// never were.
+pub(super) fn misfit_files(
+    hunks: &[scope::Hunk],
+    mut text_of: impl FnMut(&str) -> Result<Option<String>>,
+) -> Result<BTreeSet<String>> {
+    let files: BTreeSet<&str> = hunks.iter().map(|hunk| hunk.file.as_str()).collect();
+    let mut misfits = BTreeSet::new();
+    for file in files {
+        let of_file: Vec<scope::Hunk> = hunks
+            .iter()
+            .filter(|hunk| hunk.file == file)
+            .cloned()
+            .collect();
+        if text_of(file)?.is_some_and(|text| !scope::fits(&text, &of_file)) {
+            misfits.insert(file.to_string());
+        }
+    }
+    Ok(misfits)
+}
+
 /// A change since the revision that the run says nothing about, and why: named in the
 /// report and counted as not evaluated, so that a run with one is not a clean run.
 pub(super) struct UnevaluatedChange {
@@ -707,7 +730,7 @@ pub(super) fn has_non_test_changes_since(
     let is_ignored_dir = |full: &Path| ignore_dirs.iter().any(|dir| full.starts_with(dir));
 
     for rel in untracked {
-        let full = git_top.join(&rel);
+        let full = git_top.join(rel);
         if is_ignored_dir(&full) {
             continue;
         }
@@ -870,5 +893,161 @@ pub(super) fn domain_of(
             Some((k.checked_sub(bounds.rhs.1)?, k.checked_sub(bounds.rhs.0)?))
         }
         LiteralSide::None => None,
+    }
+}
+
+#[cfg(test)]
+mod since_tests {
+    use super::*;
+
+    fn git(dir: &Path, args: &[&str]) -> String {
+        let output = git_index::user_repository(dir).args(args).output().unwrap();
+        assert!(
+            output.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout).unwrap().trim().to_string()
+    }
+
+    /// A repository with `src/lib.rs` committed, and the branch `base` at that commit.
+    fn repository(name: &str) -> (PathBuf, String) {
+        let dir = std::env::temp_dir().join(format!("tmt-since-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("src")).unwrap();
+        let dir = dir.canonicalize().unwrap();
+        git(&dir, &["init", "-q"]);
+        git(&dir, &["config", "user.name", "Test"]);
+        git(&dir, &["config", "user.email", "test@example.com"]);
+        fs::write(dir.join("src/lib.rs"), "one\ntwo\nthree\n").unwrap();
+        git(&dir, &["add", "-A"]);
+        git(&dir, &["commit", "-q", "-m", "base"]);
+        git(&dir, &["branch", "base"]);
+        let commit = git(&dir, &["rev-parse", "HEAD"]);
+        (dir, commit)
+    }
+
+    #[test]
+    fn the_revision_is_the_commit_it_named_at_the_start_wherever_the_name_goes_later() {
+        let (dir, first) = repository("pinned");
+        assert_eq!(pinned_since(&dir, "base").unwrap(), first);
+        fs::write(dir.join("src/lib.rs"), "one\nTWO\nthree\n").unwrap();
+        let before = SinceChanges::take(&dir, "base").unwrap();
+        assert_eq!(before.base, first);
+        assert_eq!(before.hunks.len(), 1);
+        assert_eq!(before.hunks[0].old, "two\n");
+        assert_eq!(before.hunks[0].new, "TWO\n");
+
+        // The user commits the change and moves the branch the revision was given as.
+        git(&dir, &["commit", "-q", "-a", "-m", "second"]);
+        git(&dir, &["branch", "-f", "base", "HEAD"]);
+        let second = git(&dir, &["rev-parse", "HEAD"]);
+        assert_ne!(second, first);
+        // The name now means another commit, against which nothing changed.
+        assert_eq!(resolve_since(&dir, "base").unwrap(), second);
+        // The run goes on with the commit it started with: the same change, the same text
+        // of the file as it was.
+        assert_eq!(pinned_since(&dir, "base").unwrap(), first);
+        let after = SinceChanges::take(&dir, "base").unwrap();
+        assert_eq!(after.base, first);
+        assert_eq!(after.hunks, before.hunks);
+        assert_eq!(
+            after.text_at_revision("src/lib.rs").unwrap().as_deref(),
+            Some("one\ntwo\nthree\n")
+        );
+        assert_eq!(after.changed_files(), ["src/lib.rs"]);
+
+        // The hunks are of the text they were taken from, and of no later one.
+        assert!(scope::fits("one\nTWO\nthree\n", &before.hunks));
+        assert!(!scope::fits("zero\none\nTWO\nthree\n", &before.hunks));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn hunks_are_not_used_on_a_file_that_was_edited_after_the_diff() {
+        let (dir, _) = repository("misfit");
+        fs::write(dir.join("src/other.rs"), "a\nb\n").unwrap();
+        git(&dir, &["add", "-A"]);
+        git(&dir, &["commit", "-q", "-m", "other"]);
+        fs::write(dir.join("src/lib.rs"), "one\nTWO\nthree\n").unwrap();
+        fs::write(dir.join("src/other.rs"), "a\nB\n").unwrap();
+        let taken = SinceChanges::take(&dir, "HEAD").unwrap();
+        let read = |file: &str| Ok(fs::read_to_string(dir.join(file)).ok());
+        assert!(misfit_files(&taken.hunks, read).unwrap().is_empty());
+
+        // One of the files is edited before it is copied; another is not copied at all.
+        fs::write(dir.join("src/lib.rs"), "zero\none\nTWO\nthree\n").unwrap();
+        assert_eq!(
+            misfit_files(&taken.hunks, read)
+                .unwrap()
+                .into_iter()
+                .collect::<Vec<_>>(),
+            ["src/lib.rs"]
+        );
+        fs::remove_file(dir.join("src/other.rs")).unwrap();
+        assert_eq!(misfit_files(&taken.hunks, read).unwrap().len(), 1);
+        assert!(misfit_files(&taken.hunks, |_| bail!("unreadable")).is_err());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn one_revision_is_a_commit_or_a_tree_and_nothing_else() {
+        let (dir, commit) = repository("resolve");
+        let tree = git(&dir, &["rev-parse", "HEAD^{tree}"]);
+        git(&dir, &["tag", "-a", "-m", "tagged", "v1"]);
+        assert_eq!(resolve_since(&dir, "HEAD").unwrap(), commit);
+        assert_eq!(resolve_since(&dir, "v1").unwrap(), commit);
+        assert_eq!(resolve_since(&dir, &commit[..12]).unwrap(), commit);
+        assert_eq!(resolve_since(&dir, &tree).unwrap(), tree);
+        for refused in [
+            "HEAD..HEAD",
+            "HEAD...",
+            "^HEAD",
+            "--output=out",
+            "--all",
+            "-n1",
+            "HEAD:src/lib.rs",
+            "HEAD HEAD",
+            "HEAD\nHEAD",
+            "missing",
+            "",
+        ] {
+            let message = format!("{:#}", resolve_since(&dir, refused).unwrap_err());
+            assert!(
+                message.contains("does not name one commit"),
+                "{refused}: {message}"
+            );
+        }
+        assert!(!dir.join("out").exists());
+        // Outside of any repository there is no revision to name.
+        let outside = std::env::temp_dir();
+        if git_output(&outside, &["rev-parse", "--git-dir"]).is_err() {
+            assert!(resolve_since(&outside, "HEAD").is_err());
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_file_that_cannot_be_read_at_the_revision_is_not_taken_for_one_that_was_not_there() {
+        let (dir, commit) = repository("text-at");
+        assert_eq!(
+            text_at(&dir, &commit, "src/lib.rs").unwrap().as_deref(),
+            Some("one\ntwo\nthree\n")
+        );
+        // Not there, a directory, and a name with pathspec characters: no file.
+        assert_eq!(text_at(&dir, &commit, "src/missing.rs").unwrap(), None);
+        assert_eq!(text_at(&dir, &commit, "src").unwrap(), None);
+        assert_eq!(text_at(&dir, &commit, "src/*.rs").unwrap(), None);
+        assert_eq!(text_at(&dir, &commit, ":(glob)src/*.rs").unwrap(), None);
+
+        // The tree says the file is there, and its content is gone from the repository.
+        let blob = git(&dir, &["rev-parse", "HEAD:src/lib.rs"]);
+        let object = dir.join(".git/objects").join(&blob[..2]).join(&blob[2..]);
+        fs::remove_file(&object).unwrap();
+        let message = format!("{:#}", text_at(&dir, &commit, "src/lib.rs").unwrap_err());
+        assert!(message.contains("could not read `src/lib.rs`"), "{message}");
+        // And a revision that is not in the repository at all.
+        assert!(text_at(&dir, &"0".repeat(40), "src/lib.rs").is_err());
+        fs::remove_dir_all(dir).unwrap();
     }
 }

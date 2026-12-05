@@ -958,28 +958,14 @@ fn run_package_inner(
     };
     // A file that was edited between the diff and the copy is not the text its hunks
     // are of: they are not used on it, and the report says so.
-    let mut since_misfits: BTreeSet<String> = BTreeSet::new();
-    for file in since_hunks
-        .iter()
-        .map(|hunk| hunk.file.clone())
-        .collect::<BTreeSet<_>>()
-    {
-        let path = copy.join(&file);
-        if !path.is_file() {
-            continue;
+    let mut since_misfits = misfit_files(&since_hunks, |file| {
+        let path = copy.join(file);
+        if path.is_file() {
+            state.original(&path, &workspace)
+        } else {
+            Ok(None)
         }
-        let of_file: Vec<scope::Hunk> = since_hunks
-            .iter()
-            .filter(|hunk| hunk.file == file)
-            .cloned()
-            .collect();
-        if state
-            .original(&path, &workspace)?
-            .is_some_and(|text| !scope::fits(&text, &of_file))
-        {
-            since_misfits.insert(file);
-        }
-    }
+    })?;
     since_hunks.retain(|hunk| !since_misfits.contains(&hunk.file));
     let mut curr_test_only_copy_files: HashSet<PathBuf> = HashSet::new();
     let mut rev_test_only_copy_files: HashSet<PathBuf> = HashSet::new();

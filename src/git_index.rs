@@ -231,6 +231,54 @@ mod tests {
     }
 
     #[test]
+    fn a_question_about_the_users_repository_ignores_what_would_redirect_or_reinterpret_it() {
+        use std::ffi::OsStr;
+        let command = user_repository(Path::new("/some/workspace"));
+        let args: Vec<_> = command.get_args().collect();
+        assert_eq!(args, [OsStr::new("-C"), OsStr::new("/some/workspace")]);
+        let overrides = command
+            .get_envs()
+            .collect::<std::collections::BTreeMap<_, _>>();
+        for name in [
+            // Another repository, index, work tree or object store.
+            "GIT_DIR",
+            "GIT_WORK_TREE",
+            "GIT_COMMON_DIR",
+            "GIT_INDEX_FILE",
+            "GIT_OBJECT_DIRECTORY",
+            "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+            "GIT_NAMESPACE",
+            // Another meaning of `-- '*.rs'` and of `-U0`.
+            "GIT_LITERAL_PATHSPECS",
+            "GIT_GLOB_PATHSPECS",
+            "GIT_NOGLOB_PATHSPECS",
+            "GIT_ICASE_PATHSPECS",
+            "GIT_DIFF_OPTS",
+            "GIT_EXTERNAL_DIFF",
+        ] {
+            assert_eq!(overrides.get(OsStr::new(name)), Some(&None), "{name}");
+        }
+        // The user's configuration stays the user's: `safe.directory` may come this way.
+        for name in [
+            "GIT_CONFIG_COUNT",
+            "GIT_CONFIG_PARAMETERS",
+            "GIT_CONFIG_GLOBAL",
+            "GIT_CONFIG_SYSTEM",
+        ] {
+            assert_eq!(overrides.get(OsStr::new(name)), None, "{name}");
+        }
+        // What that configuration could change in a diff is said on the command line.
+        for option in [
+            "--no-renames",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--submodule=short",
+        ] {
+            assert!(PINNED_DIFF.contains(&option), "{option}");
+        }
+    }
+
+    #[test]
     fn an_index_snapshot_keeps_staged_paths_relative_to_the_workspace() {
         let source = TestDirectory::new("index-source");
         let copy = TestDirectory::new("index-copy");
