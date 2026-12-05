@@ -4,6 +4,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 
 use anyhow::{Context, Result};
 use proc_macro2::{Span, TokenStream, TokenTree};
+use syn::ext::IdentExt;
 use syn::spanned::Spanned;
 use syn::visit::{self, Visit};
 
@@ -913,7 +914,8 @@ fn collect_shadowed_prim_types(file: &syn::File) -> Vec<String> {
     struct Shadowed(BTreeSet<String>);
     impl Shadowed {
         fn record(&mut self, ident: &syn::Ident) {
-            let name = ident.to_string();
+            // `r#f64` names `f64`.
+            let name = ident.unraw().to_string();
             if is_prim_type_name(&name)
                 || matches!(name.as_str(), "f32" | "f64" | "core" | "std" | "From")
             {
@@ -3334,8 +3336,8 @@ impl Allocators {
             fn use_tree(&mut self, tree: &syn::UseTree) {
                 match tree {
                     syn::UseTree::Path(p) => self.use_tree(&p.tree),
-                    syn::UseTree::Rename(r) if r.ident == "GlobalAlloc" => {
-                        self.0.traits.insert(r.rename.to_string());
+                    syn::UseTree::Rename(r) if r.ident.unraw() == "GlobalAlloc" => {
+                        self.0.traits.insert(r.rename.unraw().to_string());
                     }
                     syn::UseTree::Group(g) => {
                         for item in &g.items {
@@ -3379,7 +3381,7 @@ impl Allocators {
             && (path
                 .segments
                 .last()
-                .is_some_and(|last| self.traits.contains(&last.ident.to_string()))
+                .is_some_and(|last| self.traits.contains(&last.ident.unraw().to_string()))
                 || type_name(&node.self_ty).is_some_and(|name| self.types.contains(&name)))
     }
 }
@@ -3387,9 +3389,11 @@ impl Allocators {
 /// The last name of a type's path (`Counting` of `heap::Counting<System>`).
 fn type_name(ty: &syn::Type) -> Option<String> {
     match strip_type_wrappers(ty) {
-        syn::Type::Path(p) if p.qself.is_none() => {
-            p.path.segments.last().map(|last| last.ident.to_string())
-        }
+        syn::Type::Path(p) if p.qself.is_none() => p
+            .path
+            .segments
+            .last()
+            .map(|last| last.ident.unraw().to_string()),
         _ => None,
     }
 }
