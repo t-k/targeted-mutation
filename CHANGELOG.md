@@ -5,6 +5,61 @@ All notable changes to `targeted-mutation` (`cargo tmt`) are documented in this 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.25.2] - 2026-12-06
+
+### Fixed
+
+- **Tracked sources under `node_modules` and `target` directories**:
+  - The Git-visible work copy no longer drops tracked Rust files by directory name (for example `src/node_modules/rules.rs`); what is copied follows `.gitignore`. Copies made without Git (`--all-files`, non-Git directories, symlinked directories) leave out `node_modules` only at a JavaScript package root.
+  - The repair cache hashes every file of an external dependency except `.git` and build output directories marked by `CACHEDIR.TAG`, and follows symlinks with cycle protection, so a change under `src/target/` or a retargeted link invalidates the cache.
+- **`--exclude-file` with glob characters in a real file name**:
+  - A pattern that names an existing file (such as `src/rule?.rs`) excludes only that file instead of also matching `src/rule1.rs`; patterns that name no existing file are still globs.
+- **Process-group cleanup after a test process exits**:
+  - On Unix the exit of a test process is detected before it is reaped, so its process group is signalled while the group ID is still held and cannot have been reused.
+- **Interrupting during `--wrapper-grace`**:
+  - The first `SIGINT`/`SIGTERM` during a wrapper grace period now ends the wait within two seconds and prints the partial report, instead of waiting for the whole grace period.
+
+### Changed
+
+- **Documentation**:
+  - The minimal CI setup in `README.md` uses `git merge-base "origin/${BASE_REF}" HEAD` for `--since`, and the `--test-wrapper` section explains reporting "unable to run" by deleting `$TMT_UNABLE`.
+
+## [0.25.1] - 2026-12-05
+
+### Added
+
+- **Initial time estimate**:
+  - Before mutant evaluation starts, `cargo tmt` prints an estimate of the remaining time to `stderr`, derived from the measured baseline build and test times and the number of mutants still to evaluate (those reused from a checkpoint or not built under the active `cfg` are not counted). `--quiet` suppresses it.
+
+### Fixed
+
+- **Early `--lines` validation**:
+  - For a single package, an unmatched or out-of-range `--lines` specification is rejected before the work copy is made, as it already was for workspaces.
+
+## [0.25.0] - 2026-12-05
+
+### Added
+
+- **`--no-weakened-tests` and the `weakened_tests` config key**:
+  - With `--since REV`, skips the audit of tests weakened since `REV` and restricts the run to the changed lines.
+- **`weakened_checks` breakdown in reports**:
+  - JSON, JSONL, text and Markdown reports show how the weakened-test audit went (`sites`, `evaluated`, `killed`, `weakened`, `suppressed`, `incomplete`, `pending_comparison`, `not_evaluated`, `skipped_reason`), and progress output separates scoped mutants from weakened-test checks.
+
+### Changed
+
+- **Weakened-test audit builds lazily**:
+  - The tests of `REV` are restored and built only when a candidate outside the changed lines survives the current tests, so a run without such survivors needs one build. The audit stops early when the earlier tests are incompatible, fail or time out.
+- **Earlier tests that fail without a production change are reported**:
+  - When only tests changed since `REV` and the earlier tests fail, cannot be built or time out, the run is recorded as incomplete and exits with code `3` instead of treating the earlier tests as incompatible and exiting `0`.
+
+### Fixed
+
+- **Accounting of interrupted and incomplete audits**:
+  - Candidates that were not compared with the earlier tests (after `SIGINT`/`SIGTERM`, an "unable" result or a pending comparison) are counted as such and are no longer reported as gaps or as weakened tests; a run with comparisons still pending exits with code `3`.
+  - `--checkpoint` no longer records transient "unable" results or timeouts awaiting a serial recheck.
+- **Production-change detection for `--since`**:
+  - Whether production code changed since `REV` is decided from the Cargo targets and module graphs of both revisions, including `#[path]` modules, `include!`-family macros and non-Rust inputs, with renames disabled.
+
 ## [0.24.0] - 2026-12-02
 
 ### Added
@@ -516,6 +571,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Initial public release of targeted mutation testing (`cargo tmt`) with runtime probes, interval-based input-gap planning, assertion-gap effect tracing, `--rebuild` witnesses, baselines, SARIF output, and formal Lean/PICT/TLA+ verification artifacts.
 
+[0.25.2]: https://github.com/t-k/targeted-mutation/compare/v0.25.1...v0.25.2
+[0.25.1]: https://github.com/t-k/targeted-mutation/compare/v0.25.0...v0.25.1
+[0.25.0]: https://github.com/t-k/targeted-mutation/compare/v0.24.0...v0.25.0
+[0.24.0]: https://github.com/t-k/targeted-mutation/compare/v0.23.0...v0.24.0
+[0.23.0]: https://github.com/t-k/targeted-mutation/compare/v0.22.1...v0.23.0
+[0.22.1]: https://github.com/t-k/targeted-mutation/compare/v0.22.0...v0.22.1
+[0.22.0]: https://github.com/t-k/targeted-mutation/compare/v0.21.0...v0.22.0
+[0.21.0]: https://github.com/t-k/targeted-mutation/compare/v0.20.2...v0.21.0
+[0.20.2]: https://github.com/t-k/targeted-mutation/compare/v0.20.1...v0.20.2
+[0.20.1]: https://github.com/t-k/targeted-mutation/compare/v0.20.0...v0.20.1
+[0.20.0]: https://github.com/t-k/targeted-mutation/compare/v0.19.0...v0.20.0
+[0.19.0]: https://github.com/t-k/targeted-mutation/compare/v0.18.0...v0.19.0
+[0.18.0]: https://github.com/t-k/targeted-mutation/compare/v0.17.0...v0.18.0
+[0.17.0]: https://github.com/t-k/targeted-mutation/compare/v0.16.0...v0.17.0
+[0.16.0]: https://github.com/t-k/targeted-mutation/compare/v0.15.0...v0.16.0
+[0.15.0]: https://github.com/t-k/targeted-mutation/compare/v0.14.0...v0.15.0
+[0.14.0]: https://github.com/t-k/targeted-mutation/compare/v0.13.0...v0.14.0
+[0.13.0]: https://github.com/t-k/targeted-mutation/compare/v0.12.0...v0.13.0
+[0.12.0]: https://github.com/t-k/targeted-mutation/compare/v0.11.1...v0.12.0
+[0.11.1]: https://github.com/t-k/targeted-mutation/compare/v0.11.0...v0.11.1
+[0.11.0]: https://github.com/t-k/targeted-mutation/compare/v0.10.3...v0.11.0
+[0.10.3]: https://github.com/t-k/targeted-mutation/compare/v0.10.2...v0.10.3
+[0.10.2]: https://github.com/t-k/targeted-mutation/compare/v0.10.1...v0.10.2
+[0.10.1]: https://github.com/t-k/targeted-mutation/compare/v0.10.0...v0.10.1
+[0.10.0]: https://github.com/t-k/targeted-mutation/compare/v0.9.0...v0.10.0
+[0.9.0]: https://github.com/t-k/targeted-mutation/compare/v0.8.0...v0.9.0
 [0.8.0]: https://github.com/t-k/targeted-mutation/compare/v0.7.0...v0.8.0
 [0.7.0]: https://github.com/t-k/targeted-mutation/compare/v0.6.0...v0.7.0
 [0.6.0]: https://github.com/t-k/targeted-mutation/compare/v0.5.3...v0.6.0
