@@ -995,7 +995,13 @@ fn run_package_inner(
                 |path| path.is_file(),
                 |path| state.original(path, &workspace),
             )?
-            .into_keys()
+            .into_iter()
+            // Rust files only: what `include_str!` reads is data, and its changes are not
+            // hunks of the diff of Rust files.
+            .filter(|(path, owners)| {
+                !owners.raw_included && path.extension().is_some_and(|ext| ext == "rs")
+            })
+            .map(|(path, _)| path)
             .collect();
             since.misfits(
                 SinceChanges::package_rust_files(&copy, &package_dir)
