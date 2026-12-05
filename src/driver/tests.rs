@@ -4478,6 +4478,8 @@ fn a_helper_starts_a_command_that_is_to_die_with_it() {
     let mut command = Command::new("sleep");
     command.arg("60");
     die_with_parent(&mut command);
+    // Never waited for: the kernel is to kill it when this helper is killed.
+    #[allow(clippy::zombie_processes)]
     let child = command.spawn().unwrap();
     let unfinished = report.with_extension("tmp");
     fs::write(&unfinished, child.id().to_string()).unwrap();
