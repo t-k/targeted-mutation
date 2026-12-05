@@ -3616,19 +3616,18 @@ fn run_package_inner(
             None => state.remove_if_exists(path, &workspace),
         }
     };
-    // The roots the build of the tests compiles. A source file that none of them
-    // compiles (`src/main.rs` under `--lib`) need not be compiled by the next build:
-    // it only must not be reused stale by a unit that reads it.
-    let built_roots: BTreeSet<PathBuf> = build
-        .artifacts
-        .iter()
-        .map(|(root, _)| comparable_path(root))
-        .collect();
+    // The files that the units of the build of the tests compiled, by the dep-info of
+    // each. A source file that none of them read (`src/main.rs` under `--lib`, a module
+    // that a feature leaves out) need not be compiled by the next build: it only must
+    // not be reused stale by a unit that reads it.
+    let built_files = BuiltSources::from_artifacts(&build.artifacts, &[], false, &copy).files;
     let write_source = |file: &SourceFile, text: &str| -> Result<()> {
-        let built = file
-            .compiled_by
-            .iter()
-            .any(|root| built_roots.contains(&comparable_path(root)));
+        let key = comparable_path(&file.path);
+        let built = file.compiled_by.iter().any(|root| {
+            built_files
+                .get(&comparable_path(root))
+                .is_some_and(|files| files.contains(&key))
+        });
         if !built && fs::read_to_string(&file.path).map_or(true, |on_disk| on_disk != text) {
             changed_sources.changed_where_read(&file.path, &file.compiled_by);
         }
