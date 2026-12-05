@@ -335,6 +335,49 @@ enum TextAt {
     Text(String),
 }
 
+/// What the copy has of a file.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum Copied {
+    Missing,
+    /// A file that is not UTF-8 text.
+    NotText,
+    Text(String),
+}
+
+/// The paths (from the repository at `top`) that git ignores there.
+fn ignored_by<'a>(top: &Path, paths: impl Iterator<Item = &'a str>) -> Result<BTreeSet<String>> {
+    use std::io::Write;
+    let input: Vec<u8> = paths.flat_map(|path| path.bytes().chain([0])).collect();
+    if input.is_empty() {
+        return Ok(BTreeSet::new());
+    }
+    let mut child = git_index::user_repository(top)
+        .args(["check-ignore", "-z", "--stdin"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .context("running git check-ignore")?;
+    let mut stdin = child.stdin.take().expect("piped");
+    let writer = std::thread::spawn(move || stdin.write_all(&input));
+    let output = child
+        .wait_with_output()
+        .context("running git check-ignore")?;
+    let written = writer.join();
+    // 0: some are ignored; 1: none is.
+    if !matches!(output.status.code(), Some(0 | 1)) || !matches!(written, Ok(Ok(()))) {
+        bail!(
+            "git check-ignore failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+    }
+    Ok(String::from_utf8_lossy(&output.stdout)
+        .split('\0')
+        .filter(|path| !path.is_empty())
+        .map(str::to_string)
+        .collect())
+}
+
 /// `text_at` for many paths of the tree `base`, read by one `git cat-file --batch`.
 fn texts_at(top: &Path, base: &str, paths: &[&str]) -> Result<Vec<TextAt>> {
     use std::io::{BufRead, Read, Write};
@@ -364,6 +407,13 @@ fn texts_at(top: &Path, base: &str, paths: &[&str]) -> Result<Vec<TextAt>> {
         .collect();
     // Written while the answers are read: neither side waits on a full pipe.
     let writer = std::thread::spawn(move || input.write_all(requests.as_bytes()));
+    // What it says on its error stream is read as it comes, too.
+    let mut errors = child.stderr.take().expect("piped");
+    let error_reader = std::thread::spawn(move || {
+        let mut text = String::new();
+        let _ = errors.read_to_string(&mut text);
+        text
+    });
     let mut output = std::io::BufReader::new(child.stdout.take().expect("piped"));
     let mut found = Vec::with_capacity(paths.len());
     let read = (|| -> Result<()> {
@@ -402,12 +452,9 @@ fn texts_at(top: &Path, base: &str, paths: &[&str]) -> Result<Vec<TextAt>> {
     drop(output);
     let written = writer.join();
     let status = child.wait().context("waiting for git cat-file")?;
+    let stderr = error_reader.join().unwrap_or_default();
     read.with_context(|| format!("reading files at {} from git", report::short_revision(base)))?;
     if !matches!(written, Ok(Ok(()))) || !status.success() {
-        let mut stderr = String::new();
-        if let Some(mut err) = child.stderr.take() {
-            let _ = err.read_to_string(&mut stderr);
-        }
         bail!(
             "git could not read files at {}: {}",
             report::short_revision(base),
@@ -519,6 +566,9 @@ pub(super) struct SinceChanges {
     pub(super) statuses: BTreeMap<String, char>,
     /// Paths from `git_top` that git neither tracks nor ignores.
     pub(super) untracked: BTreeSet<String>,
+    /// The texts of the untracked Rust files when the changes were taken, by path from
+    /// `git_top` (`None` for one that was not UTF-8 text).
+    untracked_texts: BTreeMap<String, Option<String>>,
     submodules: Vec<ReadSubmodule>,
     /// Submodules whose changes could not be read, by path from `git_top`, with why.
     pub(super) unread_submodules: Vec<(String, String)>,
@@ -541,6 +591,7 @@ impl SinceChanges {
             hunks: vec![],
             statuses: BTreeMap::new(),
             untracked: BTreeSet::new(),
+            untracked_texts: BTreeMap::new(),
             submodules: vec![],
             unread_submodules: vec![],
         };
@@ -553,6 +604,16 @@ impl SinceChanges {
         )?;
         changes.read_submodules(&git_top, Some(&base), "", &mut diff)?;
         changes.hunks = scope::hunks(&diff);
+        // An untracked file is all new: what is new is the text it has now.
+        changes.untracked_texts = changes
+            .untracked
+            .iter()
+            .filter(|git_rel| git_rel.ends_with(".rs"))
+            .filter_map(|git_rel| {
+                let bytes = fs::read(git_top.join(git_rel)).ok()?;
+                Some((git_rel.clone(), String::from_utf8(bytes).ok()))
+            })
+            .collect();
         Ok(changes)
     }
 
@@ -676,36 +737,60 @@ impl SinceChanges {
     }
 
     /// The files among `files` (paths from the workspace root) whose text in the copy
-    /// (`text_of`; `None` for a file the copy does not have) is not the text the diff was
-    /// taken of: edited, replaced, deleted or brought back after the changes were taken
-    /// and before the copy was made (formal/tla/SinceDiff.tla). Their hunks undone there
-    /// would put old lines where they never were, and their lines are not the changed
-    /// ones: neither is used.
+    /// (`text_of`) is not the text the changes were taken of: edited, replaced, deleted,
+    /// brought back or created after the changes were taken and before the copy was made
+    /// (formal/tla/SinceDiff.tla). Their hunks undone there would put old lines where they
+    /// never were, and their lines are not the changed ones: neither is used.
     ///
-    /// A file is the text that was diffed when undoing its hunks in it gives its text at
-    /// the revision (`scope::is_diffed_text`): for a file with no hunks, when it is the
-    /// text at the revision. A file git does not track is all new whatever it says, and
-    /// one that is neither at the revision nor among the changes (one git ignores) is
-    /// not asked about.
+    /// - A file git tracks is the text that was diffed when undoing its hunks in it gives
+    ///   its text at the revision (`scope::is_diffed_text`): for a file with no hunks, when
+    ///   it is the text at the revision.
+    /// - A file git did not track is the text it had when the changes were taken.
+    /// - A file that is neither at the revision nor among the changes is new since: unless
+    ///   git ignores it, it is one.
+    /// - A symbolic link is not asked about: the file it leads to is.
+    /// - A file that is not UTF-8 text is one only when it changed and `compiled` says
+    ///   the package compiles it (otherwise it is no source of the program, such as a
+    ///   fixture of the tests).
     pub(super) fn misfits(
         &self,
         files: impl IntoIterator<Item = String>,
-        mut text_of: impl FnMut(&str) -> Result<Option<String>>,
+        mut text_of: impl FnMut(&str) -> Result<Copied>,
+        compiled: &dyn Fn(&str) -> bool,
     ) -> Result<BTreeSet<String>> {
         let untracked: BTreeSet<String> = self.untracked_in_workspace().into_iter().collect();
+        let plain = |text: &str| text.replace("\r\n", "\n");
         let mut misfits = BTreeSet::new();
         let mut asked = vec![];
         for file in files.into_iter().collect::<BTreeSet<_>>() {
-            if untracked.contains(&file) {
-                continue;
-            }
             let Some(git_rel) = self.git_rel(&file) else {
                 continue;
             };
-            let Some(copied) = text_of(&file)? else {
+            if fs::symlink_metadata(self.workspace.join(&file)).is_ok_and(|m| m.is_symlink()) {
                 continue;
+            }
+            let status = self.statuses.get(&git_rel).copied();
+            let changed = status.is_some()
+                || untracked.contains(&file)
+                || self.hunks.iter().any(|hunk| hunk.file == file);
+            let copied = match text_of(&file)? {
+                Copied::Missing => continue,
+                Copied::NotText => {
+                    if changed && compiled(&file) {
+                        misfits.insert(file);
+                    }
+                    continue;
+                }
+                Copied::Text(text) => text,
             };
-            match self.statuses.get(&git_rel).copied() {
+            if untracked.contains(&file) {
+                let pinned = self.untracked_texts.get(&git_rel).cloned().flatten();
+                if pinned.is_none_or(|pinned| plain(&pinned) != plain(&copied)) {
+                    misfits.insert(file);
+                }
+                continue;
+            }
+            match status {
                 Some('D') => {
                     misfits.insert(file);
                 }
@@ -713,11 +798,15 @@ impl SinceChanges {
             }
         }
         let olds = self.texts_at_revision(asked.iter().map(|(_, git_rel, ..)| git_rel.as_str()))?;
-        for ((file, _, status, copied), old) in asked.into_iter().zip(olds) {
+        let mut unknown = vec![];
+        for ((file, git_rel, status, copied), old) in asked.into_iter().zip(olds) {
             let old = match old {
                 TextAt::Text(text) => text,
                 TextAt::Absent if status == Some('A') => String::new(),
-                TextAt::Absent => continue,
+                TextAt::Absent => {
+                    unknown.push((file, git_rel));
+                    continue;
+                }
                 TextAt::NotText => {
                     misfits.insert(file);
                     continue;
@@ -729,7 +818,58 @@ impl SinceChanges {
                 misfits.insert(file);
             }
         }
+        // Neither at the revision nor among the changes: made since, or ignored by git.
+        let ignored = self.ignored(unknown.iter().map(|(_, git_rel)| git_rel.as_str()))?;
+        misfits.extend(
+            unknown
+                .into_iter()
+                .filter(|(_, git_rel)| !ignored.contains(git_rel))
+                .map(|(file, _)| file),
+        );
         Ok(misfits)
+    }
+
+    /// The paths among `git_rels` that git ignores, each asked of the repository it is
+    /// in. One in a submodule that was not read counts as ignored: nothing is known of it.
+    fn ignored<'a>(&self, git_rels: impl Iterator<Item = &'a str>) -> Result<BTreeSet<String>> {
+        let mut by_repository: BTreeMap<PathBuf, Vec<(String, &str)>> = BTreeMap::new();
+        let mut found = BTreeSet::new();
+        for git_rel in git_rels {
+            let unread = self.unread_submodules.iter().any(|(sub, _)| {
+                git_rel
+                    .strip_prefix(sub.as_str())
+                    .is_some_and(|rest| rest.starts_with('/'))
+            });
+            if unread {
+                found.insert(git_rel.to_string());
+                continue;
+            }
+            let inner = self
+                .submodules
+                .iter()
+                .filter_map(|submodule| {
+                    let path = git_rel
+                        .strip_prefix(&submodule.git_rel)?
+                        .strip_prefix('/')?;
+                    Some((submodule, path))
+                })
+                .max_by_key(|(submodule, _)| submodule.git_rel.len());
+            let (top, path) = match inner {
+                Some((submodule, path)) => (submodule.dir.clone(), path.to_string()),
+                None => (self.git_top.clone(), git_rel.to_string()),
+            };
+            by_repository.entry(top).or_default().push((path, git_rel));
+        }
+        for (top, paths) in by_repository {
+            let ignored = ignored_by(&top, paths.iter().map(|(path, _)| path.as_str()))?;
+            found.extend(
+                paths
+                    .into_iter()
+                    .filter(|(path, _)| ignored.contains(path))
+                    .map(|(_, git_rel)| git_rel.to_string()),
+            );
+        }
+        Ok(found)
     }
 
     /// `text_at_revision` for many files, with one git call for those of the repository
@@ -1214,6 +1354,11 @@ mod since_tests {
             "fn f() {\n    guard;\n    n > 3\n}\n",
         )
         .unwrap();
+        // A link to another file, a fixture that is not UTF-8, and a file git ignores.
+        #[cfg(unix)]
+        std::os::unix::fs::symlink("other.rs", dir.join("src/alias.rs")).unwrap();
+        fs::write(dir.join("src/bytes.rs"), b"\xff\xfe\n").unwrap();
+        fs::write(dir.join(".gitignore"), "src/ignored.rs\n").unwrap();
         git(&dir, &["add", "-A"]);
         git(&dir, &["commit", "-q", "-m", "other"]);
         // At the diff: one line changed, one guard removed (a hunk with no new lines), a
@@ -1227,7 +1372,8 @@ mod since_tests {
         let taken = SinceChanges::take(&dir, "HEAD").unwrap();
         let files = || {
             [
-                "lib", "other", "guard", "gone", "new", "added", "ignored", "absent",
+                "lib", "other", "guard", "gone", "new", "added", "ignored", "absent", "alias",
+                "bytes", "created",
             ]
             .map(|name| format!("src/{name}.rs"))
         };
@@ -1237,16 +1383,23 @@ mod since_tests {
                 .map(|(file, text)| (file.to_string(), text.map(str::to_string)))
                 .collect();
             let dir = dir.clone();
-            move |file: &str| -> Result<Option<String>> {
-                match edits.get(file) {
-                    Some(text) => Ok(text.clone()),
-                    None => Ok(fs::read_to_string(dir.join(file)).ok()),
-                }
+            move |file: &str| -> Result<Copied> {
+                let text = match edits.get(file) {
+                    Some(text) => text.clone(),
+                    None => match fs::read(dir.join(file)) {
+                        Ok(bytes) => match String::from_utf8(bytes) {
+                            Ok(text) => Some(text),
+                            Err(_) => return Ok(Copied::NotText),
+                        },
+                        Err(_) => None,
+                    },
+                };
+                Ok(text.map_or(Copied::Missing, Copied::Text))
             }
         };
         let misfits = |edits: &[(&str, Option<&str>)]| {
             taken
-                .misfits(files(), copy_of(edits))
+                .misfits(files(), copy_of(edits), &|_| true)
                 .unwrap()
                 .into_iter()
                 .collect::<Vec<_>>()
@@ -1267,9 +1420,14 @@ mod since_tests {
             misfits(&[("src/other.rs", Some("a\nB\nc\n"))]),
             ["src/other.rs"]
         );
-        // A deleted file back in the copy; a new one with other text is still all new.
+        // A deleted file back in the copy; a file git did not track, with other text than
+        // it had then; a file made since.
         assert_eq!(misfits(&[("src/gone.rs", Some("gone\n"))]), ["src/gone.rs"]);
-        assert!(misfits(&[("src/new.rs", Some("newer\n"))]).is_empty());
+        assert_eq!(misfits(&[("src/new.rs", Some("newer\n"))]), ["src/new.rs"]);
+        assert_eq!(
+            misfits(&[("src/created.rs", Some("created\n"))]),
+            ["src/created.rs"]
+        );
         // A file added to the index is new in the lines the diff has of it.
         assert_eq!(
             misfits(&[("src/added.rs", Some("added again\n"))]),
@@ -1287,7 +1445,26 @@ mod since_tests {
         assert!(misfits(&[("src/other.rs", Some(base_other))]).is_empty());
         // A file the copy does not have is not used.
         assert!(misfits(&[("src/lib.rs", None)]).is_empty());
-        assert!(taken.misfits(files(), |_| bail!("unreadable")).is_err());
+        assert!(
+            taken
+                .misfits(files(), |_| bail!("unreadable"), &|_| true)
+                .is_err()
+        );
+        // Text that is not UTF-8 is a change only of a file that changed and is compiled.
+        let not_text = |file: &str| {
+            Ok(if file == "src/bytes.rs" || file == "src/new.rs" {
+                Copied::NotText
+            } else {
+                Copied::Missing
+            })
+        };
+        assert!(taken.misfits(files(), not_text, &|_| true).unwrap().len() == 1);
+        assert!(
+            taken
+                .misfits(files(), not_text, &|_| false)
+                .unwrap()
+                .is_empty()
+        );
         fs::remove_dir_all(dir).unwrap();
     }
 

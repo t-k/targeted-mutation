@@ -980,14 +980,8 @@ fn run_package_inner(
                     let relative = path.strip_prefix(&copy).ok()?;
                     Some(relative.to_string_lossy().replace('\\', "/"))
                 })),
-            |file| {
-                let path = copy.join(file);
-                if path.is_file() {
-                    state.original(&path, &workspace)
-                } else {
-                    Ok(None)
-                }
-            },
+            |file| state.copied(&copy.join(file), &workspace),
+            &|file| analysed_graph.contains(&copy.join(file)),
         )?,
         None => BTreeSet::new(),
     };
@@ -1366,6 +1360,12 @@ fn run_package_inner(
                     .unwrap_or(&path)
                     .to_string_lossy()
                     .into_owned();
+                // Not the text the changes were taken of (named as not evaluated): the
+                // tests as they were cannot be put together from it.
+                if since_misfits.contains(&rel_str.replace('\\', "/")) {
+                    earlier_test_modules_valid = false;
+                    continue;
+                }
                 let of_file: Vec<scope::Hunk> = since_hunks
                     .iter()
                     .filter(|h| h.file == rel_str)
@@ -1616,19 +1616,18 @@ fn run_package_inner(
     let mut unevaluated_changes: Vec<UnevaluatedChange> = vec![];
     if let Some(since) = &since {
         let mut workspace_files: Option<HashSet<PathBuf>> = None;
+        let excluded_in_copy = |path: &Path| {
+            scope::matches_any_exclude(
+                &options.exclude_files,
+                &relative_source(path, &package_dir).display().to_string(),
+                Some(&package_dir),
+                Some(&copy),
+            )
+        };
         unevaluated_changes = unattributed_changes(
             since,
             package_orig_dir,
-            &|full| {
-                in_copy(full).is_ok_and(|path| {
-                    scope::matches_any_exclude(
-                        &options.exclude_files,
-                        &relative_source(&path, &package_dir).display().to_string(),
-                        Some(&package_dir),
-                        Some(&copy),
-                    )
-                })
-            },
+            &|full| in_copy(full).is_ok_and(|path| excluded_in_copy(&path)),
             &|full| in_copy(full).is_ok_and(|path| analysed_graph.contains(&path)),
             &mut |full| {
                 if workspace_files.is_none() {
@@ -1647,15 +1646,21 @@ fn run_package_inner(
                 }))
             },
         )?;
-        unevaluated_changes.extend(since_misfits.iter().map(|file| {
-            UnevaluatedChange {
+        // A file the user excluded is not asked about; one that is named already is not
+        // named twice.
+        let misfits: Vec<UnevaluatedChange> = since_misfits
+            .iter()
+            .filter(|file| !excluded_in_copy(&copy.join(file)))
+            .filter(|file| !unevaluated_changes.iter().any(|named| named.path == **file))
+            .map(|file| UnevaluatedChange {
                 path: file.clone(),
                 why: "edited after the run read what changed since the revision: the copy is \
                       not the text those changes are of, so they are neither analysed nor \
                       tried undone; run again"
                     .to_string(),
-            }
-        }));
+            })
+            .collect();
+        unevaluated_changes.extend(misfits);
     }
     for change in &unevaluated_changes {
         let display = relative_source(&copy.join(&change.path), &package_dir)

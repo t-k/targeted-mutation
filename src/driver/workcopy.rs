@@ -38,6 +38,10 @@ pub(super) struct WorkCopy {
     pub(super) earlier: HashSet<PathBuf>,
     /// Those of `earlier` that the user's tree still has.
     pub(super) visited: RefCell<HashSet<PathBuf>>,
+    /// The user's text of those of `visited` that were read: read once, and the same for
+    /// the whole run (what is checked, analysed, undone and put back), however the user
+    /// edits the file meanwhile (formal/tla/SinceDiff.tla).
+    read: RefCell<std::collections::HashMap<PathBuf, Vec<u8>>>,
     /// Written by this run.
     pub(super) written: RefCell<HashSet<PathBuf>>,
     /// What the log names now.
@@ -78,6 +82,7 @@ impl WorkCopy {
             logged: RefCell::new(earlier.clone()),
             earlier,
             visited: RefCell::default(),
+            read: RefCell::default(),
             written: RefCell::default(),
         }
     }
@@ -89,16 +94,55 @@ impl WorkCopy {
     /// The text of the user's file that `path` of the copy stands for. `None` for what
     /// only an earlier run left there.
     pub(super) fn original(&self, path: &Path, workspace: &Path) -> Result<Option<String>> {
-        let source = if !self.earlier.contains(path) {
-            path.to_path_buf() // a plain copy
-        } else if !self.visited.borrow().contains(path) {
+        let Some((source, bytes)) = self.original_bytes(path, workspace)? else {
             return Ok(None);
-        } else {
-            workspace.join(path.strip_prefix(&self.copy_root).unwrap_or(path))
         };
-        fs::read_to_string(&source)
+        String::from_utf8(bytes)
             .map(Some)
-            .with_context(|| format!("reading {}", source.display()))
+            .with_context(|| format!("reading {}: it is not UTF-8 text", source.display()))
+    }
+
+    /// `original`, for a file that may not be there or may not be text.
+    pub(super) fn copied(&self, path: &Path, workspace: &Path) -> Result<Copied> {
+        let plain = !self.earlier.contains(path);
+        let there = if plain {
+            path.is_file()
+        } else {
+            self.read.borrow().contains_key(path)
+                || workspace
+                    .join(path.strip_prefix(&self.copy_root).unwrap_or(path))
+                    .is_file()
+        };
+        if !there {
+            return Ok(Copied::Missing);
+        }
+        Ok(match self.original_bytes(path, workspace)? {
+            None => Copied::Missing,
+            Some((_, bytes)) => match String::from_utf8(bytes) {
+                Ok(text) => Copied::Text(text),
+                Err(_) => Copied::NotText,
+            },
+        })
+    }
+
+    fn original_bytes(&self, path: &Path, workspace: &Path) -> Result<Option<(PathBuf, Vec<u8>)>> {
+        if !self.earlier.contains(path) {
+            // A plain copy: nobody but the run writes it.
+            let bytes = fs::read(path).with_context(|| format!("reading {}", path.display()))?;
+            return Ok(Some((path.to_path_buf(), bytes)));
+        }
+        if !self.visited.borrow().contains(path) {
+            return Ok(None);
+        }
+        let source = workspace.join(path.strip_prefix(&self.copy_root).unwrap_or(path));
+        if let Some(bytes) = self.read.borrow().get(path) {
+            return Ok(Some((source, bytes.clone())));
+        }
+        let bytes = fs::read(&source).with_context(|| format!("reading {}", source.display()))?;
+        self.read
+            .borrow_mut()
+            .insert(path.to_path_buf(), bytes.clone());
+        Ok(Some((source, bytes)))
     }
 
     /// Writes a file of the working copy. Refuses to write anywhere else, and never
@@ -242,8 +286,23 @@ impl WorkCopy {
             if self.visited.borrow().contains(path)
                 && let Ok(relative) = path.strip_prefix(&self.copy_root)
             {
-                let source = workspace.join(relative);
-                copy_as_new(&source, path)?;
+                // The text the run read of it, if it read one: what it analysed is
+                // what is built.
+                let read = self.read.borrow().get(path).cloned();
+                match read {
+                    Some(bytes) => {
+                        fs::write(path, bytes)
+                            .with_context(|| format!("writing {}", path.display()))?;
+                        super::cargo::written_after_builds(path);
+                    }
+                    None => {
+                        let source = workspace.join(relative);
+                        copy_as_new(&source, path)?;
+                        if let Ok(bytes) = fs::read(path) {
+                            self.read.borrow_mut().insert(path.to_path_buf(), bytes);
+                        }
+                    }
+                }
             }
         }
         let mut lines: Vec<&str> = written
@@ -1302,6 +1361,50 @@ pub(super) fn release_mark(mark: &Path) -> Result<bool> {
 #[cfg(test)]
 mod graph_tests {
     use super::*;
+
+    #[test]
+    fn a_file_an_earlier_run_wrote_is_read_once_from_the_users_tree_for_the_whole_run() {
+        let base = std::env::temp_dir().join(format!("tmt-warm-read-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let (workspace, work) = (base.join("workspace"), base.join("work"));
+        let root = work.join("src");
+        fs::create_dir_all(workspace.join("src")).unwrap();
+        fs::create_dir_all(root.join("src")).unwrap();
+        let (user, copied) = (workspace.join("src/lib.rs"), root.join("src/lib.rs"));
+        fs::write(&user, "checked\n").unwrap();
+        // An earlier run instrumented the file: the copy is not the user's text.
+        fs::write(&copied, "instrumented\n").unwrap();
+        fs::write(work.join(WRITTEN_LOG), "src/lib.rs\n").unwrap();
+        let state = WorkCopy::open(&work, &root);
+        sync_file(&user, &copied, &state).unwrap();
+        assert_eq!(
+            state.original(&copied, &workspace).unwrap().as_deref(),
+            Some("checked\n")
+        );
+        // The user edits the file while the run goes on: the run keeps to what it read,
+        // in what it analyses and in what it puts back into the copy.
+        fs::write(&user, "// edited\nchecked\n").unwrap();
+        assert_eq!(
+            state.original(&copied, &workspace).unwrap().as_deref(),
+            Some("checked\n")
+        );
+        assert_eq!(
+            state.copied(&copied, &workspace).unwrap(),
+            Copied::Text("checked\n".into())
+        );
+        state.settle(&workspace).unwrap();
+        assert_eq!(fs::read_to_string(&copied).unwrap(), "checked\n");
+        // A plain copy is read where it is; one that is not UTF-8 is said to be so.
+        let plain = root.join("src/plain.rs");
+        fs::write(&plain, b"\xff\n").unwrap();
+        assert_eq!(state.copied(&plain, &workspace).unwrap(), Copied::NotText);
+        assert!(state.original(&plain, &workspace).is_err());
+        assert_eq!(
+            state.copied(&root.join("src/none.rs"), &workspace).unwrap(),
+            Copied::Missing
+        );
+        fs::remove_dir_all(base).unwrap();
+    }
 
     #[test]
     fn a_file_the_production_code_includes_from_the_manifest_directory_is_analysed_and_not_excused()

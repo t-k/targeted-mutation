@@ -807,6 +807,72 @@ fn the_packages_of_a_workspace_share_one_diff_and_a_file_edited_after_it_is_name
     assert_eq!(second["sites"], 0, "{second:#}");
     assert_eq!(second["mutants_not_evaluated"], 2, "{second:#}");
     assert_eq!(run.code, 3, "{json:#}");
-    assert_eq!(json["gate"]["reason"], "unevaluated_changes", "{json:#}");
+    // A workspace report has a gate for each package.
+    assert_eq!(second["gate"]["reason"], "unevaluated_changes", "{second:#}");
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn a_test_module_edited_after_the_diff_is_not_put_back_as_the_earlier_tests() {
+    let dir = scratch("since-workspace-spec");
+    repository(&dir);
+    fs::write(
+        dir.join("Cargo.toml"),
+        "[workspace]\nmembers = [\"ws-a\", \"ws-b\"]\nresolver = \"2\"\n",
+    )
+    .unwrap();
+    fs::write(dir.join(".gitignore"), "target/\nCargo.lock\n").unwrap();
+    package(
+        &dir.join("ws-a"),
+        "ws-a",
+        "pub fn limit(n: u32) -> bool {\n    n > 3\n}\n\
+         #[cfg(test)]\nmod tests {\n    #[test]\n    fn t() {\n        assert!(super::limit(9));\n        assert!(!super::limit(3));\n    }\n\
+         \x20   #[test]\n    fn edits_meanwhile() {\n        if let Some(b) = std::env::var_os(\"SINCE_EDIT_B\") {\n            let spec = std::path::Path::new(&b).join(\"src/spec.rs\");\n            let text = std::fs::read_to_string(&spec).unwrap();\n            if !text.ends_with(\"// edited\\n\") {\n                std::fs::write(&spec, format!(\"{text}// edited\\n\")).unwrap();\n            }\n        }\n    }\n}\n",
+    );
+    package(
+        &dir.join("ws-b"),
+        "ws-b",
+        "pub fn limit(n: u32) -> bool {\n    n > 3\n}\n#[cfg(test)]\nmod spec;\n",
+    );
+    let spec =
+        "use super::*;\n\n#[test]\nfn t() {\n    assert!(limit(9));\n    assert!(!limit(3));\n}\n";
+    fs::write(dir.join("ws-b/src/spec.rs"), spec).unwrap();
+    commit_all(&dir, "base");
+    // A change to the first package, so that its tests run; the tests of the second
+    // weakened: they no longer tell `n > 3` from `n >= 3`.
+    let a = fs::read_to_string(dir.join("ws-a/src/lib.rs")).unwrap();
+    fs::write(dir.join("ws-a/src/lib.rs"), a.replace("n > 3", "n > 4")).unwrap();
+    fs::write(
+        dir.join("ws-b/src/spec.rs"),
+        spec.replace("    assert!(!limit(3));\n", ""),
+    )
+    .unwrap();
+
+    let b = dir.join("ws-b");
+    let run = tmt_with(
+        &dir,
+        &["--workspace", "--json", "--quiet", "--since", "HEAD"],
+        &[("SINCE_EDIT_B", &b)],
+    );
+    let json = report(&run);
+    let second = json["packages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|report| report["package"] == "ws-b")
+        .unwrap_or_else(|| panic!("{json:#}\n{}", run.stderr));
+    assert!(
+        second["skipped"].as_array().unwrap().iter().any(|entry| {
+            entry["file"] == "src/spec.rs" && entry["reason"] == "change_not_evaluated"
+        }),
+        "{second:#}"
+    );
+    // The tests as they were are not made of a text the changes are not of.
+    assert_eq!(
+        second["weakened_checks"]["evaluated"].as_u64().unwrap_or(0),
+        0,
+        "{second:#}"
+    );
+    assert_ne!(run.code, 0, "{json:#}");
     fs::remove_dir_all(dir).unwrap();
 }
