@@ -842,6 +842,16 @@ pub(super) struct ModuleOwners {
 pub(super) fn source_graph(
     roots: impl IntoIterator<Item = (PathBuf, bool)>,
     copy: &Path,
+    original: impl FnMut(&Path) -> Result<Option<String>>,
+) -> Result<BTreeMap<PathBuf, ModuleOwners>> {
+    let mut files = source_graph_all(roots, copy, original)?;
+    files.retain(|_, owners| !owners.production.is_empty());
+    Ok(files)
+}
+
+pub(super) fn source_graph_all(
+    roots: impl IntoIterator<Item = (PathBuf, bool)>,
+    copy: &Path,
     mut original: impl FnMut(&Path) -> Result<Option<String>>,
 ) -> Result<BTreeMap<PathBuf, ModuleOwners>> {
     use std::collections::{VecDeque, btree_map::Entry};
@@ -889,7 +899,6 @@ pub(super) fn source_graph(
             }));
         }
     }
-    files.retain(|_, owners| !owners.production.is_empty());
     Ok(files)
 }
 

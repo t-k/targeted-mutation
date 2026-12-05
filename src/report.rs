@@ -676,8 +676,13 @@ impl WeakenedChecks {
     /// True when weakened-test auditing left candidates uncompared or failed earlier-test checks
     /// (excluding explicit user opt-outs `--no-weakened-tests` and `--source-only`).
     pub fn is_incomplete(&self) -> bool {
+        let opted_out = matches!(
+            self.skipped_reason,
+            Some(WeakenedSkipReason::Disabled | WeakenedSkipReason::SourceOnly)
+        );
         self.incomplete > 0
             || self.pending_comparison > 0
+            || (self.not_evaluated > 0 && !opted_out)
             || matches!(
                 self.skipped_reason,
                 Some(
@@ -827,7 +832,6 @@ impl Report {
                 && self.mutants_not_evaluated == 0)
         } else {
             self.interrupted
-                || weakened_baseline_failed
                 || self.mutants_not_built > 0
                 || self.mutants_not_evaluated > 0
                 || self.skipped_sites > 0
@@ -846,19 +850,8 @@ impl Report {
     }
 
     pub fn record_evaluation(&mut self) {
-        let weakened_baseline_failed = self
-            .weakened_checks
-            .as_ref()
-            .and_then(|wc| wc.skipped_reason)
-            .is_some_and(WeakenedSkipReason::is_baseline_failure);
         self.evaluation = if self.mutants_run == 0 {
-            if !self.interrupted
-                && !weakened_baseline_failed
-                && self.sites == 0
-                && self.skipped.is_empty()
-                && self.mutants_not_built == 0
-                && self.mutants_not_evaluated == 0
-            {
+            if !self.is_incomplete_evaluation() {
                 Some(Evaluation::NoSites)
             } else {
                 Some(Evaluation::NoMutantsExecuted)
@@ -874,13 +867,25 @@ impl Report {
     /// - `mutants_run == mutants_killed + mutants_survived`
     /// - `mutants_timed_out <= mutants_killed`
     /// - `mutants_survived == survivor_breakdown.checked_total()`
-    /// - `weakened_checks` sub-counts lie within total report counts when present
+    /// - `weakened_checks` sub-counts reconcile with scoped and surviving mutant counts
     pub fn counts_reconcile(&self) -> bool {
         let wc_ok = self.weakened_checks.as_ref().is_none_or(|wc| {
+            let Some(scoped_run) = self.mutants_run.checked_sub(wc.evaluated) else {
+                return false;
+            };
+            let Some(scoped_killed) = self.mutants_killed.checked_sub(wc.killed) else {
+                return false;
+            };
+            let Some(beyond_survived) = wc.evaluated.checked_sub(wc.killed) else {
+                return false;
+            };
+            let Some(weakened_findings_total) = wc.weakened.checked_add(wc.suppressed) else {
+                return false;
+            };
             wc.sites <= self.sites
-                && wc.evaluated <= self.mutants_run
-                && wc.killed <= wc.evaluated
-                && wc.killed <= self.mutants_killed
+                && scoped_killed <= scoped_run
+                && wc.pending_comparison <= beyond_survived
+                && weakened_findings_total <= beyond_survived
                 && wc.weakened <= self.findings.len()
                 && wc.suppressed <= self.suppressed
         });
@@ -3547,49 +3552,46 @@ fn scoped_breakdown(report: &Report, wc: &WeakenedChecks) -> (usize, usize, usiz
 
 fn format_weakened_checks_summary(wc: &WeakenedChecks) -> String {
     if let Some(reason) = wc.skipped_reason {
-        return match reason {
-            WeakenedSkipReason::Disabled => "skipped (--no-weakened-tests)".to_string(),
-            WeakenedSkipReason::SourceOnly => "skipped (--source-only mode)".to_string(),
-            WeakenedSkipReason::IncompatiblePreviousTests => {
-                if wc.evaluated > 0 || wc.not_evaluated > 0 {
-                    format!(
-                        "skipped (earlier tests did not pass against current code; {} evaluated before precheck, {} skipped)",
-                        wc.evaluated, wc.not_evaluated
-                    )
-                } else {
-                    "skipped (earlier tests did not pass against current code)".to_string()
-                }
-            }
-            WeakenedSkipReason::PreviousTestsFailed => {
-                if wc.evaluated > 0 || wc.not_evaluated > 0 {
-                    format!(
-                        "incomplete (earlier tests failed despite no production changes; {} evaluated, {} not evaluated)",
-                        wc.evaluated, wc.not_evaluated
-                    )
-                } else {
-                    "incomplete (earlier tests failed despite no production changes)".to_string()
-                }
-            }
+        let (head, skipped_noun) = match reason {
+            WeakenedSkipReason::Disabled => return "skipped (--no-weakened-tests)".to_string(),
+            WeakenedSkipReason::SourceOnly => return "skipped (--source-only mode)".to_string(),
+            WeakenedSkipReason::IncompatiblePreviousTests => (
+                "skipped (earlier tests did not pass against current code",
+                "skipped",
+            ),
+            WeakenedSkipReason::PreviousTestsFailed => (
+                "incomplete (earlier tests failed despite no production changes",
+                "not evaluated",
+            ),
             WeakenedSkipReason::PreviousTestsTimedOut => {
-                if wc.evaluated > 0 || wc.not_evaluated > 0 {
-                    format!(
-                        "incomplete (earlier tests timed out; {} evaluated, {} not evaluated)",
-                        wc.evaluated, wc.not_evaluated
-                    )
-                } else {
-                    "incomplete (earlier tests timed out)".to_string()
-                }
+                ("incomplete (earlier tests timed out", "not evaluated")
             }
-            WeakenedSkipReason::PreviousTestsUnable => {
-                if wc.evaluated > 0 || wc.not_evaluated > 0 {
-                    format!(
-                        "incomplete (earlier tests could not be run; {} evaluated, {} not evaluated)",
-                        wc.evaluated, wc.not_evaluated
-                    )
-                } else {
-                    "incomplete (earlier tests could not be run)".to_string()
-                }
+            WeakenedSkipReason::PreviousTestsUnable => (
+                "incomplete (earlier tests could not be run",
+                "not evaluated",
+            ),
+        };
+        let mut details = Vec::new();
+        if wc.evaluated > 0 {
+            if wc.killed > 0 {
+                details.push(format!("{} evaluated ({} killed)", wc.evaluated, wc.killed));
+            } else {
+                details.push(format!("{} evaluated", wc.evaluated));
             }
+        }
+        if wc.incomplete > 0 {
+            details.push(format!("{} incomplete", wc.incomplete));
+        }
+        if wc.pending_comparison > 0 {
+            details.push(format!("{} pending comparison", wc.pending_comparison));
+        }
+        if wc.not_evaluated > 0 {
+            details.push(format!("{} {skipped_noun}", wc.not_evaluated));
+        }
+        return if details.is_empty() {
+            format!("{head})")
+        } else {
+            format!("{head}; {})", details.join(", "))
         };
     }
     let mut parts = vec![
@@ -4068,14 +4070,6 @@ fn render_markdown_impl(report: &Report, show_unreached: bool, compact: bool) ->
     }
     if !report.skipped.is_empty() {
         notes.push(format!("{} skipped entries", report.skipped.len()));
-    }
-    if let Some(wc) = &report.weakened_checks {
-        let (scoped_sites, scoped_findings, scoped_run, scoped_killed) =
-            scoped_breakdown(report, wc);
-        out.push_str(&format!(
-            "(scoped changes: {scoped_sites} sites, {scoped_findings} findings, {scoped_run} mutants run ({scoped_killed} killed); weakened-test checks: {})\n",
-            format_weakened_checks_summary(wc)
-        ));
     }
     if !report.unassessed_test_changes.is_empty() {
         notes.push(format!(
@@ -6398,5 +6392,325 @@ mod tests {
         let truncated = one_line(&long);
         assert_eq!(truncated.chars().count(), 100);
         assert!(truncated.ends_with("..."));
+    }
+
+    #[test]
+    fn weakened_checks_incompleteness_evaluation_reconciliation_and_markdown_dedup() {
+        // 1. `WeakenedChecks::is_incomplete` boundaries.
+        assert!(!WeakenedChecks::default().is_incomplete());
+        assert!(
+            !WeakenedChecks {
+                not_evaluated: 3,
+                skipped_reason: Some(WeakenedSkipReason::Disabled),
+                ..WeakenedChecks::default()
+            }
+            .is_incomplete()
+        );
+        assert!(
+            !WeakenedChecks {
+                not_evaluated: 3,
+                skipped_reason: Some(WeakenedSkipReason::SourceOnly),
+                ..WeakenedChecks::default()
+            }
+            .is_incomplete()
+        );
+        assert!(
+            WeakenedChecks {
+                not_evaluated: 1,
+                skipped_reason: None,
+                ..WeakenedChecks::default()
+            }
+            .is_incomplete()
+        );
+        assert!(
+            WeakenedChecks {
+                incomplete: 1,
+                ..WeakenedChecks::default()
+            }
+            .is_incomplete()
+        );
+        assert!(
+            WeakenedChecks {
+                pending_comparison: 1,
+                ..WeakenedChecks::default()
+            }
+            .is_incomplete()
+        );
+        assert!(
+            WeakenedChecks {
+                evaluated: 1,
+                skipped_reason: Some(WeakenedSkipReason::IncompatiblePreviousTests),
+                ..WeakenedChecks::default()
+            }
+            .is_incomplete()
+        );
+        for reason in [
+            WeakenedSkipReason::Disabled,
+            WeakenedSkipReason::SourceOnly,
+            WeakenedSkipReason::IncompatiblePreviousTests,
+        ] {
+            assert!(!reason.is_baseline_failure());
+        }
+        for reason in [
+            WeakenedSkipReason::PreviousTestsFailed,
+            WeakenedSkipReason::PreviousTestsTimedOut,
+            WeakenedSkipReason::PreviousTestsUnable,
+        ] {
+            assert!(reason.is_baseline_failure());
+            assert!(
+                WeakenedChecks {
+                    skipped_reason: Some(reason),
+                    ..WeakenedChecks::default()
+                }
+                .is_incomplete()
+            );
+        }
+
+        // 2. `Report::is_incomplete_evaluation` & `record_evaluation` for 0-run and >0-run cases.
+        let mut empty_ok = Report::default();
+        empty_ok.record_evaluation();
+        assert!(!empty_ok.is_incomplete_evaluation());
+        assert_eq!(empty_ok.evaluation, Some(Evaluation::NoSites));
+
+        for mutate in [
+            |r: &mut Report| r.interrupted = true,
+            |r: &mut Report| r.sites = 1,
+            |r: &mut Report| {
+                r.skipped.push(SkippedSite::new(
+                    Location::default(),
+                    (1, 1),
+                    SkipReason::ProbeCompileError,
+                    None,
+                ));
+            },
+            |r: &mut Report| r.mutants_not_built = 1,
+            |r: &mut Report| r.mutants_not_evaluated = 1,
+            |r: &mut Report| {
+                r.weakened_checks = Some(WeakenedChecks {
+                    skipped_reason: Some(WeakenedSkipReason::PreviousTestsFailed),
+                    ..WeakenedChecks::default()
+                });
+            },
+        ] {
+            let mut rep = Report::default();
+            mutate(&mut rep);
+            rep.record_evaluation();
+            assert!(rep.is_incomplete_evaluation(), "{rep:#?}");
+            assert_eq!(rep.evaluation, Some(Evaluation::NoMutantsExecuted));
+        }
+
+        let base_complete = || Report {
+            sites: 2,
+            mutants_run: 4,
+            mutants_killed: 4,
+            ..Report::default()
+        };
+        let mut complete = base_complete();
+        complete.weakened_checks = Some(WeakenedChecks {
+            skipped_reason: Some(WeakenedSkipReason::Disabled),
+            ..WeakenedChecks::default()
+        });
+        complete.record_evaluation();
+        assert!(!complete.is_incomplete_evaluation());
+        assert_eq!(complete.evaluation, None);
+        assert!(complete.counts_reconcile());
+
+        for mutate in [
+            |r: &mut Report| r.interrupted = true,
+            |r: &mut Report| r.mutants_not_built = 1,
+            |r: &mut Report| r.mutants_not_evaluated = 1,
+            |r: &mut Report| r.skipped_sites = 1,
+            |r: &mut Report| r.timeout_rechecks.unconfirmed = 1,
+            |r: &mut Report| r.survivor_breakdown.unchanged_not_compared = 1,
+            |r: &mut Report| {
+                r.weakened_checks = Some(WeakenedChecks {
+                    sites: 1,
+                    evaluated: 2,
+                    killed: 2,
+                    skipped_reason: Some(WeakenedSkipReason::IncompatiblePreviousTests),
+                    ..WeakenedChecks::default()
+                });
+            },
+            |r: &mut Report| {
+                r.weakened_checks = Some(WeakenedChecks {
+                    sites: 1,
+                    evaluated: 1,
+                    killed: 0,
+                    not_evaluated: 2,
+                    skipped_reason: Some(WeakenedSkipReason::PreviousTestsTimedOut),
+                    ..WeakenedChecks::default()
+                });
+            },
+        ] {
+            let mut rep = base_complete();
+            mutate(&mut rep);
+            rep.record_evaluation();
+            assert!(rep.is_incomplete_evaluation(), "{rep:#?}");
+            assert_eq!(rep.evaluation, Some(Evaluation::Partial));
+        }
+
+        // 3. `Report::counts_reconcile` tight relational checks.
+        let valid = Report {
+            sites: 4,
+            mutants_run: 6,
+            mutants_killed: 4,
+            mutants_survived: 2,
+            suppressed: 1,
+            survivor_breakdown: SurvivorBreakdown {
+                reported: 1,
+                suppressed: 1,
+                ..SurvivorBreakdown::default()
+            },
+            findings: vec![Finding::Survivor {
+                at: Location::default(),
+                survivors: vec!["x".into()],
+                witness: None,
+                advice: None,
+                change_since: None,
+                likely_equivalent: None,
+            }],
+            weakened_checks: Some(WeakenedChecks {
+                sites: 2,
+                evaluated: 4,
+                killed: 2,
+                weakened: 1,
+                suppressed: 1,
+                ..WeakenedChecks::default()
+            }),
+            ..Report::default()
+        };
+        assert!(valid.counts_reconcile());
+
+        // `scoped_killed > scoped_run` (mutants_killed - wc.killed = 3 > mutants_run - wc.evaluated = 2)
+        let mut bad_scoped = valid.clone();
+        bad_scoped.weakened_checks.as_mut().unwrap().killed = 1;
+        assert!(!bad_scoped.counts_reconcile());
+
+        // `pending_comparison > beyond_survived`
+        let mut bad_pending = valid.clone();
+        bad_pending
+            .weakened_checks
+            .as_mut()
+            .unwrap()
+            .pending_comparison = 3;
+        assert!(!bad_pending.counts_reconcile());
+
+        // `weakened + suppressed > beyond_survived`
+        let mut bad_findings = valid.clone();
+        bad_findings.suppressed = 2;
+        bad_findings.weakened_checks.as_mut().unwrap().suppressed = 2;
+        assert!(!bad_findings.counts_reconcile());
+
+        // `wc.sites > sites`, `wc.evaluated > mutants_run`, `wc.killed > mutants_killed`
+        let mut bad_sites = valid.clone();
+        bad_sites.weakened_checks.as_mut().unwrap().sites = 4;
+        assert!(bad_sites.counts_reconcile());
+        bad_sites.weakened_checks.as_mut().unwrap().sites = 5;
+        assert!(!bad_sites.counts_reconcile());
+
+        let mut bad_weakened_len = valid.clone();
+        bad_weakened_len.findings.clear();
+        assert!(!bad_weakened_len.counts_reconcile());
+
+        let mut bad_suppressed_len = valid.clone();
+        bad_suppressed_len.suppressed = 0;
+        assert!(!bad_suppressed_len.counts_reconcile());
+
+        let mut bad_eval = valid.clone();
+        bad_eval.weakened_checks.as_mut().unwrap().evaluated = 7;
+        assert!(!bad_eval.counts_reconcile());
+
+        let mut bad_killed = valid.clone();
+        bad_killed.weakened_checks.as_mut().unwrap().killed = 5;
+        assert!(!bad_killed.counts_reconcile());
+
+        // 4. Summary rendering includes partial breakdown details with `skipped_reason` and
+        // emits the breakdown line exactly once in Markdown / MarkdownSummary.
+        let weak_loc = Location {
+            file: "src/lib.rs".into(),
+            line: 20,
+            column: 5,
+            code: "age >= 18".into(),
+            ..Location::default()
+        };
+        let mut skipped_rep = valid;
+        skipped_rep.findings.push(Finding::Survivor {
+            at: Location {
+                file: "src/lib.rs".into(),
+                line: 10,
+                column: 5,
+                code: "scoped_2".into(),
+                ..Location::default()
+            },
+            survivors: vec!["z".into()],
+            witness: None,
+            advice: None,
+            change_since: None,
+            likely_equivalent: None,
+        });
+        skipped_rep.findings.push(Finding::Survivor {
+            at: weak_loc.clone(),
+            survivors: vec!["y".into()],
+            witness: None,
+            advice: None,
+            change_since: None,
+            likely_equivalent: None,
+        });
+        skipped_rep.weakened.push(weak_loc);
+        skipped_rep.weakened_checks = Some(WeakenedChecks {
+            sites: 2,
+            evaluated: 3,
+            killed: 1,
+            incomplete: 1,
+            pending_comparison: 1,
+            not_evaluated: 1,
+            skipped_reason: Some(WeakenedSkipReason::IncompatiblePreviousTests),
+            ..WeakenedChecks::default()
+        });
+        let md = render_markdown(&skipped_rep, false);
+        let md_sum = render_markdown_summary(&skipped_rep, false);
+        assert_eq!(md.matches("**Weakened-test checks**:").count(), 1, "{md}");
+        assert_eq!(
+            md_sum.matches("**Weakened-test checks**:").count(),
+            1,
+            "{md_sum}"
+        );
+        assert!(
+            md.contains("- **Scoped changes**: 2 sites, 2 findings, 3 mutants run (3 killed)"),
+            "{md}"
+        );
+        assert!(
+            md.contains("3 evaluated (1 killed), 1 incomplete, 1 pending comparison, 1 skipped"),
+            "{md}"
+        );
+
+        assert_eq!(
+            format_weakened_checks_summary(&WeakenedChecks {
+                skipped_reason: Some(WeakenedSkipReason::IncompatiblePreviousTests),
+                ..WeakenedChecks::default()
+            }),
+            "skipped (earlier tests did not pass against current code)"
+        );
+        assert_eq!(
+            format_weakened_checks_summary(&WeakenedChecks {
+                evaluated: 1,
+                killed: 0,
+                skipped_reason: Some(WeakenedSkipReason::PreviousTestsFailed),
+                ..WeakenedChecks::default()
+            }),
+            "incomplete (earlier tests failed despite no production changes; 1 evaluated)"
+        );
+        assert_eq!(
+            scoped_breakdown(
+                &Report::default(),
+                &WeakenedChecks {
+                    sites: 2,
+                    evaluated: 3,
+                    killed: 1,
+                    ..WeakenedChecks::default()
+                }
+            ),
+            (0, 0, 0, 0)
+        );
     }
 }

@@ -1081,26 +1081,28 @@ impl Session {
         )
     }
 
-    /// Evaluates remaining `None` entries in `slots` for `jobs`, optionally pausing
-    /// scheduling as soon as the first surviving mutant is confirmed so the caller can
-    /// precheck earlier tests before running the rest of `jobs`.
+    /// Evaluates remaining `None` entries in `slots` for `jobs` (up to `max_to_schedule`),
+    /// optionally pausing scheduling as soon as a surviving mutant matching
+    /// `stop_on_survivor_where` is confirmed so the caller can precheck earlier tests.
+    ///
+    /// Checkpoint phase completion is left to the caller once all slots finish.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn run_jobs_resumable(
         &self,
         jobs: &[Job],
         slots: &mut [Option<JobResult>],
         workers: usize,
+        max_to_schedule: Option<usize>,
         label: &str,
         checkpoint: Option<&Phase<'_>>,
-        stop_on_survivor: bool,
+        stop_on_survivor_where: Option<&(dyn Fn(usize) -> bool + Sync)>,
     ) -> Result<()> {
         debug_assert_eq!(jobs.len(), slots.len());
-        let todo: Vec<usize> = (0..jobs.len()).filter(|&i| slots[i].is_none()).collect();
+        let mut todo: Vec<usize> = (0..jobs.len()).filter(|&i| slots[i].is_none()).collect();
+        if let Some(limit) = max_to_schedule {
+            todo.truncate(limit);
+        }
         if todo.is_empty() {
-            if !crate::interrupt::is_interrupted()
-                && let Some(phase) = checkpoint
-            {
-                phase.finish_if_complete()?;
-            }
             return Ok(());
         }
         if self
@@ -1114,7 +1116,7 @@ impl Session {
                 }
             }
         }
-        if workers > 1 && !stop_on_survivor {
+        if workers > 1 && stop_on_survivor_where.is_none() {
             let uncached: Vec<usize> = todo
                 .iter()
                 .copied()
@@ -1147,6 +1149,12 @@ impl Session {
         let stop_flag = std::sync::atomic::AtomicBool::new(false);
         let next = std::sync::atomic::AtomicUsize::new(0);
         let error_stop = std::sync::atomic::AtomicBool::new(false);
+        let should_stop_on = |index: usize, r: &JobResult| {
+            !r.unable
+                && !r.unconfirmed_timeout
+                && r.survived.is_some()
+                && stop_on_survivor_where.is_some_and(|pred| pred(index))
+        };
 
         type ResumableOutcome = (usize, Result<(JobResult, bool)>);
         let partial = progress::track(self.progress, label, todo.len(), |progress| {
@@ -1177,11 +1185,7 @@ impl Session {
                                             phase.mark_reused();
                                         }
                                         progress.complete_cached(cached.progress_outcome());
-                                        if stop_on_survivor
-                                            && !cached.unable
-                                            && !cached.unconfirmed_timeout
-                                            && cached.survived.is_some()
-                                        {
+                                        if should_stop_on(index, &cached) {
                                             stop_flag
                                                 .store(true, std::sync::atomic::Ordering::Release);
                                         }
@@ -1199,11 +1203,7 @@ impl Session {
                                             phase.record(index, &result)?;
                                         }
                                         progress.complete(result.progress_outcome());
-                                        if stop_on_survivor
-                                            && !result.unable
-                                            && !result.unconfirmed_timeout
-                                            && result.survived.is_some()
-                                        {
+                                        if should_stop_on(index, &result) {
                                             stop_flag
                                                 .store(true, std::sync::atomic::Ordering::Release);
                                         }
@@ -1250,6 +1250,8 @@ impl Session {
         if crate::interrupt::is_interrupted() {
             return Ok(());
         }
+        // Always finish serial rechecks for candidates that already timed out in the parallel
+        // pass so no started candidate is stranded in `None` with an unrecorded first-pass timeout.
         if !pending_indices.is_empty() && self.serial_timeout_rechecks {
             if self.progress {
                 eprintln!(
@@ -1264,10 +1266,6 @@ impl Session {
                 |progress| -> Result<()> {
                     for index in pending_indices {
                         if crate::interrupt::is_interrupted() {
-                            break;
-                        }
-                        if stop_on_survivor && stop_flag.load(std::sync::atomic::Ordering::Acquire)
-                        {
                             break;
                         }
                         let mut confirmed = match self.run_job(&jobs[index], 1) {
@@ -1286,25 +1284,12 @@ impl Session {
                         if let Some(phase) = checkpoint {
                             phase.record(index, &confirmed)?;
                         }
-                        if stop_on_survivor
-                            && !confirmed.unable
-                            && !confirmed.unconfirmed_timeout
-                            && confirmed.survived.is_some()
-                        {
-                            stop_flag.store(true, std::sync::atomic::Ordering::Release);
-                        }
                         slots[index] = Some(confirmed);
                         progress.complete(outcome);
                     }
                     Ok(())
                 },
             )?;
-        }
-        if !crate::interrupt::is_interrupted()
-            && slots.iter().all(Option::is_some)
-            && let Some(phase) = checkpoint
-        {
-            phase.finish_if_complete()?;
         }
         Ok(())
     }

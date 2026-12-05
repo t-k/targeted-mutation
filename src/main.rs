@@ -1245,11 +1245,11 @@ fn main() -> ExitCode {
 
 fn incomplete_source_run(result: &report::Report) -> bool {
     result.timeout_rechecks.unconfirmed > 0
-        || result
-            .weakened_checks
-            .as_ref()
-            .and_then(|wc| wc.skipped_reason)
-            .is_some_and(report::WeakenedSkipReason::is_baseline_failure)
+        || result.weakened_checks.as_ref().is_some_and(|wc| {
+            wc.skipped_reason
+                .is_some_and(report::WeakenedSkipReason::is_baseline_failure)
+                || (wc.not_evaluated > 0 && wc.skipped_reason.is_none())
+        })
         || (result.analysis.source_only
             && (result.mutants_timed_out > 0 || result.mutants_not_evaluated > 0))
 }
