@@ -5331,3 +5331,21 @@ fn a_build_that_exceeds_its_limit_is_stopped_with_everything_it_started() {
     assert!(build_timed_out(&anyhow!("another error")).is_none());
     let _ = fs::remove_dir_all(&dir);
 }
+
+/// A file that two detectors name (changed before and after the run read the changes,
+/// and led to by nothing) is one change not evaluated, named and counted once.
+#[test]
+fn a_change_named_by_two_detectors_is_one_change_not_evaluated() {
+    let change = |path: &str, why: &str| UnevaluatedChange {
+        path: path.to_string(),
+        why: why.to_string(),
+    };
+    let changes = distinct_changes(vec![
+        change("src/orphan.rs", "no module declaration leads to it"),
+        change("src/other.rs", "no module declaration leads to it"),
+        change("src/orphan.rs", "edited after the run read what changed"),
+    ]);
+    let paths: Vec<&str> = changes.iter().map(|c| c.path.as_str()).collect();
+    assert_eq!(paths, ["src/orphan.rs", "src/other.rs"]);
+    assert_eq!(changes[0].why, "no module declaration leads to it");
+}

@@ -1657,6 +1657,9 @@ fn run_package_inner(
             }
         }));
     }
+    // The one list that is named and counted: a file is in it once, however many of the
+    // detectors above found it.
+    let unevaluated_changes = distinct_changes(unevaluated_changes);
     for change in &unevaluated_changes {
         let display = relative_source(&copy.join(&change.path), &package_dir)
             .display()
@@ -7315,6 +7318,15 @@ fn describe_effects(
         out.push(format!("(and {} more such changes)", by_change.len() - 3));
     }
     out
+}
+
+/// `changes` with each file once, as first found.
+fn distinct_changes(changes: Vec<UnevaluatedChange>) -> Vec<UnevaluatedChange> {
+    let mut seen = HashSet::new();
+    changes
+        .into_iter()
+        .filter(|change| seen.insert(change.path.clone()))
+        .collect()
 }
 
 #[cfg(test)]
