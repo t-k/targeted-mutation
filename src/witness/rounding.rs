@@ -263,10 +263,7 @@ pub(super) fn discover(source: &str, file: &syn::File, out: &mut Vec<Candidate>)
                 let args: Vec<String> = args.iter().map(u128::to_string).collect();
                 Some(Scenario {
                     expression: format!("{name}({})", args.join(", ")),
-                    guidance: Some(format!(
-                        "The tests pass with the division by {} done first; this `{factor}` is not a multiple of it.",
-                        scaled.divisor
-                    )),
+                    guidance: Some(format!("The tests pass with the division by {} done first; this {} is not a multiple of it.", scaled.divisor, crate::report::code_span(&factor.to_string()))),
                     ..Scenario::default()
                 })
             });
@@ -278,7 +275,8 @@ pub(super) fn discover(source: &str, file: &syn::File, out: &mut Vec<Candidate>)
                 scope: scaled.division.span().start().line..=scaled.division.span().end().line,
                 signature_lines: vec![signature.span().start().line],
                 description: format!(
-                    "`{first} / {divisor} * {second}` (divide before multiplying)"
+                    "{} (divide before multiplying)",
+                    crate::report::code_span(&format!("{first} / {divisor} * {second}"))
                 ),
                 existing: false,
                 advice: None,

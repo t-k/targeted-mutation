@@ -128,8 +128,11 @@ fn bit_mask(source: &str, function: &ItemFn) -> Option<Candidate> {
     }
     let original = source.get(expr.span().byte_range())?;
     let replacement = format!("{lhs} & {rhs} == {mask}");
-    let description =
-        format!("replace any-bit test `{original}` with all-bit test `{replacement}`");
+    let description = format!(
+        "replace any-bit test {} with all-bit test {}",
+        crate::report::code_span(original),
+        crate::report::code_span(&replacement)
+    );
     Some(candidate(
         function,
         expr.span(),
@@ -178,7 +181,11 @@ fn string_length(source: &str, function: &ItemFn) -> Option<Candidate> {
         return None;
     };
     let original = source.get(expr.span().byte_range())?;
-    let description = format!("replace `{original}` with `{replacement}`");
+    let description = format!(
+        "replace {} with {}",
+        crate::report::code_span(original),
+        crate::report::code_span(&replacement)
+    );
     Some(candidate(
         function,
         expr.span(),
@@ -251,11 +258,11 @@ fn range_mutation(source: &str, function: &ItemFn, seeds: &[RangeSeed]) -> Optio
     let first = source.get(range.start.as_deref()?.span().byte_range())?;
     let end = source.get(range.end.as_deref()?.span().byte_range())?;
     let replacement = format!("{first}..={end}");
-    let description = format!(
-        "`{}..={}`",
+    let description = crate::report::code_span(&format!(
+        "{}..={}",
         crate::report::one_line(first),
         crate::report::one_line(end)
-    );
+    ));
     Some(candidate(
         function,
         range.span(),
@@ -353,7 +360,12 @@ impl RangeFixtures<'_> {
         {
             scenarios.push(RangeSeed {
                 expression,
-                guidance: format!("In `{test}`, change `{original}` to `{changed}`."),
+                guidance: format!(
+                    "In {}, change {} to {}.",
+                    crate::report::code_span(&test),
+                    crate::report::code_span(original),
+                    crate::report::code_span(&changed)
+                ),
                 test,
                 expected: decimal_value(expected),
             });

@@ -2465,7 +2465,7 @@ fn run_package_inner(
                     "{build_note}--include-test matched no test named {}{hint}",
                     missing
                         .iter()
-                        .map(|n| format!("`{n}`"))
+                        .map(|n| report::code_span(n))
                         .collect::<Vec<_>>()
                         .join(", ")
                 );
@@ -4949,7 +4949,10 @@ fn run_package_inner(
                         let removed = mutant.replacement.trim().is_empty();
                         let text = match (&site.kind, removed) {
                             (SiteKind::Field { .. }, true) => {
-                                format!("without the field `{}`", report::one_line(&site.text))
+                                format!(
+                                    "without the field {}",
+                                    report::code_span(&report::one_line(&site.text))
+                                )
                             }
                             (
                                 SiteKind::LiteralSet {
@@ -4957,10 +4960,13 @@ fn run_package_inner(
                                 },
                                 true,
                             ) => format!(
-                                "without `{}` in `{}.contains({})`",
-                                report::one_line(&mutant.into),
-                                report::one_line(receiver),
-                                report::one_line(argument)
+                                "without {} in {}",
+                                report::code_span(&report::one_line(&mutant.into)),
+                                report::code_span(&format!(
+                                    "{}.contains({})",
+                                    report::one_line(receiver),
+                                    report::one_line(argument)
+                                ))
                             ),
                             _ => report::describe(site, mutation_of(site, mutant)),
                         };
@@ -7266,9 +7272,13 @@ fn describe_effects(
             .find(|test| *test != crate::trace::UNKNOWN_TEST)
         {
             if tests.len() == 1 {
-                format!("`{first}`")
+                report::code_span(first)
             } else {
-                format!("`{first}` (and {} more)", tests.len() - 1)
+                format!(
+                    "{} (and {} more)",
+                    report::code_span(first),
+                    tests.len() - 1
+                )
             }
         } else if tests.len() == 1 {
             "a test".to_string()
@@ -7277,14 +7287,27 @@ fn describe_effects(
         };
         out.push(match change {
             Change::Returns { value, .. } => {
-                format!("with the mutant, {who} gets `{value}` from `{code}` ({at})")
+                format!(
+                    "with the mutant, {who} gets {} from {} ({at})",
+                    report::code_span(&value.to_string()),
+                    report::code_span(&code)
+                )
             }
-            Change::NowRuns { .. } => format!("with the mutant, {who} now runs `{code}` ({at})"),
+            Change::NowRuns { .. } => format!(
+                "with the mutant, {who} now runs {} ({at})",
+                report::code_span(&code)
+            ),
             Change::NoLongerRuns { .. } => {
-                format!("with the mutant, {who} no longer runs `{code}` ({at})")
+                format!(
+                    "with the mutant, {who} no longer runs {} ({at})",
+                    report::code_span(&code)
+                )
             }
             Change::NewOutcome { .. } => {
-                format!("with the mutant, {who} takes `{code}` ({at}) a way it did not before")
+                format!(
+                    "with the mutant, {who} takes {} ({at}) a way it did not before",
+                    report::code_span(&code)
+                )
             }
         });
     }

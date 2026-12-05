@@ -52,12 +52,12 @@ impl Change {
             (true, 1) => "without this line (it is new)".to_string(),
             (true, _) => format!("without these {new_lines} lines (they are new)"),
             (false, 0) => format!(
-                "with the code that was removed here: `{}`",
-                crate::report::one_line(old)
+                "with the code that was removed here: {}",
+                crate::report::code_span(&crate::report::one_line(old))
             ),
             (false, _) => format!(
-                "with the code as it was: `{}`",
-                crate::report::one_line(old)
+                "with the code as it was: {}",
+                crate::report::code_span(&crate::report::one_line(old))
             ),
         }
     }
@@ -1451,8 +1451,10 @@ impl<'ast> Visit<'ast> for SubhunkBuilder<'_> {
                                     (spans[i - 1].1, spans[i].1)
                                 };
                                 let desc = format!(
-                                    "without added condition `{}`",
-                                    crate::report::one_line(&self.current[anchor.0..anchor.1])
+                                    "without added condition {}",
+                                    crate::report::code_span(&crate::report::one_line(
+                                        &self.current[anchor.0..anchor.1]
+                                    ))
                                 );
                                 self.try_emit(del_start, del_end, anchor, desc);
                             }
@@ -1525,8 +1527,8 @@ impl<'ast> Visit<'ast> for SubhunkBuilder<'_> {
                         .and_then(|comma| span_range(self.current, comma.span()))
                         .map_or(fe, |(_, ce)| ce);
                     let desc = format!(
-                        "without added field `{}`",
-                        crate::report::one_line(&self.current[fs..fe])
+                        "without added field {}",
+                        crate::report::code_span(&crate::report::one_line(&self.current[fs..fe]))
                     );
                     self.try_emit(fs, del_end, (fs, fe), desc);
                 }
@@ -1577,8 +1579,10 @@ impl<'ast> Visit<'ast> for SubhunkBuilder<'_> {
                             continue;
                         }
                         let desc = format!(
-                            "without added statement `{}`",
-                            crate::report::one_line(&self.current[anchor.0..anchor.1])
+                            "without added statement {}",
+                            crate::report::code_span(&crate::report::one_line(
+                                &self.current[anchor.0..anchor.1]
+                            ))
                         );
                         self.try_emit(anchor.0, anchor.1, anchor, desc);
                     }
@@ -2241,6 +2245,28 @@ pub fn basic() -> u32 {
         let before = "//! Old docs.\n#[cfg(feature = \"extra\")]\nfn off() {}\n#[track_caller]\npub fn n() -> u32 { line!() }\n";
         let after = before.replace("//! Old docs.", "//! Much longer documentation.");
         assert!(same_build(&after, &off(&after), before, &off(before)));
+    }
+
+    /// Source text with backticks stays in its code span: the fence is longer than any
+    /// run of backticks in the code.
+    #[test]
+    fn a_backtick_in_the_code_does_not_end_its_span_in_the_description() {
+        let old = "pub fn f(s: &str, a: bool) -> bool {\n    a && s == \"`\"\n}\n";
+        let new = old.replace("a && s == \"`\"", "a && s == \"`\" && s != \"``\"");
+        let found = between(old, &new);
+        let described: Vec<String> = found.iter().map(Change::describe).collect();
+        assert_eq!(
+            described,
+            ["with the code as it was: ``a && s == \"`\"``"],
+            "{found:?}"
+        );
+        let back = between(&new, old);
+        let described: Vec<String> = back.iter().map(Change::describe).collect();
+        assert_eq!(
+            described,
+            ["with the code as it was: ```a && s == \"`\" && s != \"``\"```"],
+            "{back:?}"
+        );
     }
 
     #[test]

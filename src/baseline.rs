@@ -53,19 +53,31 @@ impl BaselineGuard {
         let mut diffs = Vec::new();
         if !self.kind.is_empty() && self.kind != finding.kind() {
             diffs.push(format!(
-                "kind: expected `{}`, got `{}`",
-                self.kind,
-                finding.kind()
+                "kind: expected {}, got {}",
+                crate::report::code_span(&self.kind),
+                crate::report::code_span(finding.kind())
             ));
         }
         if !self.file.is_empty() && self.file != at.file {
-            diffs.push(format!("file: expected `{}`, got `{}`", self.file, at.file));
+            diffs.push(format!(
+                "file: expected {}, got {}",
+                crate::report::code_span(&self.file),
+                crate::report::code_span(&at.file)
+            ));
         }
         if !self.item.is_empty() && self.item != at.item {
-            diffs.push(format!("item: expected `{}`, got `{}`", self.item, at.item));
+            diffs.push(format!(
+                "item: expected {}, got {}",
+                crate::report::code_span(&self.item),
+                crate::report::code_span(&at.item)
+            ));
         }
         if !self.code.is_empty() && self.code != at.code {
-            diffs.push(format!("code: expected `{}`, got `{}`", self.code, at.code));
+            diffs.push(format!(
+                "code: expected {}, got {}",
+                crate::report::code_span(&self.code),
+                crate::report::code_span(&at.code)
+            ));
         }
         if !self.survivors.is_empty() {
             let unexpected: Vec<&str> = finding

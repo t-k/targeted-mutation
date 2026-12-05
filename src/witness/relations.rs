@@ -441,9 +441,9 @@ fn compare_candidates(
                 expression.span(),
                 alternative_name(new, params),
                 format!(
-                    "replace `{}` with `{}`",
-                    place_name(chosen, params),
-                    place_name(new, params)
+                    "replace {} with {}",
+                    crate::report::code_span(&place_name(chosen, params)),
+                    crate::report::code_span(&place_name(new, params))
                 ),
                 Scenario {
                     expression: format!("{}({args})", function.sig.ident),
@@ -547,7 +547,11 @@ fn sort_candidates(
             chosen,
             expression.span(),
             field.to_string(),
-            format!("replace sort key `{chosen}` with `{field}`"),
+            format!(
+                "replace sort key {} with {}",
+                crate::report::code_span(&chosen.to_string()),
+                crate::report::code_span(&field.to_string())
+            ),
             Scenario {
                 setup: setup.clone(),
                 expression: format!("[{rows}[0].{chosen}, {rows}[1].{chosen}]"),
