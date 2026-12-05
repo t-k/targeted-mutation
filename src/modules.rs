@@ -18,9 +18,6 @@ pub(crate) struct Module {
     pub(crate) non_test: bool,
     /// True for `mod` and `include!` (whose contents can declare further Rust submodules); false for `include_str!`/`include_bytes!`.
     pub(crate) is_module: bool,
-    /// The file is named where it is used, by a `#[path]` or an include, rather than found
-    /// by the name of a module: what an include elsewhere could also name.
-    pub(crate) named: bool,
 }
 
 fn production(attrs: &[Attribute]) -> bool {
@@ -134,7 +131,6 @@ impl Place<'_> {
             }
             base
         };
-        let by_path = named.is_some();
         let (paths, directory) = if let Some(relative) = named {
             let file = base.join(relative);
             let directory = file.parent().unwrap_or(&base).to_path_buf();
@@ -152,7 +148,6 @@ impl Place<'_> {
             production: self.active && alt_non_test,
             non_test: self.non_test_active && alt_non_test,
             is_module: true,
-            named: by_path,
         }
     }
 
@@ -296,7 +291,6 @@ fn scan_macro_tokens(
                                     production: is_mod && place.active,
                                     non_test: place.non_test_active,
                                     is_module: is_mod,
-                                    named: true,
                                 });
                             } else if may_include_a_source(&group.stream()) {
                                 if place.non_test_active {
@@ -512,7 +506,6 @@ pub(crate) fn external_with_manifest(
                         production: self.active,
                         non_test: self.non_test_active,
                         is_module: true,
-                        named: true,
                     });
                 } else if may_include_a_source(&node.tokens) {
                     if self.non_test_active {
@@ -531,7 +524,6 @@ pub(crate) fn external_with_manifest(
                         production: false,
                         non_test: self.non_test_active,
                         is_module: false,
-                        named: true,
                     });
                 } else if self.non_test_active && may_include_a_source(&node.tokens) {
                     self.has_unresolvable_non_test_include = true;

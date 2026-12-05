@@ -54,10 +54,13 @@ EXTENDS Naturals, FiniteSets
 \* carriage return before a line feed, as git does where it converts them; that is not
 \* modelled.
 \*
-\* Not modelled: links (a file reached through a symbolic link is checked where it is, and a
-\* change to it is named rather than analysed: a path, not a text), which files a package
-\* reaches (`Files` are those it does; the graphs that tell them are tested, not modelled),
-\* and git's own ignore rules (an ignored file is not one of `Files`).
+\* Not modelled: links (a file reached through a symbolic link is checked where it is, a
+\* change to it is named rather than analysed, and a changed link is named: a path, not a
+\* text), which files a package reaches (`Files` are those it does; the graphs that tell
+\* them, the rule that an include that cannot be followed makes every unanalysed change the
+\* package's, and the rule that a deleted change outside every other member's directory
+\* is the package's are tested, not modelled), and git's own ignore rules (an ignored file
+\* is not one of `Files`).
 
 CONSTANTS
     Files,      \* the Rust files a package analyses or has in its directory
