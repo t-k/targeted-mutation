@@ -892,15 +892,15 @@ fn run_package_inner(
         .manifest_path
         .parent()
         .expect("manifest has a parent");
-    // What changed since the revision: asked of git once, here, of the files as they are
-    // just before they are copied (formal/tla/SinceDiff.tla).
+    // What changed since the revision: asked of git once for the whole process, here
+    // when the first package starts, of the files as they are just before they are
+    // copied (formal/tla/SinceDiff.tla).
     let since = match options.since.as_deref() {
-        Some(revision) => Some(SinceChanges::take(&metadata.workspace_root, revision)?),
+        Some(revision) => Some(SinceChanges::pinned(&metadata.workspace_root, revision)?),
         None => None,
     };
-    let scope = requested_scope(
+    let lines_scope = requested_scope(
         options,
-        since.as_ref(),
         &metadata.workspace_root,
         package_orig_dir,
         &package.name,
@@ -940,32 +940,65 @@ fn run_package_inner(
     // module by path, so record them as consumers when deciding what can be probed.
     let mut roots = BTreeMap::new();
     for owner in &metadata.packages {
+        let manifest_dir = owner
+            .manifest_path
+            .parent()
+            .and_then(|dir| in_copy(dir).ok());
         for target in &owner.targets {
             let production = owner.name == package.name && target.is_production();
             if let Ok(path) = in_copy(&target.src_path)
                 && path.is_file()
             {
-                let selected = roots.entry(path).or_insert(false);
-                *selected |= production;
+                let selected = roots
+                    .entry(path)
+                    .or_insert_with(|| (false, manifest_dir.clone()));
+                selected.0 |= production;
             }
         }
     }
-    let paths = source_graph(roots, &copy, |path| state.original(path, &workspace))?;
+    let paths = source_graph_of_targets(
+        roots
+            .into_iter()
+            .map(|(root, (production, manifest_dir))| (root, production, manifest_dir)),
+        &copy,
+        |path| state.original(path, &workspace),
+    )?;
     let analysed_graph: HashSet<PathBuf> = paths.keys().cloned().collect();
+    // A file of the package (or analysed with it) whose copy is not the text the changes
+    // were taken of, because it was edited after they were taken (while the run was
+    // starting, or while an earlier package of the run went on): its hunks are not used
+    // on it, none of its lines is a changed one, and the report says so.
+    let mut since_misfits = match &since {
+        Some(since) => since.misfits(
+            SinceChanges::package_rust_files(&copy, &package_dir)
+                .into_iter()
+                .chain(analysed_graph.iter().filter_map(|path| {
+                    let relative = path.strip_prefix(&copy).ok()?;
+                    Some(relative.to_string_lossy().replace('\\', "/"))
+                })),
+            |file| {
+                let path = copy.join(file);
+                if path.is_file() {
+                    state.original(&path, &workspace)
+                } else {
+                    Ok(None)
+                }
+            },
+        )?,
+        None => BTreeSet::new(),
+    };
+    let scope = match &since {
+        Some(since) => {
+            let mut scope = lines_scope.unwrap_or_default();
+            scope.merge(since.scope(&since_misfits));
+            Some(scope)
+        }
+        None => lines_scope,
+    };
     let mut since_hunks = match &since {
         Some(since) if !options.list && options.shard.is_none() => since.hunks.clone(),
         _ => vec![],
     };
-    // A file that was edited between the diff and the copy is not the text its hunks
-    // are of: they are not used on it, and the report says so.
-    let mut since_misfits = misfit_files(&since_hunks, |file| {
-        let path = copy.join(file);
-        if path.is_file() {
-            state.original(&path, &workspace)
-        } else {
-            Ok(None)
-        }
-    })?;
     since_hunks.retain(|hunk| !since_misfits.contains(&hunk.file));
     let mut curr_test_only_copy_files: HashSet<PathBuf> = HashSet::new();
     let mut rev_test_only_copy_files: HashSet<PathBuf> = HashSet::new();
@@ -1505,8 +1538,11 @@ fn run_package_inner(
                 .cloned()
                 .collect();
             // The text that the changes are undone in is this one: it has to be the one
-            // the hunks are of.
-            if !scope::fits(&file.original, &of_file) {
+            // the hunks are of. (Checked when the copy was made; should it not fit now,
+            // nothing of the file is used, for its lines in the scope are not the
+            // changed ones either.)
+            let misfit = !scope::fits(&file.original, &of_file);
+            if misfit {
                 since_misfits.insert(relative.replace('\\', "/"));
                 of_file.clear();
             }
@@ -1554,6 +1590,10 @@ fn run_package_inner(
                 }
             }
             file.rebuild_sites.retain(in_scope);
+            if misfit {
+                file.sites.clear();
+                file.rebuild_sites.clear();
+            }
         }
         files.retain(|f| {
             !f.sites.is_empty()
@@ -1587,10 +1627,13 @@ fn run_package_inner(
             &|full| in_copy(full).is_ok_and(|path| analysed_graph.contains(&path)),
             &mut |full| {
                 if workspace_files.is_none() {
-                    workspace_files =
-                        Some(workspace_source_files(metadata, &in_copy, &copy, |path| {
-                            state.original(path, &workspace)
-                        })?);
+                    workspace_files = Some(workspace_source_files(
+                        metadata,
+                        &package.name,
+                        &in_copy,
+                        &copy,
+                        |path| state.original(path, &workspace),
+                    )?);
                 }
                 Ok(in_copy(full).is_ok_and(|path| {
                     workspace_files
@@ -1602,8 +1645,9 @@ fn run_package_inner(
         unevaluated_changes.extend(since_misfits.iter().map(|file| {
             UnevaluatedChange {
                 path: file.clone(),
-                why: "edited while the run was starting: its changes since the revision are not \
-                  tried undone; run again"
+                why: "edited after the run read what changed since the revision: the copy is \
+                      not the text those changes are of, so they are neither analysed nor \
+                      tried undone; run again"
                     .to_string(),
             }
         }));
@@ -1973,6 +2017,7 @@ fn run_package_inner(
         if !empty_shard {
             report.mutants_not_built += not_built_reverts + not_built_witnesses;
         }
+        report.mutants_not_evaluated += unevaluated_changes.len();
         if crate::interrupt::is_interrupted() {
             report.interrupted = true;
         }
@@ -4910,8 +4955,8 @@ fn run_package_inner(
         }
     }
 
-    // A change that nothing accounts for is one that was not evaluated. (A run that ends
-    // before this ran no mutant, and is not a clean one for the skipped entry alone.)
+    // A change that nothing accounts for is one that was not evaluated (counted here too
+    // when the run ends before any mutant, above).
     report.mutants_not_evaluated += unevaluated_changes.len();
 
     // Each change since the revision, undone: do the tests tell it from what was there?

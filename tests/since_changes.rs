@@ -168,6 +168,9 @@ fn a_changed_file_is_listed_known_as_tests_or_named_whatever_git_is_told() {
                 "macro_rules! declare { () => { mod changed; }; }\ndeclare!();\n".to_string()
             }
             "include" => format!("{attr}include!(\"changed.rs\");\n"),
+            "include_manifest_dir" => format!(
+                "{attr}include!(concat!(env!(\"CARGO_MANIFEST_DIR\"), \"/src/changed.rs\"));\n"
+            ),
             "submodule" => format!("{attr}#[path = \"sub/changed.rs\"]\nmod changed;\n"),
             "unreferenced" => String::new(),
             _ => panic!("{row}"),
@@ -276,7 +279,7 @@ fn a_changed_file_is_listed_known_as_tests_or_named_whatever_git_is_told() {
         }
         rows += 1;
     }
-    assert_eq!(rows, 60);
+    assert_eq!(rows, 67);
     fs::remove_dir_all(root).unwrap();
 }
 
@@ -333,6 +336,8 @@ fn a_module_declared_through_a_macro_is_analysed_and_a_file_nothing_leads_to_is_
     assert_eq!(only_stray["skipped"].as_array().unwrap().len(), 1);
     assert_eq!(only_stray["skipped"][0]["file"], "src/stray.rs");
     assert_eq!(only_stray["skipped"][0]["reason"], "change_not_evaluated");
+    // Counted, too, though the run ends before any mutant.
+    assert_eq!(only_stray["mutants_not_evaluated"], 1, "{only_stray:#}");
     assert!(
         run.stderr.contains("not evaluated: src/stray.rs"),
         "{}",
@@ -399,6 +404,46 @@ fn a_module_declared_through_a_macro_is_analysed_and_a_file_nothing_leads_to_is_
     );
     assert_eq!(rebuilt["evaluation"], "partial", "{rebuilt:#}");
     assert!(rebuilt["mutants_not_evaluated"].as_u64().unwrap() >= 1);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn a_file_included_from_the_manifest_directory_is_mutated_and_its_change_tried_undone() {
+    let dir = scratch("since-include-manifest-dir");
+    repository(&dir);
+    package(
+        &dir,
+        "since-include-manifest-dir",
+        "include!(concat!(env!(\"CARGO_MANIFEST_DIR\"), \"/src/rules.rs\"));\n\
+         #[cfg(test)]\nmod tests {\n    #[test]\n    fn t() {\n        assert!(super::limit(9));\n        assert!(!super::limit(1));\n    }\n}\n",
+    );
+    fs::write(dir.join("src/rules.rs"), UNCHANGED).unwrap();
+    commit_all(&dir, "base");
+    fs::write(dir.join("src/rules.rs"), CHANGED).unwrap();
+
+    // The mutants of the changed line are run in the included file.
+    let run = tmt(&dir, &["--json", "--quiet", "--since", "HEAD"]);
+    let probed = report(&run);
+    assert!(
+        probed["mutants_run"].as_u64().unwrap() > 0,
+        "{probed:#}\n{}",
+        run.stderr
+    );
+    assert!(probed["skipped"].as_array().is_none_or(|s| s.is_empty()));
+
+    // The change itself is tried undone, and the tests do not tell it.
+    let run = tmt(&dir, &["--json", "--quiet", "--rebuild", "--since", "HEAD"]);
+    let rebuilt = report(&run);
+    assert_eq!(run.code, 2, "{rebuilt:#}\n{}", run.stderr);
+    let undone: Vec<&Value> = rebuilt["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|finding| !finding["change_since"].is_null())
+        .collect();
+    assert_eq!(undone.len(), 1, "{rebuilt:#}");
+    assert_eq!(undone[0]["file"], "src/rules.rs");
+    assert_eq!(undone[0]["line"], 2);
     fs::remove_dir_all(dir).unwrap();
 }
 
@@ -606,4 +651,155 @@ fn a_change_in_a_submodule_is_tried_undone_or_named_when_it_cannot_be_read() {
         run.stderr
     );
     fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn a_change_of_the_tests_alone_inside_a_submodule_is_one_of_the_tests() {
+    let root = scratch("since-submodule-tests-only");
+    let dir = root.join("repo");
+    repository(&dir);
+    package(
+        &dir,
+        "since-submodule-tests-only",
+        "#[path = \"sub/checks.rs\"]\nmod checks;\npub use checks::check_limit;\n",
+    );
+    let broken = "pub fn check_limit(x: i32) -> bool {\n    x >= 10\n}\n\n\
+                  #[cfg(test)]\nmod tests {\n    use super::*;\n\n    #[test]\n    fn t() {\n        assert!(check_limit(20));\n        assert!(!check_limit(5));\n        assert!(check_limit(0), \"broken at the revision\");\n    }\n}\n";
+    add_submodule(
+        &dir,
+        &root.join("subrepo"),
+        "src/sub",
+        &[("checks.rs", broken)],
+    );
+    commit_all(&dir, "base");
+    // Only the test is mended, in a commit of the submodule.
+    let sub = dir.join("src/sub");
+    git(&sub, &["config", "user.name", "Test"]);
+    git(&sub, &["config", "user.email", "test@example.com"]);
+    fs::write(
+        sub.join("checks.rs"),
+        broken.replace(
+            "        assert!(check_limit(0), \"broken at the revision\");\n",
+            "",
+        ),
+    )
+    .unwrap();
+    commit_all(&sub, "mend the test");
+
+    // The earlier tests fail against code that did not change: what they would have said
+    // of the mutants is not known, and the run is not complete.
+    let run = tmt(
+        &dir,
+        &["--json", "--quiet", "--no-effects", "--since", "HEAD"],
+    );
+    let json = report(&run);
+    assert_eq!(
+        json["weakened_checks"]["skipped_reason"], "previous_tests_failed",
+        "{json:#}\n{}",
+        run.stderr
+    );
+    assert_eq!(run.code, 3, "{json:#}");
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn the_packages_of_a_workspace_share_one_diff_and_a_file_edited_after_it_is_named() {
+    let dir = scratch("since-workspace-once");
+    repository(&dir);
+    fs::write(
+        dir.join("Cargo.toml"),
+        "[workspace]\nmembers = [\"ws-a\", \"ws-b\"]\nresolver = \"2\"\n",
+    )
+    .unwrap();
+    fs::write(dir.join(".gitignore"), "target/\nCargo.lock\n").unwrap();
+    // The tests of the first package edit the second one while the run goes on, as the
+    // user would.
+    package(
+        &dir.join("ws-a"),
+        "ws-a",
+        "pub fn limit(n: u32) -> bool {\n    n > 3\n}\n\
+         #[cfg(test)]\nmod tests {\n    #[test]\n    fn t() {\n        assert!(super::limit(9));\n        assert!(!super::limit(1));\n    }\n\
+         \x20   #[test]\n    fn edits_meanwhile() {\n        if let Some(b) = std::env::var_os(\"SINCE_EDIT_B\") {\n            let b = std::path::Path::new(&b);\n            let lib = std::fs::read_to_string(b.join(\"src/lib.rs\")).unwrap();\n            if !lib.starts_with(\"// edited\") {\n                std::fs::write(b.join(\"src/lib.rs\"), format!(\"// edited\\n{lib}\")).unwrap();\n            }\n            let other = std::fs::read_to_string(b.join(\"src/other.rs\")).unwrap();\n            std::fs::write(b.join(\"src/other.rs\"), other.replace(\"n > 7\", \"n > 8\")).unwrap();\n        }\n    }\n}\n",
+    );
+    let guarded = "pub mod other;\n\
+                   pub fn limit(n: u32) -> bool {\n    if n == 100 {\n        return false;\n    }\n    n > 3\n}\n\
+                   #[cfg(test)]\nmod tests {\n    #[test]\n    fn t() {\n        assert!(super::limit(9));\n        assert!(!super::limit(1));\n        assert!(super::other::other(9));\n    }\n}\n";
+    package(&dir.join("ws-b"), "ws-b", guarded);
+    fs::write(
+        dir.join("ws-b/src/other.rs"),
+        "pub fn other(n: u32) -> bool {\n    n > 7\n}\n",
+    )
+    .unwrap();
+    commit_all(&dir, "base");
+    // At the start: a changed line in the first package; a guard removed in the second
+    // (a hunk with no new lines).
+    let a = fs::read_to_string(dir.join("ws-a/src/lib.rs")).unwrap();
+    fs::write(dir.join("ws-a/src/lib.rs"), a.replace("n > 3", "n > 4")).unwrap();
+    fs::write(
+        dir.join("ws-b/src/lib.rs"),
+        guarded.replace("    if n == 100 {\n        return false;\n    }\n", ""),
+    )
+    .unwrap();
+
+    let b = dir.join("ws-b");
+    let run = tmt_with(
+        &dir,
+        &[
+            "--workspace",
+            "--json",
+            "--quiet",
+            "--rebuild",
+            "--since",
+            "HEAD",
+        ],
+        &[("SINCE_EDIT_B", &b)],
+    );
+    let json = report(&run);
+    assert!(
+        fs::read_to_string(b.join("src/lib.rs"))
+            .unwrap()
+            .starts_with("// edited"),
+        "{}",
+        run.stderr
+    );
+    let packages = json["packages"].as_array().unwrap();
+    let of = |name: &str| {
+        packages
+            .iter()
+            .find(|report| report["package"] == name)
+            .unwrap_or_else(|| panic!("{name}: {json:#}"))
+    };
+    // The first package: its change, tried undone.
+    let first = of("ws-a");
+    assert!(
+        first["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|finding| finding["change_since"] == "HEAD" && finding["code"] == "n > 4"),
+        "{first:#}"
+    );
+    // The second: its files are not the text the diff of the start was taken of. The
+    // guard is not put back above the line put in, and the line of the file that had
+    // not changed is not taken for a change; both are named.
+    let second = of("ws-b");
+    assert!(
+        second["findings"]
+            .as_array()
+            .is_none_or(|findings| findings.iter().all(|f| f["change_since"].is_null())),
+        "{second:#}"
+    );
+    let mut named: Vec<&str> = second["skipped"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|entry| entry["reason"] == "change_not_evaluated")
+        .map(|entry| entry["file"].as_str().unwrap())
+        .collect();
+    named.sort_unstable();
+    assert_eq!(named, ["src/lib.rs", "src/other.rs"], "{second:#}");
+    assert_eq!(second["sites"], 0, "{second:#}");
+    assert_eq!(second["mutants_not_evaluated"], 2, "{second:#}");
+    assert_ne!(run.code, 0, "{json:#}");
+    fs::remove_dir_all(dir).unwrap();
 }

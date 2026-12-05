@@ -239,6 +239,21 @@ pub fn fits(text: &str, hunks: &[Hunk]) -> bool {
     })
 }
 
+/// Whether `text` is exactly the text the hunks (all of a file's, none for a file the diff
+/// left alone) were taken of, `old` being the text they were taken against: each hunk has
+/// its new lines where it says (`fits`), and undone they give `old` back. Unlike `fits`,
+/// this tells every edit made after the diff: a line put above a hunk that has no new
+/// lines, or an edit of a file that had no hunks at all.
+///
+/// The text the hunks were taken of is the only one with both: the lines between the
+/// hunks are those of `old`, at places the hunks fix, and the lines of the hunks are
+/// their new lines. Line ends are compared as in `fits`.
+pub fn is_diffed_text(text: &str, hunks: &[&Hunk], old: &str) -> bool {
+    let plain = |lines: &str| lines.replace("\r\n", "\n");
+    let owned: Vec<Hunk> = hunks.iter().map(|hunk| (*hunk).clone()).collect();
+    fits(text, &owned) && undo(text, hunks).is_some_and(|undone| plain(&undone) == plain(old))
+}
+
 /// `@@ -a,b +c,d @@`: the count of old lines, the first new line and the count of new ones.
 fn hunk_header(line: &str) -> Option<(usize, usize, usize)> {
     let mut parts = line.strip_prefix("@@ -")?.split(' ');
@@ -981,6 +996,37 @@ new file mode 100644
         assert!(!fits("", &found));
         // No hunks fit any text.
         assert!(fits("", &[]));
+    }
+
+    #[test]
+    fn a_text_is_the_one_a_diff_was_taken_of_only_when_undoing_it_gives_the_old_text() {
+        let old = "fn f() {\n    if n == 100 { return false; }\n    n > 3\n}\n";
+        // The guard removed: a hunk with no new lines, after line 1.
+        let new = "fn f() {\n    n > 3\n}\n";
+        let diff = "+++ b/f\n@@ -2 +1,0 @@\n-    if n == 100 { return false; }\n";
+        let found = hunks(diff);
+        let of: Vec<&Hunk> = found.iter().collect();
+        assert!(is_diffed_text(new, &of, old));
+        // A line put above the place of the removed one: the hunk still "fits" (the text
+        // reaches line 1), but undone it would bring the line back in the wrong place.
+        let edited = format!("// edited\n{new}");
+        assert!(fits(&edited, &found));
+        assert!(!is_diffed_text(&edited, &of, old));
+        // A file with no hunks is the old text, or it was edited: also when the edit is
+        // one that a hunk of another file could not see.
+        assert!(is_diffed_text(old, &[], old));
+        assert!(!is_diffed_text(new, &[], old));
+        // A changed line: the new text and nothing else.
+        let changed = hunks("+++ b/f\n@@ -3 +3 @@\n-    n > 3\n+    n > 4\n");
+        let of: Vec<&Hunk> = changed.iter().collect();
+        let now = old.replace("n > 3", "n > 4");
+        assert!(is_diffed_text(&now, &of, old));
+        assert!(!is_diffed_text(&now.replace("== 100", "== 101"), &of, old));
+        // The changed line itself edited again: undone, it would give the old text all the
+        // same, but the text is not the one the hunk was taken of.
+        assert!(!is_diffed_text(&now.replace("n > 4", "n > 5"), &of, old));
+        // Carriage returns before line feeds are not part of a line, as in `fits`.
+        assert!(is_diffed_text(&now.replace('\n', "\r\n"), &of, old));
     }
 
     #[test]
