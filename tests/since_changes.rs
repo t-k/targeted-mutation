@@ -725,7 +725,7 @@ fn the_packages_of_a_workspace_share_one_diff_and_a_file_edited_after_it_is_name
         "ws-a",
         "pub fn limit(n: u32) -> bool {\n    n > 3\n}\n\
          #[cfg(test)]\nmod tests {\n    #[test]\n    fn t() {\n        assert!(super::limit(9));\n        assert!(!super::limit(1));\n    }\n\
-         \x20   #[test]\n    fn edits_meanwhile() {\n        if let Some(b) = std::env::var_os(\"SINCE_EDIT_B\") {\n            let b = std::path::Path::new(&b);\n            let lib = std::fs::read_to_string(b.join(\"src/lib.rs\")).unwrap();\n            if !lib.starts_with(\"// edited\") {\n                std::fs::write(b.join(\"src/lib.rs\"), format!(\"// edited\\n{lib}\")).unwrap();\n            }\n            let other = std::fs::read_to_string(b.join(\"src/other.rs\")).unwrap();\n            std::fs::write(b.join(\"src/other.rs\"), other.replace(\"n > 7\", \"n > 8\")).unwrap();\n            std::fs::write(b.join(\"src/extra.rs\"), \"pub fn extra() {}\\n\").unwrap();\n            std::fs::write(b.join(\"src/stray.rs\"), \"pub fn stray() -> u32 {\\n    2\\n}\\n\").unwrap();\n            std::fs::write(b.join(\"src/created.rs\"), \"pub fn created() {}\\n\").unwrap();\n        }\n    }\n}\n",
+         \x20   #[test]\n    fn edits_meanwhile() {\n        if let Some(b) = std::env::var_os(\"SINCE_EDIT_B\") {\n            let b = std::path::Path::new(&b);\n            let lib = std::fs::read_to_string(b.join(\"src/lib.rs\")).unwrap();\n            if !lib.starts_with(\"// edited\") {\n                std::fs::write(b.join(\"src/lib.rs\"), format!(\"// edited\\n{lib}\")).unwrap();\n            }\n            let other = std::fs::read_to_string(b.join(\"src/other.rs\")).unwrap();\n            std::fs::write(b.join(\"src/other.rs\"), other.replace(\"n > 7\", \"n > 8\")).unwrap();\n            std::fs::write(b.join(\"src/extra.rs\"), \"pub fn extra() {}\\n\").unwrap();\n            std::fs::write(b.join(\"src/stray.rs\"), \"pub fn stray() -> u32 {\\n    2\\n}\\n\").unwrap();\n            std::fs::write(b.join(\"src/created.rs\"), \"pub fn created() {}\\n\").unwrap();\n            let _ = std::fs::remove_file(b.join(\"src/optional.rs\"));\n            let spec = b.join(\"../shared/spec.rs\");\n            let text = std::fs::read_to_string(&spec).unwrap();\n            std::fs::write(&spec, text.replace(\"limit(9)\", \"limit(8)\")).unwrap();\n        }\n    }\n}\n",
     );
     let guarded = "pub mod other;\npub mod extra;\n\
                    pub fn limit(n: u32) -> bool {\n    if n == 100 {\n        return false;\n    }\n    n > 3\n}\n\
@@ -737,6 +737,20 @@ fn the_packages_of_a_workspace_share_one_diff_and_a_file_edited_after_it_is_name
     )
     .unwrap();
     fs::write(dir.join("ws-b/src/extra.rs"), "").unwrap();
+    fs::write(dir.join("ws-b/src/optional.rs"), "pub fn optional() {}\n").unwrap();
+    // A test of the second package in a directory of the workspace that is no package's.
+    fs::create_dir_all(dir.join("shared")).unwrap();
+    fs::write(
+        dir.join("shared/spec.rs"),
+        "#[test]\nfn spec() {\n    assert!(ws_b::limit(9));\n}\n",
+    )
+    .unwrap();
+    fs::create_dir_all(dir.join("ws-b/tests")).unwrap();
+    fs::write(
+        dir.join("ws-b/tests/it.rs"),
+        "#[path = \"../../shared/spec.rs\"]\nmod spec;\n",
+    )
+    .unwrap();
     commit_all(&dir, "base");
     // At the start: a changed line in the first package; a guard removed in the second
     // (a hunk with no new lines).
@@ -745,6 +759,12 @@ fn the_packages_of_a_workspace_share_one_diff_and_a_file_edited_after_it_is_name
     fs::write(
         dir.join("ws-b/src/lib.rs"),
         guarded.replace("    if n == 100 {\n        return false;\n    }\n", ""),
+    )
+    .unwrap();
+    // A changed file that the run of the first package deletes.
+    fs::write(
+        dir.join("ws-b/src/optional.rs"),
+        "pub fn optional() -> u32 {\n    1\n}\n",
     )
     .unwrap();
     // A new file nothing leads to, not yet known to git.
@@ -798,7 +818,8 @@ fn the_packages_of_a_workspace_share_one_diff_and_a_file_edited_after_it_is_name
     // guard is not put back above the line put in, and the line of the file that had
     // not changed is not taken for a change; both are named (and the file the user
     // excluded is not). So are a new file edited since and one made since; the new file
-    // that nothing leads to is named once.
+    // that nothing leads to is named once. So are a changed file deleted since, and a
+    // test outside the package edited since.
     let second = of("ws-b");
     assert!(
         second["findings"]
@@ -817,15 +838,17 @@ fn the_packages_of_a_workspace_share_one_diff_and_a_file_edited_after_it_is_name
     assert_eq!(
         named,
         [
+            "../shared/spec.rs",
             "src/created.rs",
             "src/lib.rs",
+            "src/optional.rs",
             "src/other.rs",
             "src/stray.rs"
         ],
         "{second:#}"
     );
     assert_eq!(second["sites"], 0, "{second:#}");
-    assert_eq!(second["mutants_not_evaluated"], 4, "{second:#}");
+    assert_eq!(second["mutants_not_evaluated"], 6, "{second:#}");
     assert_eq!(run.code, 3, "{json:#}");
     // A workspace report has a gate for each package.
     assert_eq!(
@@ -1181,5 +1204,68 @@ fn a_change_to_what_a_linked_module_leads_to_is_never_dropped() {
     // Named: the package compiles it by another path than the one its change is at.
     let (_, not_evaluated) = listed(&report(&run), "src/foo.rs");
     assert_eq!(not_evaluated, ["../shared/foo.rs"], "{}", run.stdout);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn the_earlier_tests_of_a_shared_root_are_those_of_the_package_run() {
+    let dir = scratch("since-shared-root-history");
+    repository(&dir);
+    fs::write(
+        dir.join("Cargo.toml"),
+        "[workspace]\nmembers = [\"a\", \"b\"]\nresolver = \"2\"\n",
+    )
+    .unwrap();
+    fs::write(dir.join(".gitignore"), "target/\nCargo.lock\n").unwrap();
+    fs::create_dir_all(dir.join("shared")).unwrap();
+    fs::write(
+        dir.join("shared/lib.rs"),
+        "pub fn check_limit(x: i32) -> bool {\n    x >= 10\n}\n\n\
+         #[cfg(test)]\nmod spec {\n    use super::*;\n    include!(concat!(env!(\"CARGO_MANIFEST_DIR\"), \"/src/spec.rs\"));\n}\n",
+    )
+    .unwrap();
+    let spec =
+        "#[test]\nfn t() {\n    assert!(check_limit(20));\n    assert!(!check_limit(5));\n}\n";
+    let broken = spec.replace(
+        "    assert!(!check_limit(5));\n",
+        "    assert!(!check_limit(5));\n    assert!(check_limit(0), \"broken at the revision\");\n",
+    );
+    for (name, text) in [("a", spec), ("b", broken.as_str())] {
+        fs::create_dir_all(dir.join(name).join("src")).unwrap();
+        fs::write(
+            dir.join(name).join("Cargo.toml"),
+            format!(
+                "[package]\nname = \"shared-{name}\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\
+                 [lib]\npath = \"../shared/lib.rs\"\n"
+            ),
+        )
+        .unwrap();
+        fs::write(dir.join(name).join("src/spec.rs"), text).unwrap();
+    }
+    commit_all(&dir, "base");
+    // Only the second package's test is mended.
+    fs::write(dir.join("b/src/spec.rs"), spec).unwrap();
+
+    // Its earlier tests fail against code that did not change: what they would have said
+    // of the mutants is not known, and the run is not complete.
+    let run = tmt(
+        &dir,
+        &[
+            "-p",
+            "shared-b",
+            "--json",
+            "--quiet",
+            "--no-effects",
+            "--since",
+            "HEAD",
+        ],
+    );
+    let json = report(&run);
+    assert_eq!(
+        json["weakened_checks"]["skipped_reason"], "previous_tests_failed",
+        "{json:#}\n{}",
+        run.stderr
+    );
+    assert_eq!(run.code, 3, "{json:#}");
     fs::remove_dir_all(dir).unwrap();
 }

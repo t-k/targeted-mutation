@@ -1115,7 +1115,30 @@ pub(super) fn unattributed_changes(
         .collect();
     for file in changed {
         let full = since.workspace.join(&file);
-        if !full.is_file() || excluded(&full) || analysed(&full) {
+        if excluded(&full) || analysed(&full) {
+            continue;
+        }
+        if !full.is_file() {
+            // There when the changes were read, gone from the copy: deleted since. What it
+            // was is not analysed, nor can it be told whose it was, but in the package's
+            // directory it is the package's.
+            let deleted_then = since
+                .git_rel(&file)
+                .is_some_and(|git_rel| since.statuses.get(&git_rel) == Some(&'D'));
+            let in_package = full.starts_with(&package_dir)
+                && !full
+                    .ancestors()
+                    .skip(1)
+                    .take_while(|dir| *dir != package_dir)
+                    .any(|dir| dir.join("Cargo.toml").is_file());
+            if !deleted_then && in_package {
+                found.push(UnevaluatedChange {
+                    path: file,
+                    why: "changed since the revision, and deleted after the run read those \
+                          changes: it was not analysed; run again"
+                        .to_string(),
+                });
+            }
             continue;
         }
         if linked.contains(&full) {
