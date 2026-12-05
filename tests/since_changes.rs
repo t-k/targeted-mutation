@@ -806,6 +806,7 @@ fn the_packages_of_a_workspace_share_one_diff_and_a_file_edited_after_it_is_name
     assert_eq!(named, ["src/lib.rs", "src/other.rs"], "{second:#}");
     assert_eq!(second["sites"], 0, "{second:#}");
     assert_eq!(second["mutants_not_evaluated"], 2, "{second:#}");
-    assert_ne!(run.code, 0, "{json:#}");
+    assert_eq!(run.code, 3, "{json:#}");
+    assert_eq!(json["gate"]["reason"], "unevaluated_changes", "{json:#}");
     fs::remove_dir_all(dir).unwrap();
 }

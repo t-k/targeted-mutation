@@ -83,7 +83,7 @@ Each table under `tests/data` is exactly what its model generates at the order g
 | `TestPoll.tla` | Incremental test output polling and timeout termination |
 | `PositionWitness.tla`, `CompoundWitness.tla`, `SharedWitness.tla` | Witness discovery, verification ordering, and shared-build binary preservation |
 | `WeakenedPrecheck.tla` | Lazy earlier-test precheck, `SavedExecutable` preservation, build-count bound (`<=` baseline builds), pure-test-failure exit gating, and SIGINT survivor accounting |
-| `SinceDiff.tla` | `--since`: REV resolved to one commit once, the diff taken once, hunks undone only in the text they were computed from, and no changed file left silently unevaluated |
+| `SinceDiff.tla` | `--since`: REV resolved to one commit once, the changes read once for every package, each package's copy checked to be the text they were read from before any of its lines are scoped or undone, and no changed file left silently unevaluated |
 | `SourceRebuild.tla` | A verdict is recorded only for a binary built from this mutant's source, under coarse timestamps and clock steps; otherwise the mutant is not evaluated |
 | `ProbeReentrancy.tla` | A probe entered while the runtime is already working on the same thread (a global allocator, initialisation, recording) takes the original path, records nothing, and never deadlocks |
 

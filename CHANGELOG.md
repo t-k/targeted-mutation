@@ -24,7 +24,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Markdown reports escape project text**:
   - Outside code spans, `--format markdown` and `--format markdown-summary` backslash-escape Markdown punctuation (for example `\[re-run: tests pass\]`, `tests::my\_test`), and a line containing a URL or `@name` outside a code span is shown whole as code. Rendered output looks the same; scripts matching the raw Markdown may need updating.
 - **Mutant builds are bounded**:
-  - With `--rebuild` or `--source-only`, a mutant build is stopped after ten times the longest build of the crate seen so far (at least two minutes) and counted as timed out. A mutated loop in a procedural macro could make the compiler, and the campaign, run forever.
+  - With `--rebuild` or `--source-only`, a mutant build is stopped after ten times the longest build of the crate seen so far (at least two minutes) and reported as not evaluated. This applies to mutants, witnesses and changes undone by `--since`. A mutated loop in a procedural macro could make the compiler, and the campaign, run forever. The limit holds until cargo has exited, even if it closed its output earlier.
 - **Code of a global allocator is mutated by building**:
   - Bodies of the crate's global allocator get no runtime probes; their mutants are built from source with `--rebuild`, like other sites that cannot be probed. The allocator is recognised as `unsafe impl GlobalAlloc` by any path (`std::alloc::GlobalAlloc`, `core::alloc::GlobalAlloc`), under a name it is imported as (`use std::alloc::GlobalAlloc as Alloc`), and as any `unsafe impl` for the type of a `#[global_allocator]` static in the same file.
 - **The library target is not a supported API**:
@@ -35,15 +35,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - **Source mutants judged by an earlier build**:
-  - With `--rebuild` or `--source-only`, cargo decides by modification times whether to recompile and succeeds either way. On a file system that keeps whole seconds (HFS+) or after the clock was set back, a written mutant could be left uncompiled and judged by the previous mutant's binary, and with `--checkpoint` the wrong verdict was stored. Every write is now made newer than every build seen so far, cargo's report of reused units is checked after each build, and a mutant that is still not rebuilt after one retry is reported as not evaluated.
+  - With `--rebuild` or `--source-only`, cargo decides by modification times whether to recompile and succeeds either way. On a file system that keeps whole seconds (HFS+) or after the clock was set back, a written mutant could be left uncompiled and judged by the previous mutant's binary, and with `--checkpoint` the wrong verdict was stored. Every write is now made newer than every build seen so far, cargo's report of reused units is checked after each build, and a mutant that is still not rebuilt after one retry is reported as not evaluated. The same check now covers the changes that `--since` undoes (alone and together) and the build of the tests as they were. It also covers every target that compiles the changed file, including another package's that includes it through `#[path]` under `--also-test`. A change undone that could not be shown rebuilt is reported as not evaluated instead of as an `UNTESTED CHANGE`.
 - **Modules declared inside a macro invocation are analysed**:
   - `mod name;` in `cfg_if! { .. }` or any macro that passes items through is now followed, so such files are mutated and their changes are seen by `--since`.
 - **`--since` compares with the commit `REV` named when the run started**:
-  - `REV` is resolved once and the diff is taken once; a commit or branch move during the run no longer causes missed or invented `UNTESTED CHANGE` findings. A file edited while the run was starting is reported as not evaluated instead of having stale hunks undone in it.
+  - `REV` is resolved once and what changed is read once for the whole run, so every package of `--workspace`, and the shard preview and runs, use the same changes; a commit or branch move during the run no longer causes missed or invented `UNTESTED CHANGE` findings. A file whose copy is not the text the changes were read from (edited after they were read, while the run was starting or while an earlier package ran, including an edit made and undone, or a line added above a removed one) is reported as not evaluated, and none of its lines is analysed as changed. A `*.rs` file that git stores through a filter or the `ident` attribute never matches its stored text and is therefore always reported as not evaluated; line-ending conversion is handled.
 - **`--since` no longer drops changes because of git settings**:
   - `diff.renames=copies` (a copied file is new in all its lines), `diff.submodule`, `diff.ignoreSubmodules`, `GIT_LITERAL_PATHSPECS`/`GIT_GLOB_PATHSPECS` and `GIT_DIFF_OPTS` no longer change the analysed lines.
 - **Changes inside git submodules are seen by `--since`**:
   - They are read in the submodule against the commit the outer repository records at `REV`; when that commit is not available the submodule is reported as not evaluated.
+- **Files included from `CARGO_MANIFEST_DIR` are analysed**:
+  - A file reached by `include!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/x.rs"))` is now mutated, and under `--since` its changes are analysed and tried undone; it was neither analysed nor reported. A changed file that the package's own code compiles is never excused as belonging to a test or example target.
+- **A test-only change inside a git submodule is test-only**:
+  - The submodule's own changed commit is no longer counted as a production change when its files could be read, so earlier tests that fail against unchanged code are reported as `previous_tests_failed` (exit `3`).
+- **`mutants_not_evaluated` counts an unattributed change when it is the only one**:
+  - Before, the count stayed `0` though the run exited `3` with a `skipped` entry.
 - **`--since=--output=FILE` can no longer make git write a file**, and a failure to read a file at `REV` is an error instead of "the file did not exist".
 - **Panic on very wide input gaps**:
   - A comparison of two 64-bit values tested far from its boundary can let through more than `u64::MAX` mutants, and `--json-out`, `--format jsonl`, `--workspace --format json` and `--format sarif` exited `101` with no report. `survivor_count` is now always a JSON number that stops at `18446744073709551615`; when the total is larger, the exact value is given as the decimal string `survivor_count_exact` (`survivorCount` / `survivorCountExact` in SARIF). `cargo tmt explain` shows the exact total.
@@ -54,9 +60,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Silent `--format jsonl` failures**:
   - A failing run wrote its error only into the stdout record; it is now also printed on stderr.
 - **A closed terminal left tests running**:
-  - `SIGHUP` and `SIGQUIT` ended `cargo tmt` without stopping its tests, which run in process groups of their own, kept running without a timeout and held the work directory's lock. Both now stop the run like `SIGTERM` (an ignore inherited from `nohup` is kept). On Linux, the direct children are also stopped when `cargo tmt` is killed outright.
+  - `SIGHUP` and `SIGQUIT` ended `cargo tmt` without stopping its tests, which run in process groups of their own, kept running without a timeout and held the work directory's lock. Both now stop the run like `SIGTERM` (an ignore inherited from `nohup` is kept). On Linux, the direct children are also stopped when `cargo tmt` is killed outright. A hangup that arrived while the handlers were being installed is no longer lost.
 - **Unrelated processes stopped by the leftover sweep**:
-  - The sweep stopped any process of the same user that had the run's mark file open, such as a file watcher or indexer. Only holders of the run's locked open description are stopped now.
+  - The sweep stopped any process of the same user that had the run's mark file open, such as a file watcher or indexer. Only holders of the run's locked open description are stopped now. A run whose own process cannot lock its mark file (somebody else holds a lock on it) is not started, so the sweep never takes that holder for a leftover. On macOS, a process that locked and unlocked the run's mark file itself while keeping it open can still be listed as a holder.
 - **Deadlock with an instrumented global allocator**:
   - A probe reached from the crate's `#[global_allocator]` re-entered the runtime while it was allocating and hung the test run. A probe entered while the runtime is already working on the same thread now takes the original path and records nothing.
 - **`iN::MIN.abs()` under non-default profiles**:
@@ -64,7 +70,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **`!=` guards on types whose equality and order disagree**:
   - A boundary gap inside `if a != b { .. a < b .. }` was dropped as unreachable for any operand type. It is now dropped only for primitive operands, where `!=` and the order agree. A primitive's name that the file gives to a type of its own (`type f64 = Release;`, `use model::Release as u32;`, a struct, enum, union or trait of that name, or a type parameter `fn f<u32: Ord>`) no longer counts as primitive. For floats only the operator with the other treatment of "equal" is no mutant: the gap between the differences the tests gave is still reported.
 - **`--write-baseline` left a lock file in the source tree**:
-  - `.<name>.tmt-lock` was created beside the baseline and never removed. On Unix the baseline's directory is locked instead, and no file is left.
+  - `.<name>.tmt-lock` was created beside the baseline and never removed. On Unix the baseline's directory is locked instead, and no file is left. Where a `.<name>.tmt-lock` already exists (left by 0.25.2), it is locked as well, so a 0.25.2 run and a 0.26.0 run do not write the same baseline at once. A writer that cannot open the baseline's directory now fails instead of taking a different lock. A run stopped while it waits for the lock writes nothing.
 - **The published crate's tests did not compile**:
   - The unit tests read tables under `tests/data`, which the package left out. They are now packaged, and `cargo test --lib` passes on the crate as published.
 - **`cargo tmt explain --help`** no longer states the default format twice.
