@@ -73,8 +73,9 @@ fn wait_for_pid_file(path: &Path, timeout: Duration) -> u32 {
     );
 }
 
+/// Returns how long `cargo tmt` took to exit after the SIGINT.
 #[cfg(unix)]
-fn run_sigint_reap_scenario(name: &str, ignore_sigterm: bool) {
+fn run_sigint_reap_scenario(name: &str, ignore_sigterm: bool) -> Duration {
     let marker = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("{name}-worker.pid"));
     let _ = fs::remove_file(&marker);
     let ignore_term_code = if ignore_sigterm {
@@ -173,10 +174,12 @@ fn blocks_under_mutant_only() {{
         Some(130),
         "expected exit code 130 on SIGINT, got {status:?}"
     );
-    if !ignore_sigterm {
+    if ignore_sigterm {
+        // A lower bound cannot be missed by a loaded machine: the worker that ignores
+        // SIGTERM is only killed once the grace period is over.
         assert!(
-            elapsed < Duration::from_millis(1800),
-            "SIGTERM-obeying worker should exit promptly before grace expires (took {elapsed:?})"
+            elapsed >= Duration::from_secs(2),
+            "a worker that ignores SIGTERM is given the whole grace period (took {elapsed:?})"
         );
     }
 
@@ -196,18 +199,22 @@ fn blocks_under_mutant_only() {{
         String::from_utf8_lossy(&follow_on.stderr)
     );
     let _ = fs::remove_file(&marker);
+    elapsed
 }
 
+/// Both workers are reaped and the lock is released. The one that obeys SIGTERM is not
+/// waited for as long as the one that ignores it: the two are measured on the same
+/// machine one after the other, so the comparison holds whatever the load is, where a
+/// fixed number of milliseconds would not.
 #[cfg(unix)]
 #[test]
-fn sigint_reaps_active_mutant_worker_ignoring_sigterm_and_releases_work_lock() {
-    run_sigint_reap_scenario("sigint-reap-ignore-term", true);
-}
-
-#[cfg(unix)]
-#[test]
-fn sigint_reaps_active_mutant_worker_obeying_sigterm_promptly() {
-    run_sigint_reap_scenario("sigint-reap-obey-term", false);
+fn sigint_reaps_active_mutant_worker_and_waits_out_the_grace_only_if_it_ignores_sigterm() {
+    let obeying = run_sigint_reap_scenario("sigint-reap-obey-term", false);
+    let ignoring = run_sigint_reap_scenario("sigint-reap-ignore-term", true);
+    assert!(
+        obeying < ignoring,
+        "a worker that obeys SIGTERM ({obeying:?}) must not be waited for as long as one that ignores it ({ignoring:?})"
+    );
 }
 
 #[test]
@@ -467,7 +474,45 @@ fn slow_b() {
 #[cfg(unix)]
 #[test]
 fn sigterm_stops_worker_reaps_lock_and_exits_143_with_checkpoint_hint() {
-    let marker = Path::new(env!("CARGO_TARGET_TMPDIR")).join("sigterm-reap-worker.pid");
+    run_terminating_signal_scenario("sigterm-reap", 15, "SIGTERM", 143, false);
+}
+
+/// A closed terminal or a dropped SSH connection sends SIGHUP. Without a handler the
+/// tool would die at once and leave its worker (in a process group of its own) running
+/// with the work directory's lock.
+#[cfg(unix)]
+#[test]
+fn sighup_stops_worker_reaps_lock_and_exits_129() {
+    run_terminating_signal_scenario("sighup-reap", 1, "SIGHUP", 129, false);
+}
+
+#[cfg(unix)]
+#[test]
+fn sigquit_stops_worker_reaps_lock_and_exits_131() {
+    run_terminating_signal_scenario("sigquit-reap", 3, "SIGQUIT", 131, false);
+}
+
+/// Under `nohup` SIGHUP is ignored when the tool starts, and the run is meant to
+/// survive the hangup: the tool must not replace that with its own handler.
+#[cfg(unix)]
+#[test]
+fn a_sighup_that_was_ignored_at_startup_does_not_stop_the_run() {
+    run_terminating_signal_scenario("sighup-ignored", 15, "SIGTERM", 143, true);
+}
+
+/// Sends `signal` while a mutant's test worker is running and checks the cooperative
+/// stop. With `hangup_ignored`, SIGHUP is ignored at startup and one is sent first: the
+/// run must go on (the worker stays alive), and the `signal` that follows is then the
+/// first one recorded.
+#[cfg(unix)]
+fn run_terminating_signal_scenario(
+    name: &str,
+    signal: i32,
+    signal_name: &str,
+    exit_code: i32,
+    hangup_ignored: bool,
+) {
+    let marker = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("{name}-worker.pid"));
     let _ = fs::remove_file(&marker);
     let lib_rs = format!(
         r#"
@@ -488,11 +533,11 @@ fn blocks_under_mutant_only() {{
 "#,
         marker = marker.display(),
     );
-    let pkg = temp_crate("sigterm-reap", &lib_rs);
+    let pkg = temp_crate(name, &lib_rs);
     let work = pkg.join("work");
     let work_str = work.to_str().unwrap();
 
-    let child = tmt_command(
+    let mut command = tmt_command(
         &pkg,
         &[
             "--no-config",
@@ -505,46 +550,75 @@ fn blocks_under_mutant_only() {{
             "60",
             "--json",
         ],
-    )
-    .stdout(Stdio::piped())
-    .stderr(Stdio::piped())
-    .spawn()
-    .unwrap();
+    );
+    command.stdout(Stdio::piped()).stderr(Stdio::piped());
+    if hangup_ignored {
+        use std::os::unix::process::CommandExt as _;
+        unsafe extern "C" {
+            fn signal(sig: i32, handler: usize) -> usize;
+        }
+        // SIGHUP = 1, SIG_IGN = 1: what `nohup` does before it runs the command.
+        // SAFETY: `signal` is async-signal-safe.
+        unsafe {
+            command.pre_exec(|| {
+                signal(1, 1);
+                Ok(())
+            })
+        };
+    }
+    let mut child = command.spawn().unwrap();
 
     let worker_pid = wait_for_pid_file(&marker, Duration::from_secs(45));
     assert!(
         process_alive(worker_pid),
-        "expected mutant test worker {worker_pid} to be alive before SIGTERM"
+        "expected mutant test worker {worker_pid} to be alive before {signal_name}"
     );
 
-    let sigterm_sent = Instant::now();
+    if hangup_ignored {
+        assert_eq!(send_signal(child.id(), 1), 0, "sending SIGHUP to cargo-tmt");
+        // Had the hangup been taken for an interrupt, the worker would be stopped and
+        // the tool gone well within this second.
+        std::thread::sleep(Duration::from_secs(1));
+        assert!(
+            child.try_wait().unwrap().is_none(),
+            "an ignored SIGHUP must not end the run"
+        );
+        assert!(
+            process_alive(worker_pid),
+            "an ignored SIGHUP must not stop the worker {worker_pid}"
+        );
+    }
+
+    let signal_sent = Instant::now();
     assert_eq!(
-        send_signal(child.id(), 15),
+        send_signal(child.id(), signal),
         0,
-        "sending SIGTERM to cargo-tmt"
+        "sending {signal_name} to cargo-tmt"
     );
 
     let output = child.wait_with_output().unwrap();
-    let elapsed = sigterm_sent.elapsed();
+    let elapsed = signal_sent.elapsed();
     assert_eq!(
         output.status.code(),
-        Some(143),
-        "expected exit code 143 on SIGTERM, got {:?}; stderr={}",
+        Some(exit_code),
+        "expected exit code {exit_code} on {signal_name}, got {:?}; stderr={}",
         output.status,
         String::from_utf8_lossy(&output.stderr)
     );
+    // Only a sanity limit: that a worker which obeys SIGTERM is not waited for the whole
+    // grace period is shown by comparison in the SIGINT test above.
     assert!(
-        elapsed < Duration::from_millis(2500),
-        "SIGTERM should stop cleanly within grace (took {elapsed:?})"
+        elapsed < Duration::from_secs(30),
+        "{signal_name} should stop the run (took {elapsed:?})"
     );
     assert!(
         !process_alive(worker_pid),
-        "mutant worker {worker_pid} survived after SIGTERM exit"
+        "mutant worker {worker_pid} survived after {signal_name} exit"
     );
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
-        stderr.contains("interrupted (SIGTERM)"),
-        "expected SIGTERM notice in stderr:\n{stderr}"
+        stderr.contains(&format!("interrupted ({signal_name})")),
+        "expected {signal_name} notice in stderr:\n{stderr}"
     );
     assert!(
         stderr.contains("--checkpoint"),
@@ -557,7 +631,7 @@ fn blocks_under_mutant_only() {{
         .unwrap();
     assert!(
         follow_on.status.success(),
-        "follow-on run should acquire work dir after SIGTERM; stderr={}",
+        "follow-on run should acquire work dir after {signal_name}; stderr={}",
         String::from_utf8_lossy(&follow_on.stderr)
     );
 }

@@ -1028,6 +1028,7 @@ pub(super) fn run_cargo_with_progress_interval(
     crate::interrupt::check()?;
     #[cfg(unix)]
     std::os::unix::process::CommandExt::process_group(command, 0);
+    super::runner::die_with_parent(command);
 
     let mut child = command
         .stdin(std::process::Stdio::null())

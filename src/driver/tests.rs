@@ -4454,3 +4454,88 @@ fn try_reap_child_cleans_descendant_in_group_before_reaping() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[cfg(target_os = "linux")]
+const DIE_WITH_PARENT_REPORT: &str = "TMT_DIE_WITH_PARENT_UNIT_TEST_REPORT";
+
+/// Run as a process of its own by the test below: starts a command that is to die with
+/// it, says which one, and waits to be killed.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_helper_starts_a_command_that_is_to_die_with_it() {
+    let Some(report) = std::env::var_os(DIE_WITH_PARENT_REPORT) else {
+        return;
+    };
+    let report = PathBuf::from(report);
+    let mut command = Command::new("sleep");
+    command.arg("60");
+    die_with_parent(&mut command);
+    let child = command.spawn().unwrap();
+    let unfinished = report.with_extension("tmp");
+    fs::write(&unfinished, child.id().to_string()).unwrap();
+    fs::rename(&unfinished, &report).unwrap();
+    std::thread::sleep(Duration::from_secs(60));
+}
+
+/// SIGKILL runs no handler in the tool, so nothing there can stop the children: the
+/// kernel has to.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_direct_child_is_killed_by_the_kernel_when_the_tool_is_killed() {
+    let dir = scratch("die-with-parent");
+    let report = dir.join("child.pid");
+    let module = module_path!().split_once("::").unwrap().1;
+    let mut helper = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            &format!("{module}::a_helper_starts_a_command_that_is_to_die_with_it"),
+            "--nocapture",
+        ])
+        .env(DIE_WITH_PARENT_REPORT, &report)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let started = Instant::now();
+    let child: u32 = loop {
+        if let Ok(text) = fs::read_to_string(&report) {
+            break text.trim().parse().unwrap();
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(20),
+            "the helper never started its command"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    let running = |pid: u32| {
+        // A process that has ended and is not yet collected is a zombie ("Z").
+        fs::read_to_string(format!("/proc/{pid}/stat"))
+            .ok()
+            .and_then(|stat| {
+                stat[stat.rfind(')')? + 1..]
+                    .split_whitespace()
+                    .next()
+                    .map(|state| state != "Z")
+            })
+            .unwrap_or(false)
+    };
+    assert!(running(child), "the command is running under the helper");
+    helper.kill().unwrap();
+    helper.wait().unwrap();
+    let killed = Instant::now();
+    while running(child) && killed.elapsed() < Duration::from_secs(10) {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let survived = running(child);
+    if survived {
+        signal_test_group(child, 9);
+        let _ = Command::new("kill")
+            .args(["-9", &child.to_string()])
+            .status();
+    }
+    assert!(
+        !survived,
+        "the command outlived the process that started it"
+    );
+}

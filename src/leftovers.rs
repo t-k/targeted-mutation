@@ -674,17 +674,12 @@ fn is_subreaper(me: u32) -> bool {
     }
     const PR_GET_CHILD_SUBREAPER: std::ffi::c_int = 37;
     unsafe extern "C" {
-        fn prctl(
-            option: std::ffi::c_int,
-            arg2: *mut std::ffi::c_int,
-            arg3: std::ffi::c_ulong,
-            arg4: std::ffi::c_ulong,
-            arg5: std::ffi::c_ulong,
-        ) -> std::ffi::c_int;
+        // Declared as C declares it, and as `driver::runner` does.
+        fn prctl(option: std::ffi::c_int, ...) -> std::ffi::c_int;
     }
     let mut flag: std::ffi::c_int = 0;
     // SAFETY: `PR_GET_CHILD_SUBREAPER` writes a single `c_int` to `flag`.
-    unsafe { prctl(PR_GET_CHILD_SUBREAPER, &mut flag, 0, 0, 0) == 0 && flag != 0 }
+    unsafe { prctl(PR_GET_CHILD_SUBREAPER, &mut flag as *mut std::ffi::c_int) == 0 && flag != 0 }
 }
 
 #[cfg(all(unix, not(target_os = "linux")))]
