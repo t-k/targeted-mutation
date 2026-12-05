@@ -1058,21 +1058,23 @@ pub(super) struct UnevaluatedChange {
 /// A file under another manifest (a crate of its own inside the package directory) is
 /// that crate's, and a file the user excluded is not asked about.
 ///
-/// `reached` are the files of the user's tree that are analysed: a submodule that one of
-/// them is in is the package's, wherever it is. `known` tells a file some other target
-/// compiles (`Some`), and whether an include that cannot be followed may be that file too
-/// (`Some(true)`: the package reaches it by a `#[path]` or an include, and it is no
-/// target's root). With `unresolved_include` (the analysed code has an `include!` that
-/// cannot be followed and may be of any source file), such a file is not taken for the
-/// other targets' alone, inside the package's directory or out of it.
+/// `members` are the directories of the other packages of the workspace, as the user has
+/// them. `reached` are the files of the user's tree that the package's targets lead to: a
+/// submodule that one of them is in is the package's, wherever it is. With
+/// `unresolved_include` (the analysed code has an `include!` that cannot be followed and
+/// may be of any source file), every changed Rust file that is not analysed is named,
+/// whoever else compiles it: how a test reaches a file says nothing of what the library
+/// includes.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn unattributed_changes(
     since: &SinceChanges,
     package_orig_dir: &Path,
+    members: &[PathBuf],
     reached: &[PathBuf],
     unresolved_include: bool,
     excluded: &dyn Fn(&Path) -> bool,
     analysed: &dyn Fn(&Path) -> bool,
-    known: &mut dyn FnMut(&Path) -> Result<Option<bool>>,
+    known: &mut dyn FnMut(&Path) -> Result<bool>,
 ) -> Result<Vec<UnevaluatedChange>> {
     let package_dir = package_orig_dir
         .canonicalize()
@@ -1113,6 +1115,37 @@ pub(super) fn unattributed_changes(
             (real != *file).then_some(real)
         })
         .collect();
+    // The member whose directory a path is in, the deepest: `None` if no member's.
+    let owner = |full: &Path| -> Option<&Path> {
+        members
+            .iter()
+            .map(PathBuf::as_path)
+            .chain(std::iter::once(package_dir.as_path()))
+            .filter(|dir| full.starts_with(dir))
+            .max_by_key(|dir| dir.components().count())
+    };
+    let of_package = |full: &Path| owner(full).is_none_or(|dir| dir == package_dir);
+    // A link git tracks that changed (retargeted, made, or made a link): what it leads to
+    // now was not compared with anything, whatever it is named.
+    for (git_rel, status) in &since.statuses {
+        let Some(file) = since.in_workspace(git_rel) else {
+            continue;
+        };
+        let full = since.workspace.join(&file);
+        let is_link = fs::symlink_metadata(&full).is_ok_and(|meta| meta.is_symlink());
+        if *status == 'D' || !(is_link || *status == 'T') || excluded(&full) {
+            continue;
+        }
+        let used = reached.iter().any(|reached| reached.starts_with(&full));
+        if (full.starts_with(&package_dir) && of_package(&full)) || used {
+            found.push(UnevaluatedChange {
+                path: file,
+                why: "a symbolic link changed since the revision: what it leads to was not \
+                      compared"
+                    .to_string(),
+            });
+        }
+    }
     for file in changed {
         let full = since.workspace.join(&file);
         if excluded(&full) || analysed(&full) {
@@ -1120,18 +1153,12 @@ pub(super) fn unattributed_changes(
         }
         if !full.is_file() {
             // There when the changes were read, gone from the copy: deleted since. What it
-            // was is not analysed, nor can it be told whose it was, but in the package's
-            // directory it is the package's.
+            // was is not analysed. It is the package's unless it is in the directory of
+            // another member, which names it.
             let deleted_then = since
                 .git_rel(&file)
                 .is_some_and(|git_rel| since.statuses.get(&git_rel) == Some(&'D'));
-            let in_package = full.starts_with(&package_dir)
-                && !full
-                    .ancestors()
-                    .skip(1)
-                    .take_while(|dir| *dir != package_dir)
-                    .any(|dir| dir.join("Cargo.toml").is_file());
-            if !deleted_then && in_package {
+            if !deleted_then && of_package(&full) {
                 found.push(UnevaluatedChange {
                     path: file,
                     why: "changed since the revision, and deleted after the run read those \
@@ -1150,14 +1177,14 @@ pub(super) fn unattributed_changes(
             });
             continue;
         }
+        if unresolved_include {
+            found.push(UnevaluatedChange {
+                path: file,
+                why: may_be_included.to_string(),
+            });
+            continue;
+        }
         if !full.starts_with(&package_dir) {
-            // Of another package, unless the package may include it.
-            if unresolved_include && known(&full)? == Some(true) {
-                found.push(UnevaluatedChange {
-                    path: file,
-                    why: may_be_included.to_string(),
-                });
-            }
             continue;
         }
         let of_another_crate = full
@@ -1165,16 +1192,7 @@ pub(super) fn unattributed_changes(
             .skip(1)
             .take_while(|dir| *dir != package_dir)
             .any(|dir| dir.join("Cargo.toml").is_file());
-        if of_another_crate {
-            continue;
-        }
-        if let Some(may) = known(&full)? {
-            if unresolved_include && may {
-                found.push(UnevaluatedChange {
-                    path: file,
-                    why: may_be_included.to_string(),
-                });
-            }
+        if of_another_crate || known(&full)? {
             continue;
         }
         found.push(UnevaluatedChange {

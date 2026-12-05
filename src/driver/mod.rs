@@ -975,53 +975,55 @@ fn run_package_inner(
     // were taken of, because it was edited after they were taken (while the run was
     // starting, or while an earlier package of the run went on): its hunks are not used
     // on it, none of its lines is a changed one, and the report says so.
+    // What the package's own targets lead to, tests included: a test of the package kept
+    // outside its directory (`#[path]` into a shared directory) is checked like one inside
+    // it, and a submodule it reaches is the package's.
+    let package_graph: HashSet<PathBuf> = if since.is_some() {
+        let package_manifest_dir = package
+            .manifest_path
+            .parent()
+            .and_then(|dir| in_copy(dir).ok());
+        source_graph_with_non_test(
+            package
+                .targets
+                .iter()
+                .filter_map(|target| in_copy(&target.src_path).ok())
+                .filter(|path| path.is_file())
+                .map(|root| (root, false, true, package_manifest_dir.clone())),
+            &copy,
+            |path| path.is_file(),
+            |path| state.original(path, &workspace),
+        )?
+        .into_iter()
+        // Rust files only: what `include_str!` reads is data, and its changes are not
+        // hunks of the diff of Rust files.
+        .filter(|(path, owners)| {
+            !owners.raw_included && path.extension().is_some_and(|ext| ext == "rs")
+        })
+        .map(|(path, _)| path)
+        .collect()
+    } else {
+        HashSet::new()
+    };
     let mut since_misfits = match &since {
-        Some(since) => {
-            // What the package's own targets lead to, tests included: a test of the
-            // package kept outside its directory (`#[path]` into a shared directory) is
-            // checked like one inside it.
-            let package_manifest_dir = package
-                .manifest_path
-                .parent()
-                .and_then(|dir| in_copy(dir).ok());
-            let package_graph: HashSet<PathBuf> = source_graph_with_non_test(
-                package
-                    .targets
-                    .iter()
-                    .filter_map(|target| in_copy(&target.src_path).ok())
-                    .filter(|path| path.is_file())
-                    .map(|root| (root, false, true, package_manifest_dir.clone())),
-                &copy,
-                |path| path.is_file(),
-                |path| state.original(path, &workspace),
-            )?
-            .into_iter()
-            // Rust files only: what `include_str!` reads is data, and its changes are not
-            // hunks of the diff of Rust files.
-            .filter(|(path, owners)| {
-                !owners.raw_included && path.extension().is_some_and(|ext| ext == "rs")
-            })
-            .map(|(path, _)| path)
-            .collect();
-            since.misfits(
-                SinceChanges::package_rust_files(&copy, &package_dir)
-                    .into_iter()
-                    .chain(
-                        analysed_graph
-                            .iter()
-                            .chain(&package_graph)
-                            .filter_map(|path| {
-                                let relative = path.strip_prefix(&copy).ok()?;
-                                Some(relative.to_string_lossy().replace('\\', "/"))
-                            }),
-                    ),
-                |file| state.copied(&copy.join(file), &workspace),
-                &|file| {
-                    let path = copy.join(file);
-                    analysed_graph.contains(&path) || package_graph.contains(&path)
-                },
-            )?
-        }
+        Some(since) => since.misfits(
+            SinceChanges::package_rust_files(&copy, &package_dir)
+                .into_iter()
+                .chain(
+                    analysed_graph
+                        .iter()
+                        .chain(&package_graph)
+                        .filter_map(|path| {
+                            let relative = path.strip_prefix(&copy).ok()?;
+                            Some(relative.to_string_lossy().replace('\\', "/"))
+                        }),
+                ),
+            |file| state.copied(&copy.join(file), &workspace),
+            &|file| {
+                let path = copy.join(file);
+                analysed_graph.contains(&path) || package_graph.contains(&path)
+            },
+        )?,
         None => BTreeSet::new(),
     };
     let scope = match &since {
@@ -1656,7 +1658,7 @@ fn run_package_inner(
     // accounts for is named, and counted as not evaluated.
     let mut unevaluated_changes: Vec<UnevaluatedChange> = vec![];
     if let Some(since) = &since {
-        let mut workspace_files: Option<std::collections::HashMap<PathBuf, bool>> = None;
+        let mut workspace_files: Option<HashSet<PathBuf>> = None;
         let excluded_in_copy = |path: &Path| {
             scope::matches_any_exclude(
                 &options.exclude_files,
@@ -1667,11 +1669,19 @@ fn run_package_inner(
         };
         let reached: Vec<PathBuf> = analysed_graph
             .iter()
+            .chain(&package_graph)
             .filter_map(|path| Some(workspace.join(path.strip_prefix(&copy).ok()?)))
+            .collect();
+        let members: Vec<PathBuf> = metadata
+            .packages
+            .iter()
+            .filter(|owner| owner.name != package.name)
+            .filter_map(|owner| owner.manifest_path.parent()?.canonicalize().ok())
             .collect();
         unevaluated_changes = unattributed_changes(
             since,
             package_orig_dir,
+            &members,
             &reached,
             unresolved_production_include,
             &|full| in_copy(full).is_ok_and(|path| excluded_in_copy(&path)),
@@ -1686,10 +1696,10 @@ fn run_package_inner(
                         |path| state.original(path, &workspace),
                     )?);
                 }
-                Ok(in_copy(full).ok().and_then(|path| {
+                Ok(in_copy(full).is_ok_and(|path| {
                     workspace_files
                         .as_ref()
-                        .and_then(|files| files.get(&path).copied())
+                        .is_some_and(|files| files.contains(&path))
                 }))
             },
         )?;

@@ -1087,11 +1087,15 @@ fn package_with_an_unresolved_include(dir: &Path, name: &str, rules: &str) {
 }
 
 #[test]
-fn a_test_an_unresolved_include_cannot_reach_is_not_named() {
+fn every_change_outside_the_analysed_code_is_named_when_an_include_cannot_be_followed() {
     let dir = scratch("since-unresolved-include-tests");
     repository(&dir);
-    package_with_an_unresolved_include(&dir, "since-unresolved-include-tests", "/src/rules.rs");
-    fs::write(dir.join("src/rules.rs"), UNCHANGED).unwrap();
+    // The library includes the tests' common module, by a name the build script sets.
+    package_with_an_unresolved_include(
+        &dir,
+        "since-unresolved-include-tests",
+        "/tests/common/mod.rs",
+    );
     fs::create_dir_all(dir.join("tests/common")).unwrap();
     fs::write(
         dir.join("tests/common/mod.rs"),
@@ -1103,8 +1107,8 @@ fn a_test_an_unresolved_include_cannot_reach_is_not_named() {
     };
     fs::write(dir.join("tests/it.rs"), test(9)).unwrap();
     commit_all(&dir, "base");
-    // A test root and a module it declares change: an include of the library cannot be
-    // either of them as cargo builds them, and neither is named.
+    // A test root and the module it declares change. What the library includes cannot be
+    // told, and the tests reaching a file say nothing of that: both are named.
     fs::write(dir.join("tests/it.rs"), test(9) + "// more\n").unwrap();
     fs::write(
         dir.join("tests/common/mod.rs"),
@@ -1114,8 +1118,14 @@ fn a_test_an_unresolved_include_cannot_reach_is_not_named() {
 
     let run = tmt(&dir, &["--list", "--json", "--quiet", "--since", "HEAD"]);
     assert_eq!(run.code, 0, "{}", run.stderr);
-    let (_, not_evaluated) = listed(&report(&run), "src/rules.rs");
-    assert!(not_evaluated.is_empty(), "{}", run.stdout);
+    let (_, mut not_evaluated) = listed(&report(&run), "tests/common/mod.rs");
+    not_evaluated.sort();
+    assert_eq!(
+        not_evaluated,
+        ["tests/common/mod.rs", "tests/it.rs"],
+        "{}",
+        run.stdout
+    );
     fs::remove_dir_all(dir).unwrap();
 }
 
@@ -1268,4 +1278,142 @@ fn the_earlier_tests_of_a_shared_root_are_those_of_the_package_run() {
     );
     assert_eq!(run.code, 3, "{json:#}");
     fs::remove_dir_all(dir).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn a_link_that_leads_elsewhere_since_is_named() {
+    let dir = scratch("since-retargeted-link");
+    repository(&dir);
+    package(
+        &dir,
+        "since-retargeted-link",
+        "#[path = \"current/rules.rs\"]\nmod rules;\npub use rules::limit;\n",
+    );
+    for (version, text) in [("v1", UNCHANGED), ("v2", ORIGIN_CHANGED)] {
+        fs::create_dir_all(dir.join("src").join(version)).unwrap();
+        fs::write(dir.join("src").join(version).join("rules.rs"), text).unwrap();
+    }
+    std::os::unix::fs::symlink("v1", dir.join("src/current")).unwrap();
+    commit_all(&dir, "base");
+    // Both texts are as they were; the link now leads to the other one.
+    fs::remove_file(dir.join("src/current")).unwrap();
+    std::os::unix::fs::symlink("v2", dir.join("src/current")).unwrap();
+
+    let run = tmt(&dir, &["--list", "--json", "--quiet", "--since", "HEAD"]);
+    assert_eq!(run.code, 0, "{}", run.stderr);
+    let (_, not_evaluated) = listed(&report(&run), "src/current/rules.rs");
+    assert_eq!(not_evaluated, ["src/current"], "{}", run.stdout);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn a_changed_shared_file_deleted_during_the_run_is_named() {
+    let dir = scratch("since-shared-deleted");
+    repository(&dir);
+    fs::write(
+        dir.join("Cargo.toml"),
+        "[workspace]\nmembers = [\"ws-a\", \"ws-b\"]\nresolver = \"2\"\n",
+    )
+    .unwrap();
+    fs::write(dir.join(".gitignore"), "target/\nCargo.lock\n").unwrap();
+    // The tests of the first package delete a file of the second while the run goes on.
+    package(
+        &dir.join("ws-a"),
+        "ws-a",
+        "pub fn limit(n: u32) -> bool {\n    n > 3\n}\n\
+         #[cfg(test)]\nmod tests {\n    #[test]\n    fn t() {\n        assert!(super::limit(9));\n        assert!(!super::limit(1));\n        if let Some(file) = std::env::var_os(\"SINCE_DELETE\") {\n            let _ = std::fs::remove_file(file);\n        }\n    }\n}\n",
+    );
+    package(
+        &dir.join("ws-b"),
+        "ws-b",
+        "#[cfg(feature = \"optional\")]\n#[path = \"../../shared/optional.rs\"]\nmod optional;\n\
+         pub fn limit(n: u32) -> bool {\n    n > 3\n}\n\
+         #[cfg(test)]\nmod tests {\n    #[test]\n    fn t() {\n        assert!(super::limit(9));\n        assert!(!super::limit(1));\n    }\n}\n",
+    );
+    fs::write(
+        dir.join("ws-b/Cargo.toml"),
+        "[package]\nname = \"ws-b\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[features]\noptional = []\n",
+    )
+    .unwrap();
+    fs::create_dir_all(dir.join("shared")).unwrap();
+    fs::write(dir.join("shared/optional.rs"), UNCHANGED).unwrap();
+    commit_all(&dir, "base");
+    fs::write(dir.join("shared/optional.rs"), CHANGED).unwrap();
+    // A change of the first package, so that its tests run.
+    let a = fs::read_to_string(dir.join("ws-a/src/lib.rs")).unwrap();
+    fs::write(dir.join("ws-a/src/lib.rs"), a.replacen("n > 3", "n > 2", 1)).unwrap();
+
+    let gone = dir.join("shared/optional.rs");
+    let run = tmt_with(
+        &dir,
+        &[
+            "--workspace",
+            "--json",
+            "--quiet",
+            "--no-effects",
+            "--since",
+            "HEAD",
+        ],
+        &[("SINCE_DELETE", &gone)],
+    );
+    let json = report(&run);
+    assert!(!gone.exists(), "{}", run.stderr);
+    let second = json["packages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|report| report["package"] == "ws-b")
+        .unwrap_or_else(|| panic!("{json:#}"));
+    let not_evaluated: Vec<&str> = second["skipped"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|entry| entry["reason"] == "change_not_evaluated")
+        .map(|entry| entry["file"].as_str().unwrap())
+        .collect();
+    assert_eq!(not_evaluated, ["../shared/optional.rs"], "{second:#}");
+    assert_eq!(run.code, 3, "{json:#}");
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn a_submodule_that_cannot_be_read_is_named_by_a_package_whose_tests_reach_into_it() {
+    let root = scratch("since-submodule-tests-reach");
+    let dir = root.join("repo");
+    repository(&dir);
+    fs::write(
+        dir.join("Cargo.toml"),
+        "[workspace]\nmembers = [\"pkg\"]\nresolver = \"2\"\n",
+    )
+    .unwrap();
+    fs::write(dir.join(".gitignore"), "target/\nCargo.lock\n").unwrap();
+    package(&dir.join("pkg"), "since-submodule-tests-reach", UNCHANGED);
+    fs::create_dir_all(dir.join("pkg/tests")).unwrap();
+    fs::write(
+        dir.join("pkg/tests/it.rs"),
+        "#[path = \"../../vendor/spec.rs\"]\nmod spec;\n",
+    )
+    .unwrap();
+    add_submodule(
+        &dir,
+        &root.join("subrepo"),
+        "vendor",
+        &[("spec.rs", "#[test]\nfn spec() {}\n")],
+    );
+    commit_all(&dir, "base");
+    let sub = dir.join("vendor");
+    git(&sub, &["config", "user.name", "Test"]);
+    git(&sub, &["config", "user.email", "test@example.com"]);
+    let orphan = git(&sub, &["commit-tree", "-m", "unrelated", "HEAD^{tree}"]);
+    git(&sub, &["update-ref", "HEAD", &orphan]);
+    git(&sub, &["remote", "remove", "origin"]);
+    git(&sub, &["reflog", "expire", "--expire=now", "--all"]);
+    git(&sub, &["gc", "-q", "--prune=now"]);
+
+    let run = tmt(&dir, &["--list", "--json", "--quiet", "--since", "HEAD"]);
+    assert_eq!(run.code, 0, "{}", run.stderr);
+    let (_, not_evaluated) = listed(&report(&run), "../vendor/spec.rs");
+    assert_eq!(not_evaluated, ["../vendor"], "{}", run.stdout);
+    fs::remove_dir_all(root).unwrap();
 }
