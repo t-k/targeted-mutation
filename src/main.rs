@@ -1291,7 +1291,10 @@ fn main() -> ExitCode {
 }
 
 fn incomplete_source_run(result: &report::Report) -> bool {
-    result.timeout_rechecks.unconfirmed > 0
+    // A build of a mutant, a change undone or a witness that ended without a verdict,
+    // in every mode: the other mutants being run as probes does not make up for it.
+    result.failed_builds > 0
+        || result.timeout_rechecks.unconfirmed > 0
         || result.weakened_checks.as_ref().is_some_and(|wc| {
             wc.skipped_reason
                 .is_some_and(report::WeakenedSkipReason::is_baseline_failure)
@@ -1299,7 +1302,16 @@ fn incomplete_source_run(result: &report::Report) -> bool {
                 || (wc.not_evaluated > 0 && wc.skipped_reason.is_none())
         })
         || (result.analysis.source_only
-            && (result.mutants_timed_out > 0 || result.mutants_not_evaluated > 0))
+            && (result.mutants_timed_out > 0 || not_evaluated_mutants(result) > 0))
+}
+
+/// The mutants counted as not evaluated, without the changes that `--since` could not
+/// evaluate: those are counted there too, and have a reason of their own
+/// (`unevaluated_changes`). Where both are missing, the mutants decide the reason.
+fn not_evaluated_mutants(result: &report::Report) -> usize {
+    result
+        .mutants_not_evaluated
+        .saturating_sub(result.unevaluated_changes().count())
 }
 
 /// Under `--since`, a changed file that no analysis accounts for: the run said nothing
@@ -1525,6 +1537,8 @@ const O_NOFOLLOW: i32 = 0o400000;
     )
 ))]
 const O_NOFOLLOW: i32 = 0o100000;
+// The negation of the three predicates above, arch for arch: a target named in one of
+// them and missing here would define the constant twice and not compile.
 #[cfg(not(any(
     target_os = "macos",
     target_os = "ios",
@@ -1534,7 +1548,16 @@ const O_NOFOLLOW: i32 = 0o100000;
     target_os = "dragonfly",
     all(
         target_os = "linux",
-        any(target_arch = "x86_64", target_arch = "x86", target_arch = "aarch64")
+        any(
+            target_arch = "x86_64",
+            target_arch = "x86",
+            target_arch = "riscv64",
+            target_arch = "loongarch64",
+            target_arch = "s390x",
+            target_arch = "aarch64",
+            target_arch = "arm",
+            target_arch = "powerpc64"
+        )
     )
 )))]
 const O_NOFOLLOW: i32 = 0;
@@ -2342,8 +2365,9 @@ mod tests {
         };
         for line in lines.filter(|line| !line.trim().is_empty()) {
             let cols: Vec<&str> = line.split('\t').collect();
-            assert_eq!(cols.len(), 12, "row: {line}");
+            assert_eq!(cols.len(), 13, "row: {line}");
             let change_not_evaluated = cols[11] == "true";
+            let failed_builds = usize::from(cols[12] == "nonzero");
             let mut skipped = if cols[4] == "true" {
                 vec![report::SkippedSite {
                     at: dummy(),
@@ -2381,7 +2405,11 @@ mod tests {
                 skipped,
                 skipped_sites: usize::from(cols[3] == "nonzero"),
                 mutants_not_built: usize::from(cols[5] == "nonzero"),
-                mutants_not_evaluated: usize::from(cols[6] == "nonzero"),
+                // The driver counts a change it did not evaluate among the mutants not
+                // evaluated; `cols[6]` is about mutants.
+                mutants_not_evaluated: usize::from(cols[6] == "nonzero")
+                    + usize::from(change_not_evaluated),
+                failed_builds,
                 timeout_rechecks: report::TimeoutRechecks {
                     first_pass: usize::from(cols[7] == "nonzero"),
                     unconfirmed: usize::from(cols[7] == "nonzero"),
@@ -2425,7 +2453,10 @@ mod tests {
                 }
                 other => panic!("unexpected mutants_run value: {other}"),
             };
+            // A build that failed without a verdict keeps any run from passing, with
+            // probes or without.
             let expected = if cols[7] == "nonzero"
+                || failed_builds > 0
                 || (cols[10] == "true" && (source_only_timeout || cols[6] == "nonzero"))
             {
                 (3, "incomplete_evaluation")

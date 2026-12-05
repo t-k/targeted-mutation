@@ -1,23 +1,26 @@
-sites	mutants_run	skipped_entries	skipped_sites	unparseable_source	mutants_not_built	mutants_not_evaluated	unconfirmed_timeouts	source_only_timeout	has_gaps	source_only	change_not_evaluated
-zero	zero	empty	zero	false	zero	zero	zero	false	false	false	false
-nonzero	nonzero	empty	zero	false	zero	zero	zero	false	false	false	false
-nonzero	nonzero	nonempty	zero	false	nonzero	zero	zero	false	false	false	false
-nonzero	nonzero	nonempty	zero	false	nonzero	zero	zero	false	true	false	false
-nonzero	zero	empty	zero	false	zero	zero	zero	false	false	false	false
-zero	zero	empty	zero	false	nonzero	zero	zero	false	false	false	false
-zero	zero	empty	zero	false	zero	nonzero	zero	false	false	false	false
-nonzero	nonzero	nonempty	zero	true	zero	zero	zero	false	false	false	false
-nonzero	nonzero	empty	zero	false	zero	zero	nonzero	false	false	false	false
-nonzero	nonzero	empty	zero	false	zero	nonzero	zero	false	false	true	false
-nonzero	nonzero	empty	zero	false	zero	zero	zero	true	false	true	false
-nonzero	nonzero	nonempty	zero	false	zero	nonzero	zero	false	false	false	true
-nonzero	nonzero	nonempty	zero	false	zero	nonzero	zero	false	true	false	true
-zero	zero	nonempty	zero	false	zero	zero	zero	false	false	false	true
-nonzero	nonzero	nonempty	zero	false	zero	nonzero	zero	false	false	true	true
-nonzero	nonzero	nonempty	zero	false	nonzero	nonzero	zero	false	false	false	true
-nonzero	nonzero	nonempty	zero	false	zero	nonzero	nonzero	false	false	false	true
-zero	nonzero	nonempty	nonzero	true	nonzero	nonzero	nonzero	true	true	true	false
-nonzero	zero	nonempty	nonzero	true	zero	zero	zero	false	false	false	true
-nonzero	zero	nonempty	nonzero	false	nonzero	nonzero	nonzero	false	true	true	true
-zero	nonzero	empty	zero	false	nonzero	zero	nonzero	false	true	false	false
-zero	nonzero	nonempty	nonzero	true	zero	zero	nonzero	true	false	true	true
+sites	mutants_run	skipped_entries	skipped_sites	unparseable_source	mutants_not_built	mutants_not_evaluated	unconfirmed_timeouts	source_only_timeout	has_gaps	source_only	change_not_evaluated	failed_builds
+zero	zero	empty	zero	false	zero	zero	zero	false	false	false	false	zero
+nonzero	nonzero	empty	zero	false	zero	zero	zero	false	false	false	false	zero
+nonzero	nonzero	nonempty	zero	false	nonzero	zero	zero	false	false	false	false	zero
+nonzero	nonzero	nonempty	zero	false	nonzero	zero	zero	false	true	false	false	zero
+nonzero	zero	empty	zero	false	zero	zero	zero	false	false	false	false	zero
+zero	zero	empty	zero	false	nonzero	zero	zero	false	false	false	false	zero
+zero	zero	empty	zero	false	zero	nonzero	zero	false	false	false	false	zero
+nonzero	nonzero	nonempty	zero	true	zero	zero	zero	false	false	false	false	zero
+nonzero	nonzero	empty	zero	false	zero	zero	nonzero	false	false	false	false	zero
+nonzero	nonzero	empty	zero	false	zero	nonzero	zero	false	false	true	false	zero
+nonzero	nonzero	empty	zero	false	zero	zero	zero	true	false	true	false	zero
+nonzero	nonzero	nonempty	zero	false	zero	nonzero	zero	false	false	false	true	zero
+nonzero	nonzero	nonempty	zero	false	zero	nonzero	zero	false	true	false	true	zero
+zero	zero	nonempty	zero	false	zero	zero	zero	false	false	false	true	zero
+nonzero	nonzero	nonempty	zero	false	zero	nonzero	zero	false	false	true	true	zero
+nonzero	nonzero	nonempty	zero	false	nonzero	nonzero	zero	false	false	false	true	zero
+nonzero	nonzero	nonempty	zero	false	zero	nonzero	nonzero	false	false	false	true	zero
+nonzero	nonzero	nonempty	zero	false	zero	zero	zero	false	false	true	true	zero
+nonzero	nonzero	nonempty	zero	false	zero	zero	zero	false	true	true	true	zero
+nonzero	nonzero	empty	zero	false	zero	nonzero	zero	false	false	false	false	nonzero
+nonzero	nonzero	empty	zero	false	zero	nonzero	zero	false	true	false	false	nonzero
+zero	nonzero	nonempty	nonzero	true	nonzero	nonzero	nonzero	true	true	true	true	zero
+zero	nonzero	nonempty	nonzero	true	nonzero	nonzero	nonzero	true	true	true	true	nonzero
+nonzero	zero	nonempty	nonzero	true	zero	zero	nonzero	false	true	true	false	zero
+zero	nonzero	nonempty	nonzero	false	nonzero	nonzero	zero	false	false	false	false	nonzero
