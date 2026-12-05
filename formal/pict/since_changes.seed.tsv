@@ -5,6 +5,8 @@ macro_items	production	modified	clean	default
 macro_rules_expansion	production	modified	clean	default
 unreferenced	production	modified	clean	default
 include	production	modified	clean	default
+include_manifest_dir	production	modified	clean	default
+include_manifest_dir	test_only	modified	clean	default
 plain	production	modified	literal_pathspecs	default
 plain	production	modified	glob_pathspecs	default
 plain	production	copied	clean	renames_copies

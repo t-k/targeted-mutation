@@ -7,8 +7,9 @@
 
 # How the crate root leads to the file: a module declaration, one in the tokens of a
 # macro invocation (the shape of cfg_if!, items passed through), one that a macro of the
-# crate expands to (cannot be followed), an include, a module in a git submodule, nothing.
-Location:   plain, macro_cfg_if, macro_items, macro_rules_expansion, include, submodule, unreferenced
+# crate expands to (cannot be followed), an include by a path relative to the file, one by
+# `concat!(env!("CARGO_MANIFEST_DIR"), ..)`, a module in a git submodule, nothing.
+Location:   plain, macro_cfg_if, macro_items, macro_rules_expansion, include, include_manifest_dir, submodule, unreferenced
 Kind:       production, test_only
 # A changed line, a new file made as a copy of a changed one (staged), a new untracked file.
 Change:     modified, copied, untracked

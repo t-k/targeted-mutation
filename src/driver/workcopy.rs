@@ -928,10 +928,25 @@ pub(super) fn source_graph(
     copy: &Path,
     original: impl FnMut(&Path) -> Result<Option<String>>,
 ) -> Result<BTreeMap<PathBuf, ModuleOwners>> {
+    source_graph_of_targets(
+        roots.into_iter().map(|(root, prod)| (root, prod, None)),
+        copy,
+        original,
+    )
+}
+
+/// The files the production roots lead to, each root with the directory of its package's
+/// manifest: an `include!(concat!(env!("CARGO_MANIFEST_DIR"), ..))` is followed as cargo
+/// follows it, here as in every other graph of the run.
+pub(super) fn source_graph_of_targets(
+    roots: impl IntoIterator<Item = (PathBuf, bool, Option<PathBuf>)>,
+    copy: &Path,
+    original: impl FnMut(&Path) -> Result<Option<String>>,
+) -> Result<BTreeMap<PathBuf, ModuleOwners>> {
     let mut files = source_graph_with_non_test(
         roots
             .into_iter()
-            .map(|(root, prod)| (root, prod, prod, None)),
+            .map(|(root, prod, manifest_dir)| (root, prod, prod, manifest_dir)),
         copy,
         |path| path.is_file(),
         original,
@@ -1026,16 +1041,22 @@ pub(super) fn source_graph_with_non_test(
     Ok(files)
 }
 
-/// Every source file that some target of some package of the workspace is known to
-/// compile, in tests or out of them: what the module declarations and includes that can
-/// be followed lead to.
+/// The source files that some target of some package of the workspace is known to
+/// compile, in tests or out of them, other than the production code of `package`: what
+/// the module declarations and includes that can be followed lead to from the tests, the
+/// examples, the build scripts and the other packages, and the modules of `package` that
+/// are marked not to be mutated.
+///
+/// A file that the production code of `package` leads to is never one of them, whoever
+/// else compiles it: it is analysed, or it is a change that was not evaluated.
 pub(super) fn workspace_source_files(
     metadata: &Metadata,
+    package: &str,
     in_copy: &dyn Fn(&Path) -> Result<PathBuf>,
     copy: &Path,
     original: impl FnMut(&Path) -> Result<Option<String>>,
 ) -> Result<HashSet<PathBuf>> {
-    let mut roots: BTreeMap<PathBuf, Option<PathBuf>> = BTreeMap::new();
+    let mut roots: BTreeMap<PathBuf, (bool, Option<PathBuf>)> = BTreeMap::new();
     for owner in &metadata.packages {
         let manifest_dir = owner
             .manifest_path
@@ -1045,19 +1066,42 @@ pub(super) fn workspace_source_files(
             if let Ok(path) = in_copy(&target.src_path)
                 && path.is_file()
             {
-                roots.entry(path).or_insert_with(|| manifest_dir.clone());
+                let root = roots
+                    .entry(path)
+                    .or_insert_with(|| (false, manifest_dir.clone()));
+                root.0 |= owner.name == package && target.is_production();
             }
         }
     }
+    known_outside_production(
+        roots
+            .into_iter()
+            .map(|(root, (production, manifest_dir))| (root, production, manifest_dir)),
+        copy,
+        original,
+    )
+}
+
+/// The files the roots lead to that no production root (`true`) leads to as code to be
+/// mutated.
+pub(super) fn known_outside_production(
+    roots: impl IntoIterator<Item = (PathBuf, bool, Option<PathBuf>)>,
+    copy: &Path,
+    original: impl FnMut(&Path) -> Result<Option<String>>,
+) -> Result<HashSet<PathBuf>> {
     let graph = source_graph_with_non_test(
         roots
             .into_iter()
-            .map(|(root, manifest_dir)| (root, false, true, manifest_dir)),
+            .map(|(root, production, manifest_dir)| (root, production, true, manifest_dir)),
         copy,
         |path| path.is_file(),
         original,
     )?;
-    Ok(graph.into_keys().collect())
+    Ok(graph
+        .into_iter()
+        .filter(|(_, owners)| owners.production.is_empty())
+        .map(|(path, _)| path)
+        .collect())
 }
 
 /// Resolves `.` and `..` without touching the file system.
@@ -1251,5 +1295,57 @@ pub(super) fn release_mark(mark: &Path) -> Result<bool> {
                 mark.display()
             )
         }),
+    }
+}
+
+#[cfg(test)]
+mod graph_tests {
+    use super::*;
+
+    #[test]
+    fn a_file_the_production_code_includes_from_the_manifest_directory_is_analysed_and_not_excused()
+    {
+        let copy = std::env::temp_dir()
+            .join(format!("tmt-graph-manifest-{}", std::process::id()))
+            .join("src");
+        let _ = fs::remove_dir_all(&copy);
+        let package = copy.join("pkg");
+        let lib = package.join("src/lib.rs");
+        let rules = package.join("src/rules.rs");
+        let test = package.join("tests/it.rs");
+        let helper = package.join("tests/helper.rs");
+        let example = package.join("examples/demo.rs");
+        let include = "include!(concat!(env!(\"CARGO_MANIFEST_DIR\"), \"/src/rules.rs\"));\n";
+        let sources = BTreeMap::from([
+            (lib.clone(), include.to_string()),
+            (rules.clone(), "pub fn limit() {}\n".to_string()),
+            (test.clone(), format!("{include}mod helper;\n")),
+            (helper.clone(), "fn help() {}\n".to_string()),
+            (example.clone(), "fn main() {}\n".to_string()),
+        ]);
+        for path in sources.keys() {
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::File::create(path).unwrap();
+        }
+        let original = |path: &Path| Ok(sources.get(path).cloned());
+        let roots = || {
+            [
+                (lib.clone(), true, Some(package.clone())),
+                (test.clone(), false, Some(package.clone())),
+                (example.clone(), false, Some(package.clone())),
+            ]
+        };
+        // The graph of what is mutated resolves the include as cargo does.
+        let graph = source_graph_of_targets(roots(), &copy, original).unwrap();
+        assert!(graph.contains_key(&rules), "{:?}", graph.keys());
+        // A file that only the tests or an example compile is accounted for without being
+        // analysed; one that the production code compiles never is, whoever else does too.
+        let known = known_outside_production(roots(), &copy, original).unwrap();
+        assert!(known.contains(&helper) && known.contains(&example) && known.contains(&test));
+        assert!(
+            !known.contains(&rules) && !known.contains(&lib),
+            "{known:?}"
+        );
+        fs::remove_dir_all(copy.parent().unwrap()).unwrap();
     }
 }

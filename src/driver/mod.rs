@@ -940,17 +940,29 @@ fn run_package_inner(
     // module by path, so record them as consumers when deciding what can be probed.
     let mut roots = BTreeMap::new();
     for owner in &metadata.packages {
+        let manifest_dir = owner
+            .manifest_path
+            .parent()
+            .and_then(|dir| in_copy(dir).ok());
         for target in &owner.targets {
             let production = owner.name == package.name && target.is_production();
             if let Ok(path) = in_copy(&target.src_path)
                 && path.is_file()
             {
-                let selected = roots.entry(path).or_insert(false);
-                *selected |= production;
+                let selected = roots
+                    .entry(path)
+                    .or_insert_with(|| (false, manifest_dir.clone()));
+                selected.0 |= production;
             }
         }
     }
-    let paths = source_graph(roots, &copy, |path| state.original(path, &workspace))?;
+    let paths = source_graph_of_targets(
+        roots
+            .into_iter()
+            .map(|(root, (production, manifest_dir))| (root, production, manifest_dir)),
+        &copy,
+        |path| state.original(path, &workspace),
+    )?;
     let analysed_graph: HashSet<PathBuf> = paths.keys().cloned().collect();
     let mut since_hunks = match &since {
         Some(since) if !options.list && options.shard.is_none() => since.hunks.clone(),
@@ -1587,10 +1599,13 @@ fn run_package_inner(
             &|full| in_copy(full).is_ok_and(|path| analysed_graph.contains(&path)),
             &mut |full| {
                 if workspace_files.is_none() {
-                    workspace_files =
-                        Some(workspace_source_files(metadata, &in_copy, &copy, |path| {
-                            state.original(path, &workspace)
-                        })?);
+                    workspace_files = Some(workspace_source_files(
+                        metadata,
+                        &package.name,
+                        &in_copy,
+                        &copy,
+                        |path| state.original(path, &workspace),
+                    )?);
                 }
                 Ok(in_copy(full).is_ok_and(|path| {
                     workspace_files

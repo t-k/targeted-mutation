@@ -641,9 +641,10 @@ pub(super) struct UnevaluatedChange {
 }
 
 /// The changed Rust files of the selected package that no analysis accounts for: not a
-/// file of the modules that are analysed (`analysed`), and not one that any target of
-/// the workspace is known to compile (`known`: the tests, the examples, a build script,
-/// a module marked not to be mutated). Such a file may well be part of the program, by a
+/// file of the modules that are analysed (`analysed`), and not one that some other target
+/// of the workspace is known to compile (`known`: the tests, the examples, a build
+/// script, a module marked not to be mutated; never a file that the production code of
+/// the package leads to, which is analysed or is named here). Such a file may well be part of the program, by a
 /// module declaration that cannot be followed (one a macro expands to): saying nothing
 /// of it would be saying that nothing changed.
 ///

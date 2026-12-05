@@ -168,6 +168,9 @@ fn a_changed_file_is_listed_known_as_tests_or_named_whatever_git_is_told() {
                 "macro_rules! declare { () => { mod changed; }; }\ndeclare!();\n".to_string()
             }
             "include" => format!("{attr}include!(\"changed.rs\");\n"),
+            "include_manifest_dir" => format!(
+                "{attr}include!(concat!(env!(\"CARGO_MANIFEST_DIR\"), \"/src/changed.rs\"));\n"
+            ),
             "submodule" => format!("{attr}#[path = \"sub/changed.rs\"]\nmod changed;\n"),
             "unreferenced" => String::new(),
             _ => panic!("{row}"),
@@ -276,7 +279,7 @@ fn a_changed_file_is_listed_known_as_tests_or_named_whatever_git_is_told() {
         }
         rows += 1;
     }
-    assert_eq!(rows, 60);
+    assert_eq!(rows, 67);
     fs::remove_dir_all(root).unwrap();
 }
 
@@ -401,6 +404,46 @@ fn a_module_declared_through_a_macro_is_analysed_and_a_file_nothing_leads_to_is_
     );
     assert_eq!(rebuilt["evaluation"], "partial", "{rebuilt:#}");
     assert!(rebuilt["mutants_not_evaluated"].as_u64().unwrap() >= 1);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn a_file_included_from_the_manifest_directory_is_mutated_and_its_change_tried_undone() {
+    let dir = scratch("since-include-manifest-dir");
+    repository(&dir);
+    package(
+        &dir,
+        "since-include-manifest-dir",
+        "include!(concat!(env!(\"CARGO_MANIFEST_DIR\"), \"/src/rules.rs\"));\n\
+         #[cfg(test)]\nmod tests {\n    #[test]\n    fn t() {\n        assert!(super::limit(9));\n        assert!(!super::limit(1));\n    }\n}\n",
+    );
+    fs::write(dir.join("src/rules.rs"), UNCHANGED).unwrap();
+    commit_all(&dir, "base");
+    fs::write(dir.join("src/rules.rs"), CHANGED).unwrap();
+
+    // The mutants of the changed line are run in the included file.
+    let run = tmt(&dir, &["--json", "--quiet", "--since", "HEAD"]);
+    let probed = report(&run);
+    assert!(
+        probed["mutants_run"].as_u64().unwrap() > 0,
+        "{probed:#}\n{}",
+        run.stderr
+    );
+    assert!(probed["skipped"].as_array().is_none_or(|s| s.is_empty()));
+
+    // The change itself is tried undone, and the tests do not tell it.
+    let run = tmt(&dir, &["--json", "--quiet", "--rebuild", "--since", "HEAD"]);
+    let rebuilt = report(&run);
+    assert_eq!(run.code, 2, "{rebuilt:#}\n{}", run.stderr);
+    let undone: Vec<&Value> = rebuilt["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|finding| !finding["change_since"].is_null())
+        .collect();
+    assert_eq!(undone.len(), 1, "{rebuilt:#}");
+    assert_eq!(undone[0]["file"], "src/rules.rs");
+    assert_eq!(undone[0]["line"], 2);
     fs::remove_dir_all(dir).unwrap();
 }
 
