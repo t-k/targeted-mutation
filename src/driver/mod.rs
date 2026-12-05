@@ -4606,6 +4606,10 @@ fn run_package_inner(
     }
     let mut by_speed: Vec<&TestBinary> = session.binaries.iter().collect();
     by_speed.sort_by_key(|bin| bin.baseline);
+    // Builds of a mutant, a change undone or a witness that ended without the compiler
+    // judging the code (`SourceBuild::Failed`): reported, and they keep the run from
+    // passing in every mode.
+    let failed_builds = std::cell::Cell::new(0usize);
     // A root replacement removes all of its probes. Other files may still use the runtime.
     let root_mutant_suffix = if files.iter().any(|file| {
         file.path != root_file
@@ -4828,6 +4832,7 @@ fn run_package_inner(
                                 // Nothing is known of the mutant: not one that does not
                                 // compile, and not one to remember as such.
                                 SourceBuild::Failed(why) => {
+                                    failed_builds.set(failed_builds.get() + 1);
                                     session.note(&format!(
                                         "a build failed without the compiler refusing the code; its mutant is not evaluated: {why}"
                                     ));
@@ -5212,6 +5217,7 @@ fn run_package_inner(
                             }
                             SourceBuild::Refused => None,
                             SourceBuild::Failed(why) => {
+                                failed_builds.set(failed_builds.get() + 1);
                                 session.note(&format!(
                                 "a build failed without the compiler refusing the code; the change undone is not evaluated: {why}"
                             ));
@@ -5523,6 +5529,7 @@ fn run_package_inner(
                     SourceBuild::Built => Some(run_source_tests(&by_speed)?),
                     SourceBuild::Refused => None,
                     SourceBuild::Failed(why) => {
+                        failed_builds.set(failed_builds.get() + 1);
                         session.note(&format!(
                         "a build failed without the compiler refusing the code; the mutant is not evaluated: {why}"
                     ));
@@ -6176,6 +6183,7 @@ fn run_package_inner(
     if crate::interrupt::is_interrupted() {
         report.interrupted = true;
     }
+    report.failed_builds += failed_builds.get();
     report.record_evaluation();
     debug_assert_eq!(report.findings.len(), finding_run_survivors.len());
     let mut paired_findings: Vec<(Finding, (usize, bool))> = report
