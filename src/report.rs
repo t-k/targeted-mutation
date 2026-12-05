@@ -7305,7 +7305,12 @@ mod tests {
     }
 
     proptest::proptest! {
-        #![proptest_config(proptest::prelude::ProptestConfig::with_cases(256))]
+        // A failing case is in the message; no seed file is written into the repository.
+        #![proptest_config(proptest::prelude::ProptestConfig {
+            cases: 256,
+            failure_persistence: None,
+            ..proptest::prelude::ProptestConfig::default()
+        })]
         #[test]
         fn markdown_reads_no_project_text_as_markup(
             field in proptest::sample::select(&MARKDOWN_FIELDS[..]),
