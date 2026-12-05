@@ -1013,6 +1013,44 @@ pub fn float_shift_witness(
     })
 }
 
+/// Where one operand is the float literal `literal` (on the right of the comparison when
+/// `literal_is_rhs`), the value of the other operand that tells apart the literal moved by
+/// the shift `s` (the mutant as it is written) from the original: `None` when the moved
+/// literal is no mutant that passes the tests. The differences the tests gave, `lo` and
+/// `hi`, are taken back to operand values; the value returned is one the operand can be,
+/// in the literal's type (`f32` when `single`), its difference lies strictly between
+/// those two, and it is not the literal where the operands are never equal. Half the
+/// shift where that is such a value, else the shift itself (next to a literal, half a
+/// step rounds back onto the literal), else the literal itself.
+pub fn literal_shift_witness(
+    op: CmpOp,
+    s: f64,
+    (lo, hi): (f64, f64),
+    never_equal: bool,
+    literal: f64,
+    literal_is_rhs: bool,
+    single: bool,
+) -> Option<f64> {
+    let round = |v: f64| if single { f64::from(v as f32) } else { v };
+    let k = round(literal);
+    let toward = |d: f64| round(if literal_is_rhs { k + d } else { k - d });
+    let moved = toward(s);
+    if !s.is_finite() || !moved.is_finite() || moved == k {
+        return None;
+    }
+    let difference = |x: f64, at: f64| if literal_is_rhs { x - at } else { at - x };
+    let differs = |x: f64| eval_f(op, difference(x, k)) != eval_f(op, difference(x, moved));
+    // A moved literal the tests find out is no survivor.
+    if differs(toward(lo)) || differs(toward(hi)) {
+        return None;
+    }
+    // The literal itself, last: where the operands can be equal it may be the only one.
+    [s / 2.0, s, 0.0].into_iter().map(toward).find(|&x| {
+        let d = difference(x, k);
+        lo < d && d < hi && !(never_equal && x == k) && differs(x)
+    })
+}
+
 fn boundary_among(
     gap: InputGap,
     op: CmpOp,
@@ -3261,6 +3299,100 @@ mod tests {
                 gap.survivors()
             );
         }
+    }
+
+    /// Ground truth for `literal_shift_witness` next to literals of both float types:
+    /// tests a few steps (of the literal's type) on either side of it, every operand
+    /// value of that type in between tried. A value returned is one of them, not the
+    /// literal inside a guard, and tells the moved literal apart, which passes the tests;
+    /// where none is returned no such value tells a moved literal that passes them apart.
+    #[test]
+    fn operand_values_next_to_a_float_literal_are_values_of_its_type() {
+        let mut found = 0u32;
+        for single in [false, true] {
+            // The neighbours of a value, `n` steps away, in the literal's type.
+            let step = |v: f64, n: i64| {
+                if single {
+                    f64::from(f32::from_bits(((v as f32).to_bits() as i64 + n) as u32))
+                } else {
+                    f64::from_bits((v.to_bits() as i64 + n) as u64)
+                }
+            };
+            for literal in [1.0, 0.1, 1e-3, 250.75] {
+                let k = if single {
+                    f64::from(literal as f32)
+                } else {
+                    literal
+                };
+                for below in 1..=4_i64 {
+                    for above in 1..=4_i64 {
+                        let values: Vec<f64> = (-below + 1..above).map(|n| step(k, n)).collect();
+                        for literal_is_rhs in [true, false] {
+                            let difference = |x: f64, at: f64| {
+                                if literal_is_rhs { x - at } else { at - x }
+                            };
+                            let (a, b) = (
+                                difference(step(k, -below), k),
+                                difference(step(k, above), k),
+                            );
+                            let (lo, hi) = (a.min(b), a.max(b));
+                            for op in ORDERINGS {
+                                for never_equal in [false, true] {
+                                    for s in [hi / 2.0, lo / 2.0] {
+                                        let ctx = format!(
+                                            "{op:?} {literal} (f32: {single}, rhs: {literal_is_rhs}) -{below} +{above} guarded {never_equal} shift {s:e}"
+                                        );
+                                        let toward = |d: f64| {
+                                            let v = if literal_is_rhs { k + d } else { k - d };
+                                            if single { f64::from(v as f32) } else { v }
+                                        };
+                                        let moved = toward(s);
+                                        let differs = |x: f64| {
+                                            eval_f(op, difference(x, k))
+                                                != eval_f(op, difference(x, moved))
+                                        };
+                                        let passes = !differs(toward(lo)) && !differs(toward(hi));
+                                        let answer = literal_shift_witness(
+                                            op,
+                                            s,
+                                            (lo, hi),
+                                            never_equal,
+                                            literal,
+                                            literal_is_rhs,
+                                            single,
+                                        );
+                                        let can_be = |x: &f64| !(never_equal && *x == k);
+                                        match answer {
+                                            Some(x) => {
+                                                assert!(
+                                                    values.contains(&x) && can_be(&x),
+                                                    "{ctx}: {x:e}"
+                                                );
+                                                assert!(
+                                                    moved != k && passes && differs(x),
+                                                    "{ctx}: {x:e}"
+                                                );
+                                                found += 1;
+                                            }
+                                            None => assert!(
+                                                moved == k
+                                                    || !passes
+                                                    || !values
+                                                        .iter()
+                                                        .filter(|x| can_be(x))
+                                                        .any(|x| differs(*x)),
+                                                "{ctx}: a value tells it apart"
+                                            ),
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert!(found > 500, "{found}");
     }
 
     /// What `instrument::reach` reads from the last operation of an expression, at the

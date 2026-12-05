@@ -383,7 +383,12 @@ names a float shift only when it computes, in `f64` as the runtime does, a diffe
 strictly between those the tests gave (not zero where the operands are never equal) that
 tells the shift apart, and drops a guarded gap that has none. That is checked against
 every float between the differences given on the smallest subnormals in the tests of
-`src/plan.rs`, not proved here. -/
+`src/plan.rs`, not proved here. Nor is it proved here that a value asked for can be an
+operand: next to a literal, `literal_shift_witness` picks the operand value itself in
+the literal's type (`f32` for an `f32` literal), checked in the tests against every value
+of either type a few steps around literals; the type of an operand that is not next to a
+literal is not known, and a difference asked for there may not be one that two `f32`
+operands can make. -/
 
 /-- The relation "equal" is `1` (`lt = 0`, `eq = 1`, `gt = 2`, unordered `= 3`). -/
 theorem gt_ge_same_unless_equal (r : Fin 4) (h : r ≠ 1) :
