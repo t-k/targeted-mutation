@@ -1936,7 +1936,9 @@ pub fn input_gap_finding(
                 !always
             )],
         ),
-        InputGap::EqualNeverObserved { flipped, float_gap } => {
+        InputGap::EqualNeverObserved {
+            flipped, float_gap, ..
+        } => {
             if let Some((lo, hi)) = float_gap {
                 observed = Some(match (float_literal(&lhs_text), float_literal(&rhs_text)) {
                     (None, Some(k)) => format!(
@@ -4718,6 +4720,7 @@ fn g(s: &str) -> Option<&str> {
                 InputGap::EqualNeverObserved {
                     flipped: CmpOp::Ge,
                     float_gap: None,
+                    never_equal: false,
                 },
             ] {
                 produced.push(input_gap_finding(file, site, &gap, &obs, true));
@@ -5152,6 +5155,7 @@ fn g(s: &str) -> Option<&str> {
         let gap = InputGap::EqualNeverObserved {
             flipped: CmpOp::Le,
             float_gap: None,
+            never_equal: false,
         };
         let Some(Finding::InputGap {
             survivors,
@@ -5200,6 +5204,7 @@ fn g(s: &str) -> Option<&str> {
         let gap = InputGap::EqualNeverObserved {
             flipped: CmpOp::Ge,
             float_gap: obs.float_gap(),
+            never_equal: false,
         };
         let Some(Finding::InputGap {
             survivors,
@@ -5242,6 +5247,7 @@ fn g(s: &str) -> Option<&str> {
             &InputGap::EqualNeverObserved {
                 flipped: CmpOp::Le,
                 float_gap: Some((-1.0, 2.0)),
+                never_equal: false,
             },
             &obs,
             false,
@@ -5273,6 +5279,7 @@ fn g(s: &str) -> Option<&str> {
         let tiny = InputGap::EqualNeverObserved {
             flipped: CmpOp::Ge,
             float_gap: Some((-2e-300, 2e-300)),
+            never_equal: false,
         };
         let Some(Finding::InputGap { survivors, .. }) =
             input_gap_finding("f.rs", &big, &tiny, &obs, true)
@@ -6183,6 +6190,7 @@ fn g(s: &str) -> Option<&str> {
             let gap = InputGap::EqualNeverObserved {
                 flipped: CmpOp::Ge,
                 float_gap: obs.float_gap(),
+                never_equal: false,
             };
             match input_gap_finding("f.rs", &site, &gap, &obs, true) {
                 Some(Finding::InputGap {
@@ -6234,6 +6242,7 @@ fn g(s: &str) -> Option<&str> {
         let gap = InputGap::EqualNeverObserved {
             flipped: CmpOp::Ge,
             float_gap: obs.float_gap(),
+            never_equal: false,
         };
         let Some(Finding::InputGap { observed, .. }) =
             input_gap_finding("f.rs", &site, &gap, &obs, true)

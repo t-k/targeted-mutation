@@ -541,6 +541,11 @@ pub enum InputGap {
     EqualNeverObserved {
         flipped: CmpOp,
         float_gap: Option<(f64, f64)>,
+        /// The operands cannot be equal here (an enclosing `!=` on primitive operands):
+        /// `Op(flipped)` answers like the original for every input that can occur, and
+        /// equal operands are no input to ask for. Only the float shifts are mutants.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        never_equal: bool,
     },
 }
 
@@ -580,7 +585,17 @@ impl InputGap {
                     None
                 }
             }
-            InputGap::EqualNeverObserved { flipped, .. } => Some(Mutation::Op(*flipped)),
+            InputGap::EqualNeverObserved {
+                flipped,
+                float_gap,
+                never_equal,
+            } => {
+                if *never_equal {
+                    float_gap.map(|(_, hi)| Mutation::ShiftF(hi / 2.0))
+                } else {
+                    Some(Mutation::Op(*flipped))
+                }
+            }
         }
     }
 
@@ -598,8 +613,15 @@ impl InputGap {
                 .take(3)
                 .map(Mutation::Shift)
                 .collect(),
-            InputGap::EqualNeverObserved { flipped, float_gap } => {
-                let mut all = vec![Mutation::Op(*flipped)];
+            InputGap::EqualNeverObserved {
+                flipped,
+                float_gap,
+                never_equal,
+            } => {
+                let mut all = vec![];
+                if !never_equal {
+                    all.push(Mutation::Op(*flipped));
+                }
                 if let Some((lo, hi)) = float_gap {
                     all.extend([Mutation::ShiftF(hi / 2.0), Mutation::ShiftF(lo / 2.0)]);
                 }
@@ -698,6 +720,7 @@ fn plan_boundary(op: CmpOp, obs: &Obs, domain: Option<(i128, i128)>) -> CmpPlan 
                 gap: Some(InputGap::EqualNeverObserved {
                     flipped,
                     float_gap: obs.float_gap(),
+                    never_equal: false,
                 }),
                 run: vec![Mutation::Negate],
             }
@@ -1559,6 +1582,7 @@ mod tests {
             InputGap::EqualNeverObserved {
                 flipped: CmpOp::Le,
                 float_gap: None,
+                never_equal: false,
             },
         ] {
             assert_eq!(
@@ -1816,11 +1840,36 @@ mod tests {
         assert_eq!(
             InputGap::EqualNeverObserved {
                 flipped: CmpOp::Ge,
-                float_gap: None
+                float_gap: None,
+                never_equal: false,
             }
             .representative(),
             Some(Mutation::Op(CmpOp::Ge))
         );
+    }
+
+    /// Where the operands cannot be equal, the operator with the other treatment of
+    /// "equal" answers like the original: it is neither named nor run, and the float
+    /// shifts are what the gap lets through.
+    #[test]
+    fn a_gap_of_operands_that_are_never_equal_names_only_its_float_shifts() {
+        let gap = InputGap::EqualNeverObserved {
+            flipped: CmpOp::Ge,
+            float_gap: Some((-2.0, 2.0)),
+            never_equal: true,
+        };
+        assert_eq!(
+            gap.survivors(),
+            vec![Mutation::ShiftF(1.0), Mutation::ShiftF(-1.0)]
+        );
+        assert_eq!(gap.representative(), Some(Mutation::ShiftF(1.0)));
+        let without_floats = InputGap::EqualNeverObserved {
+            flipped: CmpOp::Ge,
+            float_gap: None,
+            never_equal: true,
+        };
+        assert_eq!(without_floats.survivors(), vec![]);
+        assert_eq!(without_floats.representative(), None);
     }
 
     /// `a && b` / `a || b` with the tool's mutants, as a reference evaluator. Returns the
@@ -2105,7 +2154,8 @@ mod tests {
             gap,
             InputGap::EqualNeverObserved {
                 flipped: CmpOp::Ge,
-                float_gap: Some((-20.5, 9.5))
+                float_gap: Some((-20.5, 9.5)),
+                never_equal: false,
             }
         );
         assert_eq!(
@@ -2232,7 +2282,8 @@ mod tests {
             plan.gap,
             Some(InputGap::EqualNeverObserved {
                 flipped: CmpOp::Le,
-                float_gap: None
+                float_gap: None,
+                never_equal: false,
             })
         );
         // Without equal operands `>` answers like the negation; it is run as well.
