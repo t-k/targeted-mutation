@@ -2262,3 +2262,139 @@ fn a_test_of_a_target_left_out_of_the_build_neither_skips_nor_ends_the_check_of_
         "{report:#}\n{stderr}"
     );
 }
+
+/// A build of the tests as they were that ends without the compiler refusing them (here
+/// cargo reuses the binary of the tests as they are, twice) is a failed build: counted
+/// with the others, besides the reason the check of earlier tests was skipped.
+#[cfg(unix)]
+#[test]
+fn a_failed_build_of_the_tests_as_they_were_is_counted_as_a_failed_build() {
+    let path = package("earlier-tests-failed-build");
+    write(&path, ".gitignore", "target/\nCargo.lock\nwork/\nshim/\n");
+    let lib = |asserts: &str| {
+        format!(
+            "pub fn limit(n: u32) -> bool {{\n    n > 3\n}}\n\n#[cfg(test)]\nmod tests {{\n    #[test]\n    fn edge() {{\n        assert!(super::limit(4));\n{asserts}    }}\n}}\n"
+        )
+    };
+    write(
+        &path,
+        "src/lib.rs",
+        &lib("        assert!(!super::limit(3));\n"),
+    );
+    git_in(&path, &["init", "-q"]);
+    git_in(&path, &["add", "-A"]);
+    git_in(&path, &["commit", "-q", "-m", "base"]);
+    // The test is weakened since.
+    write(&path, "src/lib.rs", &lib(""));
+    // While the copy holds the tests as they were, no source is ever newer than a build.
+    let search = cargo_shim(
+        &path,
+        "if grep -q 'limit(3)' src/lib.rs 2>/dev/null; then find . -name '*.rs' -exec touch -t 200001010000 {} +; fi",
+    );
+    let work = path.join("work");
+    let run = command(
+        &path,
+        &[
+            "--since",
+            "HEAD",
+            "--json",
+            "--work-dir",
+            work.to_str().unwrap(),
+        ],
+    )
+    .env("PATH", search)
+    .env("TMT_TEST_REAL_CARGO", env!("CARGO"))
+    .output()
+    .unwrap();
+    let stderr = String::from_utf8_lossy(&run.stderr);
+    assert!(
+        stderr.contains("no binary of the tests as they were"),
+        "{stderr}"
+    );
+    let report: Value =
+        serde_json::from_slice(&run.stdout).unwrap_or_else(|err| panic!("{err}\n{stderr}"));
+    assert_eq!(
+        report["weakened_checks"]["skipped_reason"], "previous_tests_unable",
+        "{report:#}\n{stderr}"
+    );
+    assert!(
+        report["failed_builds"].as_u64().unwrap_or(0) >= 1,
+        "{report:#}\n{stderr}"
+    );
+    assert_eq!(run.status.code(), Some(3), "{stderr}");
+}
+
+/// A module that a feature leaves out of the binary is in no unit that cargo builds,
+/// although the binary has an artifact: a test of it changed since the revision is no
+/// file the build of the earlier tests has to compile.
+#[cfg(unix)]
+#[test]
+fn a_module_that_no_built_unit_reads_is_not_required_of_the_earlier_tests() {
+    let path = package("earlier-tests-feature-off");
+    write(
+        &path,
+        "Cargo.toml",
+        "[package]\nname = \"campaign-example\"\nversion = \"0.0.0\"\nedition = \"2021\"\n[workspace]\n[features]\nextra = []\n",
+    );
+    write(&path, ".gitignore", "target/\nCargo.lock\nwork/\n");
+    write(
+        &path,
+        "src/lib.rs",
+        "pub fn limit(n: u32) -> bool {\n    n > 3\n}\n\n#[cfg(test)]\nmod tests;\n",
+    );
+    write(
+        &path,
+        "src/tests.rs",
+        "#[test]\nfn edge() {\n    assert!(super::limit(4));\n    assert!(!super::limit(3));\n}\n",
+    );
+    write(
+        &path,
+        "src/main.rs",
+        "#[cfg(feature = \"extra\")]\nmod extra;\n\nfn main() {}\n",
+    );
+    let extra = |body: &str| {
+        format!(
+            "pub fn five() -> bool {{\n    campaign_example::limit(5)\n}}\n\n#[cfg(test)]\nmod tests {{\n    #[test]\n    fn five() {{\n        {body}\n    }}\n}}\n"
+        )
+    };
+    write(&path, "src/extra.rs", &extra("assert!(super::five());"));
+    git_in(&path, &["init", "-q"]);
+    git_in(&path, &["add", "-A"]);
+    git_in(&path, &["commit", "-q", "-m", "base"]);
+    // Both tests weakened since.
+    write(
+        &path,
+        "src/tests.rs",
+        "#[test]\nfn edge() {\n    assert!(super::limit(4));\n}\n",
+    );
+    write(&path, "src/extra.rs", &extra("let _ = super::five();"));
+    let work = path.join("work");
+    let run = command(
+        &path,
+        &[
+            "--since",
+            "HEAD",
+            "--json",
+            "--work-dir",
+            work.to_str().unwrap(),
+        ],
+    )
+    .output()
+    .unwrap();
+    let stderr = String::from_utf8_lossy(&run.stderr);
+    assert!(
+        !stderr.contains("was not rebuilt once its tests were put back"),
+        "{stderr}"
+    );
+    assert!(
+        !stderr.contains("skipping weakened-test checks"),
+        "{stderr}"
+    );
+    let report: Value =
+        serde_json::from_slice(&run.stdout).unwrap_or_else(|err| panic!("{err}\n{stderr}"));
+    assert_ne!(run.status.code(), Some(1), "{report:#}\n{stderr}");
+    assert!(
+        report["weakened_checks"]["skipped_reason"].is_null(),
+        "{report:#}\n{stderr}"
+    );
+}

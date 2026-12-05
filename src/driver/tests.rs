@@ -2062,7 +2062,7 @@ fn a_build_that_failed_is_not_code_the_compiler_refused() {
         stdout: stdout.as_bytes().to_vec(),
         stderr: stderr.as_bytes().to_vec(),
     };
-    let refusal = r#"{"reason":"compiler-message","message":{"level":"error","message":"mismatched types","rendered":"error: mismatched types","spans":[]}}"#;
+    let refusal = r#"{"reason":"compiler-message","message":{"level":"error","message":"mismatched types","rendered":"error: mismatched types","spans":[{"file_name":"src/lib.rs","byte_start":10,"line_start":2,"is_primary":true}]}}"#;
     let warning = r#"{"reason":"compiler-message","message":{"level":"warning","message":"unused","rendered":"warning: unused","spans":[]}}"#;
     // A wait status: exit code 101 is 101 << 8, a signal is its number.
     assert_eq!(source_build(&output(0, warning, "")), SourceBuild::Built);
@@ -2084,6 +2084,45 @@ fn a_build_that_failed_is_not_code_the_compiler_refused() {
     assert!(
         matches!(&cargo, SourceBuild::Failed(why) if why.contains("no space left")),
         "{cargo:?}"
+    );
+
+    // Errors the compiler gives without pointing at the workspace's code are no
+    // refusal of it: the linker, a full disk while writing an output, a summary, an
+    // error only in a file outside the workspace (the standard library, a registry).
+    let spanless = |message: &str| {
+        format!(
+            r#"{{"reason":"compiler-message","message":{{"level":"error","message":"{message}","rendered":"error: {message}","spans":[]}}}}"#
+        )
+    };
+    let elsewhere = |file: &str| {
+        format!(
+            r#"{{"reason":"compiler-message","message":{{"level":"error","message":"x","rendered":"error: x","spans":[{{"file_name":"{file}","byte_start":0,"line_start":1,"is_primary":true}}]}}}}"#
+        )
+    };
+    let secondary_only = r#"{"reason":"compiler-message","message":{"level":"error","message":"x","rendered":"error: x","spans":[{"file_name":"src/lib.rs","byte_start":0,"line_start":1,"is_primary":false}]}}"#;
+    for stdout in [
+        spanless("linking with `cc` failed: exit status: 1"),
+        spanless("failed to write output: No space left on device (os error 28)"),
+        spanless("aborting due to 1 previous error"),
+        elsewhere("/rustc/0123/library/core/src/lib.rs"),
+        elsewhere("/home/u/.cargo/registry/src/x/lib.rs"),
+        elsewhere("<anon>"),
+        secondary_only.to_owned(),
+    ] {
+        let built = source_build(&output(101 << 8, &stdout, "error: could not compile"));
+        assert!(
+            matches!(built, SourceBuild::Failed(_)),
+            "{stdout}: {built:?}"
+        );
+    }
+    // One error in the workspace's code among them is a refusal.
+    let mixed = format!(
+        "{}\n{refusal}",
+        spanless("aborting due to 1 previous error")
+    );
+    assert_eq!(
+        source_build(&output(101 << 8, &mixed, "")),
+        SourceBuild::Refused
     );
 }
 
@@ -4969,7 +5008,7 @@ impl SimulatedCargo<'_> {
                 "timed_out" => Err(BuildTimedOut(Duration::from_secs(1)).into()),
                 "refused" => Ok(build_output(
                     101,
-                    r#"{"reason":"compiler-message","message":{"level":"error","message":"mismatched types","rendered":"error: mismatched types","spans":[],"code":null}}"#.to_string(),
+                    r#"{"reason":"compiler-message","message":{"level":"error","message":"mismatched types","rendered":"error: mismatched types","spans":[{"file_name":"src/lib.rs","byte_start":1,"line_start":1,"is_primary":true}],"code":null}}"#.to_string(),
                 )),
                 "failed" => Ok(build_output(101, String::new())),
                 "built" => {
@@ -5246,6 +5285,30 @@ fn the_limit_of_a_mutant_build_follows_the_longest_build_that_compiled_the_crate
     assert_eq!(changed.build_limit(), Duration::from_secs(500));
 }
 
+/// A build whose output a helper kept open past the grace is no build of the mutant:
+/// it is counted as failed (never a reason to end the campaign).
+#[test]
+fn a_build_whose_output_was_kept_open_is_a_failed_build() {
+    let disk = SimulatedDisk::new(Duration::from_nanos(1));
+    let changed = ChangedSources::new(&disk);
+    let (built, output) = changed
+        .build(true, |_| {
+            Err(OutputKeptOpen(kept_open("cargo test --no-run", "partial line")).into())
+        })
+        .unwrap();
+    assert!(output.is_none());
+    assert!(
+        matches!(&built, SourceBuild::Failed(why) if why.contains("kept its output open") && why.contains("partial line")),
+        "{built:?}"
+    );
+    // Any other error still ends the campaign.
+    assert!(
+        changed
+            .build(true, |_| Err(anyhow::anyhow!("other")))
+            .is_err()
+    );
+}
+
 /// A wrapper of cargo can close its output and still wait for a compiler that hangs: the
 /// limit holds until the build has ended, not until its output has.
 #[cfg(unix)]
@@ -5429,6 +5492,52 @@ fn a_command_ends_with_its_process_whatever_a_helper_does_with_its_output() {
     for run in runs {
         run.join().unwrap();
     }
+}
+
+/// What a pipe says is taken a bounded amount at a time, so that the loop that reads it
+/// also watches the command; and a line that is not ended yet is taken all the same.
+#[cfg(unix)]
+#[test]
+fn a_pipe_is_read_a_bounded_amount_at_a_time_and_to_its_last_byte() {
+    // Plenty, all at once.
+    let plenty = std::io::Cursor::new(vec![b'x'; 64 << 20]);
+    let mut reader = super::runner::PipeReader::spawn(Some(plenty));
+    std::thread::sleep(Duration::from_millis(500));
+    reader.receive(Duration::from_secs(1), |_| {}).unwrap();
+    assert!(
+        reader.bytes.len() <= super::runner::PipeReader::MOST_AT_ONCE,
+        "{} bytes at once",
+        reader.bytes.len()
+    );
+    assert!(!reader.ended);
+
+    // A line that is not ended, from a pipe that is still open.
+    let mut child = Command::new("/bin/sh")
+        .args(["-c", "printf 'one\\npartial'; sleep 5"])
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut reader = super::runner::PipeReader::spawn(child.stdout.take());
+    let mut lines = Vec::new();
+    let started = Instant::now();
+    while started.elapsed() < Duration::from_secs(2) {
+        reader
+            .receive(Duration::from_millis(50), |line| lines.push(line.to_vec()))
+            .unwrap();
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+    assert_eq!(reader.bytes, b"one\npartial");
+    assert_eq!(lines, [b"one\n".to_vec()]);
+    // And at the end, the last line is a line.
+    let mut reader = super::runner::PipeReader::spawn(Some(std::io::Cursor::new(b"a\nb".to_vec())));
+    let mut lines = Vec::new();
+    while !reader.ended {
+        reader
+            .receive(Duration::from_millis(50), |line| lines.push(line.to_vec()))
+            .unwrap();
+    }
+    assert_eq!(lines, [b"a\n".to_vec(), b"b".to_vec()]);
 }
 
 /// A mutant can make the compiler itself loop; cargo and all it started are stopped.

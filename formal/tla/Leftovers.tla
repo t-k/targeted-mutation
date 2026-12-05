@@ -46,6 +46,14 @@
 (* What is left: an outsider of the same user that started after the run and *)
 (* locked the run's private file deliberately can be stopped (`OnlyTheRuns`  *)
 (* allows `Late`).                                                            *)
+(*                                                                             *)
+(* Not modelled: starts are taken as exactly ordered and always known. In the  *)
+(* code the run's start is read before it is spawned, from the clock process   *)
+(* starts are told by, so it is known even if the run's process is gone at     *)
+(* once. But Linux tells starts in clock ticks: an older process started in    *)
+(* the same tick as the run counts as `Late`. And macOS tells them by the time *)
+(* of day: a clock set back while the run is going makes what it starts look  *)
+(* older, so it is not stopped (it is left, and said to be).                  *)
 EXTENDS Naturals, FiniteSets
 
 CONSTANTS Procs,      \* processes the run may start, the run itself included
