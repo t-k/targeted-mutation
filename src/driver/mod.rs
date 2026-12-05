@@ -1973,6 +1973,7 @@ fn run_package_inner(
         if !empty_shard {
             report.mutants_not_built += not_built_reverts + not_built_witnesses;
         }
+        report.mutants_not_evaluated += unevaluated_changes.len();
         if crate::interrupt::is_interrupted() {
             report.interrupted = true;
         }
@@ -4910,8 +4911,8 @@ fn run_package_inner(
         }
     }
 
-    // A change that nothing accounts for is one that was not evaluated. (A run that ends
-    // before this ran no mutant, and is not a clean one for the skipped entry alone.)
+    // A change that nothing accounts for is one that was not evaluated (counted here too
+    // when the run ends before any mutant, above).
     report.mutants_not_evaluated += unevaluated_changes.len();
 
     // Each change since the revision, undone: do the tests tell it from what was there?

@@ -333,6 +333,8 @@ fn a_module_declared_through_a_macro_is_analysed_and_a_file_nothing_leads_to_is_
     assert_eq!(only_stray["skipped"].as_array().unwrap().len(), 1);
     assert_eq!(only_stray["skipped"][0]["file"], "src/stray.rs");
     assert_eq!(only_stray["skipped"][0]["reason"], "change_not_evaluated");
+    // Counted, too, though the run ends before any mutant.
+    assert_eq!(only_stray["mutants_not_evaluated"], 1, "{only_stray:#}");
     assert!(
         run.stderr.contains("not evaluated: src/stray.rs"),
         "{}",
