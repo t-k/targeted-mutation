@@ -27,6 +27,9 @@
 (* it was, and with `KeepReport` (the driver marks the report interrupted) the *)
 (* report is given all the same; without it (the tool before that fix) TLC     *)
 (* finds a finished campaign whose report is lost (ReportOfAFinishedCampaign). *)
+(* The last check for a signal and the rename are two steps (`renaming`): a    *)
+(* signal between them still lets the rename happen, and the run then ends as *)
+(* interrupted with the new baseline (BaselineOnlyIfNoSignalWasSeen).         *)
 EXTENDS Naturals, FiniteSets
 
 CONSTANTS Workers,
@@ -46,10 +49,11 @@ VARIABLES
     lock_free,        \* the lock of the baseline is free
     baseline,         \* "old" | "new"
     report,           \* "none" | "given"
-    finished          \* the campaign was over (history)
+    finished,         \* the campaign was over (history)
+    signal_in_time    \* a signal came before the last check before the rename (history)
 
-others == <<helper, lock_free, baseline, report, finished>>
-vars == <<cli, interrupts, first_signal, ignored, worker_state, worker_term, grace_expired, next_cli, helper, lock_free, baseline, report, finished>>
+others == <<helper, lock_free, baseline, report, finished, signal_in_time>>
+vars == <<cli, interrupts, first_signal, ignored, worker_state, worker_term, grace_expired, next_cli, helper, lock_free, baseline, report, finished, signal_in_time>>
 
 Signals == {"sigint", "sigterm", "sighup", "sigquit"}
 \* Only these keep an inherited "ignored": SIGINT and SIGTERM are always handled.
@@ -65,6 +69,7 @@ Init ==
     /\ baseline = "old"
     /\ report = "none"
     /\ finished = FALSE
+    /\ signal_in_time = FALSE
     /\ interrupts = 0
     /\ first_signal = "none"
     /\ ignored \in SUBSET MayStayIgnored
@@ -94,7 +99,7 @@ WorkerNaturalExit(w) ==
 \* for signals acts on it; after the campaign, the baseline acts on it (SkipBaseline).
 FirstSignal(sig) ==
     /\ sig \in Signals \ ignored
-    /\ cli \in {"reading", "scheduling", "finishing"}
+    /\ cli \in {"reading", "scheduling", "finishing", "renaming"}
     /\ interrupts = 0
     /\ interrupts' = 1
     /\ first_signal' = sig
@@ -102,7 +107,8 @@ FirstSignal(sig) ==
                  [] cli = "reading" /\ BoundedJoin -> "draining"
                  [] OTHER -> cli
     /\ UNCHANGED <<ignored, worker_state, worker_term, grace_expired, next_cli>>
-    /\ UNCHANGED others
+    /\ signal_in_time' = (cli # "renaming")
+    /\ UNCHANGED <<helper, lock_free, baseline, report, finished>>
 
 \* The output of the ended command ends: the campaign starts.
 OutputEnds ==
@@ -127,18 +133,25 @@ LockReleased ==
     /\ ~lock_free
     /\ lock_free' = TRUE
     /\ UNCHANGED <<cli, interrupts, first_signal, ignored, worker_state, worker_term, grace_expired, next_cli>>
-    /\ UNCHANGED <<helper, baseline, report, finished>>
+    /\ UNCHANGED <<helper, baseline, report, finished, signal_in_time>>
 
-\* With the lock, and no signal right before the rename: the baseline is replaced.
+\* With the lock, and no signal at the last check before the rename.
 WriteBaseline ==
     /\ cli = "finishing"
     /\ lock_free
     /\ interrupts = 0
+    /\ cli' = "renaming"
+    /\ UNCHANGED <<interrupts, first_signal, ignored, worker_state, worker_term, grace_expired, next_cli>>
+    /\ UNCHANGED others
+
+\* The rename, which a signal that came after the check no longer stops.
+Rename ==
+    /\ cli = "renaming"
     /\ baseline' = "new"
     /\ report' = "given"
     /\ cli' = "exited"
     /\ UNCHANGED <<interrupts, first_signal, ignored, worker_state, worker_term, grace_expired, next_cli>>
-    /\ UNCHANGED <<helper, lock_free, finished>>
+    /\ UNCHANGED <<helper, lock_free, finished, signal_in_time>>
 
 \* A signal while the baseline waits for its lock (or before its rename).
 SkipBaseline ==
@@ -147,7 +160,7 @@ SkipBaseline ==
     /\ report' = IF KeepReport THEN "given" ELSE "none"
     /\ cli' = "exited"
     /\ UNCHANGED <<interrupts, first_signal, ignored, worker_state, worker_term, grace_expired, next_cli>>
-    /\ UNCHANGED <<helper, lock_free, baseline, finished>>
+    /\ UNCHANGED <<helper, lock_free, baseline, finished, signal_in_time>>
 
 \* Receive a second handled signal while draining: escalate immediately to SIGKILL
 \* without overwriting first_signal.
@@ -218,7 +231,7 @@ CliNormalExit ==
     /\ cli' = "finishing"
     /\ finished' = TRUE
     /\ UNCHANGED <<interrupts, first_signal, ignored, worker_state, worker_term, grace_expired, next_cli>>
-    /\ UNCHANGED <<helper, lock_free, baseline, report>>
+    /\ UNCHANGED <<helper, lock_free, baseline, report, signal_in_time>>
 
 \* Terminal stuttering once follow-on CLI acquired the lock.
 Done ==
@@ -241,6 +254,7 @@ Next ==
     \/ OutputAbandoned
     \/ LockReleased
     \/ WriteBaseline
+    \/ Rename
     \/ SkipBaseline
     \/ Done
 
@@ -255,6 +269,7 @@ Fairness ==
     /\ WF_vars(OutputAbandoned)
     /\ WF_vars(LockReleased)
     /\ WF_vars(WriteBaseline)
+    /\ WF_vars(Rename)
     /\ WF_vars(SkipBaseline)
     /\ WF_vars(CliNormalExit)
     \* A worker ends at the latest at its timeout, and every mutant gets its worker.
@@ -264,12 +279,13 @@ Fairness ==
 Spec == Init /\ [][Next]_vars /\ Fairness
 
 TypeOK ==
-    /\ cli \in {"reading", "scheduling", "draining", "finishing", "exited"}
+    /\ cli \in {"reading", "scheduling", "draining", "finishing", "renaming", "exited"}
     /\ helper \in {"none", "holds"}
     /\ lock_free \in BOOLEAN
     /\ baseline \in {"old", "new"}
     /\ report \in {"none", "given"}
     /\ finished \in BOOLEAN
+    /\ signal_in_time \in BOOLEAN
     /\ interrupts \in 0..2
     /\ first_signal \in {"none"} \cup Signals
     /\ ignored \subseteq MayStayIgnored
@@ -298,7 +314,13 @@ MutualExclusion ==
 NoLiveWorkerDuringFollowOn ==
     next_cli = "acquired" => ActiveWorkers = {}
 
-\* Safety: the baseline is replaced only by a run that no signal stopped.
+\* Safety: a signal that came before the last check before the rename leaves the
+\* baseline as it was; one that comes after it does not stop the rename.
+BaselineOnlyIfNoSignalWasSeen ==
+    signal_in_time => baseline = "old"
+
+\* Not so (TLC finds the signal between the check and the rename): the baseline is
+\* replaced only by a run that no signal stopped.
 BaselineOnlyWithoutSignal ==
     baseline = "new" => interrupts = 0
 
