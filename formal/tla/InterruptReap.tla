@@ -13,9 +13,25 @@
 (* There the tool is gone at once and `NoOrphanedWorkers` does not hold; on     *)
 (* Linux the direct children are then killed by the kernel                      *)
 (* (PR_SET_PDEATHSIG), elsewhere they run on until their own end.               *)
+(*                                                                              *)
+(* Before the campaign, the output of a command that has ended is read          *)
+(* (`reading`: cargo metadata, a listing of tests). A helper it started in a    *)
+(* group of its own may keep that output open for ever (`helper = "holds"`).    *)
+(* With `BoundedJoin` (src/driver/runner.rs: PipeReader, PIPE_GRACE) the wait   *)
+(* ends after a grace, and reacts to a signal meanwhile; without it (the tool   *)
+(* before that fix) TLC finds a run stuck for ever (a deadlock, or            *)
+(* EventuallyEnds with -deadlock).                                              *)
+(*                                                                              *)
+(* After the campaign (`finishing`), the baseline waits for its lock, which     *)
+(* another writer may hold for a while. A signal there leaves the baseline as  *)
+(* it was, and with `KeepReport` (the driver marks the report interrupted) the *)
+(* report is given all the same; without it (the tool before that fix) TLC     *)
+(* finds a finished campaign whose report is lost (ReportOfAFinishedCampaign). *)
 EXTENDS Naturals, FiniteSets
 
-CONSTANTS Workers
+CONSTANTS Workers,
+          BoundedJoin,  \* the output of an ended command is waited for a grace only
+          KeepReport    \* a signal while the baseline waits keeps the report
 
 VARIABLES
     cli,              \* "scheduling" | "draining" | "exited"
@@ -25,9 +41,15 @@ VARIABLES
     worker_state,     \* [w \in Workers -> "idle" | "running" | "stopping" | "reaped"]
     worker_term,      \* [w \in Workers -> "obeys" | "ignores"]
     grace_expired,    \* [w \in Workers -> BOOLEAN]
-    next_cli          \* "waiting" | "acquired"
+    next_cli,         \* "waiting" | "acquired"
+    helper,           \* "none" | "holds": a process that keeps the output of an ended command open
+    lock_free,        \* the lock of the baseline is free
+    baseline,         \* "old" | "new"
+    report,           \* "none" | "given"
+    finished          \* the campaign was over (history)
 
-vars == <<cli, interrupts, first_signal, ignored, worker_state, worker_term, grace_expired, next_cli>>
+others == <<helper, lock_free, baseline, report, finished>>
+vars == <<cli, interrupts, first_signal, ignored, worker_state, worker_term, grace_expired, next_cli, helper, lock_free, baseline, report, finished>>
 
 Signals == {"sigint", "sigterm", "sighup", "sigquit"}
 \* Only these keep an inherited "ignored": SIGINT and SIGTERM are always handled.
@@ -37,7 +59,12 @@ ActiveWorkers == {w \in Workers : worker_state[w] \in {"running", "stopping"}}
 LockHolders == (IF cli # "exited" THEN {"cli"} ELSE {}) \union ActiveWorkers
 
 Init ==
-    /\ cli = "scheduling"
+    /\ cli = "reading"
+    /\ helper \in {"none", "holds"}
+    /\ lock_free \in BOOLEAN
+    /\ baseline = "old"
+    /\ report = "none"
+    /\ finished = FALSE
     /\ interrupts = 0
     /\ first_signal = "none"
     /\ ignored \in SUBSET MayStayIgnored
@@ -53,22 +80,74 @@ StartWorker(w) ==
     /\ worker_state[w] = "idle"
     /\ worker_state' = [worker_state EXCEPT ![w] = "running"]
     /\ UNCHANGED <<cli, interrupts, first_signal, ignored, worker_term, grace_expired, next_cli>>
+    /\ UNCHANGED others
 
 \* A worker finishes naturally while running.
 WorkerNaturalExit(w) ==
     /\ worker_state[w] = "running"
     /\ worker_state' = [worker_state EXCEPT ![w] = "reaped"]
     /\ UNCHANGED <<cli, interrupts, first_signal, ignored, worker_term, grace_expired, next_cli>>
+    /\ UNCHANGED others
 
-\* Receive the first handled signal: record first_signal, stop scheduling and enter draining.
+\* Receive the first handled signal: record first_signal, stop scheduling and enter
+\* draining. While the output of an ended command is read, only a wait that watches
+\* for signals acts on it; after the campaign, the baseline acts on it (SkipBaseline).
 FirstSignal(sig) ==
     /\ sig \in Signals \ ignored
-    /\ cli = "scheduling"
+    /\ cli \in {"reading", "scheduling", "finishing"}
     /\ interrupts = 0
     /\ interrupts' = 1
     /\ first_signal' = sig
-    /\ cli' = "draining"
+    /\ cli' = CASE cli = "scheduling" -> "draining"
+                 [] cli = "reading" /\ BoundedJoin -> "draining"
+                 [] OTHER -> cli
     /\ UNCHANGED <<ignored, worker_state, worker_term, grace_expired, next_cli>>
+    /\ UNCHANGED others
+
+\* The output of the ended command ends: the campaign starts.
+OutputEnds ==
+    /\ cli = "reading"
+    /\ helper = "none"
+    /\ interrupts = 0
+    /\ cli' = "scheduling"
+    /\ UNCHANGED <<interrupts, first_signal, ignored, worker_state, worker_term, grace_expired, next_cli>>
+    /\ UNCHANGED others
+
+\* The grace for the output is over: the command fails, and the run with it.
+OutputAbandoned ==
+    /\ cli = "reading"
+    /\ BoundedJoin
+    /\ helper = "holds"
+    /\ cli' = "exited"
+    /\ UNCHANGED <<interrupts, first_signal, ignored, worker_state, worker_term, grace_expired, next_cli>>
+    /\ UNCHANGED others
+
+\* Another writer of a baseline lets its lock go.
+LockReleased ==
+    /\ ~lock_free
+    /\ lock_free' = TRUE
+    /\ UNCHANGED <<cli, interrupts, first_signal, ignored, worker_state, worker_term, grace_expired, next_cli>>
+    /\ UNCHANGED <<helper, baseline, report, finished>>
+
+\* With the lock, and no signal right before the rename: the baseline is replaced.
+WriteBaseline ==
+    /\ cli = "finishing"
+    /\ lock_free
+    /\ interrupts = 0
+    /\ baseline' = "new"
+    /\ report' = "given"
+    /\ cli' = "exited"
+    /\ UNCHANGED <<interrupts, first_signal, ignored, worker_state, worker_term, grace_expired, next_cli>>
+    /\ UNCHANGED <<helper, lock_free, finished>>
+
+\* A signal while the baseline waits for its lock (or before its rename).
+SkipBaseline ==
+    /\ cli = "finishing"
+    /\ interrupts > 0
+    /\ report' = IF KeepReport THEN "given" ELSE "none"
+    /\ cli' = "exited"
+    /\ UNCHANGED <<interrupts, first_signal, ignored, worker_state, worker_term, grace_expired, next_cli>>
+    /\ UNCHANGED <<helper, lock_free, baseline, finished>>
 
 \* Receive a second handled signal while draining: escalate immediately to SIGKILL
 \* without overwriting first_signal.
@@ -78,6 +157,7 @@ SecondSignal(sig) ==
     /\ interrupts = 1
     /\ interrupts' = 2
     /\ UNCHANGED <<cli, first_signal, ignored, worker_state, worker_term, grace_expired, next_cli>>
+    /\ UNCHANGED others
 
 \* During draining, send SIGTERM to an active running worker.
 SendSigterm(w) ==
@@ -85,6 +165,7 @@ SendSigterm(w) ==
     /\ worker_state[w] = "running"
     /\ worker_state' = [worker_state EXCEPT ![w] = "stopping"]
     /\ UNCHANGED <<cli, interrupts, first_signal, ignored, worker_term, grace_expired, next_cli>>
+    /\ UNCHANGED others
 
 \* A worker that obeys SIGTERM exits and is reaped during the grace period.
 WorkerReapedAfterSigterm(w) ==
@@ -93,6 +174,7 @@ WorkerReapedAfterSigterm(w) ==
     /\ worker_term[w] = "obeys"
     /\ worker_state' = [worker_state EXCEPT ![w] = "reaped"]
     /\ UNCHANGED <<cli, interrupts, first_signal, ignored, worker_term, grace_expired, next_cli>>
+    /\ UNCHANGED others
 
 \* Bounded grace period expires for a worker still stopping.
 GraceExpires(w) ==
@@ -101,6 +183,7 @@ GraceExpires(w) ==
     /\ ~grace_expired[w]
     /\ grace_expired' = [grace_expired EXCEPT ![w] = TRUE]
     /\ UNCHANGED <<cli, interrupts, first_signal, ignored, worker_state, worker_term, next_cli>>
+    /\ UNCHANGED others
 
 \* Send SIGKILL and reap when grace expired or a second signal forced immediate kill.
 SendSigkillAndReap(w) ==
@@ -109,6 +192,7 @@ SendSigkillAndReap(w) ==
          \/ (worker_state[w] \in {"running", "stopping"} /\ interrupts >= 2) )
     /\ worker_state' = [worker_state EXCEPT ![w] = "reaped"]
     /\ UNCHANGED <<cli, interrupts, first_signal, ignored, worker_term, grace_expired, next_cli>>
+    /\ UNCHANGED others
 
 \* CLI exits only after every active worker has been reaped.
 CliExit ==
@@ -116,6 +200,7 @@ CliExit ==
     /\ ActiveWorkers = {}
     /\ cli' = "exited"
     /\ UNCHANGED <<interrupts, first_signal, ignored, worker_state, worker_term, grace_expired, next_cli>>
+    /\ UNCHANGED others
 
 \* Follow-on CLI acquires the work directory lock only when no lock holder remains.
 NextCliAcquire ==
@@ -123,13 +208,17 @@ NextCliAcquire ==
     /\ LockHolders = {}
     /\ next_cli' = "acquired"
     /\ UNCHANGED <<cli, interrupts, first_signal, ignored, worker_state, worker_term, grace_expired>>
+    /\ UNCHANGED others
 
-\* Normal CLI completion when all workers finished without an interrupt.
+\* Normal completion of the campaign when all workers finished without an interrupt:
+\* the report and the baseline are what is left.
 CliNormalExit ==
     /\ cli = "scheduling"
     /\ \A w \in Workers : worker_state[w] = "reaped"
-    /\ cli' = "exited"
+    /\ cli' = "finishing"
+    /\ finished' = TRUE
     /\ UNCHANGED <<interrupts, first_signal, ignored, worker_state, worker_term, grace_expired, next_cli>>
+    /\ UNCHANGED <<helper, lock_free, baseline, report>>
 
 \* Terminal stuttering once follow-on CLI acquired the lock.
 Done ==
@@ -148,6 +237,11 @@ Next ==
     \/ CliExit
     \/ CliNormalExit
     \/ NextCliAcquire
+    \/ OutputEnds
+    \/ OutputAbandoned
+    \/ LockReleased
+    \/ WriteBaseline
+    \/ SkipBaseline
     \/ Done
 
 Fairness ==
@@ -157,11 +251,25 @@ Fairness ==
     /\ \A w \in Workers : WF_vars(SendSigkillAndReap(w))
     /\ WF_vars(CliExit)
     /\ WF_vars(NextCliAcquire)
+    /\ WF_vars(OutputEnds)
+    /\ WF_vars(OutputAbandoned)
+    /\ WF_vars(LockReleased)
+    /\ WF_vars(WriteBaseline)
+    /\ WF_vars(SkipBaseline)
+    /\ WF_vars(CliNormalExit)
+    \* A worker ends at the latest at its timeout, and every mutant gets its worker.
+    /\ \A w \in Workers : WF_vars(WorkerNaturalExit(w))
+    /\ \A w \in Workers : WF_vars(StartWorker(w))
 
 Spec == Init /\ [][Next]_vars /\ Fairness
 
 TypeOK ==
-    /\ cli \in {"scheduling", "draining", "exited"}
+    /\ cli \in {"reading", "scheduling", "draining", "finishing", "exited"}
+    /\ helper \in {"none", "holds"}
+    /\ lock_free \in BOOLEAN
+    /\ baseline \in {"old", "new"}
+    /\ report \in {"none", "given"}
+    /\ finished \in BOOLEAN
     /\ interrupts \in 0..2
     /\ first_signal \in {"none"} \cup Signals
     /\ ignored \subseteq MayStayIgnored
@@ -189,6 +297,19 @@ MutualExclusion ==
 \* Safety: No worker can remain active while follow-on CLI owns the work directory.
 NoLiveWorkerDuringFollowOn ==
     next_cli = "acquired" => ActiveWorkers = {}
+
+\* Safety: the baseline is replaced only by a run that no signal stopped.
+BaselineOnlyWithoutSignal ==
+    baseline = "new" => interrupts = 0
+
+\* Safety: a campaign that finished gives its report, whatever came while the
+\* baseline waited.
+ReportOfAFinishedCampaign ==
+    (cli = "exited" /\ finished) => report = "given"
+
+\* Liveness: the run ends, whatever a helper does with the output it holds.
+EventuallyEnds ==
+    <>(cli = "exited")
 
 \* Liveness: Once interrupted, CLI eventually reaps all workers, exits, and follow-on acquires lock.
 EventuallyReapedAndAcquirable ==
