@@ -47,6 +47,10 @@ Combinatorial covering arrays generated from PICT models (with mandatory seed ro
 | `source-positions.pict` | 2-way | Line/column lookup over text shapes, line breaks, and endings (`scope::tests`) |
 | `dogfooding_v020.pict` | 2-way | Interruption by stage, format, signal, baseline writing, and workspace mode (`tests/dogfooding_v020.rs`) |
 | `dogfooding_v020_1.pict` | 2-way | Interruption by phase, format, checkpoint, and signal (`tests/dogfooding_v020_1.rs`) |
+| `survivor_count_formats.pict` | 2-way | Survivor counts from 1 to `u128::MAX` through every output format, single-package and workspace (`tests::survivor_count_pict_table` in `main.rs`) |
+| `report_destinations.pict` | 2-way | `--emit-todos` and `--json-out` destination states checked before the run (`tests::report_destinations_pict_table` in `main.rs`) |
+| `markdown_escaping.pict` | 2-way | Markup payloads from analysed source in each Markdown report field and mode (`report::tests::markdown_escaping_pict_table`) |
+| `config_package_sections.pict` | 2-way | `[package.<name>]` sections against workspace members by config location (`config::tests::package_sections_pict_table`) |
 
 ```sh
 pict formal/pict/planner.pict /o:3 /e:formal/pict/planner.seed.tsv > tests/data/planner.pict.tsv

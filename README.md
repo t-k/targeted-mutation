@@ -35,8 +35,10 @@ Classic mutation testing mutates code blindly (`<` → `<=`), recompiles the cra
 
 Building `cargo tmt` requires Rust **1.88 or newer**. The crates it analyses are built with whatever toolchain is active for them.
 
+**Platforms:** Linux and macOS are supported and tested. Windows is not supported: the code compiles there, but stopping a test's process tree on timeout or interrupt, sweeping leftover processes and `cargo nextest` runs are implemented for Unix only.
+
 ```sh
-cargo install targeted-mutation
+cargo install --locked targeted-mutation
 cargo new --lib demo && cd demo
 ```
 
@@ -66,12 +68,16 @@ INPUT GAP  src/lib.rs:2:5
     age >= 18
   passes every test as: `age >= 19`, `age >= 20`  [re-run: tests pass]
   nearest values the tests passed: `age` = 17, 20
+  reached by: adult_is_accepted, minor_is_rejected
   add a test with `age` = 18 (the original gives true)
+  id: input_gap|src/lib.rs|is_eligible|age >= 18|0
 
 demo: 4 sites, 1 input gaps, 0 assertion gaps, 8 mutants run (6 killed), 0 sites unreached
 $ echo $?
 2
 ```
+
+The `id:` line names the finding for `cargo tmt explain`, baselines and `// tmt:ignore` comments. The other examples in this document leave it out, and shorten long lists, to stay readable.
 
 Add the exact test it asks for and re-run:
 
@@ -114,6 +120,7 @@ SURVIVOR  src/lib.rs:21:5
   verified on `fee(10080, 125)`: original returned 126, mutant returned 125
   The tests pass with the division by 10000 done first; this `cents` is not a multiple of it.
   add a test with `assert_eq!(fee(10080, 125), 126);`
+  id: survivor|src/lib.rs|fee|u64::from(cents) * u64::from(bps) / 10_000|0
 ```
 
 > **Security note:** `cargo tmt` builds and runs the target crate's tests and build scripts, just as `cargo test` does. Run it only on code you trust. Note also that a mutation can alter endpoint-selection branches (for example turning off a test fake override and falling back to a real service URL), so keep live credentials and reachable production endpoints out of your test environment.
@@ -400,7 +407,7 @@ Every JSON report satisfies three exact accounting identities:
 
 ### Configuration file (`tmt.toml`)
 
-Project- and workspace-wide defaults can be stored in TOML instead of repeating CLI flags. `cargo tmt` walks upward from the target directory to the workspace root (`[workspace]` in `Cargo.toml`) or `.git` boundary and auto-discovers one of:
+Project- and workspace-wide defaults can be stored in TOML instead of repeating CLI flags. `cargo tmt` looks in the target directory and then in each parent up to and including the nearest workspace root (`[workspace]` in `Cargo.toml`) or directory holding `.git`, and auto-discovers one of the following. When neither lies above the target directory, only the target directory itself is searched.
 
 - `tmt.toml`
 - `.config/tmt.toml`
@@ -417,13 +424,13 @@ exclude_test = ["tests::slow_e2e"]
 
 # Per-package overrides (applied in both single-package and --workspace runs)
 [package.my-crate]
-lib = true
+lib = true                  # test only the library target, like --lib
 copy_fixture = ["fixtures/data"]
 ```
 
-- **Precedence:** built-in defaults `<` top-level config `<` `[package.<name>]` `<` CLI flags. Upper layers replace scalar and array values (use `[]` to clear an inherited list), and explicit mode switches (such as `--source-only` overriding `rebuild = true`, or `--features` overriding `all_features = true`) clear the conflicting lower-layer flag automatically.
+- **Precedence:** built-in defaults `<` top-level config `<` `[package.<name>]` `<` CLI flags. Upper layers replace scalar and array values (use `[]` to clear an inherited list), and explicit mode switches (such as `--source-only` overriding `rebuild = true`, or `--features` overriding `all_features = true`) clear the conflicting lower-layer flag automatically. Boolean settings enabled in the config (`quiet`, `rebuild`, `checkpoint`, `locked`, `doc`, …) have no negating CLI flag; only `--test-workspace=false` does. To run without them, use `--no-config` or `--config` with another file.
 - **Relative paths:** `baseline` and `work_dir` resolve relative to the project directory holding the discovered config (or the explicit `--config` file's parent). In `--workspace` runs, a top-level `work_dir` serves as the shared parent directory (`<work_dir>/<member>`) while a per-package `[package.<name>].work_dir` overrides that member's work directory individually (overlapping directories are rejected). Workspace-relative options (`test_wrapper`, `copy_fixture`, `copy_fixture_exclude`) remain relative to the workspace root; `copy_output_fixture` maps workspace-relative `FROM` to isolated Cargo output `TO`, and `stage_external` maps `SRC` to a parent-relative `REL` anchored at the isolated workspace copy.
-- **Validation:** Unknown keys, NUL/control/BiDi characters (including TOML escapes), oversized files (> 1 MiB), non-regular files (such as FIFOs), and auto-discovered symlinks resolving outside the discovered directory are rejected. `format` and `show_unreached` are top-level only.
+- **Validation:** Unknown keys, NUL/control/BiDi characters (including TOML escapes), oversized files (> 1 MiB), non-regular files (such as FIFOs), and auto-discovered symlinks resolving outside the discovered directory are rejected. `format` and `show_unreached` are top-level only. A `[package.<name>]` section must name a package of the workspace: a name that differs only by `-`/`_`, by case, or by an `@version` suffix is an error that suggests the right one, and any other unmatched section is an error when the config lies inside the workspace (a warning when the file lies above the workspace root or was passed with `--config` from elsewhere, where it may serve several workspaces).
 
 ### Option reference
 
@@ -469,6 +476,10 @@ Options are grouped into the same six workflow sections shown by `cargo tmt --he
 | `--test-tool <cargo\|nextest>` | Select runner (`nextest` requires `--source-only`, Unix) |
 | `--nextest-profile <PROFILE>` | Nextest profile to use with `--test-tool nextest` |
 | `--isolate-tests` | Run one selected libtest test per process (standard libtest executables; no doc tests) |
+| `--lib` | Test only the package's library target (also `lib = true` in `tmt.toml`) |
+| `--bins` | Test all binary targets |
+| `--test <NAME>` | Test only the specified integration test target (repeatable) |
+| `--test-filter <PATTERN>` | Include libtest tests whose name contains `PATTERN` (repeatable) |
 | `--test-target <TARGET>` | Select Cargo test artifact names to run and, where possible, narrow builds (`analysis.test_selection.build_scope`) |
 | `--include-test <NAME>` / `--exclude-test <NAME>` | Include/exclude exact libtest names (repeatable; enables isolation) |
 | `--include-ignored` | Also allow `#[ignore]` tests |
@@ -485,10 +496,13 @@ Options are grouped into the same six workflow sections shown by `cargo tmt --he
 | `-q, --quiet` | Suppress progress output on stderr (explicit timeout warnings still print) |
 | `--baseline <FILE>` | Suppress findings already recorded in `FILE` |
 | `--write-baseline <FILE>` | Write this run's findings to `FILE` for future `--baseline` runs |
-| `--emit-todos <FILE>` | Write syntactically valid Rust `#[test] #[ignore]` stubs for findings to a brand-new file (refuses to overwrite existing files or symlinks; skips creating a file when there are zero findings) |
-| `cargo tmt explain <ID\|SITE> [--from FILE]` | Deep-dive into a single finding from a single-package JSON, workspace JSON, or JSONL report (or piped stdin) by exact `id`, `file:line:column`, `file:line`, or unique `id` prefix, showing survivors, observations/tests/witnesses, `likely_equivalent` details, and a copy-pasteable `// tmt:ignore[...]` directive |
+| `--json-out <FILE>` | Also write the machine-readable JSON report to `FILE` regardless of stdout `--format` (the destination is checked before the run starts; if writing fails at the end, the stdout report is still printed and the exit code is `1`) |
+| `--emit-todos <FILE>` | Write syntactically valid Rust `#[test] #[ignore]` stubs for findings to a brand-new file (refuses to overwrite existing files or symlinks, checked before the run starts; skips creating a file when there are zero findings) |
+| `cargo tmt explain <ID\|SITE> [--from FILE] [--format <text\|json>]` | Deep-dive into a single finding from a single-package JSON, workspace JSON, or JSONL report (or piped stdin) by exact `id`, `file:line:column`, `file:line`, or unique `id` prefix, showing survivors, observations/tests/witnesses, `likely_equivalent` details, and a copy-pasteable `// tmt:ignore[...]` directive `--format json` prints the finding as JSON with `package` and `ignore_comment` added (an array when several findings share the ID). |
 
 - **JSON schema & terminal safety:** Single-package JSON, `--list --format json`, `--workspace --format json`, and every `--format jsonl` record include a top-level `"schema_version": 1`. When baseline tests fail or exceed `--baseline-timeout`, `--format json` still emits valid JSON (`"evaluation": "baseline_failed"` with `baseline_timeout` or `baseline_failure`, completed baseline timings, and concise log summary) alongside exit code `1` instead of empty stdout. When stopped early by `SIGINT` or `SIGTERM`, `cargo-tmt` still emits a partial report containing already-completed outcomes with `"interrupted": true` and `mutants_not_evaluated` (without overwriting `--write-baseline`) before exiting with `130` (`SIGINT`) or `143` (`SIGTERM`). When combining `timeout -s TERM` with redirected output, invoke `cargo-tmt` directly rather than through a shim or wrapper (such as `asdf`, `mise`, or `cargo run`) so the caller waits until the partial report finishes flushing. Terminal text output and stderr diagnostics sanitize ANSI escape sequences, control characters, BiDi overrides, and embedded newlines from untrusted project strings while keeping JSON/JSONL/SARIF lossless.
+- **Wide input gaps:** `survivor_count` on an input gap is always a number and stops at `u64::MAX` (18446744073709551615); when the gap lets through more, `survivor_count_exact` holds the exact total as a decimal string (`survivorCount` / `survivorCountExact` in SARIF).
+- **Markdown and untrusted source:** Markdown output escapes text taken from the analysed source, so it cannot leave its code span or become markup when appended to `$GITHUB_STEP_SUMMARY` on `pull_request`.
 - **Inline suppressions:** Add `// tmt:ignore <reason>` on the line itself (applies to that line only) or on a standalone comment line directly above (applies to the next line; block comments `/* ... */` are not directives). Prefer a standalone comment line directly above the target line when `rustfmt` might wrap long lines and move trailing comments onto another line. Narrow suppression by finding kind, 1-based column, and/or replacement mutation suffix with `// tmt:ignore[input_gap] <reason>`, `// tmt:ignore[@18] <reason>`, `// tmt:ignore[input_gap@18, survivor@32] <reason>`, or `// tmt:ignore[input_gap@5:trunc] <reason>` (supported kinds: `input_gap`, `assertion_gap`, `survivor`; hyphenated forms such as `input-gap` are also accepted). For multiline `&&` / `||` chains, each operator is reported at its own line and column so suppressions can target a single operator. Unknown scopes include a sanitized `did you mean` suggestion when close to a valid kind; unused directives on evaluated lines list any available `kind@COL` selectors on that line (alongside covered killed-mutation counts); and broad directives that suppress one finding while also covering killed mutations at other columns warn on stderr. Likely-equivalent rounding gaps (such as `floor` ↔ `trunc` on statically non-negative primitive-float expressions) are annotated with `likely_equivalent` and a copy-pasteable mutation-scoped `// tmt:ignore[input_gap@COL:trunc]` directive instead of being silently dropped.
 - **Stable baseline IDs, package scoping, partial merges & workspace support:** Baseline v3 identifies findings by `(kind, file, item, code, occurrence)` without line numbers or mutant wording, so findings survive edits and moves. `--write-baseline` writes structured entries with context (`package`, `workspace_file`, `kind`, `file`, `line`, `item`, `code`, `survivors`) and a `reason` field, preserving existing non-empty `reason` values and out-of-scope entries during partial (`--lines`, `--since`, `--exclude-file`, `--shard`) or zero-site updates. Single-package baselines record top-level `package` metadata and fail with exit 1 if passed to a different package; `--workspace` runs support both shared baselines and per-package `[package.<name>] baseline` entries in `tmt.toml` (legacy v2 string lists and v1 fingerprint arrays are still read; malformed or unreadable files are never overwritten). Suppressed findings do not affect exit status.
 - **SARIF 2.1.0:** Emits repo-root-relative URIs, `partialFingerprints`, `properties.analysis` / `properties.audit`, and rules for input gaps, assertion gaps, survivors, unstable predictions, weakened tests, and audit disagreements. With `--workspace`, emits one run per package (`executionSuccessful: false` on member errors).
@@ -511,6 +525,7 @@ Options are grouped into the same six workflow sections shown by `cargo tmt --he
 | Option | Description |
 |---|---|
 | `--work-dir <DIR>` | Isolated working copy and build directory (default: `<target-dir>/tmt`; locked throughout execution and kept between runs for incremental rebuilds) |
+| `--stage-external <SRC[=REL]>` | Stage an external parent-relative path into the isolated work copy (repeatable): either `PATH` (e.g. `../../proto`) or `SRC=REL` (e.g. `/abs/proto=../../proto`), where `REL` ascends above the workspace via `..` (also `stage_external` in `tmt.toml`) |
 | `--all-files` | Also copy gitignored files (still excludes `.git`, `node_modules`, and build caches) |
 | `--git-index` | Create an independent Git index in the working copy for commands like `git ls-files` |
 | `--copy-fixture <PATH>` | Copy a specific workspace-relative gitignored file/directory (e.g. `sdk/node_modules`; repeatable) |
@@ -582,6 +597,7 @@ The idea of generating mutants using test observations is known as *test-aware m
 ## Changelog & contributing
 
 - Release history: [CHANGELOG.md](CHANGELOG.md)
+- Stability: the supported interfaces are the command line, `tmt.toml`, and the JSON/JSONL/SARIF output. The `targeted-mutation` library target is an implementation detail of `cargo-tmt` and is exempt from SemVer.
 - Building, testing, and releasing: [CONTRIBUTING.md](CONTRIBUTING.md)
 - Formal verification models: [formal/README.md](formal/README.md)
 
