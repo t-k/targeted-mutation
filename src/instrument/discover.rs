@@ -285,6 +285,52 @@ impl Finder<'_> {
         ))
     }
 
+    /// Whether the two operands of a comparison are known to be of a primitive type (a
+    /// number, `bool`, `char`): at least one by the type it was declared with, the other
+    /// one too or a literal. For those `a != b` rules out that the order calls them equal.
+    /// A type that defines `PartialEq` and `PartialOrd` itself may have the two disagree,
+    /// and what is read from a `!=` guard says nothing about its order.
+    fn compares_primitives(&self, left: &syn::Expr, right: &syn::Expr) -> bool {
+        matches!(
+            (self.primitive_operand(left), self.primitive_operand(right)),
+            (Some(true), Some(_)) | (Some(_), Some(true))
+        )
+    }
+
+    /// `Some(true)` for a name bound with a primitive type, `Some(false)` for a literal
+    /// (it takes the type of what it is compared with), `None` for anything else.
+    fn primitive_operand(&self, expr: &syn::Expr) -> Option<bool> {
+        match strip_parens_ref(expr) {
+            syn::Expr::Lit(syn::ExprLit { lit, .. }) => matches!(
+                lit,
+                syn::Lit::Int(_)
+                    | syn::Lit::Float(_)
+                    | syn::Lit::Bool(_)
+                    | syn::Lit::Char(_)
+                    | syn::Lit::Byte(_)
+            )
+            .then_some(false),
+            syn::Expr::Path(path) if path.qself.is_none() => {
+                let name = path.path.get_ident()?.to_string();
+                let primitive = matches!(self.lookup_type(&name), Some(LocalBitType::Value(_)))
+                    || matches!(
+                        self.lookup_float_kind(&name),
+                        StaticFloatKind::Float | StaticFloatKind::NonNegativeFloat
+                    );
+                primitive.then_some(true)
+            }
+            syn::Expr::Reference(reference) if reference.mutability.is_none() => {
+                self.primitive_operand(&reference.expr)
+            }
+            syn::Expr::Unary(syn::ExprUnary {
+                op: syn::UnOp::Neg(_),
+                expr,
+                ..
+            }) => self.primitive_operand(expr),
+            _ => None,
+        }
+    }
+
     fn is_guarded_ne(&self, lhs: &str, rhs: &str) -> bool {
         let lt = tokens_of(lhs);
         let rt = tokens_of(rhs);
@@ -2920,7 +2966,8 @@ impl<'ast> Visit<'ast> for Finder<'_> {
             let guarded_ne = matches!(op, CmpOp::Lt | CmpOp::Le | CmpOp::Gt | CmpOp::Ge)
                 && is_pure_guard_operand(&node.left)
                 && is_pure_guard_operand(&node.right)
-                && self.is_guarded_ne(&lhs_text, &rhs_text);
+                && self.is_guarded_ne(&lhs_text, &rhs_text)
+                && self.compares_primitives(&node.left, &node.right);
             let kind = SiteKind::Cmp {
                 op,
                 lhs: lhs_text,

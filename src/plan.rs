@@ -462,6 +462,12 @@ pub fn infects(op: CmpOp, m: Mutation, obs: &Obs) -> bool {
 /// Whether two comparison mutations are universally equivalent on every integer
 /// difference `D` in `domain = [lo, hi]` (excluding `D = 0` when `zero_unreachable`).
 /// Proven sound in `formal/lean/Planner.lean` (`interval_equiv_from_samples`).
+///
+/// Proved and tested, but not applied: no path of an analysis calls it, and no mutant is
+/// dropped on its word. What an analysis drops for operands that are never equal is
+/// decided by [`never_equal`], and for values an expression cannot be by
+/// [`within_reach`]; both are checked against every case of a small integer type in the
+/// tests of this module. Before this is used to drop a mutant it needs the same check.
 pub fn domain_equivalent(
     op: CmpOp,
     m1: Mutation,
@@ -848,6 +854,41 @@ impl Reach {
     }
 }
 
+/// The values a boundary is looked at among: what an expression can be, or every
+/// difference but zero.
+#[derive(Clone, Copy)]
+enum Among {
+    Reach(Reach),
+    NotZero,
+}
+
+impl Among {
+    fn holds(self, value: i128) -> bool {
+        match self {
+            Among::Reach(reach) => reach.holds(value),
+            Among::NotZero => value != 0,
+        }
+    }
+
+    fn next_above(self, value: i128) -> Option<i128> {
+        match self {
+            Among::Reach(reach) => reach.next_above(value),
+            Among::NotZero => value
+                .checked_add(1)
+                .map(|next| if next == 0 { 1 } else { next }),
+        }
+    }
+
+    fn next_below(self, value: i128) -> Option<i128> {
+        match self {
+            Among::Reach(reach) => reach.next_below(value),
+            Among::NotZero => value
+                .checked_sub(1)
+                .map(|next| if next == 0 { -1 } else { next }),
+        }
+    }
+}
+
 /// The boundary gap of `expr op literal` (or `literal op expr`), given what the
 /// expression can be at all. `None` when no value it can be lies between the values
 /// the tests gave it: every shifted threshold then answers like the original, always.
@@ -857,6 +898,43 @@ pub fn within_reach(
     op: CmpOp,
     obs: &Obs,
     reach: Reach,
+    literal: i128,
+    literal_is_rhs: bool,
+) -> Option<InputGap> {
+    boundary_among(gap, op, obs, Among::Reach(reach), literal, literal_is_rhs)
+}
+
+/// The gap of a comparison whose operands are never equal where it is made (inside
+/// `if a != b { .. }`), for operands whose `==` and whose order say the same: the
+/// primitive numbers, `bool` and `char`. For a type that defines them itself the two may
+/// disagree, and this must not be asked.
+///
+/// `a > b` and `a >= b` answer alike then, and so do `a < b` and `a <= b`: the operator
+/// with the other treatment of "equal" is no mutant, and equal operands are no input to
+/// ask for. A threshold moved further is one, where a difference other than zero lies
+/// between the differences the tests gave.
+pub fn never_equal(gap: InputGap, op: CmpOp, obs: &Obs) -> Option<InputGap> {
+    const EQUAL: u8 = 0b0010;
+    // The tests saw equal operands: whatever was read from the source does not hold.
+    if obs.eq {
+        return Some(gap);
+    }
+    match gap {
+        InputGap::EqualNeverObserved { flipped, .. }
+            if op.truth_mask() ^ flipped.truth_mask() == EQUAL =>
+        {
+            None
+        }
+        gap @ InputGap::Boundary { .. } => boundary_among(gap, op, obs, Among::NotZero, 0, true),
+        other => Some(other),
+    }
+}
+
+fn boundary_among(
+    gap: InputGap,
+    op: CmpOp,
+    obs: &Obs,
+    reach: Among,
     literal: i128,
     literal_is_rhs: bool,
 ) -> Option<InputGap> {
@@ -2627,5 +2705,363 @@ mod tests {
             (i128::MIN, 0),
             false,
         ));
+    }
+    const ORDERINGS: [CmpOp; 4] = [CmpOp::Lt, CmpOp::Le, CmpOp::Gt, CmpOp::Ge];
+
+    /// Checks what `within_reach` or `never_equal` made of a boundary gap against every
+    /// difference there is: `ds` are the differences the tests gave, `can_be` all the
+    /// differences the operands can have. Returns whether the gap was dropped.
+    fn check_among(
+        original: &InputGap,
+        answer: &Option<InputGap>,
+        op: CmpOp,
+        ds: &[i128],
+        can_be: &[i128],
+        ctx: &str,
+    ) -> bool {
+        let InputGap::Boundary {
+            min_shift,
+            max_shift,
+            ..
+        } = original
+        else {
+            panic!("not a boundary gap: {ctx}");
+        };
+        let (min_shift, max_shift) = (*min_shift, *max_shift);
+        // A threshold moved by `shift` answers `op` for the difference less the shift.
+        let differs = |shift: i128, d: i128| op.eval_d(d) != op.eval_d(d - shift);
+        let found_out = |shift: i128| ds.iter().any(|d| differs(shift, *d));
+        let told_apart = |shift: i128| can_be.iter().any(|d| differs(shift, *d));
+        // No test finds out a shift that was said to pass them all.
+        for shift in min_shift..=max_shift {
+            assert!(!found_out(shift), "shift {shift} is found out: {ctx}");
+        }
+        let Some(answer) = answer else {
+            // A gap that was dropped hides nothing: no value there is tells any of its
+            // shifts from the original.
+            for shift in min_shift..=max_shift {
+                assert!(
+                    !told_apart(shift),
+                    "dropped, but shift {shift} can be told apart: {ctx}"
+                );
+            }
+            return true;
+        };
+        let InputGap::Boundary {
+            min_shift: low,
+            max_shift: high,
+            missing,
+            same,
+        } = answer
+        else {
+            panic!("a boundary gap became {answer:?}: {ctx}");
+        };
+        assert_eq!((*low, *high), (min_shift, max_shift), "{ctx}");
+        assert!(
+            min_shift <= same.0 && same.0 <= 0 && 0 <= same.1 && same.1 <= max_shift,
+            "same {same:?}: {ctx}"
+        );
+        // The shifts called the same are the same for every value there is, and the range
+        // is exact: one more on either side is a mutant.
+        for shift in same.0..=same.1 {
+            assert!(
+                !told_apart(shift),
+                "shift {shift} is called the same: {ctx}"
+            );
+        }
+        if same.1 < max_shift {
+            assert!(told_apart(same.1 + 1), "same {same:?} ends early: {ctx}");
+        }
+        if same.0 > min_shift {
+            assert!(told_apart(same.0 - 1), "same {same:?} starts late: {ctx}");
+        }
+        // Each value asked for can be made, was not given, and finds a survivor out.
+        assert!(!missing.is_empty(), "{ctx}");
+        for w in missing {
+            assert!(can_be.contains(w), "{w} cannot be made: {ctx}");
+            assert!(!ds.contains(w), "{w} was given: {ctx}");
+            assert!(
+                (min_shift..=max_shift).any(|shift| differs(shift, *w)),
+                "{w} finds nothing out: {ctx}"
+            );
+        }
+        // The survivors named are mutants that pass.
+        let named = answer.survivors();
+        assert!(!named.is_empty(), "{ctx}");
+        for m in named.iter().chain(answer.representative().iter()) {
+            let Mutation::Shift(shift) = *m else {
+                panic!("{m:?} named for a boundary: {ctx}");
+            };
+            assert!(
+                min_shift <= shift && shift <= max_shift,
+                "{m:?} out of range: {ctx}"
+            );
+            assert!(!found_out(shift), "{m:?} is found out: {ctx}");
+            assert!(told_apart(shift), "{m:?} is no mutant: {ctx}");
+        }
+        assert_eq!(answer.representative(), named.first().copied(), "{ctx}");
+        false
+    }
+
+    /// Every reach that can be read for a type of `bits` bits.
+    fn reaches_of(bits: u32) -> Vec<Reach> {
+        let mut reaches: Vec<Reach> = (1..bits).map(|k| Reach::Multiples(1 << k)).collect();
+        reaches.extend((0..1_i128 << bits).map(Reach::Bits));
+        reaches.extend((1..=1_i128 << bits).map(Reach::Below));
+        reaches
+    }
+
+    #[test]
+    fn the_next_value_for_every_reach_of_a_small_type() {
+        for reach in reaches_of(5) {
+            let all: Vec<i128> = (-200..=200).filter(|v| reach.holds(*v)).collect();
+            for value in -70..=70_i128 {
+                assert_eq!(
+                    reach.next_above(value),
+                    all.iter().copied().find(|v| *v > value),
+                    "{reach:?} above {value}"
+                );
+                assert_eq!(
+                    reach.next_below(value),
+                    all.iter().copied().rev().find(|v| *v < value),
+                    "{reach:?} below {value}"
+                );
+            }
+            for (low, high) in [(0, 31), (-16, 15), (3, 9), (-9, -3), (5, 5)] {
+                let inside: Vec<i128> = (low..=high).filter(|v| reach.holds(*v)).collect();
+                assert_eq!(
+                    reach.within(low, high),
+                    inside.first().copied().zip(inside.last().copied()),
+                    "{reach:?} within {low}..={high}"
+                );
+            }
+        }
+    }
+
+    /// Ground truth for `plan_cmp` followed by `within_reach`: every reach of a 4-bit
+    /// type, unsigned and signed, every literal of the type on either side, every
+    /// ordering operator, and every pair of values the expression can be as what the
+    /// tests gave it (with and without the literal itself).
+    #[test]
+    fn gaps_within_reach_for_every_value_of_a_small_type() {
+        let (mut kept, mut dropped) = (0u32, 0u32);
+        for (low, high) in [(0_i128, 15), (-8, 7)] {
+            for reach in reaches_of(4) {
+                let values: Vec<i128> = (low..=high).filter(|v| reach.holds(*v)).collect();
+                for literal in low..=high {
+                    for literal_is_rhs in [true, false] {
+                        let d_of = |v: i128| {
+                            if literal_is_rhs {
+                                v - literal
+                            } else {
+                                literal - v
+                            }
+                        };
+                        let can_be: Vec<i128> = values.iter().map(|v| d_of(*v)).collect();
+                        for (at, first) in values.iter().enumerate() {
+                            for second in &values[at + 1..] {
+                                for with_literal in [false, true] {
+                                    if with_literal && !values.contains(&literal) {
+                                        continue;
+                                    }
+                                    let mut ds = vec![d_of(*first), d_of(*second)];
+                                    if with_literal {
+                                        ds.push(0);
+                                    }
+                                    let obs = obs_of(&ds);
+                                    for op in ORDERINGS {
+                                        let Some(gap @ InputGap::Boundary { .. }) =
+                                            plan_cmp(op, &obs, None).gap
+                                        else {
+                                            continue;
+                                        };
+                                        let answer = within_reach(
+                                            gap.clone(),
+                                            op,
+                                            &obs,
+                                            reach,
+                                            literal,
+                                            literal_is_rhs,
+                                        );
+                                        let ctx = format!(
+                                            "{reach:?} in {low}..={high} {op:?} {literal} (rhs: {literal_is_rhs}) given {first}, {second}, literal: {with_literal}"
+                                        );
+                                        if check_among(&gap, &answer, op, &ds, &can_be, &ctx) {
+                                            dropped += 1;
+                                        } else {
+                                            kept += 1;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // Both answers are met many times: the check is not empty on either side.
+        assert!(
+            kept > 100_000 && dropped > 1_000,
+            "{kept} kept, {dropped} dropped"
+        );
+    }
+
+    #[test]
+    fn operands_that_are_never_equal_have_no_gap_at_equal() {
+        let can_be: Vec<i128> = (-16..=16).filter(|d| *d != 0).collect();
+        for op in ORDERINGS {
+            for below in -6..=-1_i128 {
+                for above in 1..=6_i128 {
+                    let ds = [below, above];
+                    let obs = obs_of(&ds);
+                    let ctx = format!("{op:?} given {below}, {above}");
+                    // Without the guard there is always something to ask for: one of the
+                    // two differences next to the boundary is zero.
+                    let gap = plan_cmp(op, &obs, None).gap.expect(&ctx);
+                    let answer = never_equal(gap.clone(), op, &obs);
+                    let dropped = check_among(&gap, &answer, op, &ds, &can_be, &ctx);
+                    // Nothing is left exactly when the tests gave both differences next
+                    // to zero.
+                    assert_eq!(dropped, below == -1 && above == 1, "{ctx}");
+                    if let Some(InputGap::Boundary { missing, same, .. }) = &answer {
+                        assert!(!missing.contains(&0), "equal operands are asked for: {ctx}");
+                        // The operator with the other treatment of "equal" is one of the
+                        // two shifts by one, and it is no mutant.
+                        let flipped = op.flip_eq().unwrap();
+                        let as_shift = [-1, 1]
+                            .into_iter()
+                            .find(|s| (-3..=3).all(|d| op.eval_d(d - s) == flipped.eval_d(d)))
+                            .expect(&ctx);
+                        assert!(same.0 <= as_shift && as_shift <= same.1, "{ctx}");
+                    }
+                }
+            }
+            // One outcome only: the other one is still to be asked for.
+            for ds in [[1_i128, 2], [-2, -1]] {
+                let obs = obs_of(&ds);
+                let gap = plan_cmp(op, &obs, None).gap.unwrap();
+                assert!(matches!(gap, InputGap::OneSided { .. }));
+                assert_eq!(never_equal(gap.clone(), op, &obs), Some(gap));
+            }
+            // Operands without integer values (floats, `bool`, 128 bits): the operator
+            // with the other treatment of "equal" answers alike for every relation that
+            // is left, the one without an order included.
+            let mut unvalued = Obs::of_rel(Rel::Less);
+            unvalued.merge(&Obs::of_rel(Rel::Greater));
+            let gap = plan_cmp(op, &unvalued, None).gap.unwrap();
+            let InputGap::EqualNeverObserved { flipped, .. } = gap else {
+                panic!("{gap:?}");
+            };
+            for rel in [Rel::Less, Rel::Greater, Rel::Unordered] {
+                assert_eq!(op.eval_rel(rel), flipped.eval_rel(rel), "{op:?} {rel:?}");
+            }
+            assert_ne!(op.eval_rel(Rel::Equal), flipped.eval_rel(Rel::Equal));
+            assert_eq!(never_equal(gap, op, &unvalued), None);
+            let mut floats = Obs::of_f(-2.5);
+            floats.merge(&Obs::of_f(0.5));
+            let gap = plan_cmp(op, &floats, None).gap.unwrap();
+            assert!(matches!(gap, InputGap::EqualNeverObserved { .. }));
+            assert_eq!(never_equal(gap, op, &floats), None);
+            // The tests gave equal operands after all: what was read from the source
+            // does not hold, and nothing is dropped on its word.
+            let obs = obs_of(&[-3, 0, 3]);
+            let gap = plan_cmp(op, &obs, None).gap.unwrap();
+            assert_eq!(never_equal(gap.clone(), op, &obs), Some(gap));
+        }
+        // `==` and `!=` have no boundary to move.
+        for op in [CmpOp::Eq, CmpOp::Ne] {
+            let obs = obs_of(&[-3, 3]);
+            let gap = plan_cmp(op, &obs, None).gap.unwrap();
+            assert_eq!(never_equal(gap.clone(), op, &obs), Some(gap));
+        }
+    }
+
+    /// What `instrument::reach` reads from the last operation of an expression, at the
+    /// full width of each integer type and with arithmetic that wraps
+    /// (`formal/lean/Planner.lean` proves the same over the mathematical integers:
+    /// `wrapped_multiple`, `masked_within`, `remainder_below`).
+    mod wrapping {
+        use super::super::Reach;
+        use crate::instrument::reach;
+        use proptest::prelude::*;
+
+        macro_rules! reach_holds_when_wrapping {
+            ($($ty:ty)*) => {
+                proptest! {
+                    #[test]
+                    fn what_is_read_from_the_last_operation_holds_at_full_width(
+                        seed in any::<i64>(),
+                        other in any::<i64>(),
+                        power in 1u32..63,
+                        bits in 1u32..=100,
+                    ) {$(
+                        let x = seed as $ty;
+                        let width = <$ty>::BITS;
+                        let bounds = (<$ty>::MIN as i128, <$ty>::MAX as i128);
+                        let ctx = format!("{} x = {x}", stringify!($ty));
+
+                        // `x * 2^k`, for a power of two the type has.
+                        let most = if <$ty>::MIN == 0 { width - 1 } else { width - 2 };
+                        let power = 1 + power % most;
+                        let factor: $ty = 1 << power;
+                        let read = reach(&format!("x * {factor}"));
+                        prop_assert_eq!(read, Some((Reach::Multiples(factor as i128), None)));
+                        prop_assert!(
+                            Reach::Multiples(factor as i128).holds(x.wrapping_mul(factor) as i128),
+                            "{} * {}", ctx, factor
+                        );
+
+                        // `x << n`: by the remainder of `n` where it is the width or more.
+                        let read = reach(&format!("x << {bits}"));
+                        prop_assert_eq!(read, Some((Reach::Multiples(1 << bits), Some(bits))));
+                        let shifted = x.wrapping_shl(bits) as i128;
+                        match Reach::of_shift(bits, bounds) {
+                            Some(shift) => {
+                                prop_assert!(shift.holds(shifted), "{} << {}", ctx, bits);
+                                if bits < width {
+                                    prop_assert_eq!(shift, Reach::Multiples(1 << bits));
+                                }
+                            }
+                            // Nothing is read where nothing is shifted in fact.
+                            None => prop_assert_eq!(bits % width, 0),
+                        }
+
+                        // `x & mask`, for a mask that is not negative.
+                        let mask = other as $ty;
+                        if mask as i128 >= 0 {
+                            let read = reach(&format!("x & {mask}"));
+                            prop_assert_eq!(read, Some((Reach::Bits(mask as i128), None)));
+                            prop_assert!(
+                                Reach::Bits(mask as i128).holds((x & mask) as i128),
+                                "{} & {}", ctx, mask
+                            );
+                        }
+
+                        // `x % limit`, for a limit above zero.
+                        let limit = other as $ty;
+                        if limit as i128 >= 1 {
+                            let read = reach(&format!("x % {limit}"));
+                            prop_assert_eq!(read, Some((Reach::Below(limit as i128), None)));
+                            prop_assert!(
+                                Reach::Below(limit as i128).holds(x.wrapping_rem(limit) as i128),
+                                "{} % {}", ctx, limit
+                            );
+                        }
+                    )*}
+                }
+            };
+        }
+        reach_holds_when_wrapping!(u8 u16 u32 u64 usize i8 i16 i32 i64 isize);
+
+        /// A factor that is not a power of two says nothing once the product wraps
+        /// (`other_factor_wraps_off` in the Lean file), and nothing is read from it.
+        #[test]
+        fn a_product_by_another_factor_is_not_read() {
+            assert_eq!(86u8.wrapping_mul(3) % 3, 2);
+            assert_eq!(reach("x * 3"), None);
+            assert_eq!(reach("x * 1"), None);
+            assert_eq!(reach("x & -16"), None);
+            assert_eq!(reach("x % 0"), None);
+        }
     }
 }

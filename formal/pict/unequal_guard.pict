@@ -1,0 +1,22 @@
+# An ordering comparison directly inside `if a != b { .. }` (src/instrument/discover.rs,
+# `guarded_ne`). The guard says that `a == b` is false; that the order does not call the
+# operands equal either is only known for primitive types. A type that defines
+# `PartialEq` and `PartialOrd` itself may have them disagree.
+#   Operands: what is known of the two operands from the source.
+#     ints / floats / bools  both declared with a primitive type
+#     int_literal / float_literal  one declared primitive, the other a literal
+#     own_type     both declared with a type of the crate
+#     own_literal  one of a type of the crate, the other a literal
+#     generic      both of a type parameter
+#     fields       fields of `self`
+#     rebound      declared primitive, then bound again by a `let` without a type
+#   Guard: return_ne `if a != b { return a OP b; }`, tail_ne `if a != b { a OP b } else { false }`,
+#     other_pair `if a != c { return a OP b; }`, none (no guard).
+#   Order: whether the comparison names the operands as the guard does or the other way round.
+# Replayed by `instrument::tests::a_guard_of_unequal_operands_counts_for_primitive_operands_only`.
+Operands: ints, floats, bools, int_literal, float_literal, own_type, own_literal, generic, fields, rebound
+Op:       lt, le, gt, ge
+Guard:    return_ne, tail_ne, other_pair, none
+Order:    as_guard, swapped
+
+IF [Operands] IN {"int_literal", "float_literal", "own_literal"} THEN [Guard] <> "other_pair";
