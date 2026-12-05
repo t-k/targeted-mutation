@@ -1645,19 +1645,24 @@ pub(super) fn die_with_parent(command: &mut Command) {
     }
     const PR_SET_PDEATHSIG: std::ffi::c_int = 1;
     const SIGKILL: std::ffi::c_ulong = 9;
+    /// `ESRCH`: the process (here the parent) does not exist.
+    const ESRCH: i32 = 3;
     let parent = std::process::id();
     // SAFETY: `prctl` and `getppid` are plain system calls, safe between `fork` and
-    // `exec`; the closure allocates nothing.
+    // `exec`; the closure allocates nothing (an error made from a raw `errno` holds no
+    // allocation). glibc reads four `unsigned long` arguments after the option, so all
+    // four are passed.
     unsafe {
         command.pre_exec(move || {
-            if prctl(PR_SET_PDEATHSIG, SIGKILL) == -1 {
+            let unused: std::ffi::c_ulong = 0;
+            if prctl(PR_SET_PDEATHSIG, SIGKILL, unused, unused, unused) == -1 {
                 // Not being able to ask is no reason not to run the command.
                 return Ok(());
             }
             // The parent may have died before the request was made: then nothing will
             // ever be sent, and the command must not start.
             if u32::try_from(getppid()).ok() != Some(parent) {
-                return Err(std::io::Error::other("the parent process is gone"));
+                return Err(std::io::Error::from_raw_os_error(ESRCH));
             }
             Ok(())
         });
