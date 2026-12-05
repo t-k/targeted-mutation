@@ -374,10 +374,12 @@ cargo tmt --write-baseline .tmt-baseline.json
 | **`0`** | No gaps found (also `--help` and `--version`) |
 | **`1`** | Analysis or CLI error (invalid arguments, baseline tests failed, build error) |
 | **`2`** | Test gaps, unstable predictions, or `--audit` discrepancies found |
-| **`3`** | Incomplete evaluation (unconfirmed parallel timeouts, no mutants executed, or `--source-only` timeout/unevaluated) |
+| **`3`** | Incomplete evaluation (unconfirmed parallel timeouts, no mutants executed, `--source-only` timeout/unevaluated, or a file changed since `--since REV` that no analysis accounts for) |
 | **`130` / `143`** | Interrupted by `SIGINT` (`130`) or `SIGTERM` (`143`); partial report is emitted |
 
-Precedence when multiple conditions apply: `130`/`143` (interrupted) > `1` (error) > `3` (incomplete source/recheck run) > `2` (gaps) > `3` (no mutants executed) > `0` (clean). Passing `--ignore-likely-equivalent` excludes single-edit, non-weakened `likely_equivalent` findings from the exit `2` gate while still reporting and tallying them.
+Precedence when multiple conditions apply: `130`/`143` (interrupted) > `1` (error) > `3` (incomplete source/recheck run, or unevaluated `--since` changes) > `2` (gaps) > `3` (no mutants executed) > `0` (clean). Passing `--ignore-likely-equivalent` excludes single-edit, non-weakened `likely_equivalent` findings from the exit `2` gate while still reporting and tallying them.
+
+Every JSON report records the decision in `gate`: `gate.exit_code` and `gate.reason`, one of `ok`, `only_ignored_likely_equivalent`, `gaps_found`, `no_mutants_executed`, `incomplete_evaluation`, `unevaluated_changes` or `interrupted`. `unevaluated_changes` means a file changed since `--since REV` that no analysis accounts for; it is listed in `skipped` with reason `change_not_evaluated`. A workspace or JSONL run with such a member exits `3`. `--list` is not affected.
 
 ### Report counts & evaluation status
 
