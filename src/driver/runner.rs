@@ -409,7 +409,11 @@ pub(crate) fn output_interruptible(command: &mut Command) -> Result<std::process
     let mut exited: Option<(std::process::ExitStatus, Instant)> = None;
     loop {
         if crate::interrupt::is_interrupted() {
-            stop_for_interrupt(&mut child, group, false, crate::interrupt::INTERRUPT_GRACE);
+            // Once the command was reaped, its number may be another process's: only
+            // its helpers are left, and they are not this run's to stop.
+            if exited.is_none() {
+                stop_for_interrupt(&mut child, group, false, crate::interrupt::INTERRUPT_GRACE);
+            }
             return Err(crate::interrupt::Interrupted.into());
         }
         stdout.receive(Duration::from_millis(50), |_| {})?;
