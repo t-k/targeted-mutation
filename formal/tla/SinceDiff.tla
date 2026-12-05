@@ -11,12 +11,14 @@ EXTENDS Naturals, FiniteSets
 \* takes the changes once for the whole process (`SinceChanges::pinned`), of the files as
 \* they are just before the first package copies them, with the text of each file git
 \* does not track. Each package copies the files when it starts, later for each package.
-\* After its copy, each package checks every file it analyses or that is in its directory
-\* against the text the changes were taken of (`SinceChanges::misfits`): a file git tracks
+\* After its copy, each package checks every file it analyses, that is in its directory, or
+\* that its tests lead to (also outside its directory) against the text the changes were
+\* taken of (`SinceChanges::misfits`): a file git tracks
 \* by its hunks and its text at REV, one it did not track by its text then, and one made
 \* since (neither at REV nor among the changes) is not that text. A file that is not the
 \* text is named as not evaluated, has no lines in the scope, has no hunks undone in it,
-\* and is not put back as one of the earlier tests. The scope is made after the check.
+\* and is not put back as one of the earlier tests. A file that had changed and is gone from
+\* the copy (deleted since) is named too. The scope is made after the check.
 \*
 \* A file that an earlier run instrumented is read from the user's tree, not from the
 \* copy, every time the run asks for its text (a "warm" file). The run reads it once
@@ -33,8 +35,11 @@ EXTENDS Naturals, FiniteSets
 \*          scoped whole whatever its text, a file made since was skipped, a warm file was
 \*          read again for analysis (and only `fits` checked then), and a test module
 \*          that failed the check could still be put back as an earlier test.
+\*   "r2":  after the second review. As now, but a test the package reaches outside its
+\*          directory was not checked (and its later text was taken for the tests), and a
+\*          changed file deleted since was passed over.
 \*   "now": as above.
-\* TLC finds an invariant violated for "old" and "r1" and none for "now".
+\* TLC finds an invariant violated for "old", "r1" and "r2" and none for "now".
 \*
 \* Abstraction: a file's text is a version number; version 0 is its text at REV, or "no
 \* such file" for one that git does not track (`Untracked`) or that is made later
@@ -43,21 +48,29 @@ EXTENDS Naturals, FiniteSets
 \* when the copy is the text the hunks were taken of (the lines between hunks are those of
 \* the old text at places the hunks fix, the lines of the hunks are their new lines), which
 \* is version equality here. An untracked file is compared with the text it had, also
-\* version equality. A file the copy does not have is not checked (it is in no build), as
-\* an untracked or created file at version 0 is not. Line ends are compared without a
+\* version equality. A tracked file can also be deleted (`Gone`). A file the copy does not
+\* have and that had not changed is not checked (it is in no build), as an untracked or
+\* created file at version 0 is not. Line ends are compared without a
 \* carriage return before a line feed, as git does where it converts them; that is not
 \* modelled.
+\*
+\* Not modelled: links (a file reached through a symbolic link is checked where it is, and a
+\* change to it is named rather than analysed: a path, not a text), which files a package
+\* reaches (`Files` are those it does; the graphs that tell them are tested, not modelled),
+\* and git's own ignore rules (an ignored file is not one of `Files`).
 
 CONSTANTS
     Files,      \* the Rust files a package analyses or has in its directory
     Untracked,  \* those git does not track when the changes are taken
     Created,    \* those that are not there when the changes are taken
+    Outside,    \* tests of the package outside its directory (`#[path]`), tracked
     Packages,   \* how many packages the process runs, one after another
     MaxVersion, \* the versions a file's text can take (0: as at REV)
     MaxCommit,  \* how often the user may commit (moving REV)
-    Mode        \* "old" | "r1" | "now"
+    Mode        \* "old" | "r1" | "r2" | "now"
 
 ASSUME Untracked \subseteq Files /\ Created \subseteq Files /\ Untracked \cap Created = {}
+ASSUME Outside \subseteq Files \ (Untracked \cup Created)
 
 VARIABLES
     ref,        \* the commit the name REV means right now
@@ -80,11 +93,17 @@ vars == <<ref, tree, phase, package, pinned, asked, diffs, diffed, copyOf, analy
           scoped, undone, restored, named>>
 
 None == MaxVersion + 1
+Gone == MaxVersion + 2  \* a tracked file deleted
 New == Untracked \cup Created
+Texts(f) == IF f \in New THEN 0..MaxVersion ELSE (0..MaxVersion) \cup {Gone}
+\* Not there: for a new file version 0, for a tracked one `Gone`.
+IsAbsent(f, v) == IF f \in New THEN v = 0 ELSE v = Gone
+\* Not in the copy, and not a change when the changes were taken: in no build.
+Unused(f) == IsAbsent(f, copyOf[f]) /\ (IsAbsent(f, diffed[f]) \/ diffed[f] = 0)
 
 Init ==
     /\ ref = 1
-    /\ tree \in [Files -> 0..1]
+    /\ tree \in [Files -> {0, 1, Gone}]
     /\ \A f \in Created : tree[f] = 0
     /\ \A f \in Untracked : tree[f] = 1
     /\ phase = "start"
@@ -106,7 +125,7 @@ Rest == <<pinned, asked, diffs, diffed, copyOf, analysedOf, fit, scoped, undone,
 
 \* The user, at any time: any text, the one at REV included.
 UserEdit(f) ==
-    /\ \E v \in (0..MaxVersion) \ {tree[f]} : tree' = [tree EXCEPT ![f] = v]
+    /\ \E v \in Texts(f) \ {tree[f]} : tree' = [tree EXCEPT ![f] = v]
     /\ UNCHANGED <<ref, phase, package>>
     /\ UNCHANGED Rest
 
@@ -153,8 +172,11 @@ Copy(f) ==
 
 \* Is the copy of a file the text the changes were taken of?
 Verdicts(f) ==
-    IF f \in New /\ copyOf[f] = 0 THEN {"skip"}   \* not in the copy
+    IF Unused(f) THEN {"skip"}
     ELSE CASE Mode = "now" ->
+                {IF copyOf[f] = diffed[f] THEN "fits" ELSE "misfit"}
+           [] IsAbsent(f, copyOf[f]) \/ (Mode # "old" /\ f \in Outside) -> {"skip"}
+           [] Mode = "r2" ->
                 {IF copyOf[f] = diffed[f] THEN "fits" ELSE "misfit"}
            [] Mode = "r1" ->
                 IF f \in Untracked THEN {"fits"}
@@ -170,7 +192,7 @@ Check(f) ==
     /\ \E verdict \in Verdicts(f) :
         /\ fit' = [fit EXCEPT ![f] = verdict]
         /\ named' = IF verdict = "misfit" THEN named \cup {f} ELSE named
-        /\ scoped' = IF Mode # "old" /\ verdict = "fits" /\ diffed[f] # 0
+        /\ scoped' = IF Mode # "old" /\ verdict = "fits" /\ diffed[f] \notin {0, Gone}
                      THEN scoped \cup {f}
                      ELSE scoped
     /\ phase' = IF \A g \in Files \ {f} : fit[g] # "unknown" THEN "analysing" ELSE phase
@@ -209,7 +231,7 @@ ShowAtRevision ==
 Undo(f) ==
     /\ phase = "running"
     /\ fit[f] = "fits"
-    /\ diffed[f] # 0
+    /\ diffed[f] \notin {0, Gone}
     /\ f \notin New
     /\ f \notin undone
     /\ undone' = undone \cup {f}
@@ -217,13 +239,16 @@ Undo(f) ==
                    analysedOf, fit, scoped, restored, named>>
 
 \* The earlier tests: a changed test module put back as it was. Now only one that is the
-\* text the changes were taken of; before, any changed one.
+\* text the changes were taken of; before, any changed one, and one outside the package's
+\* directory unchecked.
 Restore(f) ==
     /\ phase = "running"
     /\ diffed[f] # 0 \/ copyOf[f] # 0
     /\ f \notin New
-    /\ fit[f] # "skip"
-    /\ Mode # "now" \/ fit[f] = "fits"
+    /\ ~IsAbsent(f, copyOf[f])
+    /\ IF fit[f] = "skip"
+       THEN Mode # "now" /\ f \in Outside
+       ELSE Mode # "now" \/ fit[f] = "fits"
     /\ f \notin restored
     /\ restored' = restored \cup {f}
     /\ UNCHANGED <<ref, tree, phase, package, pinned, asked, diffs, diffed, copyOf,
@@ -260,13 +285,13 @@ Spec == Init /\ [][Next]_vars
 
 TypeOK ==
     /\ ref \in 1..MaxCommit
-    /\ tree \in [Files -> 0..MaxVersion]
+    /\ tree \in [Files -> 0..Gone]
     /\ package \in 1..Packages
     /\ pinned \in 0..MaxCommit
     /\ asked \subseteq 1..MaxCommit
-    /\ diffed \in [Files -> 0..MaxVersion]
-    /\ copyOf \in [Files -> 0..None]
-    /\ analysedOf \in [Files -> 0..None]
+    /\ diffed \in [Files -> 0..Gone]
+    /\ copyOf \in [Files -> 0..Gone]
+    /\ analysedOf \in [Files -> 0..Gone]
     /\ scoped \subseteq Files
     /\ undone \subseteq Files
     /\ restored \subseteq Files
@@ -293,10 +318,11 @@ ScopeOfDiffedText ==
 \* The earlier tests are put together only of texts the changes were taken of.
 EarlierTestsOfDiffedText == \A f \in restored : copyOf[f] = diffed[f]
 
-\* A file of the copy that differs from REV is analysed as a change of the text it is,
-\* or named; a named one is never also tried undone.
+\* A file of the copy that differs from REV, or that had changed and is gone, is analysed
+\* as a change of the text it is, or named; a named one is never also tried undone.
 NothingSilent ==
     /\ undone \cap named = {}
     /\ Checked => \A f \in Files :
-                    copyOf[f] # 0 => (f \in scoped /\ copyOf[f] = diffed[f]) \/ f \in named
+                    (copyOf[f] # 0 \/ diffed[f] # 0) /\ ~Unused(f) =>
+                        (f \in scoped /\ copyOf[f] = diffed[f]) \/ f \in named
 =============================================================================
