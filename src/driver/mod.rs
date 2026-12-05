@@ -892,8 +892,15 @@ fn run_package_inner(
         .manifest_path
         .parent()
         .expect("manifest has a parent");
+    // What changed since the revision: asked of git once, here, of the files as they are
+    // just before they are copied (formal/tla/SinceDiff.tla).
+    let since = match options.since.as_deref() {
+        Some(revision) => Some(SinceChanges::take(&metadata.workspace_root, revision)?),
+        None => None,
+    };
     let scope = requested_scope(
         options,
+        since.as_ref(),
         &metadata.workspace_root,
         package_orig_dir,
         &package.name,
@@ -944,12 +951,22 @@ fn run_package_inner(
         }
     }
     let paths = source_graph(roots, &copy, |path| state.original(path, &workspace))?;
-    let since_hunks = match options.since.as_deref() {
-        Some(revision) if !options.list && options.shard.is_none() => {
-            scope::hunks(&since_diff(&workspace, revision)?)
-        }
+    let analysed_graph: HashSet<PathBuf> = paths.keys().cloned().collect();
+    let mut since_hunks = match &since {
+        Some(since) if !options.list && options.shard.is_none() => since.hunks.clone(),
         _ => vec![],
     };
+    // A file that was edited between the diff and the copy is not the text its hunks
+    // are of: they are not used on it, and the report says so.
+    let mut since_misfits = misfit_files(&since_hunks, |file| {
+        let path = copy.join(file);
+        if path.is_file() {
+            state.original(&path, &workspace)
+        } else {
+            Ok(None)
+        }
+    })?;
+    since_hunks.retain(|hunk| !since_misfits.contains(&hunk.file));
     let mut curr_test_only_copy_files: HashSet<PathBuf> = HashSet::new();
     let mut rev_test_only_copy_files: HashSet<PathBuf> = HashSet::new();
     let mut raw_included_copy_files: HashSet<PathBuf> = HashSet::new();
@@ -959,13 +976,17 @@ fn run_package_inner(
     let mut earlier_test_modules_valid = true;
     let mut external_unit_tests_changed = false;
     let mut curr_ws_graph_has_unresolvable = false;
-    let mut rev_diff_info: Option<(PathBuf, BTreeMap<String, char>)> = None;
+    let mut rev_diff_info: Option<(PathBuf, BTreeMap<String, char>, BTreeSet<String>)> = None;
 
-    if let Some(revision) = options.since.as_deref()
+    if let Some(since) = &since
         && !options.list
         && options.shard.is_none()
     {
-        let (git_top, diff_statuses, untracked_git_rels) = rev_diff_statuses(&workspace, revision)?;
+        let (git_top, diff_statuses, untracked_git_rels) = (
+            since.git_top.clone(),
+            since.statuses.clone(),
+            since.untracked.clone(),
+        );
         let mut curr_ws_roots: BTreeMap<PathBuf, (bool, bool, Option<PathBuf>)> = BTreeMap::new();
         for owner in &metadata.packages {
             let pkg_copy_dir = owner.manifest_path.parent().and_then(|d| in_copy(d).ok());
@@ -1015,7 +1036,7 @@ fn run_package_inner(
             };
             let val = match diff_statuses.get(&git_rel).copied() {
                 Some('A') => None,
-                Some(_) => git_show_at_rev(&git_top, revision, &git_rel)?,
+                Some(_) => since.text_at_revision(&git_rel)?,
                 None if untracked_git_rels.contains(&git_rel) => None,
                 None => {
                     if copy_path.is_file() {
@@ -1071,9 +1092,7 @@ fn run_package_inner(
                     .map(|p| p.to_string_lossy().replace('\\', "/"))
             });
             let rev_manifest_text = match manifest_git_rel.as_deref() {
-                Some(rel) if diff_statuses.contains_key(rel) => {
-                    git_show_at_rev(&git_top, revision, rel)?
-                }
+                Some(rel) if diff_statuses.contains_key(rel) => since.text_at_revision(rel)?,
                 Some(rel) if !untracked_git_rels.contains(rel) => {
                     fs::read_to_string(&owner.manifest_path).ok()
                 }
@@ -1330,7 +1349,7 @@ fn run_package_inner(
                 earlier_test_modules.push((path, curr_text, rev_text));
             }
         }
-        rev_diff_info = Some((git_top, diff_statuses));
+        rev_diff_info = Some((git_top, diff_statuses, untracked_git_rels));
     }
 
     let mut skipped = vec![];
@@ -1480,11 +1499,17 @@ fn run_package_inner(
                     // A function is in scope by its signature line too.
                     || scope.touches(&relative, site.line, site.line)
             };
-            let of_file: Vec<scope::Hunk> = since_hunks
+            let mut of_file: Vec<scope::Hunk> = since_hunks
                 .iter()
                 .filter(|hunk| hunk.file == relative)
                 .cloned()
                 .collect();
+            // The text that the changes are undone in is this one: it has to be the one
+            // the hunks are of.
+            if !scope::fits(&file.original, &of_file) {
+                since_misfits.insert(relative.replace('\\', "/"));
+                of_file.clear();
+            }
             let changes_count = reverts::changes(&file.original, &of_file).len();
             let mixed_count = reverts::mixed(&file.original, &of_file);
             if !raw_included_copy_files.contains(&file.path)
@@ -1540,6 +1565,66 @@ fn run_package_inner(
                 || tests_changed.iter().any(|(p, _)| *p == f.path)
         });
     }
+    since_hunks.retain(|hunk| !since_misfits.contains(&hunk.file));
+    // No change since the revision is passed over in silence: one that nothing above
+    // accounts for is named, and counted as not evaluated.
+    let mut unevaluated_changes: Vec<UnevaluatedChange> = vec![];
+    if let Some(since) = &since {
+        let mut workspace_files: Option<HashSet<PathBuf>> = None;
+        unevaluated_changes = unattributed_changes(
+            since,
+            package_orig_dir,
+            &|full| {
+                in_copy(full).is_ok_and(|path| {
+                    scope::matches_any_exclude(
+                        &options.exclude_files,
+                        &relative_source(&path, &package_dir).display().to_string(),
+                        Some(&package_dir),
+                        Some(&copy),
+                    )
+                })
+            },
+            &|full| in_copy(full).is_ok_and(|path| analysed_graph.contains(&path)),
+            &mut |full| {
+                if workspace_files.is_none() {
+                    workspace_files =
+                        Some(workspace_source_files(metadata, &in_copy, &copy, |path| {
+                            state.original(path, &workspace)
+                        })?);
+                }
+                Ok(in_copy(full).is_ok_and(|path| {
+                    workspace_files
+                        .as_ref()
+                        .is_some_and(|files| files.contains(&path))
+                }))
+            },
+        )?;
+        unevaluated_changes.extend(since_misfits.iter().map(|file| {
+            UnevaluatedChange {
+                path: file.clone(),
+                why: "edited while the run was starting: its changes since the revision are not \
+                  tried undone; run again"
+                    .to_string(),
+            }
+        }));
+    }
+    for change in &unevaluated_changes {
+        let display = relative_source(&copy.join(&change.path), &package_dir)
+            .display()
+            .to_string();
+        note(&format!("not evaluated: {display}: {}", change.why));
+        skipped.push(report::SkippedSite::new(
+            report::Location {
+                file: display,
+                line: 1,
+                column: 1,
+                ..Default::default()
+            },
+            (1, 1),
+            report::SkipReason::ChangeNotEvaluated,
+            Some(change.why.clone()),
+        ));
+    }
     if !options.list {
         for candidate in witness_candidates.iter().filter(|c| !c.existing) {
             if let Some(file) = files.iter_mut().find(|file| file.path == candidate.file) {
@@ -1584,7 +1669,7 @@ fn run_package_inner(
         .count();
 
     let has_production_changes = match &rev_diff_info {
-        Some((git_top, diff_statuses))
+        Some((git_top, diff_statuses, untracked_git_rels))
             if (!tests_changed.is_empty() || external_unit_tests_changed) && !options.list =>
         {
             let mut ignore_dirs: Vec<&Path> = vec![&work, &metadata.target_directory];
@@ -1597,6 +1682,7 @@ fn run_package_inner(
                 &ignore_dirs,
                 git_top,
                 diff_statuses,
+                untracked_git_rels,
                 &pure_test_only_copy_files,
                 &curr_test_only_copy_files,
                 &rev_test_only_copy_files,
@@ -1604,11 +1690,12 @@ fn run_package_inner(
         }
         _ => true,
     };
-    let unassessed_test_changes: Vec<String> = if let Some(revision) = options.since.as_deref()
+    let unassessed_test_changes: Vec<String> = if let Some(since) = &since
         && !options.list
         && options.shard.is_none()
     {
-        since_changed_files(&workspace, revision)?
+        since
+            .changed_files()
             .into_iter()
             .filter(|f| integration_test_copy_files.contains(&normalize(&copy.join(f))))
             .collect()
@@ -4782,6 +4869,10 @@ fn run_package_inner(
         }
     }
 
+    // A change that nothing accounts for is one that was not evaluated. (A run that ends
+    // before this ran no mutant, and is not a clean one for the skipped entry alone.)
+    report.mutants_not_evaluated += unevaluated_changes.len();
+
     // Each change since the revision, undone: do the tests tell it from what was there?
     if !report.interrupted
         && let Some(revision) = options
@@ -4789,7 +4880,9 @@ fn run_package_inner(
             .as_deref()
             .filter(|_| !options.list && options.shard.is_none())
     {
-        let hunks = scope::hunks(&since_diff(&workspace, revision)?);
+        // The hunks taken when the run started, of the texts read then: not asked again,
+        // whatever was committed or edited since.
+        let hunks = &since_hunks;
         let not_built_changes = std::cell::Cell::new(0usize);
         let changed: Vec<(&SourceFile, Vec<reverts::Change>)> = files
             .iter()
@@ -6814,10 +6907,9 @@ fn workspace_report_prefix(relative: &Path) -> String {
 /// and outside of any. The files of a report are named from the package; this in front
 /// of them names them from the repository, as a code-scanning service wants them.
 fn repository_prefix(dir: &Path) -> String {
-    let shown = Command::new("git")
-        .arg("-C")
-        .arg(dir)
+    let shown = git_index::user_repository(dir)
         .args(["rev-parse", "--show-prefix"])
+        .stdin(Stdio::null())
         .stderr(Stdio::null())
         .output();
     match shown {

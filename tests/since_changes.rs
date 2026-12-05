@@ -1,0 +1,609 @@
+//! `--since REV` never passes over a change in silence: whatever git is configured or told
+//! by the environment, a changed file is analysed, known to be of the tests only, or named
+//! as not evaluated (formal/pict/since_changes.pict, formal/tla/SinceDiff.tla).
+
+mod common;
+
+use std::collections::BTreeSet;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use common::fixture_command;
+use serde_json::Value;
+
+struct Run {
+    code: i32,
+    stdout: String,
+    stderr: String,
+}
+
+fn tmt_with(dir: &Path, args: &[&str], env: &[(&str, &Path)]) -> Run {
+    let mut command = fixture_command(env!("CARGO_BIN_EXE_cargo-tmt"));
+    command.arg(dir).args(args);
+    for (name, value) in env {
+        command.env(name, value);
+    }
+    let output = command.output().unwrap();
+    Run {
+        code: output.status.code().unwrap(),
+        stdout: String::from_utf8(output.stdout).unwrap(),
+        stderr: String::from_utf8(output.stderr).unwrap(),
+    }
+}
+
+fn tmt(dir: &Path, args: &[&str]) -> Run {
+    tmt_with(dir, args, &[])
+}
+
+fn report(run: &Run) -> Value {
+    serde_json::from_str(&run.stdout)
+        .unwrap_or_else(|err| panic!("not JSON ({err}):\n{}\n{}", run.stdout, run.stderr))
+}
+
+fn git(dir: &Path, args: &[&str]) -> String {
+    let output = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "git {args:?} in {}: {}",
+        dir.display(),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8(output.stdout).unwrap().trim().to_string()
+}
+
+fn scratch(name: &str) -> PathBuf {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(name);
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+fn repository(dir: &Path) {
+    fs::create_dir_all(dir).unwrap();
+    git(dir, &["init", "-q"]);
+    git(dir, &["config", "user.name", "Test"]);
+    git(dir, &["config", "user.email", "test@example.com"]);
+}
+
+fn commit_all(dir: &Path, message: &str) {
+    git(dir, &["add", "-A"]);
+    git(dir, &["commit", "-q", "-m", message]);
+}
+
+fn package(dir: &Path, name: &str, lib_rs: &str) {
+    fs::create_dir_all(dir.join("src")).unwrap();
+    fs::write(
+        dir.join("Cargo.toml"),
+        format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2021\"\n"),
+    )
+    .unwrap();
+    fs::write(dir.join(".gitignore"), "target/\nCargo.lock\n*.secret\n").unwrap();
+    fs::write(dir.join("src/lib.rs"), lib_rs).unwrap();
+}
+
+/// A git submodule of `repo` at `path`, from a repository of its own beside it that has
+/// `files` committed.
+fn add_submodule(repo: &Path, origin: &Path, path: &str, files: &[(&str, &str)]) {
+    repository(origin);
+    for (name, text) in files {
+        fs::write(origin.join(name), text).unwrap();
+    }
+    commit_all(origin, "submodule base");
+    git(
+        repo,
+        &[
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "add",
+            "-q",
+            origin.to_str().unwrap(),
+            path,
+        ],
+    );
+}
+
+const UNCHANGED: &str = "pub fn limit(n: u32) -> bool {\n    n > 3\n}\n\npub fn other(n: u32) -> bool {\n    n > 7\n}\n";
+/// Line 2 changed.
+const CHANGED: &str = "pub fn limit(n: u32) -> bool {\n    n > 4\n}\n\npub fn other(n: u32) -> bool {\n    n > 7\n}\n";
+/// Line 6 changed: the file a copy is made of.
+const ORIGIN_CHANGED: &str = "pub fn limit(n: u32) -> bool {\n    n > 3\n}\n\npub fn other(n: u32) -> bool {\n    n > 8\n}\n";
+
+/// The lines of `file` that `--list` proposes mutants on, and the files it names as changes
+/// that were not evaluated.
+fn listed(report: &Value, file: &str) -> (BTreeSet<u64>, Vec<String>) {
+    let lines = report["mutants"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|mutant| mutant["edits"].as_array().unwrap())
+        .filter(|edit| edit["file"] == file)
+        .map(|edit| edit["line"].as_u64().unwrap())
+        .collect();
+    let not_evaluated = report["skipped"]
+        .as_array()
+        .map(|entries| {
+            entries
+                .iter()
+                .filter(|entry| entry["reason"] == "change_not_evaluated")
+                .map(|entry| entry["file"].as_str().unwrap().to_string())
+                .collect()
+        })
+        .unwrap_or_default();
+    (lines, not_evaluated)
+}
+
+#[test]
+fn a_changed_file_is_listed_known_as_tests_or_named_whatever_git_is_told() {
+    let table = include_str!("data/since_changes.pict.tsv");
+    let root = scratch("since-changes-table");
+    let mut rows = 0;
+    for (index, row) in table.lines().skip(1).enumerate() {
+        let fields: Vec<&str> = row.split('\t').collect();
+        let [location, kind, change, git_env, diff_config] = fields.as_slice() else {
+            panic!("invalid PICT row: {row}");
+        };
+        let case = root.join(format!("case-{index}"));
+        let repo = case.join("repo");
+        let in_submodule = *location == "submodule";
+        let attr = if *kind == "test_only" {
+            "#[cfg(test)]\n"
+        } else {
+            ""
+        };
+        let declaration = match *location {
+            "plain" => format!("{attr}mod changed;\n"),
+            "macro_cfg_if" => format!(
+                "cfg_if::cfg_if! {{ if #[cfg({})] {{ mod changed; }} else {{ mod fallback; }} }}\n",
+                if *kind == "test_only" { "test" } else { "unix" }
+            ),
+            "macro_items" => format!("items! {{ {attr}pub mod changed; }}\n"),
+            "macro_rules_expansion" => {
+                "macro_rules! declare { () => { mod changed; }; }\ndeclare!();\n".to_string()
+            }
+            "include" => format!("{attr}include!(\"changed.rs\");\n"),
+            "submodule" => format!("{attr}#[path = \"sub/changed.rs\"]\nmod changed;\n"),
+            "unreferenced" => String::new(),
+            _ => panic!("{row}"),
+        };
+        let origin = if in_submodule {
+            "#[path = \"sub/origin.rs\"]\nmod origin;\n"
+        } else {
+            "mod origin;\n"
+        };
+        repository(&repo);
+        package(
+            &repo,
+            "since-table",
+            &format!("{declaration}{origin}pub fn top() -> bool {{ true }}\n"),
+        );
+        // The directory the changed file is in, and the repository that has it.
+        let (source_dir, owner, file) = if in_submodule {
+            (
+                repo.join("src/sub"),
+                repo.join("src/sub"),
+                "src/sub/changed.rs",
+            )
+        } else {
+            (repo.join("src"), repo.clone(), "src/changed.rs")
+        };
+        let mut base_files = vec![("origin.rs", UNCHANGED)];
+        if *change == "modified" {
+            base_files.push(("changed.rs", UNCHANGED));
+        }
+        if in_submodule {
+            add_submodule(&repo, &case.join("subrepo"), "src/sub", &base_files);
+        } else {
+            for (name, text) in &base_files {
+                fs::write(source_dir.join(name), text).unwrap();
+            }
+        }
+        commit_all(&repo, "base");
+
+        fs::write(source_dir.join("changed.rs"), CHANGED).unwrap();
+        if *change == "copied" {
+            fs::write(source_dir.join("origin.rs"), ORIGIN_CHANGED).unwrap();
+            git(&owner, &["add", "-A"]);
+        }
+        let (key, value) = match *diff_config {
+            "default" => ("diff.renames", "true"),
+            "renames_copies" => ("diff.renames", "copies"),
+            "noprefix" => ("diff.noprefix", "true"),
+            "submodule_diff" => ("diff.submodule", "diff"),
+            "ignore_submodules" => ("diff.ignoreSubmodules", "all"),
+            _ => panic!("{row}"),
+        };
+        git(&repo, &["config", key, value]);
+        if in_submodule {
+            git(&owner, &["config", key, value]);
+        }
+        let elsewhere = case.join("elsewhere");
+        let no_index = case.join("no-such-index");
+        let (other_git_dir, flag, context) =
+            (elsewhere.join(".git"), Path::new("1"), Path::new("-u9"));
+        let env: Vec<(&str, &Path)> = match *git_env {
+            "clean" => vec![],
+            "literal_pathspecs" => vec![("GIT_LITERAL_PATHSPECS", flag)],
+            "glob_pathspecs" => vec![("GIT_GLOB_PATHSPECS", flag)],
+            "icase_pathspecs" => vec![("GIT_ICASE_PATHSPECS", flag)],
+            "git_dir" => {
+                repository(&elsewhere);
+                vec![("GIT_DIR", &other_git_dir), ("GIT_WORK_TREE", &elsewhere)]
+            }
+            "git_index_file" => vec![("GIT_INDEX_FILE", &no_index)],
+            "diff_opts" => vec![("GIT_DIFF_OPTS", context)],
+            _ => panic!("{row}"),
+        };
+
+        let run = tmt_with(
+            &repo,
+            &["--list", "--json", "--quiet", "--since", "HEAD"],
+            &env,
+        );
+        assert_eq!(run.code, 0, "{row}\n{}", run.stderr);
+        let (lines, not_evaluated) = listed(&report(&run), file);
+        let followed = !matches!(*location, "macro_rules_expansion" | "unreferenced");
+        if !followed {
+            // Nothing that can be followed leads to the file: it is named, not dropped.
+            assert_eq!(not_evaluated, [file], "{row}");
+            assert!(lines.is_empty(), "{row}: {lines:?}");
+        } else if *kind == "test_only" {
+            assert!(not_evaluated.is_empty(), "{row}: {not_evaluated:?}");
+            assert!(lines.is_empty(), "{row}: {lines:?}");
+        } else {
+            assert!(not_evaluated.is_empty(), "{row}: {not_evaluated:?}");
+            assert!(lines.contains(&2), "{row}: {lines:?}");
+            if *change == "modified" {
+                // Only the function that changed: no context lines, no other hunks.
+                assert!(lines.iter().all(|line| *line <= 3), "{row}: {lines:?}");
+            } else {
+                // A new file is new in all of its lines, copied from another or not.
+                assert!(lines.contains(&6), "{row}: {lines:?}");
+            }
+        }
+        // The changed line of the file a copy was made of is seen like any other.
+        if *change == "copied" {
+            let origin_file = file.replace("changed.rs", "origin.rs");
+            let (origin_lines, _) = listed(&report(&run), &origin_file);
+            assert!(origin_lines.contains(&6), "{row}: {origin_lines:?}");
+            assert!(!origin_lines.contains(&2), "{row}: {origin_lines:?}");
+        }
+        rows += 1;
+    }
+    assert_eq!(rows, 60);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn a_module_declared_through_a_macro_is_analysed_and_a_file_nothing_leads_to_is_named() {
+    let dir = scratch("since-macro-module");
+    repository(&dir);
+    package(
+        &dir,
+        "since-macro-module",
+        "macro_rules! items { ($($i:item)*) => { $($i)* }; }\n\
+         items! {\n    #[cfg(unix)]\n    mod unix;\n    #[cfg(windows)]\n    mod windows;\n}\n\
+         pub fn top(n: u32) -> bool {\n    unix::limit(n)\n}\n\
+         #[cfg(test)]\nmod tests {\n    #[test]\n    fn t() {\n        assert!(super::top(9));\n        assert!(!super::top(1));\n    }\n}\n",
+    );
+    let limit = "pub fn limit(n: u32) -> bool {\n    n > 3\n}\n";
+    for name in ["unix", "windows", "stray"] {
+        fs::write(dir.join(format!("src/{name}.rs")), limit).unwrap();
+    }
+    // Files of the package directory that are accounted for without being analysed: an
+    // example (another target), an integration test, a crate of its own.
+    fs::create_dir_all(dir.join("examples")).unwrap();
+    fs::create_dir_all(dir.join("tests")).unwrap();
+    fs::create_dir_all(dir.join("nested/src")).unwrap();
+    fs::write(dir.join("examples/demo.rs"), "fn main() {}\n").unwrap();
+    fs::write(dir.join("tests/it.rs"), "#[test]\nfn it() {}\n").unwrap();
+    fs::write(
+        dir.join("nested/Cargo.toml"),
+        "[package]\nname = \"nested\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[workspace]\n",
+    )
+    .unwrap();
+    fs::write(dir.join("nested/src/lib.rs"), limit).unwrap();
+    commit_all(&dir, "base");
+    fs::write(
+        dir.join("examples/demo.rs"),
+        "fn main() {\n    let _ = 1;\n}\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.join("tests/it.rs"),
+        "#[test]\nfn it() {\n    assert!(true);\n}\n",
+    )
+    .unwrap();
+    fs::write(dir.join("nested/src/lib.rs"), limit.replace("> 3", "> 5")).unwrap();
+
+    // Only a file that nothing leads to changed: the run says nothing of the change, and
+    // says so. It is not a clean run.
+    fs::write(dir.join("src/stray.rs"), limit.replace("> 3", "> 4")).unwrap();
+    let run = tmt(&dir, &["--json", "--since", "HEAD"]);
+    let only_stray = report(&run);
+    assert_eq!(run.code, 3, "{only_stray:#}");
+    assert_eq!(only_stray["evaluation"], "no_mutants_executed");
+    assert_eq!(only_stray["skipped"].as_array().unwrap().len(), 1);
+    assert_eq!(only_stray["skipped"][0]["file"], "src/stray.rs");
+    assert_eq!(only_stray["skipped"][0]["reason"], "change_not_evaluated");
+    assert!(
+        run.stderr.contains("not evaluated: src/stray.rs"),
+        "{}",
+        run.stderr
+    );
+    // Asked not to look at it, the user is not told about it.
+    let run = tmt(
+        &dir,
+        &[
+            "--json",
+            "--quiet",
+            "--since",
+            "HEAD",
+            "--exclude-file",
+            "src/stray.rs",
+        ],
+    );
+    let excluded = report(&run);
+    assert_eq!(run.code, 0, "{excluded:#}");
+    assert!(excluded["skipped"].as_array().is_none_or(|s| s.is_empty()));
+
+    // The modules the macro declares changed too. The one this build compiles has its
+    // change tried undone; the other is not built and breaks nothing.
+    for name in ["unix", "windows"] {
+        fs::write(
+            dir.join(format!("src/{name}.rs")),
+            limit.replace("> 3", "> 4"),
+        )
+        .unwrap();
+    }
+    let run = tmt(&dir, &["--json", "--quiet", "--rebuild", "--since", "HEAD"]);
+    let rebuilt = report(&run);
+    assert_eq!(run.code, 2, "{rebuilt:#}\n{}", run.stderr);
+    let undone: Vec<&Value> = rebuilt["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|finding| !finding["change_since"].is_null())
+        .collect();
+    assert_eq!(undone.len(), 1, "{rebuilt:#}");
+    assert_eq!(undone[0]["file"], "src/unix.rs");
+    assert_eq!(undone[0]["line"], 2);
+    assert!(
+        rebuilt["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|finding| finding["file"] != "src/windows.rs"),
+        "{rebuilt:#}"
+    );
+    // Like a module under a `cfg` outside of a macro: nothing reaches its code.
+    assert_eq!(
+        rebuilt["unreached_files"],
+        serde_json::json!(["src/windows.rs"]),
+        "{rebuilt:#}"
+    );
+    let skipped = rebuilt["skipped"].as_array().unwrap();
+    assert!(
+        skipped
+            .iter()
+            .any(|entry| entry["file"] == "src/stray.rs"
+                && entry["reason"] == "change_not_evaluated"),
+        "{rebuilt:#}"
+    );
+    assert_eq!(rebuilt["evaluation"], "partial", "{rebuilt:#}");
+    assert!(rebuilt["mutants_not_evaluated"].as_u64().unwrap() >= 1);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn a_commit_made_while_the_run_goes_on_does_not_change_what_is_undone() {
+    let dir = scratch("since-commit-meanwhile");
+    repository(&dir);
+    // One of the tests commits everything in the user's repository: `HEAD` moves to a
+    // commit that has the change, as when the user commits while waiting for the run.
+    package(
+        &dir,
+        "since-commit-meanwhile",
+        "pub fn limit(n: u32) -> bool {\n    n > 3\n}\n\
+         #[cfg(test)]\nmod tests {\n    #[test]\n    fn checks() {\n        assert!(super::limit(9));\n        assert!(!super::limit(1));\n    }\n\
+         \x20   #[test]\n    fn commits_meanwhile() {\n        if let Some(repo) = std::env::var_os(\"SINCE_MEANWHILE_REPO\") {\n            let _ = std::process::Command::new(\"git\")\n                .arg(\"-C\")\n                .arg(repo)\n                .args([\"commit\", \"-q\", \"-a\", \"-m\", \"meanwhile\"])\n                .output();\n        }\n    }\n}\n",
+    );
+    commit_all(&dir, "base");
+    let base = git(&dir, &["rev-parse", "HEAD"]);
+    let lib = fs::read_to_string(dir.join("src/lib.rs")).unwrap();
+    fs::write(dir.join("src/lib.rs"), lib.replace("n > 3", "n > 4")).unwrap();
+
+    let run = tmt_with(
+        &dir,
+        &["--json", "--quiet", "--rebuild", "--since", "HEAD"],
+        &[("SINCE_MEANWHILE_REPO", &dir)],
+    );
+    let report = report(&run);
+    // The commit was made, and `HEAD` is now the tree with the change in it.
+    assert_ne!(git(&dir, &["rev-parse", "HEAD"]), base, "{}", run.stderr);
+    assert_eq!(git(&dir, &["status", "--porcelain", "src"]), "");
+    // The change is still the one since the `HEAD` of the start.
+    let undone: Vec<&Value> = report["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|finding| !finding["change_since"].is_null())
+        .collect();
+    assert_eq!(undone.len(), 1, "{report:#}\n{}", run.stderr);
+    assert_eq!(undone[0]["file"], "src/lib.rs");
+    assert_eq!(undone[0]["code"], "n > 4");
+    assert_eq!(undone[0]["change_since"], "HEAD");
+    assert_eq!(run.code, 2, "{report:#}");
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn a_revision_that_is_not_one_commit_is_refused_and_never_an_option_to_git() {
+    let dir = scratch("since-refused");
+    repository(&dir);
+    package(
+        &dir,
+        "since-refused",
+        "pub fn limit(n: u32) -> bool {\n    n > 3\n}\n",
+    );
+    commit_all(&dir, "base");
+    fs::write(
+        dir.join("src/lib.rs"),
+        "pub fn limit(n: u32) -> bool {\n    n > 4\n}\n",
+    )
+    .unwrap();
+    commit_all(&dir, "second");
+    let manifest = fs::read_to_string(dir.join("Cargo.toml")).unwrap();
+
+    for refused in [
+        // `git diff --output=FILE` writes (and truncates) a file.
+        "--output=Cargo.toml",
+        "--no-index",
+        // Ranges and exclusions: `git diff` reads them as something else than "since".
+        "HEAD~1..HEAD",
+        "HEAD~1...HEAD",
+        "HEAD...",
+        "^HEAD",
+        // A file, not a state of the files.
+        "HEAD:Cargo.toml",
+        "no-such-revision",
+        "",
+    ] {
+        for list in [&["--list"][..], &[]] {
+            let since = format!("--since={refused}");
+            let mut args = vec!["--json", "--quiet", since.as_str()];
+            args.extend(list);
+            let run = tmt(&dir, &args);
+            assert_eq!(run.code, 1, "{refused}: {}\n{}", run.stdout, run.stderr);
+            assert!(
+                run.stderr.contains("does not name one commit"),
+                "{refused}: {}",
+                run.stderr
+            );
+        }
+        assert_eq!(
+            fs::read_to_string(dir.join("Cargo.toml")).unwrap(),
+            manifest,
+            "{refused}"
+        );
+    }
+
+    // One revision by any name is taken: a commit, a tag of one, a tree.
+    git(&dir, &["tag", "-a", "-m", "tagged", "v1", "HEAD~1"]);
+    let tree = git(&dir, &["rev-parse", "HEAD~1^{tree}"]);
+    for accepted in ["HEAD~1", "v1", tree.as_str(), "HEAD@{0}~1"] {
+        let run = tmt(&dir, &["--list", "--json", "--quiet", "--since", accepted]);
+        assert_eq!(run.code, 0, "{accepted}: {}", run.stderr);
+        let (lines, _) = listed(&report(&run), "src/lib.rs");
+        assert!(lines.contains(&2), "{accepted}: {lines:?}");
+    }
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn inherited_git_variables_do_not_put_ignored_files_into_the_copy() {
+    let root = scratch("since-inherited-git-dir");
+    let dir = root.join("repo");
+    repository(&dir);
+    package(
+        &dir,
+        "since-inherited",
+        "pub fn limit(n: u32) -> bool {\n    n > 3\n}\n",
+    );
+    commit_all(&dir, "base");
+    fs::write(dir.join("local.secret"), "ignored").unwrap();
+    // As inside a hook of another repository, or a linked work tree.
+    let elsewhere = root.join("elsewhere");
+    repository(&elsewhere);
+    let work = root.join("work");
+    let run = tmt_with(
+        &dir,
+        &[
+            "--list",
+            "--json",
+            "--quiet",
+            "--work-dir",
+            work.to_str().unwrap(),
+        ],
+        &[
+            ("GIT_DIR", &elsewhere.join(".git")),
+            ("GIT_WORK_TREE", &elsewhere),
+            ("GIT_INDEX_FILE", &root.join("no-such-index")),
+        ],
+    );
+    assert_eq!(run.code, 0, "{}", run.stderr);
+    assert!(work.join("src/src/lib.rs").is_file());
+    assert!(!work.join("src/local.secret").exists());
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn a_change_in_a_submodule_is_tried_undone_or_named_when_it_cannot_be_read() {
+    let root = scratch("since-submodule");
+    let dir = root.join("repo");
+    repository(&dir);
+    package(
+        &dir,
+        "since-submodule",
+        "#[path = \"sub/changed.rs\"]\nmod changed;\n\
+         pub fn top(n: u32) -> bool {\n    changed::limit(n) || changed::other(n)\n}\n\
+         #[cfg(test)]\nmod tests {\n    #[test]\n    fn t() {\n        assert!(super::top(9));\n        assert!(!super::top(1));\n    }\n}\n",
+    );
+    add_submodule(
+        &dir,
+        &root.join("subrepo"),
+        "src/sub",
+        &[("changed.rs", UNCHANGED)],
+    );
+    commit_all(&dir, "base");
+    let sub = dir.join("src/sub");
+
+    // Nothing changed, in the submodule or outside of it.
+    let run = tmt(&dir, &["--json", "--quiet", "--since", "HEAD"]);
+    let clean = report(&run);
+    assert_eq!(run.code, 0, "{clean:#}\n{}", run.stderr);
+    assert_eq!(clean["sites"], 0, "{clean:#}");
+
+    // A change committed in the submodule, and not yet recorded by the outer repository:
+    // it is a change since the commit the outer `HEAD` records.
+    git(&sub, &["config", "user.name", "Test"]);
+    git(&sub, &["config", "user.email", "test@example.com"]);
+    fs::write(sub.join("changed.rs"), CHANGED).unwrap();
+    commit_all(&sub, "change");
+    let run = tmt(&dir, &["--json", "--quiet", "--rebuild", "--since", "HEAD"]);
+    let rebuilt = report(&run);
+    assert_eq!(run.code, 2, "{rebuilt:#}\n{}", run.stderr);
+    let undone: Vec<&Value> = rebuilt["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|finding| !finding["change_since"].is_null())
+        .collect();
+    assert_eq!(undone.len(), 1, "{rebuilt:#}");
+    assert_eq!(undone[0]["file"], "src/sub/changed.rs");
+    assert_eq!(undone[0]["line"], 2);
+
+    // The commit the outer repository records is not in the submodule (never fetched, or
+    // pruned): what changed since cannot be told, and the report says that.
+    let orphan = git(&sub, &["commit-tree", "-m", "unrelated", "HEAD^{tree}"]);
+    git(&sub, &["update-ref", "HEAD", &orphan]);
+    git(&sub, &["remote", "remove", "origin"]);
+    git(&sub, &["reflog", "expire", "--expire=now", "--all"]);
+    git(&sub, &["gc", "-q", "--prune=now"]);
+    let run = tmt(&dir, &["--list", "--json", "--since", "HEAD"]);
+    let (_, not_evaluated) = listed(&report(&run), "src/sub/changed.rs");
+    assert_eq!(not_evaluated, ["src/sub"], "{}", run.stderr);
+    assert!(
+        run.stderr.contains("not evaluated: src/sub"),
+        "{}",
+        run.stderr
+    );
+    fs::remove_dir_all(root).unwrap();
+}

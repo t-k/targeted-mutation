@@ -539,6 +539,9 @@ pub enum SkipReason {
     RequiresSourceRebuild,
     SourceNotBuilt,
     UnparseableSource,
+    /// Under `--since`: a changed file (or submodule) that no analysis accounts for.
+    /// Always counted in `mutants_not_evaluated`.
+    ChangeNotEvaluated,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]

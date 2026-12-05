@@ -310,7 +310,7 @@ fn with_trailing_comments(text: &str, ranges: Vec<(usize, usize)>) -> Vec<(usize
 /// What a hunk of a file changes.
 enum Kind {
     /// The program: worth trying undone.
-    Program(Change),
+    Program(Box<Change>),
     /// Code of the tests alone.
     Tests,
     /// The program and its tests in lines that cannot be told apart: undone as a whole
@@ -446,9 +446,9 @@ fn classify(current: &str, hunks: &[Hunk], include_subhunks: bool) -> Vec<(Hunk,
             } else {
                 vec![]
             };
-        kind(Kind::Program(whole));
+        kind(Kind::Program(Box::new(whole)));
         for sub in subhunks {
-            kind(Kind::Program(sub));
+            kind(Kind::Program(Box::new(sub)));
         }
     }
     found
@@ -498,7 +498,7 @@ pub(crate) fn changes(current: &str, hunks: &[Hunk]) -> Vec<Change> {
     classify(current, hunks, true)
         .into_iter()
         .filter_map(|(_, kind)| match kind {
-            Kind::Program(change) => Some(change),
+            Kind::Program(change) => Some(*change),
             Kind::Tests | Kind::Mixed | Kind::Nothing => None,
         })
         .collect()
