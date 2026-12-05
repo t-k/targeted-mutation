@@ -97,10 +97,26 @@ fn hash_tree(
     }
 }
 
+fn is_git_ignored(dir: &Path, path: &Path) -> bool {
+    Command::new("git")
+        .args(["check-ignore", "-q", "--"])
+        .arg(path)
+        .current_dir(dir)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
 fn hash_external_dep(hash: &mut Sha256, root: &Path, dir: &Path, visited: &mut BTreeSet<PathBuf>) {
     let Ok(canonical) = dir.canonicalize() else {
         return;
     };
+    // Record the resolved canonical target before cycle/dedup early return so
+    // retargeting a symlink between two already-visited directories still
+    // invalidates the fingerprint.
+    frame(hash, b"ext_dir_target");
+    frame(hash, canonical.as_os_str().as_encoded_bytes());
     if !visited.insert(canonical) {
         return;
     }
@@ -123,6 +139,7 @@ fn hash_external_dep(hash: &mut Sha256, root: &Path, dir: &Path, visited: &mut B
             && path
                 .parent()
                 .is_some_and(|parent| parent.join("package.json").is_file())
+            && is_git_ignored(root, &path)
         {
             continue;
         }

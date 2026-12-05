@@ -869,16 +869,17 @@ pub(super) fn copy_git_visible(
     to: &Path,
     files: Vec<PathBuf>,
     workspace: &Path,
-    skip: &dyn Fn(&Path) -> bool,
+    skip_listed: &dyn Fn(&Path) -> bool,
+    skip_tree: &dyn Fn(&Path) -> bool,
     state: &WorkCopy,
 ) -> Result<usize> {
     let mut copied = 0;
     for relative in files {
         let (src, dst) = (from.join(&relative), to.join(&relative));
-        if skip(&src)
+        if skip_listed(&src)
             || src
                 .ancestors()
-                .any(|a| a != from && a.starts_with(from) && skip(a))
+                .any(|a| a != from && a.starts_with(from) && skip_listed(a))
         {
             continue;
         }
@@ -891,12 +892,20 @@ pub(super) fn copy_git_visible(
         if kind.is_dir() {
             match git_visible_files(&src)? {
                 Some(inner) => {
-                    copied += copy_git_visible(&src, &dst, inner, workspace, skip, state)?
+                    copied += copy_git_visible(
+                        &src,
+                        &dst,
+                        inner,
+                        workspace,
+                        skip_listed,
+                        skip_tree,
+                        state,
+                    )?
                 }
-                None => copy_tree(&src, &dst, workspace, skip, state)?,
+                None => copy_tree(&src, &dst, workspace, skip_tree, state)?,
             }
         } else {
-            copy_entry(&src, &dst, workspace, skip, state)?;
+            copy_entry(&src, &dst, workspace, skip_tree, state)?;
             copied += 1;
         }
     }

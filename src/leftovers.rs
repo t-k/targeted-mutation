@@ -338,10 +338,6 @@ fn should_fallback_from_waitid_pidfd(errno: Option<i32>) -> bool {
     errno == Some(22 /* EINVAL */)
 }
 
-/// Reaps a single stopped orphan without ever touching active sibling runner children.
-/// On Linux with a pinned `pidfd`, uses `waitid(P_PIDFD, ...)` to prevent PID-reuse races.
-/// Otherwise synchronizes with `STARTING` + `ACTIVE_CHILDREN` + `start_token` before `waitpid`.
-#[cfg(unix)]
 /// Non-blocking `waitid(idtype, id, &mut info, options)` shared across the crate so
 /// there is a single `extern "C"` declaration (avoiding `clashing_extern_declarations`).
 /// Returns `Ok(true)` when the kernel reports an exited child (`si_signo != 0`),
@@ -383,6 +379,10 @@ pub(crate) fn waitid_exited(
     }
 }
 
+/// Reaps a single stopped orphan without ever touching active sibling runner children.
+/// On Linux with a pinned `pidfd`, uses `waitid(P_PIDFD, ...)` to prevent PID-reuse races.
+/// Otherwise synchronizes with `STARTING` + `ACTIVE_CHILDREN` + `start_token` before `waitpid`.
+#[cfg(unix)]
 fn reap_target(target: &StoppedTarget) -> bool {
     #[cfg(target_os = "linux")]
     if let Some(pidfd) = &target.pidfd {

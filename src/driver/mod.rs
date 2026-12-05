@@ -6182,6 +6182,7 @@ fn prepare_work_copy(
                     files,
                     &workspace,
                     &fixture_forbidden,
+                    &skip,
                     &state,
                 )?;
                 note(&format!(

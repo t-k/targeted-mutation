@@ -4313,15 +4313,19 @@ fn repair_cache_fingerprint_hashes_nested_target_and_node_modules_in_external_de
 
     let fp0 = fp();
 
-    // Editing cached build output (CACHEDIR.TAG) or JS node_modules should NOT change fingerprint.
+    // Editing cached build output (CACHEDIR.TAG) should NOT change fingerprint.
     fs::write(ext.join("cached-target/build.log"), "changed\n").unwrap();
-    fs::write(ext.join("web/node_modules/pkg.js"), "v2\n").unwrap();
     assert_eq!(fp0, fp());
+
+    // Without gitignore, web/node_modules/pkg.js IS hashed (tracked Rust sources beside package.json are not dropped).
+    fs::write(ext.join("web/node_modules/pkg.js"), "v2\n").unwrap();
+    let fp_nm = fp();
+    assert_ne!(fp0, fp_nm);
 
     // Editing ext/target/lib.rs (no CACHEDIR.TAG) MUST change fingerprint.
     fs::write(ext.join("target/lib.rs"), "pub fn t() -> i32 { 2 }\n").unwrap();
     let fp_root_target = fp();
-    assert_ne!(fp0, fp_root_target);
+    assert_ne!(fp_nm, fp_root_target);
 
     // Editing ext/src/target/api.rs MUST change fingerprint.
     fs::write(ext.join("src/target/api.rs"), "pub fn v() -> i32 { 2 }\n").unwrap();
@@ -4342,7 +4346,8 @@ fn repair_cache_fingerprint_hashes_nested_target_and_node_modules_in_external_de
     let fp3 = fp();
     assert_ne!(fp2, fp3);
 
-    // Editing a file behind a symlinked directory inside an external dep MUST change fingerprint.
+    // Editing a file behind a symlinked directory AND retargeting a symlink between
+    // two already-visited directories MUST both change fingerprint.
     #[cfg(unix)]
     {
         fs::write(
@@ -4352,6 +4357,18 @@ fn repair_cache_fingerprint_hashes_nested_target_and_node_modules_in_external_de
         .unwrap();
         let fp4 = fp();
         assert_ne!(fp3, fp4);
+
+        fs::create_dir_all(ext.join("a_dir")).unwrap();
+        fs::create_dir_all(ext.join("b_dir")).unwrap();
+        fs::write(ext.join("a_dir/x.rs"), "pub fn x() {}\n").unwrap();
+        fs::write(ext.join("b_dir/y.rs"), "pub fn y() {}\n").unwrap();
+        let z_link = ext.join("z_link");
+        std::os::unix::fs::symlink(ext.join("a_dir"), &z_link).unwrap();
+        let fp_a = fp();
+        fs::remove_file(&z_link).unwrap();
+        std::os::unix::fs::symlink(ext.join("b_dir"), &z_link).unwrap();
+        let fp_b = fp();
+        assert_ne!(fp_a, fp_b);
     }
 
     let _ = fs::remove_dir_all(&root);
@@ -4398,13 +4415,17 @@ fn try_reap_child_cleans_descendant_in_group_before_reaping() {
     // Check `ps -o state=` rather than `kill -0` so unreaped zombies in containers
     // without an eager PID 1 reaper are not misclassified as still running.
     let is_running = |pid: u32| -> bool {
-        let Ok(out) = Command::new("ps")
+        let out = Command::new("ps")
             .args(["-o", "state=", "-p", &pid.to_string()])
             .output()
-        else {
-            return false;
-        };
+            .expect("ps must be executable to verify descendant termination");
         if !out.status.success() {
+            // `ps -p <pid>` exits non-zero when the PID no longer exists.
+            assert!(
+                out.stdout.is_empty(),
+                "unexpected ps failure output: {}",
+                String::from_utf8_lossy(&out.stdout)
+            );
             return false;
         }
         let state = String::from_utf8_lossy(&out.stdout);

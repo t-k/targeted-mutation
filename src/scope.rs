@@ -488,18 +488,30 @@ pub fn matches_exclude_pattern(
         && !std::path::Path::new(&pat_norm).is_absolute()
     {
         let has_parent_ref = pat_norm.split('/').any(|seg| seg == "..");
-        let literal_exists = if !has_parent_ref {
-            std::fs::symlink_metadata(dir.join(&pat_norm)).is_ok()
+        let literal_canonical = if !has_parent_ref {
+            std::fs::symlink_metadata(dir.join(&pat_norm))
+                .ok()
+                .map(|_| std::fs::canonicalize(dir.join(&pat_norm)).ok())
         } else if let Some(root) = allowed_root {
             std::fs::canonicalize(dir.join(&pat_norm))
                 .ok()
                 .zip(std::fs::canonicalize(root).ok())
-                .is_some_and(|(target, root)| target.starts_with(&root))
+                .filter(|(target, root)| target.starts_with(root))
+                .map(|(target, _)| Some(target))
         } else {
-            false
+            None
         };
-        if literal_exists {
-            return normalize_glob_path(path) == pat_norm;
+        if let Some(target_canon) = literal_canonical {
+            let path_norm = normalize_glob_path(path);
+            if path_norm == pat_norm {
+                return true;
+            }
+            if let (Some(pat_canon), Ok(cand_canon)) =
+                (target_canon, std::fs::canonicalize(dir.join(&path_norm)))
+            {
+                return cand_canon == pat_canon;
+            }
+            return false;
         }
     }
     matches_glob(pattern, path)
@@ -1220,6 +1232,12 @@ diff --git a/src/a.rs b/src/a.rs
         std::fs::create_dir_all(&sub).unwrap();
         assert!(matches_any_exclude(
             &["../src/rule?.rs".to_string()],
+            "../src/rule?.rs",
+            Some(&sub),
+            Some(&dir)
+        ));
+        assert!(matches_any_exclude(
+            &["../src/./rule?.rs".to_string()],
             "../src/rule?.rs",
             Some(&sub),
             Some(&dir)
