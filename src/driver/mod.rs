@@ -1070,6 +1070,7 @@ fn run_package_inner(
         _ => vec![],
     };
     let mut tests_changed: Vec<(PathBuf, Vec<scope::Hunk>)> = vec![];
+    let mut pure_test_only_copy_files: HashSet<PathBuf> = HashSet::new();
     let mut saw_skipped_test_hunks = false;
     // Files with a change that is tried undone: they are looked at even with no site.
     let mut undo_paths: HashSet<PathBuf> = HashSet::new();
@@ -1095,8 +1096,12 @@ fn run_package_inner(
                 .cloned()
                 .collect();
             let changes_count = reverts::changes(&file.original, &of_file).len();
+            let mixed_count = reverts::mixed(&file.original, &of_file);
+            if !of_file.is_empty() && changes_count == 0 && mixed_count == 0 {
+                pure_test_only_copy_files.insert(file.path.clone());
+            }
             if options.rebuild || options.source_only {
-                if changes_count > 0 || reverts::mixed(&file.original, &of_file) > 0 {
+                if changes_count > 0 || mixed_count > 0 {
                     undo_paths.insert(file.path.clone());
                 }
             } else {
@@ -1178,11 +1183,8 @@ fn run_package_inner(
         .filter(|candidate| !candidate.existing)
         .count();
 
-    let unassessed_test_changes: Vec<String> = if let Some(revision) = options.since.as_deref()
-        && !options.list
-        && options.weakened_tests
-    {
-        let integration_prefixes: Vec<String> = test_packages
+    let integration_prefixes: Vec<String> = if options.since.is_some() && !options.list {
+        test_packages
             .iter()
             .flat_map(|pkg| {
                 let pkg_dir = pkg.manifest_path.parent().unwrap_or(&workspace);
@@ -1214,7 +1216,24 @@ fn run_package_inner(
                 });
                 pkg_tests_dir.into_iter().chain(explicit_targets)
             })
-            .collect();
+            .collect()
+    } else {
+        vec![]
+    };
+    let has_production_changes = match options.since.as_deref() {
+        Some(revision) if !tests_changed.is_empty() && !options.list => has_non_test_changes_since(
+            &workspace,
+            &copy,
+            revision,
+            &pure_test_only_copy_files,
+            &integration_prefixes,
+        )?,
+        _ => true,
+    };
+    let unassessed_test_changes: Vec<String> = if let Some(revision) = options.since.as_deref()
+        && !options.list
+        && options.weakened_tests
+    {
         let is_integration_test = |ws_rel: &str| {
             ws_rel.ends_with(".rs")
                 && integration_prefixes.iter().any(|prefix| {
@@ -2761,19 +2780,584 @@ fn run_package_inner(
             });
         }
     }
-    session.note(&format!(
-        "running {} mutants on {} thread(s)",
-        jobs.len(),
-        options.jobs.max(1)
-    ));
-    let probe_checkpoint = probe_phase("probe", &jobs)?;
-    let mut results =
-        session.run_jobs(&jobs, options.jobs, "mutants", probe_checkpoint.as_ref())?;
-    if crate::interrupt::is_interrupted() {
-        report.interrupted = true;
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum EarlierVerdict {
+        Killed,
+        Survived,
+        Unknown,
     }
-    for result in &results {
-        report.timeout_rechecks.include(result);
+    let mut earlier_verdict: BTreeMap<usize, EarlierVerdict> = BTreeMap::new();
+    let mut skipped_beyond_jobs: HashSet<usize> = HashSet::new();
+    let mut weakened_skip_reason: Option<report::WeakenedSkipReason> = None;
+    let mut compared_earlier_jobs: HashSet<usize> = HashSet::new();
+
+    let scoped_indices: Vec<usize> = (0..jobs.len())
+        .filter(|&j| !beyond.contains(&jobs[j].site))
+        .collect();
+    let mut redundant_beyond_jobs: HashSet<usize> = HashSet::new();
+    let mut beyond_order: Vec<usize> = Vec::new();
+    {
+        let mut seen_beyond = HashSet::new();
+        for item in site_work.iter().filter(|w| beyond.contains(&w.site.id)) {
+            for (_, confirm, _) in &item.gaps {
+                for &j in confirm {
+                    if seen_beyond.insert(j) {
+                        beyond_order.push(j);
+                    }
+                }
+            }
+        }
+        for item in site_work.iter().filter(|w| beyond.contains(&w.site.id)) {
+            for &(m, j) in &item.runs {
+                if m == Mutation::LogicSwap && item.redundant_logic_swap {
+                    redundant_beyond_jobs.insert(j);
+                } else if seen_beyond.insert(j) {
+                    beyond_order.push(j);
+                }
+            }
+        }
+        for (j, job) in jobs.iter().enumerate() {
+            if beyond.contains(&job.site) && seen_beyond.insert(j) {
+                beyond_order.push(j);
+            }
+        }
+    }
+    let has_predicted_beyond_gap = site_work
+        .iter()
+        .any(|w| beyond.contains(&w.site.id) && w.gaps.iter().any(|(_, c, _)| !c.is_empty()));
+
+    let suffix_for = |file: &SourceFile| {
+        if file.path == root_file {
+            root_suffix.as_str()
+        } else {
+            ""
+        }
+    };
+    let build_earlier_sources = || -> Option<Vec<(&SourceFile, String)>> {
+        tests_changed
+            .iter()
+            .map(|(path, hunks)| {
+                let file = files.iter().find(|file| file.path == *path)?;
+                let mut orig_places: Vec<((usize, usize), &str)> = hunks
+                    .iter()
+                    .map(|hunk| (scope::range_of(&file.original, hunk), hunk.old.as_str()))
+                    .collect();
+                orig_places.sort_by_key(|((from, _), _)| std::cmp::Reverse(*from));
+                let mut orig_restored = file.original.clone();
+                for ((from, to), old) in orig_places {
+                    if from > to || to > orig_restored.len() {
+                        return None;
+                    }
+                    orig_restored.replace_range(from..to, old);
+                }
+                instrument::parse_source(&orig_restored).ok()?;
+
+                let rendered = file.rendered.as_ref()?;
+                let mut places = hunks
+                    .iter()
+                    .map(|hunk| {
+                        let (from, to) = scope::range_of(&file.original, hunk);
+                        Some((rendered.copied(from, to)?, hunk.old.as_str()))
+                    })
+                    .collect::<Option<Vec<_>>>()?;
+                places.sort_by_key(|((from, _), _)| std::cmp::Reverse(*from));
+                let mut text = rendered.text.clone();
+                for ((from, to), old) in places {
+                    text.replace_range(from..to, old);
+                }
+                Some((file, text))
+            })
+            .collect()
+    };
+
+    let build_earlier_session = |build_out: &std::process::Output| -> Result<Session> {
+        let names: Vec<&str> = test_packages.iter().map(|p| p.name.as_str()).collect();
+        let earlier_built = parse_build_output(&String::from_utf8_lossy(&build_out.stdout), &names);
+        let default_baseline = session
+            .binaries
+            .iter()
+            .map(|b| b.baseline)
+            .max()
+            .unwrap_or(Duration::from_secs(5));
+        let default_traced = session
+            .binaries
+            .iter()
+            .map(|b| b.traced)
+            .max()
+            .unwrap_or(default_baseline);
+        let mut earlier_binaries = Vec::new();
+        if selection.enabled() {
+            for (name, exe, owner, kind) in earlier_built.test_binaries {
+                if !artifact_target_selected(&name, &kind, selection) {
+                    continue;
+                }
+                let Some(owner_package) = test_packages.iter().find(|p| p.name == owner) else {
+                    continue;
+                };
+                let cwd = in_copy(
+                    owner_package
+                        .manifest_path
+                        .parent()
+                        .expect("manifest has a parent"),
+                )?;
+                let all = list_tests(&exe, &cwd, &work, false, true, work_lock.as_deref())?;
+                let ignored = list_tests(&exe, &cwd, &work, true, true, work_lock.as_deref())?;
+                for test in all {
+                    let was_ignored = ignored.contains(&test);
+                    if !selection.matches_test(&test, was_ignored) {
+                        continue;
+                    }
+                    let full_name = format!("{owner}::{}::{name}::{test}", kind.join("+"));
+                    let matched_curr = session.binaries.iter().find(|b| b.name == full_name);
+                    earlier_binaries.push(TestBinary {
+                        name: full_name,
+                        cwd: cwd.clone(),
+                        marks: marks.clone(),
+                        git_ceiling: work.clone(),
+                        work_lock: work_lock.clone(),
+                        tests: BTreeSet::new(),
+                        runner: Runner::Isolated {
+                            exe: exe.clone(),
+                            test,
+                            ignored: was_ignored,
+                            wrapper: wrapper.clone(),
+                        },
+                        baseline: matched_curr.map_or(default_baseline, |b| b.baseline),
+                        untraced_baseline: matched_curr.and_then(|b| b.untraced_baseline),
+                        timeout_diagnostic: std::sync::Once::new(),
+                        traced: matched_curr.map_or(default_traced, |b| b.traced),
+                        timeout: options.timeout_seconds.map(Duration::from_secs),
+                        wrapper_grace: options.wrapper_grace,
+                        wrapper_grace_counter: wrapper_grace_counter.clone(),
+                        report_slow: options.progress,
+                        disable_proptest_persistence,
+                        filtered_timings: Default::default(),
+                        trace: Trace::default(),
+                        effects_baseline: std::sync::OnceLock::new(),
+                    });
+                }
+            }
+        } else {
+            for (name, exe, owner, _) in earlier_built.test_binaries {
+                let bin_name = if owner == package.name {
+                    name
+                } else {
+                    format!("{owner}::{name}")
+                };
+                let all = list_tests(
+                    &exe,
+                    &session.package_dir,
+                    &work,
+                    false,
+                    false,
+                    work_lock.as_deref(),
+                )
+                .unwrap_or_default();
+                let ignored = list_tests(
+                    &exe,
+                    &session.package_dir,
+                    &work,
+                    true,
+                    false,
+                    work_lock.as_deref(),
+                )
+                .unwrap_or_default();
+                let known_tests: BTreeSet<String> = all.difference(&ignored).cloned().collect();
+                if let Some(curr) = session.binaries.iter().find(|b| b.name == bin_name) {
+                    let mut cloned = curr.with_executable(exe);
+                    cloned.tests = known_tests;
+                    earlier_binaries.push(cloned);
+                } else if let Some(owner_pkg) = test_packages.iter().find(|p| p.name == owner) {
+                    let cwd = in_copy(
+                        owner_pkg
+                            .manifest_path
+                            .parent()
+                            .expect("manifest has a parent"),
+                    )?;
+                    earlier_binaries.push(TestBinary {
+                        name: bin_name,
+                        cwd,
+                        marks: marks.clone(),
+                        git_ceiling: work.clone(),
+                        work_lock: work_lock.clone(),
+                        tests: known_tests,
+                        runner: Runner::Exe(exe),
+                        baseline: default_baseline,
+                        untraced_baseline: None,
+                        timeout_diagnostic: std::sync::Once::new(),
+                        traced: default_traced,
+                        timeout: options.timeout_seconds.map(Duration::from_secs),
+                        wrapper_grace: options.wrapper_grace,
+                        wrapper_grace_counter: wrapper_grace_counter.clone(),
+                        report_slow: options.progress,
+                        disable_proptest_persistence,
+                        filtered_timings: Default::default(),
+                        trace: Trace::default(),
+                        effects_baseline: std::sync::OnceLock::new(),
+                    });
+                }
+            }
+        }
+        for bin in &session.binaries {
+            if matches!(bin.runner, Runner::Doc { .. }) {
+                earlier_binaries.push(bin.with_executable(PathBuf::new()));
+            }
+        }
+        Ok(Session {
+            progress: options.progress,
+            serial_timeout_rechecks: options.serial_timeout_rechecks,
+            package_dir: session.package_dir.clone(),
+            binaries: earlier_binaries,
+        })
+    };
+
+    let restore_current_after_earlier =
+        |earlier: &[(&SourceFile, String)], report_interrupted: &mut bool| -> Result<()> {
+            for (file, _) in earlier {
+                let rendered = file.rendered.as_ref().expect("rendered before building");
+                state.write(
+                    &file.path,
+                    &format!("{}{}", rendered.text, suffix_for(file)),
+                )?;
+            }
+            if !crate::interrupt::is_interrupted() {
+                match cargo_build() {
+                    Ok(output) if output.status.success() => {}
+                    Ok(_) => {
+                        bail!("the crate does not build once its tests are put back as they are");
+                    }
+                    Err(err)
+                        if crate::interrupt::is_interrupted()
+                            || crate::interrupt::is_interrupted_err(&err) =>
+                    {
+                        *report_interrupted = true;
+                        for bin in &session.binaries {
+                            if let Some(exe) = bin.runner.executable() {
+                                let _ = fs::remove_file(exe);
+                            }
+                        }
+                    }
+                    Err(err) => return Err(err),
+                }
+            } else {
+                *report_interrupted = true;
+                for bin in &session.binaries {
+                    if let Some(exe) = bin.runner.executable() {
+                        let _ = fs::remove_file(exe);
+                    }
+                }
+            }
+            Ok(())
+        };
+
+    let mut results: Vec<JobResult> = (0..jobs.len())
+        .map(|_| JobResult::not_evaluated())
+        .collect();
+    let mut beyond_slots: Vec<Option<JobResult>> = vec![None; beyond_order.len()];
+
+    if beyond_order.is_empty() {
+        session.note(&format!(
+            "running {} mutants on {} thread(s)",
+            jobs.len(),
+            options.jobs.max(1)
+        ));
+        let probe_checkpoint = probe_phase("probe", &jobs)?;
+        results = session.run_jobs(&jobs, options.jobs, "mutants", probe_checkpoint.as_ref())?;
+        if crate::interrupt::is_interrupted() {
+            report.interrupted = true;
+        }
+        for result in &results {
+            report.timeout_rechecks.include(result);
+        }
+    } else {
+        let rev_short = report::short_revision(options.since.as_deref().unwrap_or_default());
+        session.note(&format!(
+            "checking {} scoped + {} unchanged mutants for weakened tests since {rev_short} (pass --no-weakened-tests to check changed lines only)",
+            scoped_indices.len(),
+            beyond_order.len(),
+        ));
+        if !scoped_indices.is_empty() {
+            let scoped_jobs: Vec<Job> = scoped_indices
+                .iter()
+                .map(|&j| Job {
+                    site: jobs[j].site,
+                    mutation: jobs[j].mutation,
+                    tests: jobs[j].tests.clone(),
+                })
+                .collect();
+            let scoped_cp = probe_phase("probe", &scoped_jobs)?;
+            let scoped_results = session.run_jobs(
+                &scoped_jobs,
+                options.jobs,
+                "scoped mutants",
+                scoped_cp.as_ref(),
+            )?;
+            for (&orig_idx, res) in scoped_indices.iter().zip(scoped_results) {
+                report.timeout_rechecks.include(&res);
+                results[orig_idx] = res;
+            }
+        }
+        if crate::interrupt::is_interrupted() {
+            report.interrupted = true;
+        }
+
+        if !report.interrupted {
+            let earlier_opt = build_earlier_sources();
+            if earlier_opt.is_none() {
+                session.note(
+                    "not all changed test files could be restored as they were: skipping weakened-test checks",
+                );
+                weakened_skip_reason = Some(if has_production_changes {
+                    report::WeakenedSkipReason::IncompatiblePreviousTests
+                } else {
+                    report::WeakenedSkipReason::PreviousTestsFailed
+                });
+                skipped_beyond_jobs.extend(beyond_order.iter().copied());
+            } else if let Some(earlier) = earlier_opt {
+                let beyond_jobs: Vec<Job> = beyond_order
+                    .iter()
+                    .map(|&j| Job {
+                        site: jobs[j].site,
+                        mutation: jobs[j].mutation,
+                        tests: jobs[j].tests.clone(),
+                    })
+                    .collect();
+                let beyond_cp = probe_phase("probe_beyond", &beyond_jobs)?;
+                let can_preserve_binaries = options.audit.is_none()
+                    && session
+                        .binaries
+                        .iter()
+                        .all(|b| b.runner.executable().is_some());
+
+                if !can_preserve_binaries {
+                    session.run_jobs_resumable(
+                        &beyond_jobs,
+                        &mut beyond_slots,
+                        options.jobs,
+                        "weakened-test checks",
+                        beyond_cp.as_ref(),
+                        false,
+                    )?;
+                    if crate::interrupt::is_interrupted() {
+                        report.interrupted = true;
+                    }
+                } else {
+                    // Run 1 predicted-gap canary serially first when available so `-j N` does
+                    // not waste parallel runs if old tests are incompatible.
+                    if has_predicted_beyond_gap {
+                        let mut canary_slot = vec![None];
+                        session.run_jobs_resumable(
+                            &beyond_jobs[..1],
+                            &mut canary_slot,
+                            1,
+                            "weakened-test checks",
+                            beyond_cp.as_ref(),
+                            true,
+                        )?;
+                        beyond_slots[0] = canary_slot.into_iter().next().flatten();
+                        if crate::interrupt::is_interrupted() {
+                            report.interrupted = true;
+                        }
+                    }
+                    let has_asked_survivor = |slots: &[Option<JobResult>]| {
+                        slots.iter().enumerate().any(|(pos, slot)| {
+                            !redundant_beyond_jobs.contains(&beyond_order[pos])
+                                && slot.as_ref().is_some_and(|r| {
+                                    !r.unable && !r.unconfirmed_timeout && r.survived.is_some()
+                                })
+                        })
+                    };
+                    if !report.interrupted && !has_asked_survivor(&beyond_slots) {
+                        session.run_jobs_resumable(
+                            &beyond_jobs,
+                            &mut beyond_slots,
+                            options.jobs,
+                            "weakened-test checks",
+                            beyond_cp.as_ref(),
+                            true,
+                        )?;
+                        if crate::interrupt::is_interrupted() {
+                            report.interrupted = true;
+                        }
+                    }
+
+                    if !report.interrupted && has_asked_survivor(&beyond_slots) {
+                        let need_saved_current = beyond_slots.iter().any(Option::is_none);
+                        let mut saved_map: BTreeMap<PathBuf, Arc<SavedExecutable>> =
+                            BTreeMap::new();
+                        let preserved_session = if need_saved_current {
+                            for bin in &session.binaries {
+                                if let Some(exe) = bin.runner.executable()
+                                    && !saved_map.contains_key(exe)
+                                {
+                                    saved_map.insert(
+                                        exe.to_path_buf(),
+                                        Arc::new(SavedExecutable::copy_from(exe)?),
+                                    );
+                                }
+                            }
+                            Some(Session {
+                                progress: options.progress,
+                                serial_timeout_rechecks: options.serial_timeout_rechecks,
+                                package_dir: session.package_dir.clone(),
+                                binaries: session
+                                    .binaries
+                                    .iter()
+                                    .map(|b| {
+                                        let exe =
+                                            b.runner.executable().expect("checked executable");
+                                        b.with_executable(saved_map[exe].path.clone())
+                                    })
+                                    .collect(),
+                            })
+                        } else {
+                            None
+                        };
+
+                        let precheck_and_compare = (|| -> Result<()> {
+                            for (file, text) in &earlier {
+                                state.write(&file.path, &format!("{text}{}", suffix_for(file)))?;
+                            }
+                            let build_out = cargo_build()?;
+                            if !build_out.status.success() {
+                                session.note(
+                                    "the tests as they were do not build with the code as it is: skipping weakened-test checks",
+                                );
+                                weakened_skip_reason = Some(if has_production_changes {
+                                    report::WeakenedSkipReason::IncompatiblePreviousTests
+                                } else {
+                                    report::WeakenedSkipReason::PreviousTestsFailed
+                                });
+                                return Ok(());
+                            }
+                            let earlier_session = build_earlier_session(&build_out)?;
+                            if earlier_session.binaries.is_empty() && selection.is_narrowing() {
+                                session.note(
+                                    "no earlier tests matched the requested test selection: skipping weakened-test checks",
+                                );
+                                weakened_skip_reason =
+                                    Some(report::WeakenedSkipReason::IncompatiblePreviousTests);
+                                return Ok(());
+                            }
+                            let all_earlier: Vec<&TestBinary> =
+                                earlier_session.binaries.iter().collect();
+                            let base_outcome = run_source_tests(&all_earlier)?;
+                            if base_outcome != Outcome::Pass {
+                                session.note(
+                                    "the tests as they were fail on the code as it is: skipping weakened-test checks",
+                                );
+                                weakened_skip_reason = Some(match base_outcome {
+                                    Outcome::Fail if has_production_changes => {
+                                        report::WeakenedSkipReason::IncompatiblePreviousTests
+                                    }
+                                    Outcome::Fail => {
+                                        report::WeakenedSkipReason::PreviousTestsFailed
+                                    }
+                                    Outcome::Timeout => {
+                                        report::WeakenedSkipReason::PreviousTestsTimedOut
+                                    }
+                                    Outcome::Unable | Outcome::Pass => {
+                                        report::WeakenedSkipReason::PreviousTestsUnable
+                                    }
+                                });
+                                return Ok(());
+                            }
+
+                            // Earlier tests built and passed baseline! Finish any remaining
+                            // `beyond` jobs against the preserved current binaries.
+                            if let Some(curr_session) = &preserved_session {
+                                curr_session.run_jobs_resumable(
+                                    &beyond_jobs,
+                                    &mut beyond_slots,
+                                    options.jobs,
+                                    "weakened-test checks",
+                                    beyond_cp.as_ref(),
+                                    false,
+                                )?;
+                            }
+                            if crate::interrupt::is_interrupted() {
+                                report.interrupted = true;
+                                return Ok(());
+                            }
+
+                            let asked_positions: Vec<usize> = (0..beyond_order.len())
+                                .filter(|&pos| {
+                                    let orig = beyond_order[pos];
+                                    !redundant_beyond_jobs.contains(&orig)
+                                        && beyond_slots[pos]
+                                            .as_ref()
+                                            .is_some_and(|r| r.survived.is_some())
+                                })
+                                .collect();
+                            session.note(&format!(
+                                "running {} surviving mutants against the tests as they were at {rev_short}",
+                                asked_positions.len()
+                            ));
+                            let against_all: Vec<Job> = asked_positions
+                                .iter()
+                                .map(|&pos| {
+                                    let orig = beyond_order[pos];
+                                    Job {
+                                        site: jobs[orig].site,
+                                        mutation: jobs[orig].mutation,
+                                        tests: (0..earlier_session.binaries.len())
+                                            .map(|bin| (bin, None))
+                                            .collect(),
+                                    }
+                                })
+                                .collect();
+                            let again = earlier_session.run_jobs(
+                                &against_all,
+                                options.jobs,
+                                "mutants, earlier tests",
+                                None,
+                            )?;
+                            for (&pos, res) in asked_positions.iter().zip(again) {
+                                let orig = beyond_order[pos];
+                                let verdict = if res.unable || res.unconfirmed_timeout {
+                                    EarlierVerdict::Unknown
+                                } else if res.survived.is_none() {
+                                    compared_earlier_jobs.insert(orig);
+                                    EarlierVerdict::Killed
+                                } else {
+                                    compared_earlier_jobs.insert(orig);
+                                    EarlierVerdict::Survived
+                                };
+                                earlier_verdict.insert(orig, verdict);
+                            }
+                            if crate::interrupt::is_interrupted() {
+                                report.interrupted = true;
+                            }
+                            Ok(())
+                        })();
+
+                        drop(preserved_session);
+                        drop(saved_map);
+                        restore_current_after_earlier(&earlier, &mut report.interrupted)?;
+                        match precheck_and_compare {
+                            Ok(()) => {}
+                            Err(err)
+                                if crate::interrupt::is_interrupted()
+                                    || crate::interrupt::is_interrupted_err(&err) =>
+                            {
+                                report.interrupted = true;
+                            }
+                            Err(err) => return Err(err),
+                        }
+                    }
+                }
+
+                for (pos, slot) in beyond_slots.iter().enumerate() {
+                    let orig = beyond_order[pos];
+                    if let Some(res) = slot {
+                        report.timeout_rechecks.include(res);
+                        results[orig] = res.clone();
+                    } else if !report.interrupted {
+                        skipped_beyond_jobs.insert(orig);
+                    }
+                }
+            }
+        }
     }
 
     // 6b. On request, check what the run rests on: that the tests chosen for a mutant
@@ -2804,173 +3388,135 @@ fn run_package_inner(
             report.interrupted = true;
         }
     }
-    // 6c. In code that did not change, a mutant that passes says something about this
-    // change only if the tests as they were found it out. They are built once, with
-    // the program as it is, and run against those mutants.
-    #[derive(Clone, Copy, PartialEq, Eq)]
-    enum EarlierVerdict {
-        Killed,
-        Survived,
-        Unknown,
-    }
-    let mut earlier_verdict: BTreeMap<usize, EarlierVerdict> = BTreeMap::new();
-    let asked: Vec<usize> = site_work
-        .iter()
-        .filter(|item| beyond.contains(&item.site.id))
-        .flat_map(|item| {
-            item.gaps
-                .iter()
-                .flat_map(|(_, confirm, _)| confirm.iter().copied())
-                .chain(
-                    item.runs
-                        .iter()
-                        .filter(|(m, _)| !(*m == Mutation::LogicSwap && item.redundant_logic_swap))
-                        .map(|(_, job)| *job),
-                )
-        })
-        .filter(|job| results[*job].survived.is_some())
-        .collect();
-    if !report.interrupted && !asked.is_empty() {
-        let revision = report::short_revision(options.since.as_deref().unwrap_or_default());
-        session.note(&format!(
-            "running {} surviving mutants against the tests as they were at {revision}",
-            asked.len()
-        ));
-        let suffix = |file: &SourceFile| {
-            if file.path == root_file {
-                root_suffix.as_str()
-            } else {
-                ""
-            }
-        };
-        // The instrumented files with the old lines of their tests.
-        let earlier: Option<Vec<(&SourceFile, String)>> = tests_changed
+    // 6c fallback when `--audit` or `--doc` prevented `SavedExecutable` lazy precheck.
+    let fallback_needed = !beyond_order.is_empty()
+        && (options.audit.is_some() || options.doc)
+        && weakened_skip_reason.is_none();
+    if !report.interrupted && fallback_needed {
+        let asked: Vec<usize> = beyond_order
             .iter()
-            .map(|(path, hunks)| {
-                let file = files.iter().find(|file| file.path == *path)?;
-                let rendered = file.rendered.as_ref()?;
-                let mut places = hunks
-                    .iter()
-                    .map(|hunk| {
-                        let (from, to) = scope::range_of(&file.original, hunk);
-                        Some((rendered.copied(from, to)?, hunk.old.as_str()))
-                    })
-                    .collect::<Option<Vec<_>>>()?;
-                places.sort_by_key(|((from, _), _)| std::cmp::Reverse(*from));
-                let mut text = rendered.text.clone();
-                for ((from, to), old) in places {
-                    text.replace_range(from..to, old);
-                }
-                Some((file, text))
-            })
+            .copied()
+            .filter(|j| !redundant_beyond_jobs.contains(j) && results[*j].survived.is_some())
             .collect();
-        let attempted = if let Some(earlier) = earlier {
-            let attempted = (|| -> Result<Option<Vec<JobResult>>> {
-                for (file, text) in &earlier {
-                    state.write(&file.path, &format!("{text}{}", suffix(file)))?;
-                }
-                if !cargo_build()?.status.success() {
-                    session.note(
-                        "the tests as they were do not build with the code as it is: what they found out is not known",
-                    );
-                    return Ok(None);
-                }
-                // They have to pass as they are, or a failure says nothing of a mutant.
-                let all: Vec<&TestBinary> = session.binaries.iter().collect();
-                if run_source_tests(&all)? != Outcome::Pass {
-                    session.note(
-                        "the tests as they were fail on the code as it is: what they found out is not known",
-                    );
-                    return Ok(None);
-                }
-                let against_all: Vec<Job> = asked
-                    .iter()
-                    .map(|job| Job {
-                        site: jobs[*job].site,
-                        mutation: jobs[*job].mutation,
-                        tests: (0..session.binaries.len()).map(|bin| (bin, None)).collect(),
-                    })
-                    .collect();
-                session
-                    .run_jobs(&against_all, options.jobs, "mutants, earlier tests", None)
-                    .map(Some)
-            })();
-            // The files and the binaries as they were, whatever went wrong.
-            for (file, _) in &earlier {
-                let rendered = file.rendered.as_ref().expect("rendered before building");
-                state.write(&file.path, &format!("{}{}", rendered.text, suffix(file)))?;
-            }
-            if !crate::interrupt::is_interrupted() {
-                match cargo_build() {
-                    Ok(output) if output.status.success() => {}
-                    Ok(_) => {
-                        bail!("the crate does not build once its tests are put back as they are");
+        if !asked.is_empty() {
+            let revision = report::short_revision(options.since.as_deref().unwrap_or_default());
+            session.note(&format!(
+                "running {} surviving mutants against the tests as they were at {revision}",
+                asked.len()
+            ));
+            if let Some(earlier) = build_earlier_sources() {
+                let attempted = (|| -> Result<Option<Vec<JobResult>>> {
+                    for (file, text) in &earlier {
+                        state.write(&file.path, &format!("{text}{}", suffix_for(file)))?;
+                    }
+                    let build_out = cargo_build()?;
+                    if !build_out.status.success() {
+                        session.note(
+                            "the tests as they were do not build with the code as it is: skipping weakened-test checks",
+                        );
+                        weakened_skip_reason = Some(if has_production_changes {
+                            report::WeakenedSkipReason::IncompatiblePreviousTests
+                        } else {
+                            report::WeakenedSkipReason::PreviousTestsFailed
+                        });
+                        return Ok(None);
+                    }
+                    let earlier_session = build_earlier_session(&build_out)?;
+                    if earlier_session.binaries.is_empty() && selection.is_narrowing() {
+                        weakened_skip_reason =
+                            Some(report::WeakenedSkipReason::IncompatiblePreviousTests);
+                        return Ok(None);
+                    }
+                    let all: Vec<&TestBinary> = earlier_session.binaries.iter().collect();
+                    let base_outcome = run_source_tests(&all)?;
+                    if base_outcome != Outcome::Pass {
+                        session.note(
+                            "the tests as they were fail on the code as it is: skipping weakened-test checks",
+                        );
+                        weakened_skip_reason = Some(match base_outcome {
+                            Outcome::Fail if has_production_changes => {
+                                report::WeakenedSkipReason::IncompatiblePreviousTests
+                            }
+                            Outcome::Fail => report::WeakenedSkipReason::PreviousTestsFailed,
+                            Outcome::Timeout => report::WeakenedSkipReason::PreviousTestsTimedOut,
+                            Outcome::Unable | Outcome::Pass => {
+                                report::WeakenedSkipReason::PreviousTestsUnable
+                            }
+                        });
+                        return Ok(None);
+                    }
+                    let against_all: Vec<Job> = asked
+                        .iter()
+                        .map(|job| Job {
+                            site: jobs[*job].site,
+                            mutation: jobs[*job].mutation,
+                            tests: (0..earlier_session.binaries.len())
+                                .map(|bin| (bin, None))
+                                .collect(),
+                        })
+                        .collect();
+                    earlier_session
+                        .run_jobs(&against_all, options.jobs, "mutants, earlier tests", None)
+                        .map(Some)
+                })();
+                restore_current_after_earlier(&earlier, &mut report.interrupted)?;
+                match attempted {
+                    Ok(Some(again)) => {
+                        for (job, result) in asked.iter().zip(again) {
+                            let verdict = if result.unable || result.unconfirmed_timeout {
+                                EarlierVerdict::Unknown
+                            } else if result.survived.is_none() {
+                                compared_earlier_jobs.insert(*job);
+                                EarlierVerdict::Killed
+                            } else {
+                                compared_earlier_jobs.insert(*job);
+                                EarlierVerdict::Survived
+                            };
+                            earlier_verdict.insert(*job, verdict);
+                        }
+                    }
+                    Ok(None) => {
+                        for job in &asked {
+                            earlier_verdict.insert(*job, EarlierVerdict::Unknown);
+                        }
                     }
                     Err(err)
                         if crate::interrupt::is_interrupted()
                             || crate::interrupt::is_interrupted_err(&err) =>
                     {
                         report.interrupted = true;
+                        for job in &asked {
+                            earlier_verdict.insert(*job, EarlierVerdict::Unknown);
+                        }
                     }
                     Err(err) => return Err(err),
                 }
-            } else {
+            }
+            if crate::interrupt::is_interrupted() {
                 report.interrupted = true;
             }
-            attempted
-        } else {
-            session.note(
-                "not all changed test files could be restored as they were: what they found out is not known",
-            );
-            Ok(None)
-        };
-        match attempted {
-            Ok(Some(again)) => {
-                for (job, result) in asked.iter().zip(again) {
-                    let verdict = if result.unable || result.unconfirmed_timeout {
-                        EarlierVerdict::Unknown
-                    } else if result.survived.is_none() {
-                        EarlierVerdict::Killed
-                    } else {
-                        EarlierVerdict::Survived
-                    };
-                    earlier_verdict.insert(*job, verdict);
-                }
-            }
-            Ok(None) => {
-                for job in &asked {
-                    earlier_verdict.insert(*job, EarlierVerdict::Unknown);
-                }
-            }
-            Err(err)
-                if crate::interrupt::is_interrupted()
-                    || crate::interrupt::is_interrupted_err(&err) =>
-            {
-                report.interrupted = true;
-                for job in &asked {
-                    earlier_verdict.insert(*job, EarlierVerdict::Unknown);
-                }
-            }
-            Err(err) => return Err(err),
-        }
-        if crate::interrupt::is_interrupted() {
-            report.interrupted = true;
         }
     }
+
     let scoped_pre_job_not_evaluated = not_evaluated
         .iter()
         .filter(|id| !beyond.contains(id))
         .count();
     let beyond_pre_job_not_evaluated = not_evaluated.len() - scoped_pre_job_not_evaluated;
+    let executed_jobs = jobs.len().saturating_sub(skipped_beyond_jobs.len());
     let unable = results
         .iter()
-        .filter(|r| r.unable || r.unconfirmed_timeout)
+        .enumerate()
+        .filter(|(j, r)| !skipped_beyond_jobs.contains(j) && (r.unable || r.unconfirmed_timeout))
         .count();
     not_evaluated.extend(
         jobs.iter()
+            .enumerate()
             .zip(&results)
-            .filter(|(_, result)| result.unable || result.unconfirmed_timeout)
-            .map(|(job, _)| job.site),
+            .filter(|((j, _), result)| {
+                !skipped_beyond_jobs.contains(j) && (result.unable || result.unconfirmed_timeout)
+            })
+            .map(|((_, job), _)| job.site),
     );
     if !options.rebuild || report.interrupted {
         report.mutants_not_evaluated =
@@ -2978,18 +3524,70 @@ fn run_package_inner(
     } else {
         let beyond_unable = jobs
             .iter()
+            .enumerate()
             .zip(&results)
-            .filter(|(job, r)| beyond.contains(&job.site) && (r.unable || r.unconfirmed_timeout))
+            .filter(|((j, job), r)| {
+                beyond.contains(&job.site)
+                    && !skipped_beyond_jobs.contains(j)
+                    && (r.unable || r.unconfirmed_timeout)
+            })
             .count();
         report.mutants_not_evaluated = beyond_pre_job_not_evaluated + beyond_unable;
     }
-    report.mutants_run = results.len() - unable;
-    report.mutants_killed = results.iter().filter(|r| r.survived.is_none()).count() - unable;
+    report.mutants_run = executed_jobs - unable;
+    report.mutants_killed = results
+        .iter()
+        .enumerate()
+        .filter(|(j, r)| !skipped_beyond_jobs.contains(j) && r.survived.is_none())
+        .count()
+        - unable;
     report.mutants_survived = report.mutants_run - report.mutants_killed;
     report.mutants_timed_out = results
         .iter()
-        .filter(|r| r.timed_out && !r.unconfirmed_timeout)
+        .enumerate()
+        .filter(|(j, r)| !skipped_beyond_jobs.contains(j) && r.timed_out && !r.unconfirmed_timeout)
         .count();
+
+    if !beyond.is_empty() {
+        let mut beyond_evaluated = 0usize;
+        let mut beyond_killed = 0usize;
+        let mut beyond_incomplete = beyond_pre_job_not_evaluated;
+        let mut beyond_pending_cmp = 0usize;
+        let mut beyond_not_eval = 0usize;
+        for (pos, slot) in beyond_slots.iter().enumerate() {
+            let orig = beyond_order[pos];
+            match slot {
+                Some(r) if r.unable || r.unconfirmed_timeout => {
+                    beyond_incomplete += 1;
+                }
+                Some(r) => {
+                    beyond_evaluated += 1;
+                    if r.survived.is_none() {
+                        beyond_killed += 1;
+                    } else if report.interrupted
+                        && !redundant_beyond_jobs.contains(&orig)
+                        && !compared_earlier_jobs.contains(&orig)
+                    {
+                        beyond_pending_cmp += 1;
+                    }
+                }
+                None => {
+                    beyond_not_eval += 1;
+                }
+            }
+        }
+        report.weakened_checks = Some(report::WeakenedChecks {
+            sites: beyond.len(),
+            evaluated: beyond_evaluated,
+            killed: beyond_killed,
+            weakened: 0,
+            suppressed: 0,
+            incomplete: beyond_incomplete,
+            pending_comparison: beyond_pending_cmp,
+            not_evaluated: beyond_not_eval,
+            skipped_reason: weakened_skip_reason,
+        });
+    }
 
     // Parallel to `report.findings`: how many executed surviving mutants each finding
     // represents (`0` for unverified predicted input gaps under `--no-verify`).
@@ -3001,13 +3599,17 @@ fn run_package_inner(
     // Expressions known to be constant in the tests: comparisons with a confirmed
     // one-sided gap or that cannot differ at all, and `&&` / `||` with a single value.
     let confirmed = |w: &SiteWork| {
-        w.gaps
-            .iter()
-            .all(|(_, confirm, _)| confirm.iter().all(|j| results[*j].survived.is_some()))
+        w.gaps.iter().all(|(_, confirm, _)| {
+            confirm
+                .iter()
+                .all(|j| !skipped_beyond_jobs.contains(j) && results[*j].survived.is_some())
+        })
     };
     let beyond_emitted = |w: &SiteWork| {
         w.gaps.iter().any(|(_, confirm, _)| {
-            confirm.iter().all(|j| results[*j].survived.is_some())
+            confirm
+                .iter()
+                .all(|j| !skipped_beyond_jobs.contains(j) && results[*j].survived.is_some())
                 && confirm
                     .iter()
                     .any(|j| earlier_verdict.get(j) == Some(&EarlierVerdict::Killed))
@@ -3032,9 +3634,13 @@ fn run_package_inner(
                 .is_some_and(|(start, end)| constants.contains(&(item.file, start, end)));
             let survived_count = confirm
                 .iter()
-                .filter(|j| results[**j].survived.is_some())
+                .filter(|j| !skipped_beyond_jobs.contains(j) && results[**j].survived.is_some())
                 .count();
             if beyond.contains(&item.site.id) {
+                if confirm.iter().any(|j| skipped_beyond_jobs.contains(j)) {
+                    report.survivor_breakdown.unchanged_not_compared += survived_count;
+                    continue;
+                }
                 // Said only when the tests found it out before their change.
                 let confirmed = confirm.iter().all(|j| results[*j].survived.is_some());
                 let killed_before = confirm
@@ -3090,13 +3696,18 @@ fn run_package_inner(
             report.survivor_breakdown.redundant_constant += item
                 .runs
                 .iter()
-                .filter(|(_, job)| results[*job].survived.is_some())
+                .filter(|(_, job)| {
+                    !skipped_beyond_jobs.contains(job) && results[*job].survived.is_some()
+                })
                 .count();
             continue;
         }
         let mut survivors = vec![];
         let mut passing_tests = BTreeSet::new();
         for (mutation, job) in &item.runs {
+            if skipped_beyond_jobs.contains(job) {
+                continue;
+            }
             let res = &results[*job];
             if !res.unable && !res.unconfirmed_timeout && res.survived.is_none() {
                 *killed_by_loc
@@ -5554,6 +6165,16 @@ fn apply_suppressions_and_finish(
         }
     }
     report.suppressed = before - report.findings.len();
+    let active_weakened = report
+        .findings
+        .iter()
+        .filter(|f| report.is_weakened(f.at()))
+        .count();
+    let total_weakened = report.weakened.len();
+    if let Some(wc) = report.weakened_checks.as_mut() {
+        wc.weakened = active_weakened;
+        wc.suppressed = total_weakened.saturating_sub(active_weakened);
+    }
     if crate::interrupt::is_interrupted() {
         report.interrupted = true;
         report.record_evaluation();

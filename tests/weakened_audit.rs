@@ -451,7 +451,10 @@ mod tests {
 
     // (b) `tmt.toml` `weakened_tests = false` has the same effect without CLI flag.
     fs::write(dir.join("tmt.toml"), "weakened_tests = false\n").unwrap();
-    let cfg_run = tmt(&dir, &["--since", &base, "--json", "--quiet", "--no-effects"]);
+    let cfg_run = tmt(
+        &dir,
+        &["--since", &base, "--json", "--quiet", "--no-effects"],
+    );
     assert_eq!(cfg_run.code, 2, "{}\n{}", cfg_run.stdout, cfg_run.stderr);
     let cfg_json: Value = serde_json::from_str(&cfg_run.stdout).unwrap();
     assert_eq!(cfg_json["analysis"]["no_weakened_tests"], true);
@@ -533,4 +536,483 @@ mod tests {
         ["age >= 18", "(flag) && x > 0"],
         "expected both weakened `age >= 18` and scoped `(flag) && x > 0` (must not be suppressed by unemitted beyond constant `x > 0`): {ml_json:#}"
     );
+}
+
+#[test]
+fn lazy_precheck_skips_remaining_beyond_mutants_on_incompatible_old_tests_and_reports_reason() {
+    // Many unchanged functions so `beyond` plans >= 12 mutants, plus one helper removed.
+    let base_src = r#"pub fn helper() -> i32 {
+    42
+}
+
+pub fn u1(x: i32) -> i32 {
+    if x > 10 { x + 1 } else { x - 1 }
+}
+
+pub fn u2(x: i32) -> i32 {
+    if x > 20 { x + 2 } else { x - 2 }
+}
+
+pub fn u3(x: i32) -> i32 {
+    if x > 30 { x + 3 } else { x - 3 }
+}
+
+pub fn u4(x: i32) -> i32 {
+    if x > 40 { x + 4 } else { x - 4 }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn suite() {
+        assert_eq!(helper(), 42);
+        assert_eq!(u1(15), 16);
+        assert_eq!(u1(5), 4);
+        assert_eq!(u2(25), 27);
+        assert_eq!(u2(5), 3);
+        assert_eq!(u3(35), 38);
+        assert_eq!(u3(5), 2);
+        assert_eq!(u4(45), 49);
+        assert_eq!(u4(5), 1);
+    }
+}
+"#;
+    let dir = temp_crate("weakened-lazy-precheck", base_src);
+    let base = git(&dir, &["rev-parse", "HEAD"]);
+
+    // Remove `helper()` and its test assertion -> old tests no longer compile against current code.
+    let current = base_src
+        .replace("pub fn helper() -> i32 {\n    42\n}\n\n", "")
+        .replace("        assert_eq!(helper(), 42);\n", "");
+    fs::write(dir.join("src/lib.rs"), &current).unwrap();
+
+    let run = tmt(
+        &dir,
+        &["--since", &base, "--json", "--quiet", "--no-effects"],
+    );
+    assert_eq!(run.code, 0, "stdout={}\nstderr={}", run.stdout, run.stderr);
+    let json: Value = serde_json::from_str(&run.stdout).unwrap();
+    assert_eq!(
+        json["weakened_checks"]["skipped_reason"], "incompatible_previous_tests",
+        "{json:#}"
+    );
+    let evaluated = json["weakened_checks"]["evaluated"].as_u64().unwrap();
+    let skipped = json["weakened_checks"]["not_evaluated"].as_u64().unwrap();
+    assert_eq!(
+        evaluated, 1,
+        "lazy precheck should stop after 1 canary survivor: {json:#}"
+    );
+    assert!(
+        skipped >= 10,
+        "expected remaining beyond mutants to be skipped, got {skipped}: {json:#}"
+    );
+    assert_eq!(json["evaluation"], "partial", "{json:#}");
+
+    // Even with `--quiet`, text and markdown summaries must surface the skip reason.
+    let text_run = tmt(&dir, &["--since", &base, "--quiet", "--no-effects"]);
+    assert_eq!(text_run.code, 0);
+    assert!(
+        text_run.stdout.contains(
+            "weakened-test checks: skipped (earlier tests did not pass against current code"
+        ),
+        "{}",
+        text_run.stdout
+    );
+    let md_run = tmt(
+        &dir,
+        &[
+            "--since",
+            &base,
+            "--format",
+            "markdown",
+            "--quiet",
+            "--no-effects",
+        ],
+    );
+    assert_eq!(md_run.code, 0);
+    assert!(
+        md_run.stdout.contains(
+            "**Weakened-test checks**: skipped (earlier tests did not pass against current code"
+        ),
+        "{}",
+        md_run.stdout
+    );
+}
+
+#[test]
+fn outside_package_diff_vs_pure_test_failure_boundary_and_isolate_tests_relisting() {
+    // Part A: Pure test-only change where base tests were broken -> MUST NOT be treated as
+    // `incompatible_previous_tests`, MUST exit 3 (`incomplete_evaluation`).
+    let broken_base_src = r#"pub fn check_limit(x: i32) -> bool {
+    x >= 10
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn t() {
+        assert!(check_limit(20));
+        assert!(!check_limit(5));
+        assert!(check_limit(0), "broken at base revision");
+    }
+}
+"#;
+    let dir_pure = temp_crate("weakened-pure-test-fail", broken_base_src);
+    let base_pure = git(&dir_pure, &["rev-parse", "HEAD"]);
+    // Fix only the test (zero production changes anywhere in the repository!).
+    let fixed_test_src = broken_base_src.replace(
+        "        assert!(check_limit(0), \"broken at base revision\");\n",
+        "",
+    );
+    fs::write(dir_pure.join("src/lib.rs"), &fixed_test_src).unwrap();
+
+    let pure_run = tmt(
+        &dir_pure,
+        &["--since", &base_pure, "--json", "--quiet", "--no-effects"],
+    );
+    let pure_json: Value = serde_json::from_str(&pure_run.stdout).unwrap();
+    assert_eq!(
+        pure_json["weakened_checks"]["skipped_reason"], "previous_tests_failed",
+        "{pure_json:#}"
+    );
+    assert_eq!(
+        pure_run.code, 3,
+        "pure test-only change with failing base tests must exit 3, not 0:\n{}\n{}",
+        pure_run.stdout, pure_run.stderr
+    );
+
+    // Part B: Sibling crate in same Git repo renamed/removed a module while analysed package `app`
+    // ONLY touched its inline unit test -> Git top-level `--no-renames` detects production change
+    // -> `incompatible_previous_tests` -> exit 0.
+    let ws = Path::new(env!("CARGO_TARGET_TMPDIR")).join("weakened-ws-rename");
+    let _ = fs::remove_dir_all(&ws);
+    fs::create_dir_all(ws.join("crates/dep/src")).unwrap();
+    fs::create_dir_all(ws.join("crates/app/src")).unwrap();
+    fs::write(
+        ws.join("Cargo.toml"),
+        "[workspace]\nmembers = [\"crates/dep\", \"crates/app\"]\nresolver = \"2\"\n",
+    )
+    .unwrap();
+    fs::write(ws.join(".gitignore"), "target/\nCargo.lock\n").unwrap();
+    fs::write(
+        ws.join("crates/dep/Cargo.toml"),
+        "[package]\nname = \"dep\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    fs::write(ws.join("crates/dep/src/lib.rs"), "pub mod old_mod;\n").unwrap();
+    fs::write(
+        ws.join("crates/dep/src/old_mod.rs"),
+        "pub fn magic() -> i32 { 7 }\n",
+    )
+    .unwrap();
+    fs::write(
+        ws.join("crates/app/Cargo.toml"),
+        "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[dependencies]\ndep = { path = \"../dep\" }\n",
+    )
+    .unwrap();
+    let app_base = r#"pub fn score(v: i32) -> bool {
+    v >= 10
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn checks() {
+        assert_eq!(dep::old_mod::magic(), 7);
+        assert!(score(20));
+        assert!(!score(5));
+    }
+}
+"#;
+    fs::write(ws.join("crates/app/src/lib.rs"), app_base).unwrap();
+    git(&ws, &["init", "-q"]);
+    git(&ws, &["config", "user.name", "Test"]);
+    git(&ws, &["config", "user.email", "test@example.com"]);
+    // Enable git rename detection to verify `--no-renames` handles 100%-identical renames.
+    git(&ws, &["config", "diff.renames", "true"]);
+    git(&ws, &["add", "-A"]);
+    git(&ws, &["commit", "-q", "-m", "ws-base"]);
+    let ws_base = git(&ws, &["rev-parse", "HEAD"]);
+
+    // Rename `old_mod.rs` -> `new_mod.rs` in `dep`, and update ONLY the test in `app`.
+    fs::rename(
+        ws.join("crates/dep/src/old_mod.rs"),
+        ws.join("crates/dep/src/new_mod.rs"),
+    )
+    .unwrap();
+    fs::write(ws.join("crates/dep/src/lib.rs"), "pub mod new_mod;\n").unwrap();
+    fs::write(
+        ws.join("crates/app/src/lib.rs"),
+        app_base.replace("dep::old_mod::magic()", "dep::new_mod::magic()"),
+    )
+    .unwrap();
+
+    let ws_run = tmt(
+        &ws,
+        &[
+            "-p",
+            "app",
+            "--since",
+            &ws_base,
+            "--json",
+            "--quiet",
+            "--no-effects",
+        ],
+    );
+    assert_eq!(
+        ws_run.code, 0,
+        "stdout={}\nstderr={}",
+        ws_run.stdout, ws_run.stderr
+    );
+    let ws_json: Value = serde_json::from_str(&ws_run.stdout).unwrap();
+    assert_eq!(
+        ws_json["weakened_checks"]["skipped_reason"], "incompatible_previous_tests",
+        "{ws_json:#}"
+    );
+
+    // Part C: `--isolate-tests` with a DELETED unit test + progress breakdown on stderr.
+    let iso_base_src = r#"pub fn eligible(age: u32) -> bool {
+    age >= 18
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn boundary_18() {
+        assert!(eligible(18));
+    }
+
+    #[test]
+    fn general() {
+        assert!(eligible(25));
+        assert!(!eligible(17));
+    }
+}
+"#;
+    let dir_iso = temp_crate("weakened-isolate", iso_base_src);
+    let base_iso = git(&dir_iso, &["rev-parse", "HEAD"]);
+    // Delete `fn boundary_18()` completely!
+    let iso_edited = iso_base_src.replace(
+        "    #[test]\n    fn boundary_18() {\n        assert!(eligible(18));\n    }\n\n",
+        "",
+    );
+    fs::write(dir_iso.join("src/lib.rs"), &iso_edited).unwrap();
+
+    let iso_run = tmt(
+        &dir_iso,
+        &[
+            "--since",
+            &base_iso,
+            "--isolate-tests",
+            "--json",
+            "--no-effects",
+        ],
+    );
+    assert_eq!(
+        iso_run.code, 2,
+        "stdout={}\nstderr={}",
+        iso_run.stdout, iso_run.stderr
+    );
+    let iso_json: Value = serde_json::from_str(&iso_run.stdout).unwrap();
+    assert_eq!(
+        iso_json["weakened"].as_array().unwrap().len(),
+        1,
+        "--isolate-tests must re-list deleted `boundary_18` test in earlier binary: {iso_json:#}"
+    );
+    assert_eq!(iso_json["weakened_checks"]["weakened"], 1, "{iso_json:#}");
+    assert!(
+        iso_run
+            .stderr
+            .contains("unchanged mutants for weakened tests since"),
+        "expected progress notice on stderr:\n{}",
+        iso_run.stderr
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn sigint_during_earlier_comparison_preserves_scoped_and_marks_pending_without_false_gaps() {
+    use std::process::Stdio;
+    use std::time::{Duration, Instant};
+
+    unsafe extern "C" {
+        fn kill(pid: i32, sig: i32) -> i32;
+    }
+
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("weakened-sigint-phase6c");
+    let _ = fs::remove_dir_all(&dir);
+    let marker = dir.join("earlier_mutant_running.pid");
+    let marker_str = marker.to_str().unwrap();
+
+    // Base revision has `old_slow_guard` which sleeps ONLY when `TMT_MUTANT` is set (i.e. inside
+    // Phase 6c's `mutants, earlier tests`, AFTER `earlier` baseline passed without `TMT_MUTANT`!).
+    let base_src = format!(
+        r#"pub fn scoped_fn(x: i32) -> bool {{
+    x >= 10
+}}
+
+pub fn unchanged_fn(age: u32) -> bool {{
+    age >= 18
+}}
+
+#[cfg(test)]
+mod tests {{
+    use super::*;
+
+    #[test]
+    fn old_slow_guard() {{
+        if std::env::var_os("TMT_MUTANT").is_some() {{
+            let _ = std::fs::write({marker_str:?}, std::process::id().to_string());
+            std::thread::sleep(std::time::Duration::from_secs(30));
+        }}
+        assert!(unchanged_fn(18));
+    }}
+
+    #[test]
+    fn suite() {{
+        assert!(scoped_fn(20));
+        assert!(!scoped_fn(5));
+        assert!(unchanged_fn(25));
+        assert!(!unchanged_fn(17));
+    }}
+}}
+"#
+    );
+    fs::create_dir_all(dir.join("src")).unwrap();
+    fs::write(
+        dir.join("Cargo.toml"),
+        "[package]\nname = \"weakened-sigint\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.join(".gitignore"),
+        "target/\nCargo.lock\nearlier_mutant_running.pid\nwork/\n",
+    )
+    .unwrap();
+    fs::write(dir.join("src/lib.rs"), &base_src).unwrap();
+    git(&dir, &["init", "-q"]);
+    git(&dir, &["config", "user.name", "Test"]);
+    git(&dir, &["config", "user.email", "test@example.com"]);
+    git(&dir, &["add", "-A"]);
+    git(&dir, &["commit", "-q", "-m", "base"]);
+    let base = git(&dir, &["rev-parse", "HEAD"]);
+
+    // Edit `scoped_fn` (`x >= 10` -> `x >= 12`, leaving a boundary gap at 12) AND delete
+    // `old_slow_guard` from current tests so current tests run fast and let `age >= 19` survive!
+    let old_fn_block = format!(
+        "    #[test]\n    fn old_slow_guard() {{\n        if std::env::var_os(\"TMT_MUTANT\").is_some() {{\n            let _ = std::fs::write({marker_str:?}, std::process::id().to_string());\n            std::thread::sleep(std::time::Duration::from_secs(30));\n        }}\n        assert!(unchanged_fn(18));\n    }}\n\n"
+    );
+    let current_src = base_src
+        .replace("x >= 10", "x >= 12")
+        .replace(&old_fn_block, "");
+    fs::write(dir.join("src/lib.rs"), &current_src).unwrap();
+
+    let work = dir.join("work");
+    let work_str = work.to_str().unwrap();
+    let mut child = fixture_command(env!("CARGO_BIN_EXE_cargo-tmt"))
+        .arg(&dir)
+        .args([
+            "--since",
+            &base,
+            "--work-dir",
+            work_str,
+            "--json",
+            "--no-effects",
+            "--timeout",
+            "60",
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    let wait_start = Instant::now();
+    while !marker.is_file() {
+        if let Some(status) = child.try_wait().unwrap() {
+            let out = child.wait_with_output().unwrap();
+            panic!(
+                "cargo-tmt exited early ({status:?}) before Phase 6c marker:\nstdout={}\nstderr={}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr),
+            );
+        }
+        assert!(
+            wait_start.elapsed() < Duration::from_secs(45),
+            "timed out waiting for Phase 6c marker"
+        );
+        std::thread::sleep(Duration::from_millis(25));
+    }
+
+    assert_eq!(unsafe { kill(child.id() as i32, 2) }, 0);
+    let out = child.wait_with_output().unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(130),
+        "stdout={}\nstderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+    let json: Value = serde_json::from_str(&String::from_utf8_lossy(&out.stdout)).unwrap();
+    assert_eq!(json["interrupted"], true, "{json:#}");
+    // Scoped changed-line gap (`x >= 12`) MUST be reported, while uncompared `unchanged_fn`
+    // (`age >= 18`) MUST NOT be reported as a gap or weakened test!
+    let codes: Vec<&str> = json["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| f["code"].as_str().unwrap())
+        .collect();
+    assert_eq!(codes, ["x >= 12"], "{json:#}");
+    assert!(json["weakened"].is_null(), "{json:#}");
+    assert!(
+        json["survivor_breakdown"]["unchanged_not_compared"]
+            .as_u64()
+            .unwrap()
+            >= 1,
+        "{json:#}"
+    );
+    assert!(
+        json["weakened_checks"]["pending_comparison"]
+            .as_u64()
+            .unwrap()
+            >= 1,
+        "{json:#}"
+    );
+
+    // Follow-on `--no-weakened-tests` run reusing the same `--work-dir` must succeed cleanly
+    // without executing any stale `earlier` binary left behind by the interrupted Phase 6c build.
+    let follow = tmt(
+        &dir,
+        &[
+            "--since",
+            &base,
+            "--no-weakened-tests",
+            "--work-dir",
+            work_str,
+            "--json",
+            "--quiet",
+            "--no-effects",
+        ],
+    );
+    assert_eq!(
+        follow.code, 2,
+        "stdout={}\nstderr={}",
+        follow.stdout, follow.stderr
+    );
+    let follow_json: Value = serde_json::from_str(&follow.stdout).unwrap();
+    let follow_codes: Vec<&str> = follow_json["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| f["code"].as_str().unwrap())
+        .collect();
+    assert_eq!(follow_codes, ["x >= 12"], "{follow_json:#}");
 }

@@ -1080,6 +1080,234 @@ impl Session {
             &run,
         )
     }
+
+    /// Evaluates remaining `None` entries in `slots` for `jobs`, optionally pausing
+    /// scheduling as soon as the first surviving mutant is confirmed so the caller can
+    /// precheck earlier tests before running the rest of `jobs`.
+    pub(super) fn run_jobs_resumable(
+        &self,
+        jobs: &[Job],
+        slots: &mut [Option<JobResult>],
+        workers: usize,
+        label: &str,
+        checkpoint: Option<&Phase<'_>>,
+        stop_on_survivor: bool,
+    ) -> Result<()> {
+        debug_assert_eq!(jobs.len(), slots.len());
+        let todo: Vec<usize> = (0..jobs.len()).filter(|&i| slots[i].is_none()).collect();
+        if todo.is_empty() {
+            if !crate::interrupt::is_interrupted()
+                && let Some(phase) = checkpoint
+            {
+                phase.finish_if_complete()?;
+            }
+            return Ok(());
+        }
+        if self
+            .binaries
+            .first()
+            .is_some_and(|bin| bin.timeout.is_some())
+        {
+            for &index in &todo {
+                for (bin_idx, filter) in &jobs[index].tests {
+                    self.binaries[*bin_idx].warn_timeout_conflict(filter.as_deref());
+                }
+            }
+        }
+        if workers > 1 && !stop_on_survivor {
+            let uncached: Vec<usize> = todo
+                .iter()
+                .copied()
+                .filter(|&index| {
+                    checkpoint
+                        .is_none_or(|phase| phase.get::<JobResult>(index).ok().flatten().is_none())
+                })
+                .collect();
+            if uncached.len() > 1 {
+                let parallel_sharing = workers.clamp(1, todo.len().max(1));
+                for index in uncached {
+                    if crate::interrupt::is_interrupted() {
+                        return Ok(());
+                    }
+                    for (bin_index, filter) in &jobs[index].tests {
+                        if crate::interrupt::is_interrupted() {
+                            return Ok(());
+                        }
+                        self.binaries[*bin_index].filtered_limit(
+                            filter.as_deref(),
+                            false,
+                            parallel_sharing,
+                        );
+                    }
+                }
+            }
+        }
+
+        let sharing = workers.clamp(1, todo.len().max(1));
+        let stop_flag = std::sync::atomic::AtomicBool::new(false);
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let error_stop = std::sync::atomic::AtomicBool::new(false);
+
+        type ResumableOutcome = (usize, Result<(JobResult, bool)>);
+        let partial = progress::track(self.progress, label, todo.len(), |progress| {
+            let done: Vec<Vec<ResumableOutcome>> = std::thread::scope(|scope| {
+                let handles: Vec<_> = (0..workers.clamp(1, todo.len()))
+                    .map(|_| {
+                        scope.spawn(|| {
+                            let mut mine = Vec::new();
+                            while !error_stop.load(std::sync::atomic::Ordering::Acquire)
+                                && !stop_flag.load(std::sync::atomic::Ordering::Acquire)
+                                && !crate::interrupt::is_interrupted()
+                            {
+                                let pos = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                if pos >= todo.len() {
+                                    break;
+                                }
+                                let index = todo[pos];
+                                let res = (|| -> Result<(JobResult, bool)> {
+                                    if let Some(cached) = checkpoint
+                                        .map(|phase| phase.get::<JobResult>(index))
+                                        .transpose()?
+                                        .flatten()
+                                    {
+                                        if !cached.unable
+                                            && !cached.unconfirmed_timeout
+                                            && let Some(phase) = checkpoint
+                                        {
+                                            phase.mark_reused();
+                                        }
+                                        progress.complete_cached(cached.progress_outcome());
+                                        if stop_on_survivor
+                                            && !cached.unable
+                                            && !cached.unconfirmed_timeout
+                                            && cached.survived.is_some()
+                                        {
+                                            stop_flag
+                                                .store(true, std::sync::atomic::Ordering::Release);
+                                        }
+                                        return Ok((cached, false));
+                                    }
+                                    let mut result = self.run_job(&jobs[index], sharing)?;
+                                    if sharing > 1 && result.timed_out {
+                                        result.first_pass_timeout = true;
+                                        result.unconfirmed_timeout = true;
+                                    }
+                                    let pending =
+                                        result.unconfirmed_timeout && self.serial_timeout_rechecks;
+                                    if !pending {
+                                        if let Some(phase) = checkpoint {
+                                            phase.record(index, &result)?;
+                                        }
+                                        progress.complete(result.progress_outcome());
+                                        if stop_on_survivor
+                                            && !result.unable
+                                            && !result.unconfirmed_timeout
+                                            && result.survived.is_some()
+                                        {
+                                            stop_flag
+                                                .store(true, std::sync::atomic::Ordering::Release);
+                                        }
+                                    }
+                                    Ok((result, pending))
+                                })();
+                                if res.is_err() {
+                                    error_stop.store(true, std::sync::atomic::Ordering::Release);
+                                }
+                                mine.push((index, res));
+                            }
+                            mine
+                        })
+                    })
+                    .collect();
+                handles
+                    .into_iter()
+                    .map(|h| h.join().expect("worker panicked"))
+                    .collect()
+            });
+            let mut ordered: Vec<ResumableOutcome> = done.into_iter().flatten().collect();
+            ordered.sort_by_key(|(idx, _)| *idx);
+            let mut completed = Vec::new();
+            for (index, item) in ordered {
+                match item {
+                    Ok(pair) => completed.push((index, pair)),
+                    Err(err) if crate::interrupt::is_interrupted_err(&err) => {}
+                    Err(err) => return Err(err),
+                }
+            }
+            Ok::<_, anyhow::Error>(completed)
+        })?;
+
+        let mut pending_indices = Vec::new();
+        for (index, (result, pending)) in partial {
+            if pending {
+                if !crate::interrupt::is_interrupted() {
+                    pending_indices.push(index);
+                }
+            } else {
+                slots[index] = Some(result);
+            }
+        }
+        if crate::interrupt::is_interrupted() {
+            return Ok(());
+        }
+        if !pending_indices.is_empty() && self.serial_timeout_rechecks {
+            if self.progress {
+                eprintln!(
+                    "tmt: {label}: {} first-pass timeouts, {} pending serial rechecks",
+                    pending_indices.len(),
+                    pending_indices.len()
+                );
+            }
+            progress::track_timeout_rechecks(
+                self.progress,
+                pending_indices.len(),
+                |progress| -> Result<()> {
+                    for index in pending_indices {
+                        if crate::interrupt::is_interrupted() {
+                            break;
+                        }
+                        if stop_on_survivor && stop_flag.load(std::sync::atomic::Ordering::Acquire)
+                        {
+                            break;
+                        }
+                        let mut confirmed = match self.run_job(&jobs[index], 1) {
+                            Ok(confirmed) => confirmed,
+                            Err(err) if crate::interrupt::is_interrupted_err(&err) => break,
+                            Err(err) => return Err(err),
+                        };
+                        confirmed.first_pass_timeout = true;
+                        let outcome = if confirmed.timed_out {
+                            progress::Outcome::TimedOut
+                        } else if confirmed.unable {
+                            progress::Outcome::Unable
+                        } else {
+                            progress::Outcome::Survived
+                        };
+                        if let Some(phase) = checkpoint {
+                            phase.record(index, &confirmed)?;
+                        }
+                        if stop_on_survivor
+                            && !confirmed.unable
+                            && !confirmed.unconfirmed_timeout
+                            && confirmed.survived.is_some()
+                        {
+                            stop_flag.store(true, std::sync::atomic::Ordering::Release);
+                        }
+                        slots[index] = Some(confirmed);
+                        progress.complete(outcome);
+                    }
+                    Ok(())
+                },
+            )?;
+        }
+        if !crate::interrupt::is_interrupted()
+            && slots.iter().all(Option::is_some)
+            && let Some(phase) = checkpoint
+        {
+            phase.finish_if_complete()?;
+        }
+        Ok(())
+    }
 }
 
 pub(super) fn evaluate_jobs(

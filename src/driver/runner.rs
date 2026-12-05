@@ -203,6 +203,50 @@ pub(super) struct TestBinary {
 }
 
 impl TestBinary {
+    pub(super) fn with_executable(&self, new_exe: PathBuf) -> Self {
+        let runner = match &self.runner {
+            Runner::Exe(_) => Runner::Exe(new_exe),
+            Runner::Isolated {
+                test,
+                ignored,
+                wrapper,
+                ..
+            } => Runner::Isolated {
+                exe: new_exe,
+                test: test.clone(),
+                ignored: *ignored,
+                wrapper: wrapper.clone(),
+            },
+            other => other.clone(),
+        };
+        let cached_timings = self
+            .filtered_timings
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        Self {
+            name: self.name.clone(),
+            cwd: self.cwd.clone(),
+            marks: self.marks.clone(),
+            git_ceiling: self.git_ceiling.clone(),
+            work_lock: self.work_lock.clone(),
+            tests: self.tests.clone(),
+            runner,
+            baseline: self.baseline,
+            untraced_baseline: self.untraced_baseline,
+            timeout_diagnostic: std::sync::Once::new(),
+            traced: self.traced,
+            timeout: self.timeout,
+            wrapper_grace: self.wrapper_grace,
+            wrapper_grace_counter: self.wrapper_grace_counter.clone(),
+            report_slow: self.report_slow,
+            disable_proptest_persistence: self.disable_proptest_persistence,
+            filtered_timings: std::sync::Mutex::new(cached_timings),
+            trace: Trace::default(),
+            effects_baseline: std::sync::OnceLock::new(),
+        }
+    }
+
     pub(super) fn mutant_limit(&self, baseline: Duration) -> Duration {
         self.timeout.unwrap_or_else(|| mutant_timeout(baseline))
     }

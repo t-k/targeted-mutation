@@ -243,6 +243,105 @@ pub(super) fn since_changed_files(workspace: &Path, revision: &str) -> Result<Ve
     Ok(files.into_iter().collect())
 }
 
+/// Whether any production source, Cargo/toolchain configuration, external workspace file,
+/// or deleted/renamed module changed since `revision` (inspected from the Git top-level with
+/// `--no-renames` plus untracked files).
+///
+/// Returns `false` only when every change in the entire Git repository since `revision` is
+/// confined to inline unit-test hunks of `pure_test_only_copy_files` (or standalone integration
+/// test files under `integration_prefixes`, or non-code docs/assets).
+pub(super) fn has_non_test_changes_since(
+    workspace: &Path,
+    copy: &Path,
+    revision: &str,
+    pure_test_only_copy_files: &HashSet<PathBuf>,
+    integration_prefixes: &[String],
+) -> Result<bool> {
+    let top_raw = git_output(workspace, &["rev-parse", "--show-toplevel"])?;
+    let git_top = PathBuf::from(top_raw.trim_end_matches(['\r', '\n']));
+    let git_top = git_top.canonicalize().unwrap_or(git_top);
+
+    let is_cargo_or_build_file = |rel: &str| {
+        let name = rel.rsplit('/').next().unwrap_or(rel);
+        matches!(
+            name,
+            "Cargo.toml" | "Cargo.lock" | "build.rs" | "rust-toolchain" | "rust-toolchain.toml"
+        ) || rel == ".cargo/config"
+            || rel == ".cargo/config.toml"
+            || rel.ends_with("/.cargo/config")
+            || rel.ends_with("/.cargo/config.toml")
+    };
+    let is_integration_rs = |ws_rel: &str| {
+        ws_rel.ends_with(".rs")
+            && integration_prefixes.iter().any(|prefix| {
+                if prefix.ends_with('/') {
+                    ws_rel.starts_with(prefix)
+                } else {
+                    ws_rel == prefix
+                }
+            })
+    };
+
+    let untracked_out = git_output(
+        &git_top,
+        &["ls-files", "-z", "--others", "--exclude-standard"],
+    )?;
+    for raw in untracked_out.split('\0').filter(|s| !s.is_empty()) {
+        let rel = raw.replace('\\', "/");
+        if is_cargo_or_build_file(&rel) {
+            return Ok(true);
+        }
+        if rel.ends_with(".rs") {
+            let full = git_top.join(&rel);
+            if let Ok(ws_rel) = full.strip_prefix(workspace) {
+                let ws_rel_str = ws_rel.to_string_lossy().replace('\\', "/");
+                if is_integration_rs(&ws_rel_str) {
+                    continue;
+                }
+            }
+            return Ok(true);
+        }
+    }
+
+    let diff_out = git_output(
+        &git_top,
+        &[
+            "diff",
+            "--no-renames",
+            "--name-only",
+            "-z",
+            "--end-of-options",
+            revision,
+            "--",
+        ],
+    )?;
+    for raw in diff_out.split('\0').filter(|s| !s.is_empty()) {
+        let rel = raw.replace('\\', "/");
+        if is_cargo_or_build_file(&rel) {
+            return Ok(true);
+        }
+        if rel.ends_with(".rs") {
+            let full = git_top.join(&rel);
+            let Ok(ws_rel) = full.strip_prefix(workspace) else {
+                return Ok(true);
+            };
+            let ws_rel_str = ws_rel.to_string_lossy().replace('\\', "/");
+            if is_integration_rs(&ws_rel_str) {
+                continue;
+            }
+            if !full.is_file() {
+                return Ok(true);
+            }
+            let copy_path = copy.join(ws_rel);
+            if !pure_test_only_copy_files.contains(&copy_path) {
+                return Ok(true);
+            }
+        }
+    }
+
+    Ok(false)
+}
+
 /// What changed in the workspace since a revision, as `git diff -U0` says it.
 pub(super) fn since_diff(workspace: &Path, revision: &str) -> Result<String> {
     // `--relative` gives paths from the workspace root even inside a larger repository.

@@ -284,7 +284,7 @@ INPUT GAP  src/lib.rs:27:5
 - Changes inside `cfg`-disabled code are skipped when the built tokens are identical (accounting for `line!`, `column!`, `#[track_caller]`, `RUSTFLAGS`, and build scripts).
 - Hunks that fail to compile alone are retried together per file (and across files if needed).
 - Changes are tried even where no probe site exists (e.g. constants), but are not tried with `--shard` or `--list`. In JSON they appear as `kind: "survivor"` with `change_since`.
-- Weakened-test detection needs no `--rebuild` (costs two extra builds only when tests changed), skips pre-existing gaps, falls back to changed lines if old tests do not compile/pass on new code, and does not trace standalone `tests/*.rs` files back to library files.
+- Weakened-test detection needs no `--rebuild` (costs extra builds only when an unchanged-line mutant survives current tests), preserves current test binaries to precheck earlier-test compatibility on the first unchanged-line survivor without extra instrumented builds, skips pre-existing gaps, falls back to changed lines when production changes make earlier tests incompatible (reporting `weakened_checks` in JSON, text, and Markdown), exits `3` if earlier tests fail on a pure test-only change, and can be bypassed with `--no-weakened-tests` (`weakened_tests = false` in `tmt.toml`). Standalone `tests/*.rs` files are not traced back to library files.
 
 </details>
 
@@ -388,6 +388,7 @@ Every JSON report satisfies three exact accounting identities:
 | `survivor_breakdown.redundant_constant` | Surviving mutants omitted because an enclosing or sole expression was already classified as constant in the tests. |
 | `survivor_breakdown.preexisting_unchanged` | Surviving mutants in unchanged code (reached by changed tests under `--since`) confirmed to have also survived the earlier tests. |
 | `survivor_breakdown.unchanged_not_compared` | Surviving mutants in unchanged code (under `--since`) that could not be compared against the earlier tests (e.g. earlier tests failed to build/pass or the rerun was unable/unconfirmed). |
+| `weakened_checks` | Present under `--since` when inline unit tests changed: breaks down unchanged-line `sites`, `evaluated`, `killed`, `weakened`, `suppressed`, `incomplete`, `pending_comparison`, `not_evaluated`, and `skipped_reason` (`disabled`, `source_only`, `incompatible_previous_tests`, `previous_tests_failed`, `previous_tests_timed_out`, `previous_tests_unable`). |
 | `survivor_breakdown.unconfirmed_gap` | Surviving confirmation mutants whose predicted gap was not confirmed (another confirmation mutant for the same gap was refuted or unevaluated). |
 | `mutants_not_built` | Source-only mutants skipped because `--rebuild` was not passed. |
 | `mutants_not_evaluated` | Mutants that could not be evaluated (including `mutants_not_compiled`, unrepresentable probe ranges, unable runs, or unconfirmed timeouts). |
@@ -435,6 +436,7 @@ Options are grouped into the same six workflow sections shown by `cargo tmt --he
 | `-p, --package <PACKAGE>` | Workspace member to analyse (repeatable or comma-separated) |
 | `--workspace` | Analyse all workspace members |
 | `--since <REV>` | Analyse only code changed since `REV`, plus untracked files |
+| `--no-weakened-tests` | Skip unchanged-line weakened-test checks when inline unit tests changed under `--since` (also `weakened_tests = false` in `tmt.toml`) |
 | `--lines <FILE:FROM-TO>` | Analyse only specific lines (`FILE:FROM-TO`, `FILE:LINE`, or `FILE`, package-relative or workspace-relative; missing files and out-of-range start lines exit 1; repeatable) |
 | `--exclude-file <PATTERN>` | Exclude matching package-relative files from mutation (`*`, `?`, `**` globs; repeatable; also `exclude_file` in `tmt.toml`) |
 | `--config <FILE>` | Load configuration from `FILE` instead of auto-discovering `tmt.toml` |

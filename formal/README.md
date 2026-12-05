@@ -28,6 +28,7 @@ Combinatorial covering arrays generated from PICT models (with mandatory seed ro
 | `output-destinations.pict` | 2-way | Staged output fixture destination conflicts (`output_fixture::tests`) |
 | `dogfooding.pict` | 2-way | Suppression and exclusion matrix (`tests/e2e.rs`) |
 | `report_evaluation.pict` | 2-way | Report evaluation and exit code matrix (`report::tests`, `tests`) |
+| `weakened_audit.pict` | 2-way | `--since` weakened-test precheck, production-diff boundary, interruption, and summary formatting (`tests/weakened_audit.rs`) |
 
 ```sh
 pict formal/pict/planner.pict /o:3 /e:formal/pict/planner.seed.tsv > tests/data/planner.pict.tsv
@@ -52,6 +53,7 @@ pict formal/pict/planner.pict /o:3 /e:formal/pict/planner.seed.tsv > tests/data/
 | `WorkspaceRun.tla` | Multi-package workspace scheduling and isolated member error handling |
 | `TestPoll.tla` | Incremental test output polling and timeout termination |
 | `PositionWitness.tla`, `CompoundWitness.tla`, `SharedWitness.tla` | Witness discovery, verification ordering, and shared-build binary preservation |
+| `WeakenedPrecheck.tla` | Lazy earlier-test precheck, `SavedExecutable` preservation, build-count bound (`<=` baseline builds), pure-test-failure exit gating, and SIGINT survivor accounting |
 
 ```sh
 java -jar tla2tools.jar -config formal/tla/Leftovers.cfg formal/tla/Leftovers.tla
