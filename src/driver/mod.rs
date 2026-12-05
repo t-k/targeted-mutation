@@ -316,6 +316,9 @@ struct SourceFile {
     /// Path inside the working copy.
     path: PathBuf,
     owners: BTreeSet<PathBuf>,
+    /// The roots of every target that compiles the file, of whatever package: each
+    /// build of a change to it has to compile it in all of their units that are built.
+    compiled_by: BTreeSet<PathBuf>,
     original: String,
     lines: scope::LineIndex,
     sites: Vec<Site>,
@@ -1480,6 +1483,7 @@ fn run_package_inner(
                     display,
                     path,
                     owners: owners.production,
+                    compiled_by: owners.consumers,
                     lines: scope::LineIndex::new(&original),
                     original,
                     places,
@@ -2145,23 +2149,15 @@ fn run_package_inner(
         Ok(output)
     };
     let cargo_build = || build_test_binaries(false, None);
-    // The build of a mutant: of the changed source or of nothing, and within a limit.
-    // `None`: it was stopped at the limit, as tests that do not end are.
-    let build_changed = |observer: bool| -> Result<Option<(SourceBuild, std::process::Output)>> {
-        match changed_sources.build(!observer, |limit| {
+    // A build that a verdict is taken from: of the changed source or of nothing, and
+    // within a limit (formal/tla/SourceRebuild.tla). Every such build goes through here:
+    // mutants, witnesses, changes undone and the tests as they were. A build that was
+    // stopped at its limit, or that cargo still answered from an earlier compilation
+    // after the retry, is `Failed` and comes to no verdict.
+    let build_changed = |observer: bool| -> Result<(SourceBuild, Option<std::process::Output>)> {
+        changed_sources.build(!observer, |limit| {
             build_test_binaries(observer, Some(limit))
-        }) {
-            Ok(done) => Ok(Some(done)),
-            Err(err) => match build_timed_out(&err) {
-                Some(stopped) => {
-                    note(&format!(
-                        "{stopped} (ten times the longest build so far, at least two minutes); its mutant is counted as timed out"
-                    ));
-                    Ok(None)
-                }
-                None => Err(err),
-            },
-        }
+        })
     };
     let has_probe_sites = !options.source_only && files.iter().any(|f| !f.sites.is_empty());
     let repair_fingerprint = has_probe_sites.then(|| {
@@ -3561,66 +3557,97 @@ fn run_package_inner(
         })
     };
 
+    // The targets that may compile a test file as it was (its own target, or the one
+    // whose module it is): those of the tested packages, without their build scripts.
+    let test_roots: BTreeSet<PathBuf> = test_packages
+        .iter()
+        .flat_map(|p| &p.targets)
+        .filter(|t| !t.kind.iter().any(|k| k == "custom-build"))
+        .filter_map(|t| in_copy(&t.src_path).ok())
+        .collect();
+    // Writes the test files of the earlier tests, or of the current ones, through the
+    // check that the next build compiles them (formal/tla/SourceRebuild.tla).
+    let write_test_module = |path: &Path, text: &Option<String>| -> Result<()> {
+        match text {
+            Some(text) => {
+                if fs::read_to_string(path).map_or(true, |on_disk| on_disk != *text) {
+                    changed_sources.changed_where_read(path, &test_roots);
+                }
+                state.write_creating_dirs(path, text)
+            }
+            None => state.remove_if_exists(path, &workspace),
+        }
+    };
     let write_earlier_sources = |earlier: &[(&SourceFile, String)]| -> Result<()> {
         for (file, text) in earlier {
-            state.write(&file.path, &format!("{text}{}", suffix_for(file)))?;
+            changed_sources.write(
+                &state,
+                &file.path,
+                &file.compiled_by,
+                true,
+                &format!("{text}{}", suffix_for(file)),
+            )?;
         }
         for (path, _, earlier_text) in &earlier_test_modules {
-            match earlier_text {
-                Some(text) => state.write_creating_dirs(path, text)?,
-                None => state.remove_if_exists(path, &workspace)?,
-            }
+            write_test_module(path, earlier_text)?;
         }
         Ok(())
     };
     let write_current_sources = |earlier: &[(&SourceFile, String)]| -> Result<()> {
         for (file, _) in earlier {
             let rendered = file.rendered.as_ref().expect("rendered before building");
-            state.write(
+            changed_sources.write(
+                &state,
                 &file.path,
+                &file.compiled_by,
+                true,
                 &format!("{}{}", rendered.text, suffix_for(file)),
             )?;
         }
         for (path, current_text, _) in &earlier_test_modules {
-            match current_text {
-                Some(text) => state.write_creating_dirs(path, text)?,
-                None => state.remove_if_exists(path, &workspace)?,
+            write_test_module(path, current_text)?;
+        }
+        Ok(())
+    };
+    let restore_current_after_earlier = |earlier: &[(&SourceFile, String)],
+                                         report_interrupted: &mut bool|
+     -> Result<()> {
+        write_current_sources(earlier)?;
+        if !crate::interrupt::is_interrupted() {
+            // The binaries of the tests as they are: what the next mutant runs.
+            match build_changed(false) {
+                Ok((SourceBuild::Built, _)) => {}
+                Ok((SourceBuild::Failed(why), _)) => {
+                    bail!(
+                        "the crate was not rebuilt once its tests were put back as they are: {why}"
+                    );
+                }
+                Ok((SourceBuild::Refused, _)) => {
+                    bail!("the crate does not build once its tests are put back as they are");
+                }
+                Err(err)
+                    if crate::interrupt::is_interrupted()
+                        || crate::interrupt::is_interrupted_err(&err) =>
+                {
+                    *report_interrupted = true;
+                    for bin in &session.binaries {
+                        if let Some(exe) = bin.runner.executable() {
+                            let _ = fs::remove_file(exe);
+                        }
+                    }
+                }
+                Err(err) => return Err(err),
+            }
+        } else {
+            *report_interrupted = true;
+            for bin in &session.binaries {
+                if let Some(exe) = bin.runner.executable() {
+                    let _ = fs::remove_file(exe);
+                }
             }
         }
         Ok(())
     };
-    let restore_current_after_earlier =
-        |earlier: &[(&SourceFile, String)], report_interrupted: &mut bool| -> Result<()> {
-            write_current_sources(earlier)?;
-            if !crate::interrupt::is_interrupted() {
-                match cargo_build() {
-                    Ok(output) if output.status.success() => {}
-                    Ok(_) => {
-                        bail!("the crate does not build once its tests are put back as they are");
-                    }
-                    Err(err)
-                        if crate::interrupt::is_interrupted()
-                            || crate::interrupt::is_interrupted_err(&err) =>
-                    {
-                        *report_interrupted = true;
-                        for bin in &session.binaries {
-                            if let Some(exe) = bin.runner.executable() {
-                                let _ = fs::remove_file(exe);
-                            }
-                        }
-                    }
-                    Err(err) => return Err(err),
-                }
-            } else {
-                *report_interrupted = true;
-                for bin in &session.binaries {
-                    if let Some(exe) = bin.runner.executable() {
-                        let _ = fs::remove_file(exe);
-                    }
-                }
-            }
-            Ok(())
-        };
 
     let has_workspace_build_script = metadata.packages.iter().any(|p| {
         p.targets
@@ -3811,18 +3838,28 @@ fn run_package_inner(
 
                         let precheck_and_compare = (|| -> Result<()> {
                             write_earlier_sources(&earlier)?;
-                            let build_out = cargo_build()?;
-                            if !build_out.status.success() {
-                                session.note(
-                                    "the tests as they were do not build with the code as it is: skipping weakened-test checks",
-                                );
-                                weakened_skip_reason = Some(if has_production_changes {
-                                    report::WeakenedSkipReason::IncompatiblePreviousTests
-                                } else {
-                                    report::WeakenedSkipReason::PreviousTestsFailed
-                                });
-                                return Ok(());
-                            }
+                            let build_out = match build_changed(false)? {
+                                (SourceBuild::Built, Some(build_out)) => build_out,
+                                (SourceBuild::Failed(why), _) => {
+                                    session.note(&format!(
+                                        "no binary of the tests as they were: skipping weakened-test checks: {why}"
+                                    ));
+                                    weakened_skip_reason =
+                                        Some(report::WeakenedSkipReason::PreviousTestsUnable);
+                                    return Ok(());
+                                }
+                                _ => {
+                                    session.note(
+                                        "the tests as they were do not build with the code as it is: skipping weakened-test checks",
+                                    );
+                                    weakened_skip_reason = Some(if has_production_changes {
+                                        report::WeakenedSkipReason::IncompatiblePreviousTests
+                                    } else {
+                                        report::WeakenedSkipReason::PreviousTestsFailed
+                                    });
+                                    return Ok(());
+                                }
+                            };
                             let earlier_session = build_earlier_session(&build_out)?;
                             if earlier_session.binaries.is_empty() && selection.is_narrowing() {
                                 session.note(
@@ -4044,18 +4081,28 @@ fn run_package_inner(
             if let Some(earlier) = build_earlier_sources() {
                 let attempted = (|| -> Result<Option<Vec<JobResult>>> {
                     write_earlier_sources(&earlier)?;
-                    let build_out = cargo_build()?;
-                    if !build_out.status.success() {
-                        session.note(
-                            "the tests as they were do not build with the code as it is: skipping weakened-test checks",
-                        );
-                        weakened_skip_reason = Some(if has_production_changes {
-                            report::WeakenedSkipReason::IncompatiblePreviousTests
-                        } else {
-                            report::WeakenedSkipReason::PreviousTestsFailed
-                        });
-                        return Ok(None);
-                    }
+                    let build_out = match build_changed(false)? {
+                        (SourceBuild::Built, Some(build_out)) => build_out,
+                        (SourceBuild::Failed(why), _) => {
+                            session.note(&format!(
+                                "no binary of the tests as they were: skipping weakened-test checks: {why}"
+                            ));
+                            weakened_skip_reason =
+                                Some(report::WeakenedSkipReason::PreviousTestsUnable);
+                            return Ok(None);
+                        }
+                        _ => {
+                            session.note(
+                                "the tests as they were do not build with the code as it is: skipping weakened-test checks",
+                            );
+                            weakened_skip_reason = Some(if has_production_changes {
+                                report::WeakenedSkipReason::IncompatiblePreviousTests
+                            } else {
+                                report::WeakenedSkipReason::PreviousTestsFailed
+                            });
+                            return Ok(None);
+                        }
+                    };
                     let earlier_session = build_earlier_session(&build_out)?;
                     if earlier_session.binaries.is_empty() && selection.is_narrowing() {
                         session.note(
@@ -4744,17 +4791,17 @@ fn run_package_inner(
                             changed_sources.write(
                                 &state,
                                 &file.path,
-                                &file.owners,
+                                &file.compiled_by,
                                 true,
                                 &instrumented(file, &mutated, root_mutant_suffix),
                             )?;
-                            let Some((built, build_out)) = build_changed(false)? else {
-                                return Ok(Some(Outcome::Timeout));
-                            };
+                            let (built, build_out) = build_changed(false)?;
                             match built {
                                 SourceBuild::Built => run_source_tests(&by_speed).map(Some),
                                 SourceBuild::Refused => {
-                                    if matched_error_expr.is_some() {
+                                    if matched_error_expr.is_some()
+                                        && let Some(build_out) = &build_out
+                                    {
                                         let parsed = parse_build_output(
                                             &String::from_utf8_lossy(&build_out.stdout),
                                             &[],
@@ -4790,7 +4837,7 @@ fn run_package_inner(
                         changed_sources.write(
                             &state,
                             &file.path,
-                            &file.owners,
+                            &file.compiled_by,
                             true,
                             &instrumented(file, &rendered.text, &root_suffix),
                         )?;
@@ -5051,9 +5098,17 @@ fn run_package_inner(
                     "building {total} changes undone, one by one (the code as it was at {})",
                     report::short_revision(revision)
                 ));
+                // Through the check that the next build compiles what was written, the
+                // text undone and the text put back alike.
                 let write = |file: &SourceFile, text: &str, suffix: &str| -> Result<()> {
                     let suffix = if file.path == root_file { suffix } else { "" };
-                    state.write(&file.path, &format!("{text}{suffix}"))
+                    changed_sources.write(
+                        &state,
+                        &file.path,
+                        &file.compiled_by,
+                        built_sources.contains(file),
+                        &format!("{text}{suffix}"),
+                    )
                 };
                 // `None`: it does not build.
                 let undone = |edits: &[(&SourceFile, &str)]| -> Result<Option<Outcome>> {
@@ -5061,7 +5116,7 @@ fn run_package_inner(
                         for (file, text) in edits {
                             write(file, text, root_mutant_suffix)?;
                         }
-                        Ok(match source_build(&cargo_build()?) {
+                        Ok(match build_changed(false)?.0 {
                             SourceBuild::Built => {
                                 // Check that reverting the change did not silently remove
                                 // any baseline test (for example, undoing `pub mod foo;`).
@@ -5433,7 +5488,7 @@ fn run_package_inner(
                 changed_sources.write(
                     &state,
                     &file.path,
-                    &file.owners,
+                    &file.compiled_by,
                     built_sources.contains(file),
                     &format!("{source}{suffix}"),
                 )?;
@@ -5444,7 +5499,7 @@ fn run_package_inner(
                 changed_sources.write(
                     &state,
                     &file.path,
-                    &file.owners,
+                    &file.compiled_by,
                     built_sources.contains(file),
                     restore,
                 )
@@ -5453,9 +5508,7 @@ fn run_package_inner(
                 if !write_edits(edits)? {
                     return Ok(None);
                 }
-                let Some((built, _)) = build_changed(false)? else {
-                    return Ok(Some(Outcome::Timeout));
-                };
+                let (built, _) = build_changed(false)?;
                 Ok(match built {
                     SourceBuild::Built => Some(run_source_tests(&by_speed)?),
                     SourceBuild::Refused => None,
@@ -5472,7 +5525,7 @@ fn run_package_inner(
                     return Ok(None);
                 }
                 // An observer that cargo did not rebuild observes the previous source.
-                let Some((SourceBuild::Built, build)) = build_changed(true)? else {
+                let (SourceBuild::Built, Some(build)) = build_changed(true)? else {
                     return Ok(None);
                 };
                 let artifacts = parse_build_output(

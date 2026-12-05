@@ -556,6 +556,7 @@ fn a_primary_blame_does_not_inspect_later_fallbacks() {
             display: name.to_string(),
             path: copy.join(name),
             owners: BTreeSet::new(),
+            compiled_by: BTreeSet::new(),
             lines: scope::LineIndex::new(source),
             original: source.to_string(),
             places: vec![],
@@ -628,6 +629,7 @@ fn repair_reuses_a_render_but_still_corrects_the_working_copy() {
             display: "f.rs".to_string(),
             path: path.clone(),
             owners: BTreeSet::new(),
+            compiled_by: BTreeSet::new(),
             lines: scope::LineIndex::new(source),
             original: source.to_string(),
             places: vec![],
@@ -2720,6 +2722,7 @@ fn an_error_is_blamed_on_the_file_it_names() {
             display: name.to_string(),
             path: copy.join(name),
             owners: BTreeSet::new(),
+            compiled_by: BTreeSet::new(),
             lines: scope::LineIndex::new(source),
             original: source.to_string(),
             places: vec![],
@@ -2760,6 +2763,7 @@ fn non_probe_errors_are_detected_and_never_blamed() {
         display: "src/lib.rs".into(),
         path: copy.join("src/lib.rs"),
         owners: BTreeSet::new(),
+        compiled_by: BTreeSet::new(),
         original: source.into(),
         lines: scope::LineIndex::new(source),
         sites: std::mem::take(&mut found.sites),
@@ -4474,6 +4478,8 @@ fn a_helper_starts_a_command_that_is_to_die_with_it() {
     let mut command = Command::new("sleep");
     command.arg("60");
     die_with_parent(&mut command);
+    // Never waited for: the kernel is to kill it when this helper is killed.
+    #[allow(clippy::zombie_processes)]
     let child = command.spawn().unwrap();
     let unfinished = report.with_extension("tmp");
     fs::write(&unfinished, child.id().to_string()).unwrap();
@@ -4840,6 +4846,75 @@ fn a_build_that_reuses_one_unit_of_a_changed_file_is_not_a_build_of_it() {
     assert!(matches!(built, SourceBuild::Failed(_)), "{built:?}");
 }
 
+/// A test file as it was is written for the earlier tests; which targets compile it is
+/// not known exactly. A unit that read it and was reused is a build of the old text, and
+/// a file that no unit reads holds no build back.
+#[cfg(unix)]
+#[test]
+fn a_test_file_as_it_was_counts_only_in_the_units_that_read_it() {
+    let file = Path::new("/copy/tests/common/mod.rs");
+    let roots = BTreeSet::from([
+        PathBuf::from("/copy/src/lib.rs"),
+        PathBuf::from("/copy/tests/api.rs"),
+    ]);
+    let lib = "/copy/target/debug/deps/libdemo-1.rlib";
+    let api = "/copy/target/debug/deps/api-2";
+    let build = |api_fresh: bool| {
+        [
+            artifact_line("/copy/src/lib.rs", lib, true, false),
+            artifact_line("/copy/tests/api.rs", api, api_fresh, true),
+        ]
+        .join("\n")
+    };
+
+    // The test target that reads it was compiled: a build of it, though the library was
+    // reused (it does not read the file).
+    let mut disk = SimulatedDisk::new(Duration::from_nanos(1));
+    disk.without_the_file.insert(PathBuf::from(lib));
+    let changed = ChangedSources::new(&disk);
+    changed.changed_where_read(file, &roots);
+    let mut builds = 0;
+    let (built, _) = changed
+        .build(true, |_| {
+            builds += 1;
+            Ok(build_output(0, build(false)))
+        })
+        .unwrap();
+    assert_eq!(built, SourceBuild::Built);
+    assert_eq!(builds, 1);
+
+    // The test target that reads it was reused, twice: not a build of the text.
+    let changed = ChangedSources::new(&disk);
+    changed.changed_where_read(file, &roots);
+    let mut builds = 0;
+    let (built, _) = changed
+        .build(true, |_| {
+            builds += 1;
+            Ok(build_output(0, build(true)))
+        })
+        .unwrap();
+    assert!(matches!(built, SourceBuild::Failed(_)), "{built:?}");
+    assert_eq!(builds, 2);
+
+    // No unit reads it (its target is not built): nothing is held back.
+    disk.without_the_file.insert(PathBuf::from(api));
+    let changed = ChangedSources::new(&disk);
+    changed.changed_where_read(file, &roots);
+    let (built, _) = changed
+        .build(true, |_| Ok(build_output(0, build(true))))
+        .unwrap();
+    assert_eq!(built, SourceBuild::Built);
+
+    // A file that is known to be compiled keeps having to be.
+    let changed = ChangedSources::new(&disk);
+    changed.changed(file, &roots);
+    changed.changed_where_read(file, &roots);
+    let (built, _) = changed
+        .build(true, |_| Ok(build_output(0, build(true))))
+        .unwrap();
+    assert!(matches!(built, SourceBuild::Failed(_)), "{built:?}");
+}
+
 /// One unit of the simulated build.
 #[cfg(unix)]
 struct SimulatedUnit {
@@ -4996,9 +5071,23 @@ fn a_build_of_changed_source_is_built_only_from_the_text_that_was_written() {
                     unit(root, "/copy/target/libdep-plain.rlib", false, false),
                 ]
             }
+            "another_package" => vec![
+                unit(root, "/copy/target/libdep.rlib", true, false),
+                unit(
+                    "/copy/other/src/lib.rs",
+                    "/copy/target/other-tests",
+                    true,
+                    false,
+                ),
+            ],
             other => panic!("{other}"),
         };
-        let owners = BTreeSet::from([PathBuf::from(root)]);
+        // Every target that compiles the file, of whatever package (`compiled_by`).
+        let owners = if owner == "another_package" {
+            BTreeSet::from([PathBuf::from(root), PathBuf::from("/copy/other/src/lib.rs")])
+        } else {
+            BTreeSet::from([PathBuf::from(root)])
+        };
         let disk = disk;
         let cargo = SimulatedCargo {
             disk: &disk,
@@ -5077,8 +5166,15 @@ fn a_build_of_changed_source_is_built_only_from_the_text_that_was_written() {
                 assert!(!why.contains("cargo reused"), "{line}: {why}");
                 assert_eq!(builds, at, "{line}");
             }
+            // A build that did not end says nothing about the tests: not evaluated, as
+            // a build that failed, and never a verdict.
             (Some(at), "timed_out") => {
-                assert!(build_timed_out(&result.unwrap_err()).is_some(), "{line}");
+                let (built, output) = result.unwrap();
+                let SourceBuild::Failed(why) = built else {
+                    panic!("{line}: {built:?}")
+                };
+                assert!(why.contains("stopped after its limit"), "{line}: {why}");
+                assert!(output.is_none(), "{line}");
                 assert_eq!(builds, at, "{line}");
             }
             other => panic!("{other:?}"),
@@ -5095,7 +5191,7 @@ fn a_build_of_changed_source_is_built_only_from_the_text_that_was_written() {
             assert_ne!(previous, "same_text", "{line}");
         }
     }
-    assert_eq!(rows, 28);
+    assert_eq!(rows, 32);
 }
 
 #[test]
@@ -5148,6 +5244,33 @@ fn the_limit_of_a_mutant_build_follows_the_longest_build_that_compiled_the_crate
     assert_eq!(changed.build_limit(), Duration::from_secs(400));
     changed.timed(&compiled, root, Duration::from_secs(50));
     assert_eq!(changed.build_limit(), Duration::from_secs(500));
+}
+
+/// A wrapper of cargo can close its output and still wait for a compiler that hangs: the
+/// limit holds until the build has ended, not until its output has.
+#[cfg(unix)]
+#[test]
+fn a_build_that_closes_its_output_is_still_stopped_at_its_limit() {
+    let mut cmd = Command::new("/bin/sh");
+    cmd.args(["-c", "exec >&- 2>&-; sleep 20"]);
+    let started = Instant::now();
+    let err = run_cargo_with_progress_interval(
+        &mut cmd,
+        false,
+        Duration::from_secs(60),
+        Some(Duration::from_millis(300)),
+        |_| {},
+    )
+    .unwrap_err();
+    assert_eq!(
+        build_timed_out(&err),
+        Some(BuildTimedOut(Duration::from_millis(300)))
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(10),
+        "stopped at the limit, not at the end of the command: {:?}",
+        started.elapsed()
+    );
 }
 
 /// A mutant can make the compiler itself loop; cargo and all it started are stopped.

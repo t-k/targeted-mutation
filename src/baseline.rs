@@ -547,10 +547,16 @@ fn normalize_workspace_file(package_prefix: &str, file: &str) -> String {
 /// that already opened it and one that creates it anew both believe they hold the
 /// lock.) Baselines in one directory wait for one another, for the moment a write takes.
 ///
-/// Where a directory cannot be locked (not Unix, or a filesystem that refuses it), the
-/// lock is the file `.<name>.tmt-lock` beside the baseline, which is then left there.
+/// Which lock that is must be the same for every writer of the baseline, or two of them
+/// write at once. So a writer that cannot open the directory fails instead of taking
+/// another lock; only a filesystem that refuses to lock directories, which it does for
+/// every writer alike, makes the lock the file `.<name>.tmt-lock` beside the baseline
+/// (left there). Where that file exists already, left by such a writer or by a writer
+/// of 0.25.2 (which always locks it), it is locked as well, without ever being created.
+/// A writer of 0.25.2 that creates it after this one looked is not excluded.
 struct BaselineWriteLock {
-    _file: std::fs::File,
+    _directory: Option<std::fs::File>,
+    _beside: Option<std::fs::File>,
 }
 
 impl BaselineWriteLock {
@@ -568,12 +574,10 @@ impl BaselineWriteLock {
         Self::parent(path).join(format!(".{file_name}.tmt-lock"))
     }
 
-    /// The lock on the directory: `Ok(None)` if that kind of lock is not to be had here.
+    /// The lock on the directory: `Ok(None)` if the filesystem does not lock directories.
     #[cfg(unix)]
     fn on_directory(path: &Path) -> std::io::Result<Option<std::fs::File>> {
-        let Ok(directory) = std::fs::File::open(Self::parent(path)) else {
-            return Ok(None);
-        };
+        let directory = std::fs::File::open(Self::parent(path))?;
         match crate::work_lock::lock_open_file(&directory) {
             Ok(()) => Ok(Some(directory)),
             Err(err) if crate::work_lock::contended(&err) => Err(err),
@@ -587,25 +591,65 @@ impl BaselineWriteLock {
         Ok(None)
     }
 
+    /// The lock on the file beside the baseline if it is there: never created.
+    fn on_existing_file_beside(path: &Path) -> std::io::Result<Option<std::fs::File>> {
+        let beside = Self::beside(path);
+        let opened = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&beside)
+            .or_else(|err| match err.kind() {
+                std::io::ErrorKind::PermissionDenied => std::fs::File::open(&beside),
+                _ => Err(err),
+            });
+        let file = match opened {
+            Ok(file) => file,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(err) => return Err(err),
+        };
+        crate::work_lock::lock_open_file(&file)?;
+        Ok(Some(file))
+    }
+
     /// `Ok(None)`: another writer has the lock.
     fn try_acquire(path: &Path) -> std::io::Result<Option<Self>> {
-        let taken = match Self::on_directory(path) {
-            Ok(Some(directory)) => Ok(directory),
-            Ok(None) => crate::work_lock::acquire(&Self::beside(path)),
-            Err(err) => Err(err),
-        };
+        let taken = Self::on_directory(path).and_then(|directory| match directory {
+            Some(directory) => Ok(Self {
+                _directory: Some(directory),
+                _beside: Self::on_existing_file_beside(path)?,
+            }),
+            None => Ok(Self {
+                _directory: None,
+                _beside: Some(crate::work_lock::acquire(&Self::beside(path))?),
+            }),
+        });
         match taken {
-            Ok(file) => Ok(Some(Self { _file: file })),
+            Ok(lock) => Ok(Some(lock)),
             Err(err) if crate::work_lock::contended(&err) => Ok(None),
             Err(err) => Err(err),
         }
     }
 
     fn acquire(path: &Path) -> Result<Self> {
+        Self::acquire_unless(path, &crate::interrupt::is_interrupted)
+    }
+
+    /// Waits for the lock, unless `interrupted` says the run is to stop: then, whether the
+    /// lock was had or not, nothing is to be written ([`crate::interrupt::Interrupted`]).
+    fn acquire_unless(path: &Path, interrupted: &dyn Fn() -> bool) -> Result<Self> {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         loop {
+            if interrupted() {
+                return Err(crate::interrupt::Interrupted.into());
+            }
             match Self::try_acquire(path) {
-                Ok(Some(lock)) => return Ok(lock),
+                Ok(Some(lock)) => {
+                    // A signal that came while this waited.
+                    if interrupted() {
+                        return Err(crate::interrupt::Interrupted.into());
+                    }
+                    return Ok(lock);
+                }
                 Ok(None) => {
                     if std::time::Instant::now() >= deadline {
                         anyhow::bail!(
@@ -2160,6 +2204,90 @@ fn f() {
                 .is_none()
         );
         drop(held);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A 0.25.2 writer locks `.<name>.tmt-lock` beside the baseline and leaves it there.
+    /// Where that file is, a writer waits for its lock too (and never creates it).
+    #[cfg(unix)]
+    #[test]
+    fn a_writer_waits_for_the_lock_file_an_older_version_left_beside_the_baseline() {
+        let dir = fresh_dir("old-writer");
+        let baseline_path = dir.join("baseline.json");
+        let sidecar = dir.join(".baseline.json.tmt-lock");
+        let old_writer = crate::work_lock::acquire(&sidecar).unwrap();
+        assert!(
+            BaselineWriteLock::try_acquire(&baseline_path)
+                .unwrap()
+                .is_none(),
+            "a writer of 0.25.2 holds the lock beside the baseline"
+        );
+        drop(old_writer);
+        let held = BaselineWriteLock::try_acquire(&baseline_path)
+            .unwrap()
+            .expect("nobody else has the lock");
+        // And an older writer now waits for this one.
+        let old_writer = std::fs::File::open(&sidecar).unwrap();
+        assert!(crate::work_lock::contended(
+            &crate::work_lock::lock_open_file(&old_writer).unwrap_err()
+        ));
+        drop(held);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Whether a writer locks the directory or a file beside the baseline must not depend
+    /// on what that writer may do: one that cannot read the directory does not take
+    /// another lock than the others, it fails.
+    #[cfg(unix)]
+    #[test]
+    fn a_writer_that_cannot_open_the_directory_does_not_take_another_lock() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = fresh_dir("unreadable");
+        let inner = dir.join("inner");
+        std::fs::create_dir(&inner).unwrap();
+        std::fs::set_permissions(&inner, std::fs::Permissions::from_mode(0o300)).unwrap();
+        // As a user that may read everything, there is nothing to test.
+        if std::fs::File::open(&inner).is_err() {
+            let baseline_path = inner.join("baseline.json");
+            assert!(BaselineWriteLock::try_acquire(&baseline_path).is_err());
+            assert!(!inner.join(".baseline.json.tmt-lock").exists());
+        }
+        std::fs::set_permissions(&inner, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A run stopped by a signal while it waits for the lock, or just after it got it,
+    /// writes nothing.
+    #[test]
+    fn a_writer_interrupted_while_it_waits_for_the_lock_writes_nothing() {
+        let dir = fresh_dir("interrupted");
+        let baseline_path = dir.join("baseline.json");
+        let other = BaselineWriteLock::try_acquire(&baseline_path)
+            .unwrap()
+            .expect("nobody else has the lock");
+        let interrupted = std::sync::atomic::AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            let waiting = scope.spawn(|| {
+                BaselineWriteLock::acquire_unless(&baseline_path, &|| {
+                    interrupted.load(std::sync::atomic::Ordering::SeqCst)
+                })
+            });
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            interrupted.store(true, std::sync::atomic::Ordering::SeqCst);
+            let err = waiting
+                .join()
+                .unwrap()
+                .err()
+                .expect("no lock once interrupted");
+            assert!(crate::interrupt::is_interrupted_err(&err), "{err:#}");
+        });
+        drop(other);
+        // Free, but the signal has come: still no lock to write under.
+        let err = BaselineWriteLock::acquire_unless(&baseline_path, &|| true)
+            .err()
+            .expect("no lock once interrupted");
+        assert!(crate::interrupt::is_interrupted_err(&err), "{err:#}");
+        assert!(BaselineWriteLock::acquire_unless(&baseline_path, &|| false).is_ok());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

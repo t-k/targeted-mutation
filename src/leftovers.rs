@@ -20,8 +20,18 @@
 //! Where the system does not say who holds the lock, nobody is stopped and the sweep
 //! reports that somebody was left.
 //!
+//! A run is watched only if its own process got the lock: if somebody else holds a
+//! lock on the file, the run is not started at all (`Watch::spawn`). The file is made
+//! anew for each run, so nobody else is expected to have it.
+//!
 //! What this does not see: a process that closes the files it was given (a daemon that
 //! detaches properly, a child of Python's `subprocess`, which closes them by default).
+//!
+//! What remains on macOS: the kernel keeps the flag that `lsof` reads (`FHASLOCK`) on a
+//! description after that description's lock is released. A process that opened the
+//! run's file by its name, locked it and unlocked it again while the run's lock was not
+//! held, and kept it open, is listed as a holder and can be stopped with the run's
+//! leftovers. Nothing but a deliberate use of this run's freshly made file does that.
 
 use std::collections::{BTreeSet, VecDeque};
 use std::fs::{self, File};
@@ -92,9 +102,14 @@ impl Watch {
     ///
     /// The command's own process opens and locks it, after `fork` and before `exec`:
     /// this process never holds the description, so no other command that it starts in
-    /// the meantime (from another thread) has a copy of it either.
+    /// the meantime (from another thread) has a copy of it either. If it cannot (another
+    /// process holds a lock on the file), the command is not started: a run is watched
+    /// only if its own description has the lock, so that whoever the sweep finds holding
+    /// a lock got it from the run.
     pub(crate) fn spawn(&mut self, command: &mut Command) -> io::Result<Child> {
         let _one_at_a_time = STARTING.lock().unwrap_or_else(|e| e.into_inner());
+        #[allow(unused_mut)]
+        let mut watched = false;
         #[cfg(unix)]
         {
             use std::os::unix::ffi::OsStrExt;
@@ -105,18 +120,15 @@ impl Watch {
                 self.path.is_file(),
                 std::ffi::CString::new(self.path.as_os_str().as_bytes()),
             ) {
-                // SAFETY: the hook makes two system calls that are async-signal-safe
-                // and allocates nothing; the path was made before the `fork`.
-                unsafe {
-                    command.pre_exec(move || {
-                        open_and_lock(&path);
-                        Ok(())
-                    })
-                };
-                self.started = true;
+                // SAFETY: the hook makes system calls that are async-signal-safe and
+                // allocates nothing (an error is the bare `errno`); the path was made
+                // before the `fork`.
+                unsafe { command.pre_exec(move || open_and_lock(&path)) };
+                watched = true;
             }
         }
         let child = command.spawn();
+        self.started = watched && child.is_ok();
         if let Ok(ref spawned) = child {
             let pid = spawned.id();
             self.child_pid = Some(pid);
@@ -152,9 +164,10 @@ impl Drop for Watch {
 
 /// Opens the file and locks it through the new description, which stays open across
 /// `exec` and is passed on to whatever the process starts. Run between `fork` and
-/// `exec`. A file that cannot be opened or locked leaves the run unwatched.
+/// `exec`: allocates nothing, and the error is the bare `errno`. A file that cannot be
+/// opened or locked is an error, so that the command is not started.
 #[cfg(unix)]
-fn open_and_lock(path: &std::ffi::CStr) {
+fn open_and_lock(path: &std::ffi::CStr) -> io::Result<()> {
     use std::ffi::c_int;
 
     unsafe extern "C" {
@@ -169,14 +182,16 @@ fn open_and_lock(path: &std::ffi::CStr) {
     // `O_CLOEXEC`, so that the descriptor is inherited.
     let fd = unsafe { open(path.as_ptr(), O_RDONLY) };
     if fd < 0 {
-        return;
+        return Err(io::Error::last_os_error());
     }
-    // tmt:ignore the lock of a file that nothing else uses is not refused; without the lock the file would only be open, which the sweep takes for free
     // SAFETY: `fd` was just opened.
     if unsafe { flock(fd, LOCK_EX | LOCK_NB) } != 0 {
+        let refused = io::Error::last_os_error();
         // SAFETY: as above.
         unsafe { close(fd) };
+        return Err(refused);
     }
+    Ok(())
 }
 
 /// Counts a sweep for the summary of the campaign.
@@ -741,8 +756,19 @@ fn is_subreaper(me: u32) -> bool {
         fn prctl(option: std::ffi::c_int, ...) -> std::ffi::c_int;
     }
     let mut flag: std::ffi::c_int = 0;
-    // SAFETY: `PR_GET_CHILD_SUBREAPER` writes a single `c_int` to `flag`.
-    unsafe { prctl(PR_GET_CHILD_SUBREAPER, &mut flag as *mut std::ffi::c_int) == 0 && flag != 0 }
+    // SAFETY: `PR_GET_CHILD_SUBREAPER` writes a single `c_int` to the address given as
+    // its first argument. glibc reads four `unsigned long` arguments after the option,
+    // so all four are passed.
+    unsafe {
+        prctl(
+            PR_GET_CHILD_SUBREAPER,
+            &mut flag as *mut std::ffi::c_int as std::ffi::c_ulong,
+            0 as std::ffi::c_ulong,
+            0 as std::ffi::c_ulong,
+            0 as std::ffi::c_ulong,
+        ) == 0
+            && flag != 0
+    }
 }
 
 #[cfg(all(unix, not(target_os = "linux")))]
@@ -1070,6 +1096,29 @@ mod tests {
             alive(bystander.0),
             "a process that only had the file open was stopped"
         );
+    }
+
+    /// A run whose own process cannot lock the file (somebody holds a lock on it
+    /// already) is not started: otherwise the sweep after it would take that holder for
+    /// somebody the run left.
+    #[test]
+    fn a_run_that_cannot_lock_its_file_does_not_start_and_stops_nobody() {
+        let scratch = Scratch::new();
+        let path = scratch.file();
+        let mut holder = Watch::new(path.clone());
+        let helper = Reaper(left_by(holder.spawn(&mut leaving()).unwrap()));
+        assert!(held(&path).unwrap());
+
+        let mut watch = Watch::new(path.clone());
+        assert!(
+            watch
+                .spawn(Command::new("true").stdin(Stdio::null()))
+                .is_err(),
+            "a run started without the lock"
+        );
+        assert_eq!(watch.finish(false), Swept::default());
+        assert!(alive(helper.0), "the holder of another lock was stopped");
+        assert_eq!(holder.finish(true), Swept::default());
     }
 
     #[test]

@@ -11,10 +11,11 @@
 #   tested_package: the library of the tested package, as a dependency of its tests and as its unit tests.
 #   dependency: the library of another workspace package that the tested one depends on.
 #   second_unit_without_the_file: as tested_package, plus a unit of the same root that does not compile the file (its features leave the module out) and so stays fresh.
+#   another_package: the library of the tested package, and the library of another package whose tests run (`--also-test`) that compiles the file through `#[path]`: a unit of the file as much as the tested package's own.
 # Outcome: what the compiler does when it is run on the mutant.
 Timestamps: nanoseconds, one_second, two_seconds, clock_set_back, never_advance
 Previous:   original, other_mutant, same_text
-Owner:      tested_package, dependency, second_unit_without_the_file
+Owner:      tested_package, dependency, second_unit_without_the_file, another_package
 Outcome:    built, refused, failed, timed_out
 
 # Nothing is compiled when nothing changed, so the compiler has no say.

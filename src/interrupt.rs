@@ -196,6 +196,71 @@ mod unix {
         fn write(fd: c_int, buf: *const std::ffi::c_void, count: usize) -> isize;
         fn signal(sig: c_int, handler: usize) -> usize;
         fn siginterrupt(sig: c_int, flag: c_int) -> c_int;
+        fn sigaction(sig: c_int, act: *const SigactionBuffer, old: *mut SigactionBuffer) -> c_int;
+    }
+
+    /// Room for a `struct sigaction` of any supported system (16 bytes on macOS, 152
+    /// with glibc), aligned for its pointers. Only its first field is read: the handler,
+    /// which is where every supported layout puts it (glibc and musl on the
+    /// architectures below, macOS and the BSDs; not MIPS, where `sa_flags` comes
+    /// first).
+    #[repr(C, align(16))]
+    struct SigactionBuffer([u8; 256]);
+
+    /// Whether `sig` is ignored now, asked without changing what is done with it: a
+    /// signal that arrived while it was set to be ignored, only to be read, would be
+    /// lost.
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "netbsd",
+        target_os = "openbsd",
+        target_os = "dragonfly",
+        all(
+            target_os = "linux",
+            any(
+                target_arch = "x86_64",
+                target_arch = "x86",
+                target_arch = "aarch64",
+                target_arch = "arm",
+                target_arch = "riscv64"
+            )
+        )
+    ))]
+    pub(super) fn is_ignored(sig: c_int) -> Option<bool> {
+        let mut old = SigactionBuffer([0; 256]);
+        // SAFETY: a null `act` only reads the disposition into `old`, which is larger
+        // than the system's `struct sigaction` and aligned for it.
+        if unsafe { sigaction(sig, std::ptr::null(), &mut old) } != 0 {
+            return None;
+        }
+        let mut handler = [0u8; std::mem::size_of::<usize>()];
+        handler.copy_from_slice(&old.0[..std::mem::size_of::<usize>()]);
+        Some(usize::from_ne_bytes(handler) == IGNORED)
+    }
+
+    /// Where the layout is not known, it is not asked.
+    #[cfg(not(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "netbsd",
+        target_os = "openbsd",
+        target_os = "dragonfly",
+        all(
+            target_os = "linux",
+            any(
+                target_arch = "x86_64",
+                target_arch = "x86",
+                target_arch = "aarch64",
+                target_arch = "arm",
+                target_arch = "riscv64"
+            )
+        )
+    )))]
+    pub(super) fn is_ignored(_: c_int) -> Option<bool> {
+        None
     }
 
     extern "C" fn handle_signal(sig: c_int) {
@@ -253,12 +318,17 @@ mod unix {
             }
             for sig in [SIGHUP, SIGQUIT] {
                 // A signal that whoever started this process had ignored stays ignored
-                // (`nohup`, a shell's background job). It is ignored first and handled
-                // second, so that there is no moment at which a run that was to survive
-                // a hangup is stopped by one.
+                // (`nohup`, a shell's background job). That is asked without changing
+                // it. Only where it cannot be asked so is it ignored first and handled
+                // second (a signal that comes in between is lost, but a run that was to
+                // survive a hangup is never stopped by one).
                 // SAFETY: as above.
                 unsafe {
-                    if signal(sig, IGNORED) != IGNORED {
+                    let ignored = match is_ignored(sig) {
+                        Some(ignored) => ignored,
+                        None => signal(sig, IGNORED) == IGNORED,
+                    };
+                    if !ignored {
                         let _ = signal(sig, handler);
                         let _ = siginterrupt(sig, 1);
                     }
@@ -351,6 +421,39 @@ mod tests {
         assert!(received.force_kill_requested());
         assert_eq!(received.signal_name(), "SIGHUP");
         assert_eq!(received.exit_code(), 129);
+    }
+
+    /// What is done with a signal is read without being changed. (SIGUSR2, which
+    /// nothing in this process uses.)
+    #[cfg(unix)]
+    #[test]
+    fn whether_a_signal_is_ignored_is_read_without_changing_it() {
+        use std::ffi::c_int;
+        unsafe extern "C" {
+            fn signal(sig: c_int, handler: usize) -> usize;
+        }
+        #[cfg(target_os = "linux")]
+        const SIGUSR2: c_int = 12;
+        #[cfg(not(target_os = "linux"))]
+        const SIGUSR2: c_int = 31;
+        const DEFAULT: usize = 0;
+        const IGNORED: usize = 1;
+        // SAFETY: SIGUSR2 is not used by this process; it is put back as it was.
+        let before = unsafe { signal(SIGUSR2, IGNORED) };
+        assert_eq!(unix::is_ignored(SIGUSR2), Some(true));
+        assert_eq!(unix::is_ignored(SIGUSR2), Some(true));
+        assert_eq!(
+            unsafe { signal(SIGUSR2, DEFAULT) },
+            IGNORED,
+            "changed by reading"
+        );
+        assert_eq!(unix::is_ignored(SIGUSR2), Some(false));
+        assert_eq!(unix::is_ignored(SIGUSR2), Some(false));
+        assert_eq!(
+            unsafe { signal(SIGUSR2, before) },
+            DEFAULT,
+            "changed by reading"
+        );
     }
 
     /// The tests above never touch what the rest of the process polls.

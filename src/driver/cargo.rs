@@ -716,8 +716,9 @@ pub(super) fn build_timed_out(err: &anyhow::Error) -> Option<BuildTimedOut> {
 /// more; if cargo still reuses the old compilation, the build says nothing.
 pub(super) struct ChangedSources<'a> {
     disk: &'a dyn SourceDisk,
-    /// The changed files, each with the roots of the targets it belongs to.
-    pending: RefCell<BTreeMap<PathBuf, BTreeSet<PathBuf>>>,
+    /// The changed files, each with the roots of the targets it may belong to and
+    /// whether a build has to compile it in one of them at least (`required`).
+    pending: RefCell<BTreeMap<PathBuf, (BTreeSet<PathBuf>, bool)>>,
     /// The longest build so far in which the mutated target was compiled.
     longest_rebuild: std::cell::Cell<Option<std::time::Duration>>,
 }
@@ -734,9 +735,34 @@ impl<'a> ChangedSources<'a> {
     /// The text of a file that the build compiles has changed. `owners` are the roots
     /// of the targets it belongs to.
     pub(super) fn changed(&self, path: &Path, owners: &BTreeSet<PathBuf>) {
+        self.note_change(path, owners, true);
+    }
+
+    /// The text of a file that may or may not be compiled has changed: a test file as it
+    /// was, whose targets are not known exactly. `owners` are the roots of the targets
+    /// that may compile it; a build has to compile it in every unit of theirs that read
+    /// it before, and a build in which none read it says nothing against it.
+    pub(super) fn changed_where_read(&self, path: &Path, owners: &BTreeSet<PathBuf>) {
+        let path = comparable_path(path);
+        // A file that is known to be compiled stays so.
+        if self
+            .pending
+            .borrow()
+            .get(&path)
+            .is_some_and(|(_, required)| *required)
+        {
+            return;
+        }
+        self.note_change(&path, owners, false);
+    }
+
+    fn note_change(&self, path: &Path, owners: &BTreeSet<PathBuf>, required: bool) {
         self.pending.borrow_mut().insert(
             comparable_path(path),
-            owners.iter().map(|root| comparable_path(root)).collect(),
+            (
+                owners.iter().map(|root| comparable_path(root)).collect(),
+                required,
+            ),
         );
     }
 
@@ -799,14 +825,14 @@ impl<'a> ChangedSources<'a> {
         self.pending
             .borrow()
             .iter()
-            .filter_map(|(file, owners)| {
+            .filter_map(|(file, (owners, required))| {
                 let of_owners = || units.iter().filter(|unit| owners.contains(&unit.root));
                 let compiled = of_owners().any(|unit| !unit.fresh);
                 let reused: Vec<&BuiltUnit> = of_owners()
                     .filter(|unit| unit.fresh && self.disk.compiled(unit, file))
                     .collect();
                 // No unit of the file at all is no build of it either.
-                (!compiled || !reused.is_empty()).then(|| {
+                (*required && !compiled || !reused.is_empty()).then(|| {
                     (
                         file.clone(),
                         reused
@@ -836,6 +862,8 @@ impl<'a> ChangedSources<'a> {
     /// Runs `build` (given its time limit) on the changed source and says what it came
     /// to. `Built` only if every changed file was compiled; a build that cargo answered
     /// from an earlier compilation twice is `Failed`, which no verdict is taken from.
+    /// So is a build that was stopped at its limit: it produced no binary, and says
+    /// nothing about the tests (it comes without an output).
     ///
     /// `settles`: the build is of everything the tests run (not of the observer alone),
     /// so the files it compiled need no further build.
@@ -843,8 +871,20 @@ impl<'a> ChangedSources<'a> {
         &self,
         settles: bool,
         mut build: impl FnMut(std::time::Duration) -> Result<std::process::Output>,
-    ) -> Result<(SourceBuild, std::process::Output)> {
-        let mut output = build(self.build_limit())?;
+    ) -> Result<(SourceBuild, Option<std::process::Output>)> {
+        let mut limited = || match build(self.build_limit()) {
+            Ok(output) => Ok(Ok(output)),
+            Err(err) => match build_timed_out(&err) {
+                Some(stopped) => Ok(Err(SourceBuild::Failed(format!(
+                    "{stopped} (ten times the longest build so far, at least two minutes)"
+                )))),
+                None => Err(err),
+            },
+        };
+        let mut output = match limited()? {
+            Ok(output) => output,
+            Err(stopped) => return Ok((stopped, None)),
+        };
         let mut built = source_build(&output);
         if built == SourceBuild::Built {
             let mut compiled = BTreeSet::new();
@@ -853,7 +893,10 @@ impl<'a> ChangedSources<'a> {
                 for (file, outputs) in &reused {
                     self.force_newer(file, outputs);
                 }
-                output = build(self.build_limit())?;
+                output = match limited()? {
+                    Ok(output) => output,
+                    Err(stopped) => return Ok((stopped, None)),
+                };
                 built = source_build(&output);
                 let again = self.reused(&String::from_utf8_lossy(&output.stdout), &mut compiled);
                 if built == SourceBuild::Built && !again.is_empty() {
@@ -866,7 +909,7 @@ impl<'a> ChangedSources<'a> {
                             "cargo reused an earlier compilation although {} had changed (twice, the second time with the file made newer); the binary is not of this source",
                             names.join(", ")
                         )),
-                        output,
+                        Some(output),
                     ));
                 }
             }
@@ -874,7 +917,7 @@ impl<'a> ChangedSources<'a> {
         if built == SourceBuild::Built && settles {
             self.pending.borrow_mut().clear();
         }
-        Ok((built, output))
+        Ok((built, Some(output)))
     }
 }
 
@@ -1406,6 +1449,7 @@ pub(super) fn run_cargo_with_progress_interval(
         .stderr(std::process::Stdio::piped())
         .spawn()
         .context("running cargo test --no-run")?;
+    let started = std::time::Instant::now();
     // Whichever way this ends, no compilation of this build starts after it.
     let _seen = BuildSeen;
     let timed_out = std::sync::atomic::AtomicBool::new(false);
@@ -1424,7 +1468,6 @@ pub(super) fn run_cargo_with_progress_interval(
         let state_ref = &state;
         let timed_out = &timed_out;
         let reporter = scope.spawn(move || {
-            let started = std::time::Instant::now();
             let mut last_line: Option<String> = None;
             let mut last_emit = started;
             let poll_step = interval.min(std::time::Duration::from_millis(50));
@@ -1528,6 +1571,8 @@ pub(super) fn run_cargo_with_progress_interval(
         Ok((stdout_buf, stderr_buf))
     })?;
 
+    // The output can end before the build does (a wrapper that closed it and waits for
+    // the compiler): the limit holds until the process has ended.
     let status = loop {
         if crate::interrupt::is_interrupted() {
             super::runner::stop_for_interrupt(
@@ -1537,6 +1582,12 @@ pub(super) fn run_cargo_with_progress_interval(
                 crate::interrupt::INTERRUPT_GRACE,
             );
             return Err(crate::interrupt::Interrupted.into());
+        }
+        // tmt:ignore at exactly the limit either is right
+        if limit.is_some_and(|limit| started.elapsed() >= limit)
+            && !timed_out.swap(true, std::sync::atomic::Ordering::SeqCst)
+        {
+            super::runner::kill_test_group(group);
         }
         if let Some(status) = child
             .try_wait()
