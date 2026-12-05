@@ -5244,6 +5244,33 @@ fn the_limit_of_a_mutant_build_follows_the_longest_build_that_compiled_the_crate
     assert_eq!(changed.build_limit(), Duration::from_secs(500));
 }
 
+/// A wrapper of cargo can close its output and still wait for a compiler that hangs: the
+/// limit holds until the build has ended, not until its output has.
+#[cfg(unix)]
+#[test]
+fn a_build_that_closes_its_output_is_still_stopped_at_its_limit() {
+    let mut cmd = Command::new("/bin/sh");
+    cmd.args(["-c", "exec >&- 2>&-; sleep 20"]);
+    let started = Instant::now();
+    let err = run_cargo_with_progress_interval(
+        &mut cmd,
+        false,
+        Duration::from_secs(60),
+        Some(Duration::from_millis(300)),
+        |_| {},
+    )
+    .unwrap_err();
+    assert_eq!(
+        build_timed_out(&err),
+        Some(BuildTimedOut(Duration::from_millis(300)))
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(10),
+        "stopped at the limit, not at the end of the command: {:?}",
+        started.elapsed()
+    );
+}
+
 /// A mutant can make the compiler itself loop; cargo and all it started are stopped.
 #[cfg(unix)]
 #[test]

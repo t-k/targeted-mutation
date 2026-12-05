@@ -1449,6 +1449,7 @@ pub(super) fn run_cargo_with_progress_interval(
         .stderr(std::process::Stdio::piped())
         .spawn()
         .context("running cargo test --no-run")?;
+    let started = std::time::Instant::now();
     // Whichever way this ends, no compilation of this build starts after it.
     let _seen = BuildSeen;
     let timed_out = std::sync::atomic::AtomicBool::new(false);
@@ -1467,7 +1468,6 @@ pub(super) fn run_cargo_with_progress_interval(
         let state_ref = &state;
         let timed_out = &timed_out;
         let reporter = scope.spawn(move || {
-            let started = std::time::Instant::now();
             let mut last_line: Option<String> = None;
             let mut last_emit = started;
             let poll_step = interval.min(std::time::Duration::from_millis(50));
@@ -1571,6 +1571,8 @@ pub(super) fn run_cargo_with_progress_interval(
         Ok((stdout_buf, stderr_buf))
     })?;
 
+    // The output can end before the build does (a wrapper that closed it and waits for
+    // the compiler): the limit holds until the process has ended.
     let status = loop {
         if crate::interrupt::is_interrupted() {
             super::runner::stop_for_interrupt(
@@ -1580,6 +1582,12 @@ pub(super) fn run_cargo_with_progress_interval(
                 crate::interrupt::INTERRUPT_GRACE,
             );
             return Err(crate::interrupt::Interrupted.into());
+        }
+        // tmt:ignore at exactly the limit either is right
+        if limit.is_some_and(|limit| started.elapsed() >= limit)
+            && !timed_out.swap(true, std::sync::atomic::Ordering::SeqCst)
+        {
+            super::runner::kill_test_group(group);
         }
         if let Some(status) = child
             .try_wait()
