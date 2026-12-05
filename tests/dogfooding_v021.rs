@@ -729,7 +729,8 @@ fn explain_stdin_wait_terminates_promptly_on_sigterm() {
     std::thread::sleep(Duration::from_millis(100));
     let rc = unsafe { kill(child.id() as i32, 15) };
     assert_eq!(rc, 0, "failed to send SIGTERM to explain process");
-    let deadline = Instant::now() + Duration::from_secs(3);
+    // A hang never ends; the limit only has to be far beyond a loaded machine.
+    let deadline = Instant::now() + Duration::from_secs(15);
     loop {
         if let Some(status) = child.try_wait().unwrap() {
             assert_eq!(

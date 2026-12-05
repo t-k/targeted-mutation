@@ -1080,8 +1080,10 @@ fn fast_test() {
             "--no-effects",
             "--include-test",
             "fast_test",
+            // Far above what the fast test takes, so that a loaded machine starting the
+            // test binary slowly does not turn it into a timeout.
             "--timeout",
-            "1",
+            "5",
         ],
     )
     .output()

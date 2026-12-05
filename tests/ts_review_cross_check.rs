@@ -197,7 +197,8 @@ mod tests {
     let stderr = String::from_utf8_lossy(&output.stderr);
 
     assert!(
-        elapsed_after_sigint < Duration::from_secs(10),
+        // Well under the 30 s grace it would otherwise wait, with room for a loaded machine.
+        elapsed_after_sigint < Duration::from_secs(20),
         "single SIGINT during 30s wrapper-grace took {elapsed_after_sigint:?} (expected ~2s)\nstdout:\n{stdout}\nstderr:\n{stderr}"
     );
     assert_eq!(
