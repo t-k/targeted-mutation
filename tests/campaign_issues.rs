@@ -2398,3 +2398,39 @@ fn a_module_that_no_built_unit_reads_is_not_required_of_the_earlier_tests() {
         "{report:#}\n{stderr}"
     );
 }
+
+/// A mutant whose code the compiler refuses in another module than the one changed (a
+/// constant that no longer fits the array type that uses it) is refused, not a failed
+/// build: the run is complete.
+#[test]
+fn a_mutant_refused_in_another_module_is_unviable_not_a_failed_build() {
+    let path = package("refused-elsewhere");
+    write(
+        &path,
+        "src/lib.rs",
+        "pub mod sizes;\npub mod table;\n\n#[test]\nfn the_table_has_eight_bytes() {\n    assert_eq!(table::ZEROS.len(), 8);\n    assert_eq!(sizes::LEN, 8);\n}\n",
+    );
+    write(
+        &path,
+        "src/sizes.rs",
+        "pub const LEN: usize = 2 * 4;\n\npub fn double(n: usize) -> usize {\n    n * 2\n}\n\n#[test]\nfn three_doubled_is_six() {\n    assert_eq!(double(3), 6);\n}\n",
+    );
+    write(
+        &path,
+        "src/table.rs",
+        "use crate::sizes::LEN;\n\npub const ZEROS: [u8; 8] = [0u8; LEN];\n",
+    );
+    let run = command(&path, &["--rebuild", "--json"]).output().unwrap();
+    let stderr = String::from_utf8_lossy(&run.stderr);
+    let report: Value =
+        serde_json::from_slice(&run.stdout).unwrap_or_else(|err| panic!("{err}\n{stderr}"));
+    assert_ne!(run.status.code(), Some(3), "{report:#}\n{stderr}");
+    assert!(
+        report["failed_builds"].as_u64().unwrap_or(0) == 0,
+        "{report:#}\n{stderr}"
+    );
+    assert!(
+        report["unviable_mutants"].as_u64().unwrap_or(0) >= 1,
+        "{report:#}\n{stderr}"
+    );
+}
