@@ -426,10 +426,11 @@ pub(crate) fn output_interruptible(command: &mut Command) -> Result<std::process
                 });
             }
             if at.elapsed() >= PIPE_GRACE {
-                bail!(
-                    "{}",
-                    kept_open("the command", &String::from_utf8_lossy(&stderr.bytes))
-                );
+                return Err(OutputKeptOpen(kept_open(
+                    "the command",
+                    &String::from_utf8_lossy(&stderr.bytes),
+                ))
+                .into());
             }
         }
     }
@@ -439,7 +440,26 @@ pub(crate) fn output_interruptible(command: &mut Command) -> Result<std::process
 /// (in a group of its own, which is not stopped with it) can keep it open for ever.
 pub(super) const PIPE_GRACE: Duration = Duration::from_secs(5);
 
-/// The failure of a command whose output did not end with it.
+/// The failure of a command whose output did not end with it (`kept_open`): for a build,
+/// a build that failed, not an error of the campaign.
+#[derive(Debug)]
+pub(crate) struct OutputKeptOpen(pub(crate) String);
+
+impl std::fmt::Display for OutputKeptOpen {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for OutputKeptOpen {}
+
+pub(super) fn output_kept_open(err: &anyhow::Error) -> Option<String> {
+    err.chain()
+        .find_map(|cause| cause.downcast_ref::<OutputKeptOpen>())
+        .map(|kept| kept.0.clone())
+}
+
+/// What a command whose output did not end with it is told by.
 pub(super) fn kept_open(what: &str, stderr: &str) -> String {
     format!(
         "{what} ended, but a process it started kept its output open for more than {}s; \

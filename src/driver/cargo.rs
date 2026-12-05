@@ -886,11 +886,12 @@ impl<'a> ChangedSources<'a> {
     ) -> Result<(SourceBuild, Option<std::process::Output>)> {
         let mut limited = || match build(self.build_limit()) {
             Ok(output) => Ok(Ok(output)),
-            Err(err) => match build_timed_out(&err) {
-                Some(stopped) => Ok(Err(SourceBuild::Failed(format!(
+            Err(err) => match (build_timed_out(&err), super::runner::output_kept_open(&err)) {
+                (Some(stopped), _) => Ok(Err(SourceBuild::Failed(format!(
                     "{stopped} (ten times the longest build so far, at least two minutes)"
                 )))),
-                None => Err(err),
+                (None, Some(kept)) => Ok(Err(SourceBuild::Failed(kept))),
+                (None, None) => Err(err),
             },
         };
         let mut output = match limited()? {
@@ -1521,13 +1522,11 @@ pub(super) fn run_cargo_with_progress_interval(
                 if let Some(limit) = limit.filter(|_| timed_out) {
                     return Err(BuildTimedOut(limit).into());
                 }
-                bail!(
-                    "{}",
-                    super::runner::kept_open(
-                        "cargo test --no-run",
-                        &String::from_utf8_lossy(&stderr.bytes)
-                    )
-                );
+                return Err(super::runner::OutputKeptOpen(super::runner::kept_open(
+                    "cargo test --no-run",
+                    &String::from_utf8_lossy(&stderr.bytes),
+                ))
+                .into());
             }
             continue;
         }

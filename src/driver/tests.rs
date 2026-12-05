@@ -5285,6 +5285,26 @@ fn the_limit_of_a_mutant_build_follows_the_longest_build_that_compiled_the_crate
     assert_eq!(changed.build_limit(), Duration::from_secs(500));
 }
 
+/// A build whose output a helper kept open past the grace is no build of the mutant:
+/// it is counted as failed (never a reason to end the campaign).
+#[test]
+fn a_build_whose_output_was_kept_open_is_a_failed_build() {
+    let disk = SimulatedDisk::new(Duration::from_nanos(1));
+    let changed = ChangedSources::new(&disk);
+    let (built, output) = changed
+        .build(true, |_| {
+            Err(OutputKeptOpen(kept_open("cargo test --no-run", "partial line")).into())
+        })
+        .unwrap();
+    assert!(output.is_none());
+    assert!(
+        matches!(&built, SourceBuild::Failed(why) if why.contains("kept its output open") && why.contains("partial line")),
+        "{built:?}"
+    );
+    // Any other error still ends the campaign.
+    assert!(changed.build(true, |_| Err(anyhow::anyhow!("other"))).is_err());
+}
+
 /// A wrapper of cargo can close its output and still wait for a compiler that hangs: the
 /// limit holds until the build has ended, not until its output has.
 #[cfg(unix)]
