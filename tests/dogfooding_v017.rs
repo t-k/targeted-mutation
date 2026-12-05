@@ -232,6 +232,7 @@ fn pict_dogfooding_v017_matrix() {
                 let partial = baseline::PartialScope {
                     scope: Some(&sc),
                     exclude_files: &[],
+                    exclude_base_dir: None,
                     preserve_all_existing: false,
                 };
                 let summary = baseline::write_scoped(
@@ -263,6 +264,7 @@ fn pict_dogfooding_v017_matrix() {
                 let partial = baseline::PartialScope {
                     scope: None,
                     exclude_files: &[],
+                    exclude_base_dir: None,
                     preserve_all_existing: true,
                 };
                 let summary = baseline::write_scoped(

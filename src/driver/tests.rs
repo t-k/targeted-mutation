@@ -4208,3 +4208,184 @@ fn comparable_path_normalizes_windows_verbatim_separators_and_drive_case() {
         comparable_path(Path::new("a/b.rs"))
     );
 }
+
+#[test]
+fn is_js_package_node_modules_only_skips_js_package_roots() {
+    let dir = std::env::temp_dir().join(format!("tmt-node-modules-skip-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    fs::create_dir_all(dir.join("node_modules")).unwrap();
+    fs::create_dir_all(dir.join("src/node_modules")).unwrap();
+    fs::write(
+        dir.join("src/node_modules/rules.rs"),
+        "pub fn ok() -> bool { true }\n",
+    )
+    .unwrap();
+    fs::create_dir_all(dir.join("web/node_modules")).unwrap();
+    fs::write(dir.join("web/package.json"), "{}\n").unwrap();
+    fs::create_dir_all(dir.join("docs")).unwrap();
+    fs::write(dir.join("docs/node_modules"), "plain file\n").unwrap();
+
+    assert!(is_js_package_node_modules(&dir.join("node_modules"), &dir));
+    assert!(is_js_package_node_modules(
+        &dir.join("web/node_modules"),
+        &dir
+    ));
+    assert!(!is_js_package_node_modules(
+        &dir.join("src/node_modules"),
+        &dir
+    ));
+    assert!(!is_js_package_node_modules(
+        &dir.join("src/node_modules/rules.rs"),
+        &dir
+    ));
+    assert!(!is_js_package_node_modules(
+        &dir.join("docs/node_modules"),
+        &dir
+    ));
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn repair_cache_fingerprint_hashes_nested_target_and_node_modules_in_external_dep() {
+    let root =
+        std::env::temp_dir().join(format!("tmt-repair-cache-ext-dep-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    let stage = root.join("work/src");
+    let copy = stage.clone();
+    let workspace = root.join("ws");
+    let ext = root.join("ext-dep");
+    fs::create_dir_all(&copy).unwrap();
+    fs::create_dir_all(&workspace).unwrap();
+    fs::create_dir_all(ext.join(".git")).unwrap();
+    fs::create_dir_all(ext.join("src/target")).unwrap();
+    fs::create_dir_all(ext.join("src/node_modules")).unwrap();
+    fs::create_dir_all(ext.join("target")).unwrap();
+    fs::create_dir_all(ext.join("web/node_modules")).unwrap();
+    fs::write(ext.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+    fs::write(ext.join("web/package.json"), "{}\n").unwrap();
+    fs::write(ext.join("src/target/api.rs"), "pub fn v() -> i32 { 1 }\n").unwrap();
+    fs::write(
+        ext.join("src/node_modules/mod.rs"),
+        "pub fn m() -> i32 { 1 }\n",
+    )
+    .unwrap();
+    fs::write(ext.join("target/build.log"), "initial\n").unwrap();
+    fs::write(ext.join("web/node_modules/pkg.js"), "v1\n").unwrap();
+    fs::write(ext.join("z_after.rs"), "pub fn z() -> i32 { 1 }\n").unwrap();
+
+    let state = WorkCopy::open_with_copy_root(&root.join("work"), &stage, &copy);
+    let ext_deps = BTreeSet::from([ext.clone()]);
+    let cargo = CargoConfig::default();
+
+    let fp = || {
+        repair_cache::compute_fingerprint(
+            &stage,
+            &copy,
+            &workspace,
+            &state,
+            &ext_deps,
+            "demo",
+            &["demo"],
+            &cargo,
+            None,
+            None,
+            &[],
+            false,
+            &[],
+        )
+    };
+
+    let fp0 = fp();
+
+    // Editing ext/target/build.log or ext/web/node_modules/pkg.js should NOT change fingerprint.
+    fs::write(ext.join("target/build.log"), "changed\n").unwrap();
+    fs::write(ext.join("web/node_modules/pkg.js"), "v2\n").unwrap();
+    assert_eq!(fp0, fp());
+
+    // Editing ext/src/target/api.rs MUST change fingerprint.
+    fs::write(ext.join("src/target/api.rs"), "pub fn v() -> i32 { 2 }\n").unwrap();
+    let fp1 = fp();
+    assert_ne!(fp0, fp1);
+
+    // Editing ext/src/node_modules/mod.rs MUST change fingerprint.
+    fs::write(
+        ext.join("src/node_modules/mod.rs"),
+        "pub fn m() -> i32 { 2 }\n",
+    )
+    .unwrap();
+    let fp2 = fp();
+    assert_ne!(fp1, fp2);
+
+    // Entries sorting after `.git` and `target` must still be hashed (not skipped by early break).
+    fs::write(ext.join("z_after.rs"), "pub fn z() -> i32 { 2 }\n").unwrap();
+    let fp3 = fp();
+    assert_ne!(fp2, fp3);
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn try_reap_child_cleans_descendant_in_group_before_reaping() {
+    use std::os::unix::process::CommandExt as _;
+
+    let dir = std::env::temp_dir().join(format!("tmt-try-reap-child-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let child_pid_file = dir.join("descendant.pid");
+
+    let mut cmd = Command::new("/bin/sh");
+    cmd.args([
+        "-c",
+        &format!(
+            "sleep 30 </dev/null >/dev/null 2>&1 & echo $! > '{}'; exit 0",
+            child_pid_file.display()
+        ),
+    ]);
+    cmd.process_group(0);
+    let mut child = cmd.spawn().unwrap();
+    let group = child.id();
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let status = loop {
+        if let Some(status) = runner::try_reap_child(&mut child, group, true).unwrap() {
+            break status;
+        }
+        assert!(Instant::now() < deadline, "child did not exit in time");
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    assert!(status.success());
+
+    // The descendant spawned in the same process group must have been killed before reap.
+    let desc_pid: u32 = fs::read_to_string(&child_pid_file)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    let kill_deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < kill_deadline {
+        let alive = Command::new("kill")
+            .args(["-0", &desc_pid.to_string()])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success());
+        if !alive {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let still_alive = Command::new("kill")
+        .args(["-0", &desc_pid.to_string()])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success());
+    assert!(
+        !still_alive,
+        "descendant {desc_pid} survived try_reap_child"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}

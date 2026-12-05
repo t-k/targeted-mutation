@@ -469,6 +469,40 @@ pub fn matches_glob(pattern: &str, path: &str) -> bool {
     prev[n]
 }
 
+/// Matches `path` against `pattern`, treating `pattern` as a literal path when
+/// that exact relative path exists under `base_dir` (so Unix filenames containing
+/// glob metacharacters such as `?` or `*` do not accidentally exclude sibling files).
+pub fn matches_exclude_pattern(
+    pattern: &str,
+    path: &str,
+    base_dir: Option<&std::path::Path>,
+) -> bool {
+    let pat_norm = normalize_glob_path(pattern);
+    if pat_norm.is_empty() {
+        return false;
+    }
+    if let Some(dir) = base_dir
+        && !std::path::Path::new(&pat_norm).is_absolute()
+        && !pat_norm.split('/').any(|seg| seg == "..")
+        && std::fs::symlink_metadata(dir.join(&pat_norm)).is_ok()
+    {
+        return normalize_glob_path(path) == pat_norm;
+    }
+    matches_glob(pattern, path)
+}
+
+/// Returns `true` if `path` matches any exclusion pattern in `patterns`,
+/// treating patterns that name an existing literal path under `base_dir` as literal matches.
+pub fn matches_any_exclude(
+    patterns: &[String],
+    path: &str,
+    base_dir: Option<&std::path::Path>,
+) -> bool {
+    patterns
+        .iter()
+        .any(|pattern| matches_exclude_pattern(pattern, path, base_dir))
+}
+
 /// Returns `true` if `path` matches any glob pattern in `patterns`.
 pub fn matches_any_glob(patterns: &[String], path: &str) -> bool {
     patterns.iter().any(|pattern| matches_glob(pattern, path))
@@ -1114,5 +1148,49 @@ diff --git a/src/a.rs b/src/a.rs
             &["src/gen.rs".into(), "src/fixtures/**".into()],
             "src/lib.rs"
         ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn exclude_pattern_prefers_existing_literal_path_over_glob() {
+        let dir =
+            std::env::temp_dir().join(format!("tmt-scope-literal-exclude-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::write(dir.join("src/rule?.rs"), "pub fn a() {}\n").unwrap();
+        std::fs::write(dir.join("src/rule1.rs"), "pub fn b() {}\n").unwrap();
+
+        let patterns = vec!["src/rule?.rs".to_string()];
+        // Literal `src/rule?.rs` exists, so only it is excluded; `src/rule1.rs` stays eligible.
+        assert!(matches_any_exclude(&patterns, "src/rule?.rs", Some(&dir)));
+        assert!(matches_any_exclude(
+            &["./src/rule?.rs".to_string()],
+            "src/rule?.rs",
+            Some(&dir)
+        ));
+        assert!(!matches_any_exclude(&patterns, "src/rule1.rs", Some(&dir)));
+
+        // Non-existent glob pattern still matches as a glob.
+        let glob_only = vec!["src/other?.rs".to_string()];
+        assert!(matches_any_exclude(&glob_only, "src/other1.rs", Some(&dir)));
+
+        // Multi-pattern slice: matching any one pattern excludes the path.
+        assert!(matches_any_exclude(
+            &["src/unrelated.rs".to_string(), "src/rule?.rs".to_string()],
+            "src/rule?.rs",
+            Some(&dir)
+        ));
+
+        // Traversal patterns never trigger literal filesystem checks (even when the
+        // target outside `base_dir` exists on disk).
+        let sub = dir.join("sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        assert!(matches_any_exclude(
+            &["../src/rule?.rs".to_string()],
+            "../src/rule1.rs",
+            Some(&sub)
+        ));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

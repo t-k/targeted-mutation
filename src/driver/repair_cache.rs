@@ -112,15 +112,21 @@ fn hash_external_dep(hash: &mut Sha256, root: &Path, dir: &Path, visited: &mut B
         .collect();
     paths.sort();
     for path in paths {
-        if path
-            .file_name()
-            .is_some_and(|n| n == ".git" || n == "target" || n == "node_modules")
-        {
-            continue;
-        }
         let Ok(meta) = fs::symlink_metadata(&path) else {
             continue;
         };
+        if path.file_name().is_some_and(|n| n == ".git") {
+            continue;
+        }
+        if meta.is_dir()
+            && ((path.file_name().is_some_and(|n| n == "target") && path.parent() == Some(root))
+                || (path.file_name().is_some_and(|n| n == "node_modules")
+                    && path.parent().is_some_and(|parent| {
+                        parent == root || parent.join("package.json").is_file()
+                    })))
+        {
+            continue;
+        }
         let rel = path.strip_prefix(root).unwrap_or(&path);
         if meta.is_dir() {
             if path.join("CACHEDIR.TAG").exists() {

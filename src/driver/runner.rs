@@ -783,10 +783,9 @@ pub(super) fn run_binary(
             reaped_for_interrupt = true;
             return Err(crate::interrupt::Interrupted.into());
         }
-        if let Some(status) = child.try_wait()? {
-            if matches!(bin.runner, Runner::Isolated { .. }) || output_to_watch.is_some() {
-                kill_test_group(group);
-            }
+        let cleanup_group =
+            matches!(bin.runner, Runner::Isolated { .. }) || output_to_watch.is_some();
+        if let Some(status) = try_reap_child(&mut child, group, cleanup_group)? {
             if nextest {
                 let text = if let Some(path) = nextest_log_path.as_deref() {
                     fs::read_to_string(path).ok()
@@ -853,21 +852,43 @@ pub(super) fn run_binary(
                 signal_test_group(group, 15);
                 let began = Instant::now();
                 let mut exited_in_grace = false;
-                while began.elapsed() < bin.wrapper_grace {
-                    if matches!(child.try_wait(), Ok(Some(_))) {
+                let mut interrupt_began: Option<Instant> = None;
+                loop {
+                    if matches!(try_reap_child(&mut child, group, true), Ok(Some(_))) {
                         exited_in_grace = true;
                         break;
                     }
                     if crate::interrupt::force_kill_requested() {
                         break;
                     }
-                    std::thread::sleep(
-                        Duration::from_millis(10)
-                            .min(bin.wrapper_grace.saturating_sub(began.elapsed())),
-                    );
+                    let grace_rem = bin.wrapper_grace.saturating_sub(began.elapsed());
+                    if grace_rem.is_zero() {
+                        break;
+                    }
+                    let wait_rem = if crate::interrupt::is_interrupted() {
+                        let first_at = *interrupt_began.get_or_insert_with(Instant::now);
+                        let int_rem =
+                            crate::interrupt::INTERRUPT_GRACE.saturating_sub(first_at.elapsed());
+                        if int_rem.is_zero() {
+                            break;
+                        }
+                        grace_rem.min(int_rem)
+                    } else {
+                        grace_rem
+                    };
+                    std::thread::sleep(Duration::from_millis(10).min(wait_rem));
                 }
-                if !exited_in_grace && matches!(child.try_wait(), Ok(Some(_))) {
+                if !exited_in_grace
+                    && matches!(try_reap_child(&mut child, group, true), Ok(Some(_)))
+                {
                     exited_in_grace = true;
+                }
+                if !exited_in_grace {
+                    kill(&mut child);
+                }
+                if crate::interrupt::is_interrupted() {
+                    reaped_for_interrupt = true;
+                    return Err(crate::interrupt::Interrupted.into());
                 }
                 if let Some(counter) = &bin.wrapper_grace_counter {
                     if exited_in_grace {
@@ -876,6 +897,7 @@ pub(super) fn run_binary(
                         counter.record_expired();
                     }
                 }
+                return Ok(Outcome::Timeout);
             }
             kill(&mut child);
             return Ok(Outcome::Timeout);
@@ -1499,6 +1521,93 @@ pub(super) fn owned_among(data: Vec<TestProcess>, root: u32) -> Vec<TestProcess>
     data.into_iter()
         .filter(|process| owned.contains(&process.pid) && groups.contains(&process.group))
         .collect()
+}
+
+/// Non-blocking check for whether `pid` has exited WITHOUT reaping it (`WNOWAIT`).
+/// Keeping the child as an unreaped zombie guarantees its PID/PGID cannot be
+/// recycled by the OS before we signal its process group.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn peek_child_exited(pid: u32) -> std::io::Result<bool> {
+    const P_PID: std::ffi::c_uint = 1;
+    const WNOHANG: std::ffi::c_int = 0x0000_0001;
+    const WEXITED: std::ffi::c_int = 0x0000_0004;
+    #[cfg(target_os = "macos")]
+    const WNOWAIT: std::ffi::c_int = 0x0000_0020;
+    #[cfg(target_os = "linux")]
+    const WNOWAIT: std::ffi::c_int = 0x0100_0000;
+
+    #[repr(C, align(8))]
+    struct SigInfoBuf([std::ffi::c_int; 64]);
+
+    unsafe extern "C" {
+        fn waitid(
+            idtype: std::ffi::c_uint,
+            id: std::ffi::c_uint,
+            infop: *mut std::ffi::c_void,
+            options: std::ffi::c_int,
+        ) -> std::ffi::c_int;
+    }
+
+    let mut info = SigInfoBuf([0; 64]);
+    loop {
+        // SAFETY: `info` is a valid, 8-byte-aligned, zero-initialized 256-byte buffer
+        // larger than `siginfo_t` on both macOS and Linux. POSIX guarantees `si_signo`
+        // at offset 0 is 0 when WNOHANG sees no exited child and non-zero (SIGCHLD)
+        // when the child has exited.
+        let rc = unsafe {
+            waitid(
+                P_PID,
+                pid,
+                (&raw mut info).cast::<std::ffi::c_void>(),
+                WEXITED | WNOHANG | WNOWAIT,
+            )
+        };
+        if rc == 0 {
+            return Ok(info.0[0] != 0);
+        }
+        let err = std::io::Error::last_os_error();
+        if err.kind() == std::io::ErrorKind::Interrupted {
+            continue;
+        }
+        return Err(err);
+    }
+}
+
+/// Checks whether `child` has exited; if so, cleans up its process group BEFORE
+/// reaping (while the zombie still owns `group`, preventing PGID reuse races) and
+/// then reaps and returns its `ExitStatus`.
+pub(super) fn try_reap_child(
+    child: &mut std::process::Child,
+    group: u32,
+    cleanup_group: bool,
+) -> std::io::Result<Option<std::process::ExitStatus>> {
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    {
+        if cleanup_group {
+            if !peek_child_exited(group)? {
+                return Ok(None);
+            }
+            kill_test_group(group);
+            return child.wait().map(Some);
+        }
+        child.try_wait()
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        #[cfg(unix)]
+        if cleanup_group {
+            let owned = owned_test_processes(group);
+            if let Some(status) = child.try_wait()? {
+                for surviving in surviving_groups(&owned, &test_processes()) {
+                    kill_test_group(surviving);
+                }
+                return Ok(Some(status));
+            }
+            return Ok(None);
+        }
+        let _ = (group, cleanup_group);
+        child.try_wait()
+    }
 }
 
 pub(super) fn kill_test_group(id: u32) {

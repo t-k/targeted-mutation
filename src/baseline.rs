@@ -270,6 +270,8 @@ pub struct PartialScope<'a> {
     pub scope: Option<&'a crate::scope::Scope>,
     /// Package-relative `--exclude-file` glob patterns.
     pub exclude_files: &'a [String],
+    /// Package directory used to treat existing literal `--exclude-file` paths literally.
+    pub exclude_base_dir: Option<&'a Path>,
     /// True for sharded runs or empty scopes where no existing entries should be pruned.
     pub preserve_all_existing: bool,
 }
@@ -594,7 +596,11 @@ fn entry_in_evaluated_scope(
     if (!package.is_empty() && entry.package.is_empty()) || entry.file.is_empty() {
         return false;
     }
-    if crate::scope::matches_any_glob(partial.exclude_files, &entry.file) {
+    if crate::scope::matches_any_exclude(
+        partial.exclude_files,
+        &entry.file,
+        partial.exclude_base_dir,
+    ) {
         return false;
     }
     if let Some(scope) = partial.scope {
@@ -1863,12 +1869,14 @@ fn f() {
                     Some(PartialScope {
                         scope: Some(&line_scope),
                         exclude_files: &[],
+                        exclude_base_dir: None,
                         preserve_all_existing: preserve_all,
                     })
                 } else if preserve_all {
                     Some(PartialScope {
                         scope: None,
                         exclude_files: &[],
+                        exclude_base_dir: None,
                         preserve_all_existing: true,
                     })
                 } else {
@@ -1923,6 +1931,7 @@ fn f() {
         let partial_scope = PartialScope {
             scope: None,
             exclude_files: &[],
+            exclude_base_dir: None,
             preserve_all_existing: true,
         };
         write_scoped(
@@ -1938,6 +1947,79 @@ fn f() {
         assert_eq!(
             reloaded.check_in_package("pkg", &both),
             BaselineMatch::Suppressed
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn partial_scope_exclude_files_treats_existing_literal_path_literally() {
+        let dir = std::env::temp_dir().join(format!(
+            "tmt-baseline-literal-exclude-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::write(dir.join("src/rule?.rs"), "pub fn a() {}\n").unwrap();
+        std::fs::write(dir.join("src/rule1.rs"), "pub fn b() {}\n").unwrap();
+
+        let make_finding = |id: &str, file: &str, code: &str, survivors: &[&str]| {
+            let mut f = gap(10, code, survivors);
+            let Finding::AssertionGap { at, .. } = &mut f else {
+                unreachable!()
+            };
+            at.id = id.to_string();
+            at.file = file.to_string();
+            f
+        };
+
+        let baseline_path = dir.join("baseline.json");
+        let f_q = make_finding(
+            "assertion_gap|src/rule?.rs|a|x > 0|0",
+            "src/rule?.rs",
+            "x > 0",
+            &["`x >= 0`"],
+        );
+        let f_1 = make_finding(
+            "assertion_gap|src/rule1.rs|b|y > 0|0",
+            "src/rule1.rs",
+            "y > 0",
+            &["`y >= 0`"],
+        );
+        write_scoped(
+            &baseline_path,
+            "pkg",
+            "",
+            &[f_q.clone(), f_1.clone()],
+            None,
+            Some("pkg"),
+        )
+        .unwrap();
+
+        // Excluding literal `src/rule?.rs` preserves its entry, while `src/rule1.rs`
+        // was in scope and resolved (0 findings), so its entry is pruned.
+        let excludes = vec!["src/rule?.rs".to_string()];
+        let partial = PartialScope {
+            scope: None,
+            exclude_files: &excludes,
+            exclude_base_dir: Some(&dir),
+            preserve_all_existing: false,
+        };
+        let summary =
+            write_scoped(&baseline_path, "pkg", "", &[], Some(&partial), Some("pkg")).unwrap();
+        assert_eq!(summary.preserved, 1);
+        assert_eq!(summary.removed, 1);
+        assert_eq!(summary.written, 1);
+
+        let reloaded = load(&baseline_path).unwrap();
+        assert_eq!(
+            reloaded.check_in_package("pkg", &f_q),
+            BaselineMatch::Suppressed
+        );
+        assert_eq!(
+            reloaded.check_in_package("pkg", &f_1),
+            BaselineMatch::NotFound
         );
 
         let _ = std::fs::remove_dir_all(&dir);

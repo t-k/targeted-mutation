@@ -1348,7 +1348,7 @@ fn run_package_inner(
             continue; // left by an earlier run; gone or rewritten before the build
         };
         let display = relative_source(&path, &package_dir).display().to_string();
-        if scope::matches_any_glob(&options.exclude_files, &display) {
+        if scope::matches_any_exclude(&options.exclude_files, &display, Some(&package_dir)) {
             excluded_any = true;
             continue;
         }
@@ -1857,6 +1857,7 @@ fn run_package_inner(
             let partial = crate::baseline::PartialScope {
                 scope: scope.as_ref(),
                 exclude_files: &options.exclude_files,
+                exclude_base_dir: Some(&package_dir),
                 preserve_all_existing: true,
             };
             let single_pkg = batch.is_none().then_some(package.name.as_str());
@@ -5950,6 +5951,7 @@ fn run_package_inner(
         (is_partial_scope || preserve_all_existing).then(|| crate::baseline::PartialScope {
             scope: scope.as_ref(),
             exclude_files: &options.exclude_files,
+            exclude_base_dir: Some(&session.package_dir),
             preserve_all_existing,
         });
     let write_ctx = BaselineWriteContext {
@@ -6058,6 +6060,14 @@ struct PreparedWorkCopy {
     external_deps: BTreeSet<PathBuf>,
 }
 
+pub(super) fn is_js_package_node_modules(path: &Path, root: &Path) -> bool {
+    path.file_name().is_some_and(|n| n == "node_modules")
+        && path
+            .parent()
+            .is_some_and(|parent| parent == root || parent.join("package.json").is_file())
+        && fs::symlink_metadata(path).is_ok_and(|meta| meta.is_dir())
+}
+
 fn prepare_work_copy(
     options: &Options,
     metadata: &Metadata,
@@ -6127,9 +6137,8 @@ fn prepare_work_copy(
         .collect::<Result<Vec<_>>>()?;
     let excluded = fixture_exclusions(&workspace, &fixtures, &options.copy_fixture_excludes)?;
     let fixture_forbidden = |path: &Path| forbidden(path) || excluded.contains(path);
-    let skip = |path: &Path| {
-        fixture_forbidden(path) || path.file_name().is_some_and(|n| n == "node_modules")
-    };
+    let skip =
+        |path: &Path| fixture_forbidden(path) || is_js_package_node_modules(path, &workspace);
     if options.progress && !options.list {
         for path in &excluded {
             note(&format!(

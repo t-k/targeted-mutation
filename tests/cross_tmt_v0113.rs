@@ -297,6 +297,7 @@ fn pict_cross_tmt_v0113_matrix() {
                 let partial = PartialScope {
                     scope: Some(&scope),
                     exclude_files: &[],
+                    exclude_base_dir: None,
                     preserve_all_existing: false,
                 };
                 let summary = baseline::write_scoped(
@@ -679,6 +680,7 @@ fn review_regressions_baseline_unscoped_guards_and_list_capabilities() {
     let partial = PartialScope {
         scope: Some(&scope),
         exclude_files: &[],
+        exclude_base_dir: None,
         preserve_all_existing: false,
     };
     baseline::write_scoped(

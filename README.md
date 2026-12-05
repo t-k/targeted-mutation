@@ -341,8 +341,9 @@ jobs:
         env:
           BASE_REF: ${{ github.base_ref }}
         run: |
+          BASE_SHA="$(git merge-base "origin/${BASE_REF}" HEAD)"
           cargo tmt \
-            --since "origin/${BASE_REF}" \
+            --since "$BASE_SHA" \
             --baseline .tmt-baseline.json \
             --markdown-summary \
             --json-out tmt-report.json \
@@ -471,7 +472,7 @@ Options are grouped into the same six workflow sections shown by `cargo tmt --he
 | `--test-target <TARGET>` | Select Cargo test artifact names to run and, where possible, narrow builds (`analysis.test_selection.build_scope`) |
 | `--include-test <NAME>` / `--exclude-test <NAME>` | Include/exclude exact libtest names (repeatable; enables isolation) |
 | `--include-ignored` | Also allow `#[ignore]` tests |
-| `--test-wrapper <PATH>` | Workspace-relative wrapper executable invoked with each test binary and its args (preserves status and `TMT_*` env; tests that mutate external state such as databases or containers should be idempotent across aborted/failing mutant trials or reset state in the wrapper) |
+| `--test-wrapper <PATH>` | Workspace-relative wrapper executable invoked with each test binary and its args (preserves status and `TMT_*` env; remove `$TMT_UNABLE` before exiting to report an infrastructure failure as unevaluated instead of a kill; tests that mutate external state such as databases or containers should be idempotent across aborted/failing mutant trials or reset state in the wrapper) |
 | `--wrapper-grace <SECONDS>` | Unix timeout SIGTERM grace period for `--test-wrapper` (default: `2`, `0` kills immediately; JSON reports always emit `wrapper_grace_outcomes: {"exited": N, "expired": M}` including zeros when `--test-wrapper` is configured; note that Rust test binaries exit immediately on SIGTERM without running `Drop`, and container session labels tied to the parent `cargo-tmt` process remain alive mid-run, so identify/reap per-trial containers by test PID or trial label in the wrapper) |
 
 #### Output & Baselines
