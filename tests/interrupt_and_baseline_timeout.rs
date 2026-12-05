@@ -45,6 +45,29 @@ fn send_signal(pid: u32, sig: i32) -> i32 {
     unsafe { kill(pid as i32, sig) }
 }
 
+/// The test checks how cargo-tmt handles `signals`, not what it inherits: a test run
+/// started in the background by a shell without job control (`cargo test ... &`) has
+/// SIGINT and SIGQUIT ignored, and cargo-tmt rightly keeps an ignore it inherits.
+#[cfg(unix)]
+fn with_default_disposition<'a>(
+    command: &'a mut Command,
+    signals: &'static [i32],
+) -> &'a mut Command {
+    use std::os::unix::process::CommandExt as _;
+    unsafe extern "C" {
+        fn signal(sig: i32, handler: usize) -> usize;
+    }
+    // SAFETY: `signal` is async-signal-safe and nothing is allocated; SIG_DFL = 0.
+    unsafe {
+        command.pre_exec(move || {
+            for &sig in signals {
+                signal(sig, 0);
+            }
+            Ok(())
+        })
+    }
+}
+
 #[cfg(unix)]
 fn process_alive(pid: u32) -> bool {
     const EPERM: i32 = 1;
@@ -114,7 +137,7 @@ fn blocks_under_mutant_only() {{
     let work = pkg.join("work");
     let work_str = work.to_str().unwrap();
 
-    let mut child = tmt_command(
+    let mut command = tmt_command(
         &pkg,
         &[
             "--no-config",
@@ -125,11 +148,12 @@ fn blocks_under_mutant_only() {{
             "60",
             "--json",
         ],
-    )
-    .stdout(Stdio::piped())
-    .stderr(Stdio::piped())
-    .spawn()
-    .unwrap();
+    );
+    let mut child = with_default_disposition(&mut command, &[2])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
 
     let worker_pid = wait_for_pid_file(&marker, Duration::from_secs(45));
     assert!(
@@ -474,7 +498,7 @@ fn slow_b() {
 #[cfg(unix)]
 #[test]
 fn sigterm_stops_worker_reaps_lock_and_exits_143_with_checkpoint_hint() {
-    run_terminating_signal_scenario("sigterm-reap", 15, "SIGTERM", 143, false);
+    run_terminating_signal_scenario("sigterm-reap", 15, "SIGTERM", 143, None);
 }
 
 /// A closed terminal or a dropped SSH connection sends SIGHUP. Without a handler the
@@ -483,13 +507,13 @@ fn sigterm_stops_worker_reaps_lock_and_exits_143_with_checkpoint_hint() {
 #[cfg(unix)]
 #[test]
 fn sighup_stops_worker_reaps_lock_and_exits_129() {
-    run_terminating_signal_scenario("sighup-reap", 1, "SIGHUP", 129, false);
+    run_terminating_signal_scenario("sighup-reap", 1, "SIGHUP", 129, None);
 }
 
 #[cfg(unix)]
 #[test]
 fn sigquit_stops_worker_reaps_lock_and_exits_131() {
-    run_terminating_signal_scenario("sigquit-reap", 3, "SIGQUIT", 131, false);
+    run_terminating_signal_scenario("sigquit-reap", 3, "SIGQUIT", 131, None);
 }
 
 /// Under `nohup` SIGHUP is ignored when the tool starts, and the run is meant to
@@ -497,20 +521,29 @@ fn sigquit_stops_worker_reaps_lock_and_exits_131() {
 #[cfg(unix)]
 #[test]
 fn a_sighup_that_was_ignored_at_startup_does_not_stop_the_run() {
-    run_terminating_signal_scenario("sighup-ignored", 15, "SIGTERM", 143, true);
+    run_terminating_signal_scenario("sighup-ignored", 15, "SIGTERM", 143, Some((1, "SIGHUP")));
+}
+
+/// A shell without job control starts a background command with SIGQUIT (and SIGINT)
+/// ignored; the tool keeps an inherited ignore of SIGQUIT too.
+#[cfg(unix)]
+#[test]
+fn a_sigquit_that_was_ignored_at_startup_does_not_stop_the_run() {
+    run_terminating_signal_scenario("sigquit-ignored", 15, "SIGTERM", 143, Some((3, "SIGQUIT")));
 }
 
 /// Sends `signal` while a mutant's test worker is running and checks the cooperative
-/// stop. With `hangup_ignored`, SIGHUP is ignored at startup and one is sent first: the
-/// run must go on (the worker stays alive), and the `signal` that follows is then the
-/// first one recorded.
+/// stop. The signals sent start out with their default disposition, whatever the test
+/// run inherited. With `ignored`, that signal is ignored at startup (as `nohup` does
+/// for SIGHUP) and one is sent first: the run must go on (the worker stays alive), and
+/// the `signal` that follows is then the first one recorded.
 #[cfg(unix)]
 fn run_terminating_signal_scenario(
     name: &str,
     signal: i32,
     signal_name: &str,
     exit_code: i32,
-    hangup_ignored: bool,
+    ignored: Option<(i32, &str)>,
 ) {
     let marker = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("{name}-worker.pid"));
     let _ = fs::remove_file(&marker);
@@ -552,16 +585,19 @@ fn blocks_under_mutant_only() {{
         ],
     );
     command.stdout(Stdio::piped()).stderr(Stdio::piped());
-    if hangup_ignored {
+    // Every signal this sends, from its default: SIGHUP, SIGINT, SIGQUIT, SIGTERM.
+    with_default_disposition(&mut command, &[1, 2, 3, 15]);
+    if let Some((ignored, _)) = ignored {
         use std::os::unix::process::CommandExt as _;
         unsafe extern "C" {
             fn signal(sig: i32, handler: usize) -> usize;
         }
-        // SIGHUP = 1, SIG_IGN = 1: what `nohup` does before it runs the command.
+        // SIG_IGN = 1: what `nohup` does for SIGHUP before it runs the command. Hooks
+        // run in order, so this comes after the defaults above.
         // SAFETY: `signal` is async-signal-safe.
         unsafe {
-            command.pre_exec(|| {
-                signal(1, 1);
+            command.pre_exec(move || {
+                signal(ignored, 1);
                 Ok(())
             })
         };
@@ -574,18 +610,22 @@ fn blocks_under_mutant_only() {{
         "expected mutant test worker {worker_pid} to be alive before {signal_name}"
     );
 
-    if hangup_ignored {
-        assert_eq!(send_signal(child.id(), 1), 0, "sending SIGHUP to cargo-tmt");
-        // Had the hangup been taken for an interrupt, the worker would be stopped and
+    if let Some((ignored, ignored_name)) = ignored {
+        assert_eq!(
+            send_signal(child.id(), ignored),
+            0,
+            "sending {ignored_name} to cargo-tmt"
+        );
+        // Had the signal been taken for an interrupt, the worker would be stopped and
         // the tool gone well within this second.
         std::thread::sleep(Duration::from_secs(1));
         assert!(
             child.try_wait().unwrap().is_none(),
-            "an ignored SIGHUP must not end the run"
+            "an ignored {ignored_name} must not end the run"
         );
         assert!(
             process_alive(worker_pid),
-            "an ignored SIGHUP must not stop the worker {worker_pid}"
+            "an ignored {ignored_name} must not stop the worker {worker_pid}"
         );
     }
 
@@ -657,7 +697,8 @@ fn a_signal_while_the_baseline_waits_for_its_lock_still_gives_the_report() {
     assert_eq!(unsafe { flock(other.as_raw_fd(), 2 | 4) }, 0); // LOCK_EX | LOCK_NB
     let baseline = baselines.join("baseline.json");
 
-    let mut child = tmt_command(&path, &["--write-baseline"])
+    let mut command = tmt_command(&path, &["--write-baseline"]);
+    let mut child = with_default_disposition(&mut command, &[15])
         .arg(&baseline)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
