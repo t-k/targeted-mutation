@@ -243,12 +243,16 @@ pub(super) fn since_changed_files(workspace: &Path, revision: &str) -> Result<Ve
     Ok(files.into_iter().collect())
 }
 
-/// Returns `(git_top, status_by_git_rel)` from `git diff --no-renames --name-status -z <revision>`
-/// inspected from the Git top-level (`status` is `'A'`, `'M'`, `'D'`, etc.).
+/// Returns `(git_top, status_by_git_rel, untracked_git_rels)` from `git diff --no-renames`
+/// and `git ls-files --others --exclude-standard` inspected from the Git top-level.
 pub(super) fn rev_diff_statuses(
     workspace: &Path,
     revision: &str,
-) -> Result<(PathBuf, std::collections::BTreeMap<String, char>)> {
+) -> Result<(
+    PathBuf,
+    std::collections::BTreeMap<String, char>,
+    std::collections::BTreeSet<String>,
+)> {
     let top_raw = git_output(workspace, &["rev-parse", "--show-toplevel"])?;
     let git_top = PathBuf::from(top_raw.trim_end_matches(['\r', '\n']));
     let git_top = git_top.canonicalize().unwrap_or(git_top);
@@ -279,7 +283,16 @@ pub(super) fn rev_diff_statuses(
             statuses.insert(path.replace('\\', "/"), code);
         }
     }
-    Ok((git_top, statuses))
+    let untracked_out = git_output(
+        &git_top,
+        &["ls-files", "-z", "--others", "--exclude-standard"],
+    )?;
+    let untracked = untracked_out
+        .split('\0')
+        .filter(|s| !s.is_empty())
+        .map(|s| s.replace('\\', "/"))
+        .collect();
+    Ok((git_top, statuses, untracked))
 }
 
 /// Reads the UTF-8 content of `git_rel` (relative to `git_top`) at `revision`, returning `Ok(None)`

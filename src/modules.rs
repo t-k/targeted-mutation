@@ -28,22 +28,116 @@ fn non_test(attrs: &[Attribute]) -> bool {
     !is_test_only(attrs)
 }
 
+pub(crate) struct ExternalScan {
+    pub(crate) modules: Vec<Module>,
+    /// True when an `include!`, `include_str!`, or `include_bytes!` outside `#[cfg(test)]`
+    /// used a macro/expression argument that could not be resolved statically.
+    pub(crate) has_unresolvable_non_test_include: bool,
+}
+
+fn eval_include_arg(
+    mac: &syn::Macro,
+    file_dir: &Path,
+    manifest_dir: Option<&Path>,
+) -> Option<PathBuf> {
+    let expr: syn::Expr = mac
+        .parse_body_with(
+            |input: syn::parse::ParseStream<'_>| -> syn::Result<syn::Expr> {
+                let e: syn::Expr = input.parse()?;
+                let _ = input.parse::<Token![,]>();
+                if !input.is_empty() {
+                    return Err(input.error("trailing tokens in include argument"));
+                }
+                Ok(e)
+            },
+        )
+        .ok()?;
+    eval_path_expr(&expr, file_dir, manifest_dir)
+}
+
+fn eval_path_expr(
+    expr: &syn::Expr,
+    file_dir: &Path,
+    manifest_dir: Option<&Path>,
+) -> Option<PathBuf> {
+    match expr {
+        syn::Expr::Lit(syn::ExprLit {
+            lit: syn::Lit::Str(s),
+            ..
+        }) => Some(file_dir.join(s.value())),
+        syn::Expr::Macro(em) if em.mac.path.is_ident("concat") => {
+            let args = em
+                .mac
+                .parse_body_with(Punctuated::<syn::Expr, Token![,]>::parse_terminated)
+                .ok()?;
+            let mut base: Option<PathBuf> = None;
+            let mut text = String::new();
+            for (idx, arg) in args.iter().enumerate() {
+                if idx == 0
+                    && let syn::Expr::Macro(inner) = arg
+                    && inner.mac.path.is_ident("env")
+                    && let Ok(var) = inner.mac.parse_body::<LitStr>()
+                    && var.value() == "CARGO_MANIFEST_DIR"
+                {
+                    base = Some(manifest_dir?.to_path_buf());
+                    continue;
+                }
+                match arg {
+                    syn::Expr::Lit(syn::ExprLit { lit, .. }) => match lit {
+                        syn::Lit::Str(s) => text.push_str(&s.value()),
+                        syn::Lit::Char(c) => text.push(c.value()),
+                        syn::Lit::Int(i) => text.push_str(i.base10_digits()),
+                        syn::Lit::Bool(b) => text.push_str(if b.value { "true" } else { "false" }),
+                        _ => return None,
+                    },
+                    _ => return None,
+                }
+            }
+            if let Some(manifest) = base {
+                let trimmed = text.trim_start_matches(['/', '\\']);
+                Some(manifest.join(trimmed))
+            } else {
+                Some(file_dir.join(text))
+            }
+        }
+        _ => None,
+    }
+}
+
+#[cfg(test)]
 pub(crate) fn external(source: &str, file: &Path, directory: &Path) -> Vec<Module> {
+    external_with_manifest(source, file, directory, None).modules
+}
+
+pub(crate) fn external_with_manifest(
+    source: &str,
+    file: &Path,
+    directory: &Path,
+    manifest_dir: Option<&Path>,
+) -> ExternalScan {
     // An explicit module or a recognized include must contain its keyword or macro name.
     // Matches in comments and literals still go through the parser.
     if !source.contains("mod") && !source.contains("include") {
-        return vec![];
+        return ExternalScan {
+            modules: vec![],
+            has_unresolvable_non_test_include: false,
+        };
     }
     let Ok(parsed) = syn::parse_file(source) else {
-        return vec![];
+        return ExternalScan {
+            modules: vec![],
+            has_unresolvable_non_test_include: false,
+        };
     };
     struct Modules<'a> {
         file_dir: &'a Path,
+        manifest_dir: Option<&'a Path>,
         inline: Vec<PathBuf>,
         directory: &'a Path,
         active: bool,
         non_test_active: bool,
         result: Vec<Module>,
+        has_unresolvable_non_test_include: bool,
     }
 
     impl Modules<'_> {
@@ -145,50 +239,51 @@ pub(crate) fn external(source: &str, file: &Path, directory: &Path) -> Vec<Modul
         }
 
         fn visit_macro(&mut self, node: &'ast syn::Macro) {
-            if node.path.is_ident("include")
-                && let Ok(path) = node.parse_body::<LitStr>()
-            {
-                let file = self.file_dir.join(path.value());
-                let directory = file.parent().unwrap_or(self.file_dir).to_path_buf();
-                self.result.push(Module {
-                    paths: vec![file],
-                    directory,
-                    production: self.active,
-                    non_test: self.non_test_active,
-                    is_module: true,
-                });
-            } else if (node.path.is_ident("include_str") || node.path.is_ident("include_bytes"))
-                && let Ok(lit) = node.parse_body_with(
-                    |input: syn::parse::ParseStream<'_>| -> syn::Result<LitStr> {
-                        let s: LitStr = input.parse()?;
-                        let _ = input.parse::<Token![,]>();
-                        Ok(s)
-                    },
-                )
-            {
-                let file = self.file_dir.join(lit.value());
-                let directory = file.parent().unwrap_or(self.file_dir).to_path_buf();
-                self.result.push(Module {
-                    paths: vec![file],
-                    directory,
-                    production: false,
-                    non_test: self.non_test_active,
-                    is_module: false,
-                });
+            if node.path.is_ident("include") {
+                if let Some(file) = eval_include_arg(node, self.file_dir, self.manifest_dir) {
+                    let directory = file.parent().unwrap_or(self.file_dir).to_path_buf();
+                    self.result.push(Module {
+                        paths: vec![file],
+                        directory,
+                        production: self.active,
+                        non_test: self.non_test_active,
+                        is_module: true,
+                    });
+                } else if self.non_test_active {
+                    self.has_unresolvable_non_test_include = true;
+                }
+            } else if node.path.is_ident("include_str") || node.path.is_ident("include_bytes") {
+                if let Some(file) = eval_include_arg(node, self.file_dir, self.manifest_dir) {
+                    let directory = file.parent().unwrap_or(self.file_dir).to_path_buf();
+                    self.result.push(Module {
+                        paths: vec![file],
+                        directory,
+                        production: false,
+                        non_test: self.non_test_active,
+                        is_module: false,
+                    });
+                } else if self.non_test_active {
+                    self.has_unresolvable_non_test_include = true;
+                }
             }
         }
     }
 
     let mut modules = Modules {
         file_dir: file.parent().unwrap_or(Path::new(".")),
+        manifest_dir,
         inline: vec![],
         directory,
         active: production(&parsed.attrs),
         non_test_active: non_test(&parsed.attrs),
         result: vec![],
+        has_unresolvable_non_test_include: false,
     };
     modules.visit_file(&parsed);
-    modules.result
+    ExternalScan {
+        modules: modules.result,
+        has_unresolvable_non_test_include: modules.has_unresolvable_non_test_include,
+    }
 }
 
 // Record every potential path, along with whether the non-test build can
@@ -368,4 +463,32 @@ fn attributes_decide_which_files_a_module_has_and_which_are_production() {
     assert!(!skip_edges[0].production && skip_edges[0].non_test && skip_edges[0].is_module);
     assert!(!skip_edges[1].production && skip_edges[1].non_test && !skip_edges[1].is_module);
     assert!(!skip_edges[2].production && !skip_edges[2].non_test && !skip_edges[2].is_module);
+
+    let concat_scan = external_with_manifest(
+        r#"
+pub const A: &str = include_str!(concat!("helpers", ".rs"));
+pub const B: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/data.rs"));
+"#,
+        Path::new("/ws/src/lib.rs"),
+        Path::new("/ws/src"),
+        Some(Path::new("/ws")),
+    );
+    assert!(!concat_scan.has_unresolvable_non_test_include);
+    assert_eq!(concat_scan.modules.len(), 2);
+    assert_eq!(
+        concat_scan.modules[0].paths,
+        [PathBuf::from("/ws/src/helpers.rs")]
+    );
+    assert_eq!(
+        concat_scan.modules[1].paths,
+        [PathBuf::from("/ws/src/data.rs")]
+    );
+
+    let unres_scan = external_with_manifest(
+        r#"pub const C: &str = include_str!(env!("DYNAMIC_PATH"));"#,
+        Path::new("/ws/src/lib.rs"),
+        Path::new("/ws/src"),
+        Some(Path::new("/ws")),
+    );
+    assert!(unres_scan.has_unresolvable_non_test_include);
 }

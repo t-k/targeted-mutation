@@ -397,6 +397,7 @@ impl Phase<'_> {
         })
     }
 
+    #[cfg(test)]
     pub(crate) fn finish(&self) -> Result<()> {
         self.lock()?.append(Event::PhaseCompleted {
             phase: self.phase.clone(),

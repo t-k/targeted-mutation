@@ -956,22 +956,26 @@ fn run_package_inner(
     let mut integration_test_copy_files: HashSet<PathBuf> = HashSet::new();
     let mut earlier_test_modules: Vec<(PathBuf, Option<String>, Option<String>)> = Vec::new();
     let mut external_unit_tests_changed = false;
+    let mut curr_ws_graph_has_unresolvable = false;
     let mut rev_diff_info: Option<(PathBuf, BTreeMap<String, char>)> = None;
 
     if let Some(revision) = options.since.as_deref()
         && !options.list
         && options.shard.is_none()
     {
-        let (git_top, diff_statuses) = rev_diff_statuses(&workspace, revision)?;
-        let mut curr_ws_roots: BTreeMap<PathBuf, (bool, bool)> = BTreeMap::new();
+        let (git_top, diff_statuses, untracked_git_rels) = rev_diff_statuses(&workspace, revision)?;
+        let mut curr_ws_roots: BTreeMap<PathBuf, (bool, bool, Option<PathBuf>)> = BTreeMap::new();
         for owner in &metadata.packages {
+            let pkg_copy_dir = owner.manifest_path.parent().and_then(|d| in_copy(d).ok());
             for target in &owner.targets {
                 let prod = owner.name == package.name && target.is_production();
                 let non_test = !target.kind.iter().all(|k| k == "test");
                 if let Ok(path) = in_copy(&target.src_path)
                     && path.is_file()
                 {
-                    let entry = curr_ws_roots.entry(path).or_insert((false, false));
+                    let entry = curr_ws_roots
+                        .entry(path)
+                        .or_insert_with(|| (false, false, pkg_copy_dir.clone()));
                     entry.0 |= prod;
                     entry.1 |= non_test;
                 }
@@ -986,7 +990,7 @@ fn run_package_inner(
         let curr_ws_graph = source_graph_with_non_test(
             curr_ws_roots
                 .iter()
-                .map(|(p, &(prod, non_test))| (p.clone(), prod, non_test)),
+                .map(|(p, (prod, non_test, mdir))| (p.clone(), *prod, *non_test, mdir.clone())),
             &copy,
             |p| p.is_file(),
             |path| state.original(path, &workspace),
@@ -1010,6 +1014,7 @@ fn run_package_inner(
             let val = match diff_statuses.get(&git_rel).copied() {
                 Some('A') => None,
                 Some(_) => git_show_at_rev(&git_top, revision, &git_rel)?,
+                None if untracked_git_rels.contains(&git_rel) => None,
                 None => {
                     if copy_path.is_file() {
                         state.original(copy_path, &workspace)?
@@ -1030,40 +1035,117 @@ fn run_package_inner(
             match diff_statuses.get(&git_rel).copied() {
                 Some('A') => false,
                 Some(_) => rev_original(copy_path).ok().flatten().is_some(),
+                None if untracked_git_rels.contains(&git_rel) => false,
                 None => copy_path.is_file(),
             }
         };
 
-        let mut rev_ws_roots: BTreeMap<PathBuf, (bool, bool)> = BTreeMap::new();
-        let mut rev_integration_roots: HashSet<PathBuf> = curr_integration_roots.clone();
+        let mut rev_ws_roots: BTreeMap<PathBuf, (bool, bool, Option<PathBuf>)> = BTreeMap::new();
+        let mut rev_integration_roots: HashSet<PathBuf> = HashSet::new();
         for owner in &metadata.packages {
+            let pkg_copy_dir = owner.manifest_path.parent().and_then(|d| in_copy(d).ok());
+            let is_test_pkg = test_packages.iter().any(|tp| tp.name == owner.name);
             for target in &owner.targets {
                 let prod = owner.name == package.name && target.is_production();
                 let non_test = !target.kind.iter().all(|k| k == "test");
                 if let Ok(path) = in_copy(&target.src_path)
                     && rev_exists(&path)
                 {
-                    let entry = rev_ws_roots.entry(path).or_insert((false, false));
+                    let entry = rev_ws_roots
+                        .entry(path.clone())
+                        .or_insert_with(|| (false, false, pkg_copy_dir.clone()));
                     entry.0 |= prod;
                     entry.1 |= non_test;
+                    if is_test_pkg && target.is_integration_test() {
+                        rev_integration_roots.insert(path);
+                    }
                 }
             }
-            // Include deleted auto-discovered integration tests (`<pkg>/tests/<name>.rs` or
-            // `<pkg>/tests/<name>/main.rs`) when the package's `Cargo.toml` was not modified.
+            // Inspect `<REV>`'s `Cargo.toml` for explicit `[[test]]` / `[lib]` / `[[bin]]` /
+            // `[[example]]` / `[[bench]]` targets and `package.autotests`.
             let manifest_git_rel = owner.manifest_path.canonicalize().ok().and_then(|m| {
                 m.strip_prefix(&git_top)
                     .ok()
                     .map(|p| p.to_string_lossy().replace('\\', "/"))
             });
-            let manifest_unchanged = manifest_git_rel
-                .as_deref()
-                .is_some_and(|rel| !diff_statuses.contains_key(rel));
-            if manifest_unchanged
-                && let Some(pkg_dir) = owner.manifest_path.parent()
-                && let Ok(copy_pkg_dir) = in_copy(pkg_dir)
+            let rev_manifest_text = match manifest_git_rel.as_deref() {
+                Some(rel) if diff_statuses.contains_key(rel) => {
+                    git_show_at_rev(&git_top, revision, rel)?
+                }
+                Some(rel) if !untracked_git_rels.contains(rel) => {
+                    fs::read_to_string(&owner.manifest_path).ok()
+                }
+                _ => None,
+            };
+            let mut rev_autotests = true;
+            if let Some(copy_pkg_dir) = &pkg_copy_dir
+                && let Some(manifest_str) = &rev_manifest_text
+                && let Ok(doc) = manifest_str.parse::<toml_edit::DocumentMut>()
             {
+                rev_autotests = doc
+                    .get("package")
+                    .and_then(|p| p.get("autotests"))
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(true);
+                if let Some(lib_path) = doc
+                    .get("lib")
+                    .and_then(|l| l.get("path"))
+                    .and_then(|v| v.as_str())
+                {
+                    let p = normalize(&copy_pkg_dir.join(lib_path));
+                    if rev_exists(&p) {
+                        let entry = rev_ws_roots
+                            .entry(p)
+                            .or_insert_with(|| (false, false, Some(copy_pkg_dir.clone())));
+                        entry.0 |= owner.name == package.name;
+                        entry.1 = true;
+                    }
+                }
+                for (section, prod_eligible, non_test_flag, default_subdir) in [
+                    ("bin", owner.name == package.name, true, "src/bin"),
+                    ("example", false, true, "examples"),
+                    ("bench", false, true, "benches"),
+                    ("test", false, false, "tests"),
+                ] {
+                    if let Some(tables) = doc.get(section).and_then(|t| t.as_array_of_tables()) {
+                        for tbl in tables {
+                            let candidates: Vec<PathBuf> = if let Some(explicit) =
+                                tbl.get("path").and_then(|v| v.as_str())
+                            {
+                                vec![normalize(&copy_pkg_dir.join(explicit))]
+                            } else if let Some(name) = tbl.get("name").and_then(|v| v.as_str()) {
+                                vec![
+                                    normalize(
+                                        &copy_pkg_dir
+                                            .join(default_subdir)
+                                            .join(format!("{name}.rs")),
+                                    ),
+                                    normalize(
+                                        &copy_pkg_dir
+                                            .join(default_subdir)
+                                            .join(name)
+                                            .join("main.rs"),
+                                    ),
+                                ]
+                            } else {
+                                vec![]
+                            };
+                            if let Some(found) = candidates.into_iter().find(|p| rev_exists(p)) {
+                                let entry = rev_ws_roots
+                                    .entry(found.clone())
+                                    .or_insert_with(|| (false, false, Some(copy_pkg_dir.clone())));
+                                entry.0 |= prod_eligible;
+                                entry.1 |= non_test_flag;
+                                if section == "test" && is_test_pkg {
+                                    rev_integration_roots.insert(found);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if rev_autotests && let Some(copy_pkg_dir) = &pkg_copy_dir {
                 let copy_tests_dir = copy_pkg_dir.join("tests");
-                let is_test_pkg = test_packages.iter().any(|tp| tp.name == owner.name);
                 for (git_rel, &st) in &diff_statuses {
                     if st != 'D' || !git_rel.ends_with(".rs") {
                         continue;
@@ -1083,7 +1165,7 @@ fn run_package_inner(
                     if is_autodiscovered_it && rev_exists(&copy_path) {
                         rev_ws_roots
                             .entry(copy_path.clone())
-                            .or_insert((false, false));
+                            .or_insert_with(|| (false, false, Some(copy_pkg_dir.clone())));
                         if is_test_pkg {
                             rev_integration_roots.insert(copy_path);
                         }
@@ -1094,11 +1176,16 @@ fn run_package_inner(
         let rev_ws_graph = source_graph_with_non_test(
             rev_ws_roots
                 .iter()
-                .map(|(p, &(prod, non_test))| (p.clone(), prod, non_test)),
+                .map(|(p, (prod, non_test, mdir))| (p.clone(), *prod, *non_test, mdir.clone())),
             &copy,
             rev_exists,
             rev_original,
         )?;
+
+        let any_unresolvable_non_test_include = curr_ws_graph
+            .values()
+            .any(|o| o.unresolvable_non_test_include);
+        curr_ws_graph_has_unresolvable = any_unresolvable_non_test_include;
 
         for (path, owners) in &curr_ws_graph {
             if owners.raw_included {
@@ -1115,7 +1202,9 @@ fn run_package_inner(
                 .cloned()
                 .collect();
             if owners.non_test.is_empty() {
-                curr_test_only_copy_files.insert(path.clone());
+                if !any_unresolvable_non_test_include {
+                    curr_test_only_copy_files.insert(path.clone());
+                }
                 if owners
                     .consumers
                     .iter()
@@ -1123,18 +1212,54 @@ fn run_package_inner(
                 {
                     integration_test_copy_files.insert(path.clone());
                 }
-            } else if !owners.raw_included
-                && !of_file.is_empty()
-                && let Some(orig) = state.original(path, &workspace)?
-                && reverts::changes(&orig, &of_file).is_empty()
-                && reverts::mixed(&orig, &of_file) == 0
-            {
-                pure_test_only_copy_files.insert(path.clone());
+            } else {
+                if !any_unresolvable_non_test_include
+                    && !owners.raw_included
+                    && !of_file.is_empty()
+                    && let Some(orig) = state.original(path, &workspace)?
+                    && reverts::changes(&orig, &of_file).is_empty()
+                    && reverts::mixed(&orig, &of_file) == 0
+                {
+                    pure_test_only_copy_files.insert(path.clone());
+                }
+                // Non-instrumented production modules (e.g. `#[mutants::skip] mod generated;`)
+                // are not in `files` (`owners.production.is_empty()`), so restore their inline
+                // `#[cfg(test)]` hunks alongside external test submodules when safe!
+                if !any_unresolvable_non_test_include
+                    && !owners.raw_included
+                    && owners.production.is_empty()
+                    && owners.consumers.contains(&root_file)
+                    && !of_file.is_empty()
+                    && let Some(orig) = state.original(path, &workspace)?
+                {
+                    let of_tests = reverts::test_hunks(&orig, &of_file);
+                    if !of_tests.is_empty() {
+                        let mut places: Vec<((usize, usize), &str)> = of_tests
+                            .iter()
+                            .map(|hunk| (scope::range_of(&orig, hunk), hunk.old.as_str()))
+                            .collect();
+                        places.sort_by_key(|((from, _), _)| std::cmp::Reverse(*from));
+                        let mut restored = orig.clone();
+                        let mut ok = true;
+                        for ((from, to), old) in places {
+                            if from > to || to > restored.len() {
+                                ok = false;
+                                break;
+                            }
+                            restored.replace_range(from..to, old);
+                        }
+                        let rev_val = ok.then_some(restored);
+                        external_unit_tests_changed = true;
+                        earlier_test_modules.push((path.clone(), Some(orig), rev_val));
+                    }
+                }
             }
         }
         for (path, owners) in &rev_ws_graph {
             if owners.non_test.is_empty() {
-                rev_test_only_copy_files.insert(path.clone());
+                if !any_unresolvable_non_test_include {
+                    rev_test_only_copy_files.insert(path.clone());
+                }
                 if owners
                     .consumers
                     .iter()
@@ -1148,20 +1273,22 @@ fn run_package_inner(
         // Collect all external `#[cfg(test)]` modules of `root_file` (current or `<REV>`)
         // that are not referenced by current non-test production code.
         let mut candidate_unit_test_mods: BTreeSet<PathBuf> = BTreeSet::new();
-        for (path, owners) in &curr_ws_graph {
-            if owners.non_test.is_empty() && owners.consumers.contains(&root_file) {
-                candidate_unit_test_mods.insert(path.clone());
+        if !any_unresolvable_non_test_include {
+            for (path, owners) in &curr_ws_graph {
+                if owners.non_test.is_empty() && owners.consumers.contains(&root_file) {
+                    candidate_unit_test_mods.insert(path.clone());
+                }
             }
-        }
-        for (path, owners) in &rev_ws_graph {
-            let used_by_curr_non_test = curr_ws_graph
-                .get(path)
-                .is_some_and(|co| !co.non_test.is_empty());
-            if !used_by_curr_non_test
-                && owners.non_test.is_empty()
-                && owners.consumers.contains(&root_file)
-            {
-                candidate_unit_test_mods.insert(path.clone());
+            for (path, owners) in &rev_ws_graph {
+                let used_by_curr_non_test = curr_ws_graph
+                    .get(path)
+                    .is_some_and(|co| !co.non_test.is_empty());
+                if !used_by_curr_non_test
+                    && owners.non_test.is_empty()
+                    && owners.consumers.contains(&root_file)
+                {
+                    candidate_unit_test_mods.insert(path.clone());
+                }
             }
         }
         for path in candidate_unit_test_mods {
@@ -1349,6 +1476,7 @@ fn run_package_inner(
             let changes_count = reverts::changes(&file.original, &of_file).len();
             let mixed_count = reverts::mixed(&file.original, &of_file);
             if !raw_included_copy_files.contains(&file.path)
+                && !curr_ws_graph_has_unresolvable
                 && !of_file.is_empty()
                 && changes_count == 0
                 && mixed_count == 0
@@ -3248,7 +3376,7 @@ fn run_package_inner(
         for (path, _, earlier_text) in &earlier_test_modules {
             match earlier_text {
                 Some(text) => state.write_creating_dirs(path, text)?,
-                None => state.remove_if_exists(path)?,
+                None => state.remove_if_exists(path, &workspace)?,
             }
         }
         Ok(())
@@ -3264,7 +3392,7 @@ fn run_package_inner(
         for (path, current_text, _) in &earlier_test_modules {
             match current_text {
                 Some(text) => state.write_creating_dirs(path, text)?,
-                None => state.remove_if_exists(path)?,
+                None => state.remove_if_exists(path, &workspace)?,
             }
         }
         Ok(())
@@ -3610,10 +3738,9 @@ fn run_package_inner(
             }
 
             if !report.interrupted
-                && beyond_slots.iter().all(|slot| {
-                    slot.as_ref()
-                        .is_some_and(|r| !r.unable && !r.unconfirmed_timeout)
-                })
+                && beyond_slots
+                    .iter()
+                    .all(|slot| slot.as_ref().is_some_and(|r| !r.unable))
                 && let Some(phase) = beyond_cp.as_ref()
             {
                 phase.finish_if_complete()?;

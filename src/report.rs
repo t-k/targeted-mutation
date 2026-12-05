@@ -885,8 +885,15 @@ impl Report {
             let Some(weakened_findings_total) = wc.weakened.checked_add(wc.suppressed) else {
                 return false;
             };
-            let Some(accounted_beyond_survived) =
-                weakened_findings_total.checked_add(wc.pending_comparison)
+            let Some(accounted_beyond_survived) = weakened_findings_total
+                .checked_add(self.survivor_breakdown.preexisting_unchanged)
+                .and_then(|n| {
+                    n.checked_add(
+                        self.survivor_breakdown
+                            .unchanged_not_compared
+                            .max(wc.pending_comparison),
+                    )
+                })
             else {
                 return false;
             };
@@ -6644,6 +6651,13 @@ mod tests {
             .unwrap()
             .pending_comparison = 1;
         assert!(!bad_combined.counts_reconcile());
+
+        // `preexisting_unchanged` cannot exceed `beyond_survived - (weakened + suppressed)`
+        let mut bad_preexisting = valid.clone();
+        bad_preexisting.mutants_run = 7;
+        bad_preexisting.mutants_survived = 3;
+        bad_preexisting.survivor_breakdown.preexisting_unchanged = 1;
+        assert!(!bad_preexisting.counts_reconcile());
 
         // `wc.incomplete > mutants_not_evaluated`
         let mut bad_incomplete = valid.clone();

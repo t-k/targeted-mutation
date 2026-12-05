@@ -161,8 +161,9 @@ impl WorkCopy {
         self.write(&normalized, content)
     }
 
-    /// Removes a temporary file inside the working copy if it exists.
-    pub(super) fn remove_if_exists(&self, path: &Path) -> Result<()> {
+    /// Removes a temporary file inside the working copy if it exists, along with any now-empty
+    /// parent directories inside `copy_root` that do not exist in `workspace`.
+    pub(super) fn remove_if_exists(&self, path: &Path, workspace: &Path) -> Result<()> {
         let root_canon = self.root.canonicalize()?;
         let normalized = normalize(path);
         if !normalized.starts_with(&self.root) && !normalized.starts_with(&root_canon) {
@@ -174,6 +175,22 @@ impl WorkCopy {
         if fs::symlink_metadata(&normalized).is_ok() {
             fs::remove_file(&normalized)
                 .with_context(|| format!("removing {}", normalized.display()))?;
+        }
+        let mut dir_opt = normalized.parent();
+        while let Some(dir) = dir_opt {
+            if dir == self.copy_root || dir == self.root || !dir.starts_with(&self.copy_root) {
+                break;
+            }
+            let Ok(rel) = dir.strip_prefix(&self.copy_root) else {
+                break;
+            };
+            if workspace.join(rel).is_dir() {
+                break;
+            }
+            if fs::remove_dir(dir).is_err() {
+                break;
+            }
+            dir_opt = dir.parent();
         }
         Ok(())
     }
@@ -892,6 +909,7 @@ pub(super) struct ModuleOwners {
     pub(super) non_test: BTreeSet<PathBuf>,
     pub(super) consumers: BTreeSet<PathBuf>,
     pub(super) raw_included: bool,
+    pub(super) unresolvable_non_test_include: bool,
 }
 
 pub(super) fn source_graph(
@@ -900,7 +918,9 @@ pub(super) fn source_graph(
     original: impl FnMut(&Path) -> Result<Option<String>>,
 ) -> Result<BTreeMap<PathBuf, ModuleOwners>> {
     let mut files = source_graph_with_non_test(
-        roots.into_iter().map(|(root, prod)| (root, prod, prod)),
+        roots
+            .into_iter()
+            .map(|(root, prod)| (root, prod, prod, None)),
         copy,
         |path| path.is_file(),
         original,
@@ -910,7 +930,7 @@ pub(super) fn source_graph(
 }
 
 pub(super) fn source_graph_with_non_test(
-    roots: impl IntoIterator<Item = (PathBuf, bool, bool)>,
+    roots: impl IntoIterator<Item = (PathBuf, bool, bool, Option<PathBuf>)>,
     copy: &Path,
     exists: impl Fn(&Path) -> bool,
     mut original: impl FnMut(&Path) -> Result<Option<String>>,
@@ -918,7 +938,7 @@ pub(super) fn source_graph_with_non_test(
     use std::collections::{VecDeque, btree_map::Entry};
     let mut files: BTreeMap<PathBuf, ModuleOwners> = BTreeMap::new();
     let mut edges = BTreeMap::new();
-    for (root, production, non_test_root) in roots {
+    for (root, production, non_test_root, manifest_dir) in roots {
         let directory = root.parent().expect("Cargo target directory").to_path_buf();
         let mut pending = VecDeque::from([(root.clone(), directory, production, non_test_root)]);
         let mut seen = HashSet::new();
@@ -928,32 +948,40 @@ pub(super) fn source_graph_with_non_test(
             }
             // A file can resolve relative modules differently as a target root or a module.
             // Keep eligibility from the file itself so this can also be reused by test roots.
-            let children = match edges.entry((path.clone(), directory.clone())) {
-                Entry::Occupied(entry) => entry.into_mut(),
-                Entry::Vacant(entry) => {
-                    let children = original(&path)?.map(|source| {
-                        crate::modules::external(&source, &path, &directory)
-                            .into_iter()
-                            .filter_map(|module| {
-                                let file = module
-                                    .paths
-                                    .iter()
-                                    .map(|path| normalize(path))
-                                    .find(|path| path.starts_with(copy) && exists(path))?;
-                                Some((
-                                    file,
-                                    normalize(&module.directory),
-                                    module.production,
-                                    module.non_test,
-                                    module.is_module,
-                                ))
-                            })
-                            .collect::<Vec<_>>()
-                    });
-                    entry.insert(children)
-                }
-            };
-            let Some(children) = children else {
+            let scanned =
+                match edges.entry((path.clone(), directory.clone(), manifest_dir.clone())) {
+                    Entry::Occupied(entry) => entry.into_mut(),
+                    Entry::Vacant(entry) => {
+                        let scanned = original(&path)?.map(|source| {
+                            let scan = crate::modules::external_with_manifest(
+                                &source,
+                                &path,
+                                &directory,
+                                manifest_dir.as_deref(),
+                            );
+                            let children =
+                                scan.modules
+                                    .into_iter()
+                                    .filter_map(|module| {
+                                        let file =
+                                            module.paths.iter().map(|path| normalize(path)).find(
+                                                |path| path.starts_with(copy) && exists(path),
+                                            )?;
+                                        Some((
+                                            file,
+                                            normalize(&module.directory),
+                                            module.production,
+                                            module.non_test,
+                                            module.is_module,
+                                        ))
+                                    })
+                                    .collect::<Vec<_>>();
+                            (children, scan.has_unresolvable_non_test_include)
+                        });
+                        entry.insert(scanned)
+                    }
+                };
+            let Some((children, has_unresolvable)) = scanned else {
                 continue;
             };
             let record = files.entry(path).or_default();
@@ -963,6 +991,9 @@ pub(super) fn source_graph_with_non_test(
             }
             if non_test_active {
                 record.non_test.insert(root.clone());
+                if *has_unresolvable {
+                    record.unresolvable_non_test_include = true;
+                }
             }
             for (child, child_dir, mod_prod, mod_non_test, is_mod) in children {
                 if *is_mod {

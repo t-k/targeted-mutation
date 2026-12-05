@@ -1968,8 +1968,10 @@ fn assert_json_reconciles(json: &Value) {
         assert!(killed - wc_killed <= run - eval, "{json:#}");
         let beyond_survived = eval - wc_killed;
         assert!(wc_pending <= beyond_survived, "{json:#}");
+        let pre = sb["preexisting_unchanged"].as_u64().unwrap_or(0);
+        let not_cmp = sb["unchanged_not_compared"].as_u64().unwrap_or(0);
         assert!(
-            wc_weakened + wc_suppressed + wc_pending <= beyond_survived,
+            wc_weakened + wc_suppressed + pre + not_cmp.max(wc_pending) <= beyond_survived,
             "{json:#}"
         );
     }
@@ -2553,4 +2555,358 @@ mod tests {
             _ => unreachable!(),
         }
     }
+}
+
+#[test]
+fn round3_scoped_checkpoint_unable_concat_include_skip_nested_delete_and_manifest_tests() {
+    // 1. Scoped (`evaluate_jobs`) transient `Unable` under `--checkpoint`: must NOT freeze `Unable`,
+    // and resuming after removing the flag must re-evaluate the scoped mutant!
+    let dir_sc = temp_crate(
+        "weakened-scoped-cp-unable",
+        r#"pub fn f(x: i32) -> bool {
+    x >= 10
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn check() {
+        assert!(f(10));
+        assert!(!f(9));
+    }
+}
+"#,
+    )
+    .canonicalize()
+    .unwrap();
+    let sc_flag = dir_sc.join("scoped_unable.flag");
+    let sc_flag_str = sc_flag.to_str().unwrap();
+    fs::write(
+        dir_sc.join(".gitignore"),
+        "target/\nCargo.lock\ntmt.toml\nscoped_unable.flag\nwork-sc/\n",
+    )
+    .unwrap();
+    git(&dir_sc, &["add", ".gitignore"]);
+    git(&dir_sc, &["commit", "-q", "-m", "gitignore"]);
+    let base_sc = git(&dir_sc, &["rev-parse", "HEAD"]);
+    fs::write(
+        dir_sc.join("src/lib.rs"),
+        format!(
+            r#"pub fn f(x: i32) -> bool {{
+    x >= 12
+}}
+
+#[cfg(test)]
+mod tests {{
+    use super::*;
+
+    #[test]
+    fn check() {{
+        if std::env::var_os("TMT_MUTANT").is_some()
+            && std::path::Path::new({sc_flag_str:?}).is_file()
+        {{
+            if let Some(mark) = std::env::var_os("TMT_UNABLE") {{
+                let _ = std::fs::remove_file(mark);
+            }}
+        }}
+        assert!(f(12));
+        assert!(!f(11));
+    }}
+}}
+"#
+        ),
+    )
+    .unwrap();
+    let work_sc = dir_sc.join("work-sc");
+    let work_sc_str = work_sc.to_str().unwrap();
+    fs::write(&sc_flag, "1").unwrap();
+    let sc1 = tmt(
+        &dir_sc,
+        &[
+            "--since",
+            &base_sc,
+            "--no-weakened-tests",
+            "--checkpoint",
+            "--work-dir",
+            work_sc_str,
+            "--json",
+            "--quiet",
+            "--no-effects",
+        ],
+    );
+    let j_sc1: Value = serde_json::from_str(&sc1.stdout).unwrap();
+    assert!(
+        j_sc1["mutants_not_evaluated"].as_u64().unwrap() >= 1,
+        "{j_sc1:#}"
+    );
+
+    fs::remove_file(&sc_flag).unwrap();
+    let sc2 = tmt(
+        &dir_sc,
+        &[
+            "--since",
+            &base_sc,
+            "--no-weakened-tests",
+            "--checkpoint",
+            "--work-dir",
+            work_sc_str,
+            "--json",
+            "--quiet",
+            "--no-effects",
+        ],
+    );
+    assert_eq!(
+        sc2.code, 0,
+        "stderr: {}\nstdout: {}",
+        sc2.stderr, sc2.stdout
+    );
+    let j_sc2: Value = serde_json::from_str(&sc2.stdout).unwrap();
+    assert_eq!(j_sc2["mutants_not_evaluated"], 0, "{j_sc2:#}");
+
+    // 2. `include_str!(concat!("helpers", ".rs"))` in production code sharing `#[cfg(test)] mod helpers;`
+    // AND `#[cfg_attr(any(), mutants::skip)] mod generated;` whose nested `#[cfg(test)] mod sub;`
+    // directory (`src/generated/sub.rs`) is deleted while current test asserts `!Path::new("src/generated").exists()`!
+    let dir_m = temp_crate(
+        "weakened-concat-and-skip-sub",
+        r#"#[cfg_attr(any(), mutants::skip)]
+pub mod generated;
+
+#[cfg(test)]
+mod helpers;
+
+pub fn embedded() -> &'static str {
+    include_str!(concat!("helpers", ".rs"))
+}
+
+pub fn first_gate(x: i32) -> bool {
+    x >= 10
+}
+
+pub fn second_gate(y: i32) -> bool {
+    let mut v = y + 1;
+    v += 0;
+    v > 0
+}
+"#,
+    );
+    fs::create_dir_all(dir_m.join("src/generated")).unwrap();
+    fs::write(
+        dir_m.join("src/generated.rs"),
+        "pub fn ok() -> bool { true }\n#[cfg(test)]\nmod sub;\n",
+    )
+    .unwrap();
+    fs::write(
+        dir_m.join("src/generated/sub.rs"),
+        r#"#[test]
+fn old_gen_test() {
+    assert!(crate::first_gate(10));
+    assert!(!crate::first_gate(9));
+    assert!(crate::second_gate(0));
+    assert!(!crate::second_gate(-1));
+}
+"#,
+    )
+    .unwrap();
+    fs::write(dir_m.join("src/helpers.rs"), "// V1\n").unwrap();
+    git(&dir_m, &["add", "-A"]);
+    git(&dir_m, &["commit", "-q", "-m", "base"]);
+    let base_m = git(&dir_m, &["rev-parse", "HEAD"]);
+
+    // 2a: Delete `#[cfg(test)] mod sub;` from `src/generated.rs` AND delete `src/generated/` directory,
+    // replacing with a weaker inline test in `src/lib.rs` that ALSO asserts `!Path::new("src/generated").exists()`!
+    fs::remove_dir_all(dir_m.join("src/generated")).unwrap();
+    fs::write(
+        dir_m.join("src/generated.rs"),
+        "pub fn ok() -> bool { true }\n",
+    )
+    .unwrap();
+    fs::write(
+        dir_m.join("src/lib.rs"),
+        r#"#[cfg_attr(any(), mutants::skip)]
+pub mod generated;
+
+#[cfg(test)]
+mod helpers;
+
+pub fn embedded() -> &'static str {
+    include_str!(concat!("helpers", ".rs"))
+}
+
+pub fn first_gate(x: i32) -> bool {
+    x >= 10
+}
+
+pub fn second_gate(y: i32) -> bool {
+    let mut v = y + 1;
+    v += 0;
+    v > 0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn weaker_now() {
+        assert!(
+            !std::path::Path::new("src/generated").exists(),
+            "temporary directory from earlier build leaked into current test!"
+        );
+        assert_eq!(embedded().trim(), "// V1");
+        assert!(first_gate(20));
+        assert!(!first_gate(5));
+        assert!(second_gate(100));
+    }
+}
+"#,
+    )
+    .unwrap();
+    let r_m1 = tmt(
+        &dir_m,
+        &[
+            "--since",
+            &base_m,
+            "-j",
+            "1",
+            "--json",
+            "--quiet",
+            "--no-effects",
+        ],
+    );
+    assert_eq!(
+        r_m1.code, 2,
+        "stderr: {}\nstdout: {}",
+        r_m1.stderr, r_m1.stdout
+    );
+    let j_m1: Value = serde_json::from_str(&r_m1.stdout).unwrap();
+    assert_json_reconciles(&j_m1);
+    let items_m1: Vec<&str> = j_m1["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| f["item"].as_str().unwrap())
+        .collect();
+    assert!(
+        items_m1.contains(&"first_gate") && items_m1.contains(&"second_gate"),
+        "expected weakened findings from restored skip-module child test, got {items_m1:?}:\n{j_m1:#}"
+    );
+
+    // 2b: Modify `src/helpers.rs` (`// V1` -> `// V2` via `include_str!(concat!("helpers", ".rs"))`):
+    // must classify as `incompatible_previous_tests` (exit 0) when `<REV>` test asserted `// V1`!
+    git(&dir_m, &["checkout", "--", "."]);
+    fs::write(
+        dir_m.join("src/generated/sub.rs"),
+        r#"#[test]
+fn old_gen_test() {
+    assert_eq!(crate::embedded().trim(), "// V1");
+    assert!(crate::first_gate(10));
+    assert!(!crate::first_gate(9));
+}
+"#,
+    )
+    .unwrap();
+    git(&dir_m, &["add", "-A"]);
+    git(&dir_m, &["commit", "-q", "-m", "assert V1 in rev"]);
+    let base_m2 = git(&dir_m, &["rev-parse", "HEAD"]);
+    fs::write(dir_m.join("src/helpers.rs"), "// V2\n").unwrap();
+    fs::write(
+        dir_m.join("src/generated/sub.rs"),
+        r#"#[test]
+fn old_gen_test() {
+    assert_eq!(crate::embedded().trim(), "// V2");
+    assert!(crate::first_gate(20));
+    assert!(!crate::first_gate(5));
+}
+"#,
+    )
+    .unwrap();
+    let r_m2 = tmt(
+        &dir_m,
+        &["--since", &base_m2, "--json", "--quiet", "--no-effects"],
+    );
+    assert_eq!(
+        r_m2.code, 0,
+        "stderr: {}\nstdout: {}",
+        r_m2.stderr, r_m2.stdout
+    );
+    let j_m2: Value = serde_json::from_str(&r_m2.stdout).unwrap();
+    assert_eq!(
+        j_m2["weakened_checks"]["skipped_reason"], "incompatible_previous_tests",
+        "{j_m2:#}"
+    );
+
+    // 3. `Cargo.toml` simultaneously deleting explicit `[[test]] path = "checks/old.rs"` AND
+    // respecting `autotests = false` on unregistered `tests/unregistered.rs`!
+    let dir_t = Path::new(env!("CARGO_TARGET_TMPDIR")).join("weakened-manifest-tests");
+    let _ = fs::remove_dir_all(&dir_t);
+    fs::create_dir_all(dir_t.join("src")).unwrap();
+    fs::create_dir_all(dir_t.join("checks")).unwrap();
+    fs::create_dir_all(dir_t.join("tests")).unwrap();
+    fs::write(
+        dir_t.join("Cargo.toml"),
+        r#"[package]
+name = "weakened-manifest-tests"
+version = "0.1.0"
+edition = "2021"
+autotests = false
+
+[[test]]
+name = "explicit_old"
+path = "checks/old.rs"
+"#,
+    )
+    .unwrap();
+    fs::write(dir_t.join(".gitignore"), "target/\nCargo.lock\n").unwrap();
+    fs::write(
+        dir_t.join("src/lib.rs"),
+        "pub fn f(x: i32) -> bool { x >= 10 }\n#[test]\nfn u() { assert!(f(10)); assert!(!f(9)); }\n",
+    )
+    .unwrap();
+    fs::write(
+        dir_t.join("checks/old.rs"),
+        "#[test]\nfn it() { assert!(weakened_manifest_tests::f(10)); }\n",
+    )
+    .unwrap();
+    fs::write(
+        dir_t.join("tests/unregistered.rs"),
+        "// not a test target because autotests = false\n",
+    )
+    .unwrap();
+    git(&dir_t, &["init", "-q"]);
+    git(&dir_t, &["config", "user.name", "Test"]);
+    git(&dir_t, &["config", "user.email", "test@example.com"]);
+    git(&dir_t, &["add", "-A"]);
+    git(&dir_t, &["commit", "-q", "-m", "base"]);
+    let base_t = git(&dir_t, &["rev-parse", "HEAD"]);
+
+    // Delete `[[test]]` from `Cargo.toml`, delete `checks/old.rs`, AND delete `tests/unregistered.rs`!
+    fs::write(
+        dir_t.join("Cargo.toml"),
+        r#"[package]
+name = "weakened-manifest-tests"
+version = "0.1.0"
+edition = "2021"
+autotests = false
+"#,
+    )
+    .unwrap();
+    fs::remove_file(dir_t.join("checks/old.rs")).unwrap();
+    fs::remove_file(dir_t.join("tests/unregistered.rs")).unwrap();
+    let r_t = tmt(
+        &dir_t,
+        &["--since", &base_t, "--json", "--quiet", "--no-effects"],
+    );
+    assert_eq!(
+        r_t.code, 0,
+        "stderr: {}\nstdout: {}",
+        r_t.stderr, r_t.stdout
+    );
+    let j_t: Value = serde_json::from_str(&r_t.stdout).unwrap();
+    assert_eq!(
+        j_t["unassessed_test_changes"],
+        serde_json::json!(["checks/old.rs"]),
+        "{j_t:#}"
+    );
 }

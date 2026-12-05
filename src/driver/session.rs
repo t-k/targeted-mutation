@@ -1031,7 +1031,7 @@ impl Session {
                             .get::<JobResult>(index)
                             .ok()
                             .flatten()
-                            .filter(|r| !r.unable && !r.unconfirmed_timeout)
+                            .filter(|r| !r.unable)
                             .is_none()
                     })
                 })
@@ -1043,7 +1043,7 @@ impl Session {
                         .map(|i| {
                             Ok(checkpoint
                                 .map(|phase| {
-                                    let res = phase.get::<JobResult>(i)?;
+                                    let res = phase.get::<JobResult>(i)?.filter(|r| !r.unable);
                                     if res
                                         .as_ref()
                                         .is_some_and(|r| !r.unable && !r.unconfirmed_timeout)
@@ -1132,7 +1132,7 @@ impl Session {
                             .get::<JobResult>(index)
                             .ok()
                             .flatten()
-                            .filter(|r| !r.unable && !r.unconfirmed_timeout)
+                            .filter(|r| !r.unable)
                             .is_none()
                     })
                 })
@@ -1189,9 +1189,11 @@ impl Session {
                                         .map(|phase| phase.get::<JobResult>(index))
                                         .transpose()?
                                         .flatten()
-                                        .filter(|r| !r.unable && !r.unconfirmed_timeout)
+                                        .filter(|r| !r.unable)
                                     {
-                                        if let Some(phase) = checkpoint {
+                                        if !cached.unconfirmed_timeout
+                                            && let Some(phase) = checkpoint
+                                        {
                                             phase.mark_reused();
                                         }
                                         progress.complete_cached(cached.progress_outcome());
@@ -1210,7 +1212,6 @@ impl Session {
                                         result.unconfirmed_timeout && self.serial_timeout_rechecks;
                                     if !pending {
                                         if !result.unable
-                                            && !result.unconfirmed_timeout
                                             && let Some(phase) = checkpoint
                                         {
                                             phase.record(index, &result)?;
@@ -1292,7 +1293,6 @@ impl Session {
                             progress::Outcome::Survived
                         };
                         if !confirmed.unable
-                            && !confirmed.unconfirmed_timeout
                             && let Some(phase) = checkpoint
                         {
                             phase.record(index, &confirmed)?;
@@ -1324,9 +1324,9 @@ pub(super) fn evaluate_jobs(
                 .map(|phase| phase.get::<JobResult>(index))
                 .transpose()?
                 .flatten()
+                .filter(|r| !r.unable)
             {
-                if !cached.unable
-                    && !cached.unconfirmed_timeout
+                if !cached.unconfirmed_timeout
                     && let Some(phase) = checkpoint
                 {
                     phase.mark_reused();
@@ -1341,7 +1341,9 @@ pub(super) fn evaluate_jobs(
             }
             let pending = result.unconfirmed_timeout && serial_rechecks;
             if !pending {
-                if let Some(phase) = checkpoint {
+                if !result.unable
+                    && let Some(phase) = checkpoint
+                {
                     phase.record(index, &result)?;
                 }
                 progress.complete(result.progress_outcome());
@@ -1353,8 +1355,8 @@ pub(super) fn evaluate_jobs(
         return Ok(results
             .into_iter()
             .map(|slot| match slot {
-                Some((result, false)) => result,
-                _ => JobResult::not_evaluated(),
+                Some((result, _)) => result,
+                None => JobResult::not_evaluated(),
             })
             .collect());
     }
@@ -1397,7 +1399,9 @@ pub(super) fn evaluate_jobs(
                 } else {
                     progress::Outcome::Survived
                 };
-                if let Some(phase) = checkpoint {
+                if !confirmed.unable
+                    && let Some(phase) = checkpoint
+                {
                     phase.record(index, &confirmed)?;
                 }
                 results[index] = Some((confirmed, false));
@@ -1409,14 +1413,14 @@ pub(super) fn evaluate_jobs(
             return Ok(results
                 .into_iter()
                 .map(|slot| match slot {
-                    Some((result, false)) => result,
-                    _ => JobResult::not_evaluated(),
+                    Some((result, _)) => result,
+                    None => JobResult::not_evaluated(),
                 })
                 .collect());
         }
     }
     if let Some(phase) = checkpoint {
-        phase.finish()?;
+        phase.finish_if_complete()?;
     }
     Ok(results
         .into_iter()
