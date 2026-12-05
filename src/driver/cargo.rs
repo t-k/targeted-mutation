@@ -1435,9 +1435,6 @@ pub(super) fn run_cargo_with_progress_interval(
     limit: Option<std::time::Duration>,
     mut emit: impl FnMut(&str) + Send,
 ) -> Result<std::process::Output> {
-    use std::io::{BufRead, BufReader, Read};
-    use std::sync::{Mutex, mpsc};
-
     crate::interrupt::check()?;
     #[cfg(unix)]
     std::os::unix::process::CommandExt::process_group(command, 0);
@@ -1452,158 +1449,97 @@ pub(super) fn run_cargo_with_progress_interval(
     let started = std::time::Instant::now();
     // Whichever way this ends, no compilation of this build starts after it.
     let _seen = BuildSeen;
-    let timed_out = std::sync::atomic::AtomicBool::new(false);
     let group = child.id();
-    let stdout = child.stdout.take().expect("stdout is piped");
-    let mut stderr = child.stderr.take().expect("stderr is piped");
-    let state = Mutex::new(BuildProgressState::default());
-
-    let (stdout_bytes, stderr_bytes) = std::thread::scope(|scope| -> Result<(Vec<u8>, Vec<u8>)> {
-        let stderr_thread = scope.spawn(move || -> std::io::Result<Vec<u8>> {
-            let mut buf = Vec::new();
-            stderr.read_to_end(&mut buf)?;
-            Ok(buf)
-        });
-        let (done_tx, done_rx) = mpsc::channel::<()>();
-        let state_ref = &state;
-        let timed_out = &timed_out;
-        let reporter = scope.spawn(move || {
-            let mut last_line: Option<String> = None;
-            let mut last_emit = started;
-            let poll_step = interval.min(std::time::Duration::from_millis(50));
-            let mut signaled_at: Option<std::time::Instant> = None;
-            loop {
-                match done_rx.recv_timeout(poll_step) {
-                    Ok(()) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
-                    Err(mpsc::RecvTimeoutError::Timeout) => {
-                        if crate::interrupt::is_interrupted() {
-                            let first = signaled_at.get_or_insert_with(|| {
-                                super::runner::signal_test_group(group, 15);
-                                std::time::Instant::now()
-                            });
-                            if crate::interrupt::force_kill_requested()
-                                || first.elapsed() >= crate::interrupt::INTERRUPT_GRACE
-                            {
-                                super::runner::kill_test_group(group);
-                                break;
-                            }
-                            continue;
-                        }
-                        // tmt:ignore at exactly the limit either is right
-                        if limit.is_some_and(|limit| started.elapsed() >= limit) {
-                            // The whole group: the compiler is what hangs, not cargo.
-                            timed_out.store(true, std::sync::atomic::Ordering::SeqCst);
-                            super::runner::kill_test_group(group);
-                            break;
-                        }
-                        if progress && last_emit.elapsed() >= interval {
-                            let line = state_ref
-                                .lock()
-                                .unwrap_or_else(|e| e.into_inner())
-                                .format_line();
-                            if last_line.as_deref() == Some(line.as_str()) {
-                                emit(&format!(
-                                    "{line} ({}s elapsed)",
-                                    started.elapsed().as_secs()
-                                ));
-                            } else {
-                                emit(&line);
-                                last_line = Some(line);
-                            }
-                            last_emit = std::time::Instant::now();
-                        }
-                    }
-                }
-            }
-        });
-
-        let mut stdout_buf = Vec::new();
-        let mut reader = BufReader::new(stdout);
-        let mut raw_line = Vec::new();
-        loop {
-            if crate::interrupt::is_interrupted() {
-                break;
-            }
-            raw_line.clear();
-            let read = match reader.read_until(b'\n', &mut raw_line) {
-                Ok(n) => n,
-                Err(err) if err.kind() == std::io::ErrorKind::Interrupted => {
-                    if crate::interrupt::is_interrupted() {
-                        break;
-                    }
-                    continue;
-                }
-                Err(err) => return Err(err.into()),
-            };
-            if read == 0 {
-                break;
-            }
-            stdout_buf.extend_from_slice(&raw_line);
-            if progress {
-                let lossy = String::from_utf8_lossy(&raw_line);
-                state
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .observe_line(&lossy);
-            }
-        }
-        if crate::interrupt::is_interrupted() {
-            // Stop and reap the cargo process group before joining reader threads so
-            // descendants holding stdout/stderr open cannot block shutdown.
-            super::runner::stop_for_interrupt(
-                &mut child,
-                group,
-                false,
-                crate::interrupt::INTERRUPT_GRACE,
-            );
-            drop(done_tx);
-            let _ = reporter.join();
-            let _ = stderr_thread.join();
-            return Err(crate::interrupt::Interrupted.into());
-        }
-        // Join stderr while `reporter` is still active so a SIGINT arriving after stdout
-        // EOF still signals and escalates the cargo process group.
-        let stderr_buf = stderr_thread
-            .join()
-            .expect("stderr reader thread panicked")?;
-        drop(done_tx);
-        let _ = reporter.join();
-        Ok((stdout_buf, stderr_buf))
-    })?;
+    let mut stdout = super::runner::PipeReader::spawn(child.stdout.take());
+    let mut stderr = super::runner::PipeReader::spawn(child.stderr.take());
+    let mut state = BuildProgressState::default();
+    let mut timed_out = false;
+    let mut last_line: Option<String> = None;
+    let mut last_emit = started;
+    let poll_step = interval.min(std::time::Duration::from_millis(50));
+    let mut exited: Option<(std::process::ExitStatus, std::time::Instant)> = None;
 
     // The output can end before the build does (a wrapper that closed it and waits for
-    // the compiler): the limit holds until the process has ended.
+    // the compiler), and the build before its output (a process it started in a group
+    // of its own keeps it open): the limit holds until the process has ended, and the
+    // output is waited for a short while after.
     let status = loop {
         if crate::interrupt::is_interrupted() {
-            super::runner::stop_for_interrupt(
-                &mut child,
-                group,
-                false,
-                crate::interrupt::INTERRUPT_GRACE,
-            );
+            if exited.is_none() {
+                super::runner::stop_for_interrupt(
+                    &mut child,
+                    group,
+                    false,
+                    crate::interrupt::INTERRUPT_GRACE,
+                );
+            }
             return Err(crate::interrupt::Interrupted.into());
         }
         // tmt:ignore at exactly the limit either is right
-        if limit.is_some_and(|limit| started.elapsed() >= limit)
-            && !timed_out.swap(true, std::sync::atomic::Ordering::SeqCst)
-        {
+        if exited.is_none() && !timed_out && limit.is_some_and(|limit| started.elapsed() >= limit) {
+            // The whole group: the compiler is what hangs, not cargo.
+            timed_out = true;
             super::runner::kill_test_group(group);
         }
-        if let Some(status) = child
-            .try_wait()
-            .context("waiting for cargo test --no-run")?
-        {
-            break status;
+        let read = stdout
+            .receive(poll_step, |line| {
+                if progress {
+                    state.observe_line(&String::from_utf8_lossy(line));
+                }
+            })
+            .and_then(|()| stderr.receive(std::time::Duration::ZERO, |_| {}));
+        if let Err(err) = read {
+            if exited.is_none() {
+                super::runner::kill_test_group(group);
+                let _ = child.wait();
+            }
+            return Err(err.into());
         }
-        std::thread::sleep(std::time::Duration::from_millis(10));
+        if exited.is_none() {
+            exited = child
+                .try_wait()
+                .context("waiting for cargo test --no-run")?
+                .map(|status| (status, std::time::Instant::now()));
+        }
+        if let Some((status, at)) = exited {
+            if stdout.ended && stderr.ended {
+                break status;
+            }
+            if at.elapsed() >= super::runner::PIPE_GRACE {
+                if let Some(limit) = limit.filter(|_| timed_out) {
+                    return Err(BuildTimedOut(limit).into());
+                }
+                bail!(
+                    "{}",
+                    super::runner::kept_open(
+                        "cargo test --no-run",
+                        &String::from_utf8_lossy(&stderr.bytes)
+                    )
+                );
+            }
+            continue;
+        }
+        if progress && last_emit.elapsed() >= interval {
+            let line = state.format_line();
+            if last_line.as_deref() == Some(line.as_str()) {
+                emit(&format!(
+                    "{line} ({}s elapsed)",
+                    started.elapsed().as_secs()
+                ));
+            } else {
+                emit(&line);
+                last_line = Some(line);
+            }
+            last_emit = std::time::Instant::now();
+        }
     };
-    if let Some(limit) = limit.filter(|_| timed_out.load(std::sync::atomic::Ordering::SeqCst)) {
+    if let Some(limit) = limit.filter(|_| timed_out) {
         return Err(BuildTimedOut(limit).into());
     }
     Ok(std::process::Output {
         status,
-        stdout: stdout_bytes,
-        stderr: stderr_bytes,
+        stdout: stdout.bytes,
+        stderr: stderr.bytes,
     })
 }
 

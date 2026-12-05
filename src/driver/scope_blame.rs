@@ -407,12 +407,12 @@ fn texts_at(top: &Path, base: &str, paths: &[&str]) -> Result<Vec<TextAt>> {
         .collect();
     // Written while the answers are read: neither side waits on a full pipe.
     let writer = std::thread::spawn(move || input.write_all(requests.as_bytes()));
-    // What it says on its error stream is read as it comes, too.
+    // And what git says on its error output: unread, a full pipe would stop it.
     let mut errors = child.stderr.take().expect("piped");
-    let error_reader = std::thread::spawn(move || {
-        let mut text = String::new();
-        let _ = errors.read_to_string(&mut text);
-        text
+    let said = std::thread::spawn(move || {
+        let mut stderr = Vec::new();
+        let _ = errors.read_to_end(&mut stderr);
+        stderr
     });
     let mut output = std::io::BufReader::new(child.stdout.take().expect("piped"));
     let mut found = Vec::with_capacity(paths.len());
@@ -452,13 +452,13 @@ fn texts_at(top: &Path, base: &str, paths: &[&str]) -> Result<Vec<TextAt>> {
     drop(output);
     let written = writer.join();
     let status = child.wait().context("waiting for git cat-file")?;
-    let stderr = error_reader.join().unwrap_or_default();
+    let stderr = said.join().unwrap_or_default();
     read.with_context(|| format!("reading files at {} from git", report::short_revision(base)))?;
     if !matches!(written, Ok(Ok(()))) || !status.success() {
         bail!(
             "git could not read files at {}: {}",
             report::short_revision(base),
-            stderr.trim()
+            String::from_utf8_lossy(&stderr).trim()
         );
     }
     Ok(found)

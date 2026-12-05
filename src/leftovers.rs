@@ -22,16 +22,24 @@
 //!
 //! A run is watched only if its own process got the lock: if somebody else holds a
 //! lock on the file, the run is not started at all (`Watch::spawn`). The file is made
-//! anew for each run, so nobody else is expected to have it.
+//! anew for each run, readable and writable by this user alone, in a directory of this
+//! user alone. On a filesystem that cannot lock files (NFS without its lock service)
+//! runs are started unwatched, with one warning.
+//!
+//! A lock seen after the run is not proof enough by itself: another process of the same
+//! user could take one through its own description once the run's was let go, and on
+//! macOS the flag that `lsof` reads (`FHASLOCK`) stays on a description after its lock
+//! is released. So only a holder that started when the run's own process started, or
+//! later, is ever stopped (`/proc/<pid>/stat` on Linux, `proc_pidinfo` on macOS); a
+//! process that was there before the run is never one it left.
 //!
 //! What this does not see: a process that closes the files it was given (a daemon that
 //! detaches properly, a child of Python's `subprocess`, which closes them by default).
 //!
-//! What remains on macOS: the kernel keeps the flag that `lsof` reads (`FHASLOCK`) on a
-//! description after that description's lock is released. A process that opened the
-//! run's file by its name, locked it and unlocked it again while the run's lock was not
-//! held, and kept it open, is listed as a holder and can be stopped with the run's
-//! leftovers. Nothing but a deliberate use of this run's freshly made file does that.
+//! What remains: a process of the same user that starts after the run, opens the run's
+//! private file by its name and locks it (or, on macOS, locked it at some point) can be
+//! stopped with the run's leftovers. Nothing but a deliberate use of this run's file
+//! does that.
 
 use std::collections::{BTreeSet, VecDeque};
 use std::fs::{self, File};
@@ -77,15 +85,24 @@ pub(crate) struct Watch {
     path: PathBuf,
     started: bool,
     child_pid: Option<u32>,
+    /// When the run's own process started (`process_start`): nothing that started
+    /// before it can be one of what it left.
+    run_start: Option<u64>,
 }
 
 impl Watch {
-    /// `path` is an existing file that nothing else uses.
+    /// `path` is an existing file that nothing else uses. It is made this user's alone.
     pub(crate) fn new(path: PathBuf) -> Self {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o600));
+        }
         Self {
             path,
             started: false,
             child_pid: None,
+            run_start: None,
         }
     }
 
@@ -106,6 +123,9 @@ impl Watch {
     /// process holds a lock on the file), the command is not started: a run is watched
     /// only if its own description has the lock, so that whoever the sweep finds holding
     /// a lock got it from the run.
+    ///
+    /// On a filesystem that cannot lock files (NFS without its lock service), the run is
+    /// started unwatched, after one warning: nothing it leaves is stopped.
     pub(crate) fn spawn(&mut self, command: &mut Command) -> io::Result<Child> {
         let _one_at_a_time = STARTING.lock().unwrap_or_else(|e| e.into_inner());
         #[allow(unused_mut)]
@@ -120,15 +140,33 @@ impl Watch {
                 self.path.is_file(),
                 std::ffi::CString::new(self.path.as_os_str().as_bytes()),
             ) {
-                // SAFETY: the hook makes system calls that are async-signal-safe and
-                // allocates nothing (an error is the bare `errno`); the path was made
-                // before the `fork`.
-                unsafe { command.pre_exec(move || open_and_lock(&path)) };
-                watched = true;
+                match lockable(&self.path) {
+                    Ok(()) => {
+                        // SAFETY: the hook makes system calls that are async-signal-safe
+                        // and allocates nothing (an error is the bare `errno`); the path
+                        // was made before the `fork`.
+                        unsafe { command.pre_exec(move || open_and_lock(&path)) };
+                        watched = true;
+                    }
+                    Err(error) if cannot_lock_here(&error) => {
+                        if !WARNED_UNLOCKABLE.swap(true, Ordering::Relaxed) {
+                            eprintln!(
+                                "tmt: warning: files cannot be locked in {} ({error}): processes that the tests leave running are not stopped",
+                                self.path.parent().unwrap_or(&self.path).display()
+                            );
+                        }
+                    }
+                    // Somebody else holds a lock on the run's file.
+                    Err(error) => return Err(error),
+                }
             }
         }
         let child = command.spawn();
         self.started = watched && child.is_ok();
+        if let Ok(ref spawned) = child {
+            // Not yet waited for: there, if only as a zombie.
+            self.run_start = process_start(spawned.id());
+        }
         if let Ok(ref spawned) = child {
             let pid = spawned.id();
             self.child_pid = Some(pid);
@@ -147,7 +185,7 @@ impl Watch {
         self.clear_active_child();
         // tmt:ignore a run that was not given the file holds no lock: the sweep finds it free at once
         let swept = if self.started && !leave {
-            sweep(&self.path)
+            sweep(&self.path, self.run_start)
         } else {
             Swept::default()
         };
@@ -162,6 +200,38 @@ impl Drop for Watch {
     }
 }
 
+/// Whether the lock of a run's file can be had here: taken and let go again through a
+/// description of this process. That description is closed on `exec` in any command
+/// started meanwhile, and the lock is let go explicitly before it is closed.
+#[cfg(unix)]
+fn lockable(path: &Path) -> io::Result<()> {
+    use std::os::fd::AsRawFd;
+    unsafe extern "C" {
+        fn flock(fd: std::ffi::c_int, operation: std::ffi::c_int) -> std::ffi::c_int;
+    }
+    const LOCK_UN: std::ffi::c_int = 8;
+    let file = fs::OpenOptions::new().read(true).write(true).open(path)?;
+    crate::work_lock::lock_open_file(&file)?;
+    // SAFETY: `file` owns the descriptor for the call.
+    unsafe { flock(file.as_raw_fd(), LOCK_UN) };
+    Ok(())
+}
+
+#[cfg(unix)]
+/// The lock failed because the filesystem cannot lock files at all (`ENOLCK`, an
+/// operation it does not support), not because somebody holds it.
+fn cannot_lock_here(error: &io::Error) -> bool {
+    #[cfg(target_os = "linux")]
+    const ENOLCK: i32 = 37;
+    #[cfg(not(target_os = "linux"))]
+    const ENOLCK: i32 = 77;
+    error.kind() == io::ErrorKind::Unsupported || error.raw_os_error() == Some(ENOLCK)
+}
+
+/// Whether the warning that runs go unwatched has been given.
+#[cfg(unix)]
+static WARNED_UNLOCKABLE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 /// Opens the file and locks it through the new description, which stays open across
 /// `exec` and is passed on to whatever the process starts. Run between `fork` and
 /// `exec`: allocates nothing, and the error is the bare `errno`. A file that cannot be
@@ -175,12 +245,13 @@ fn open_and_lock(path: &std::ffi::CStr) -> io::Result<()> {
         fn flock(fd: c_int, operation: c_int) -> c_int;
         fn close(fd: c_int) -> c_int;
     }
-    const O_RDONLY: c_int = 0;
+    // For writing too: NFS gives an exclusive lock only to a description that may write.
+    const O_RDWR: c_int = 2;
     const LOCK_EX: c_int = 2;
     const LOCK_NB: c_int = 4;
     // SAFETY: `path` is a NUL-terminated string that outlives the call. Without
     // `O_CLOEXEC`, so that the descriptor is inherited.
-    let fd = unsafe { open(path.as_ptr(), O_RDONLY) };
+    let fd = unsafe { open(path.as_ptr(), O_RDWR) };
     if fd < 0 {
         return Err(io::Error::last_os_error());
     }
@@ -222,8 +293,64 @@ struct StoppedTarget {
     pidfd: Option<std::os::fd::OwnedFd>,
 }
 
+/// Only a process that started when the run had started, or later, can be one that the
+/// run left; where the start of either cannot be told, nobody is.
+fn started_since(pid: u32, run_start: Option<u64>) -> bool {
+    run_start.is_some_and(|run| process_start(pid).is_some_and(|start| start >= run))
+}
+
+/// When a process started, comparable only with another value of this function: clock
+/// ticks since boot on Linux (`/proc/<pid>/stat`), microseconds since the epoch on macOS
+/// (`proc_pidinfo`).
+#[cfg(target_os = "linux")]
+fn process_start(pid: u32) -> Option<u64> {
+    start_token(pid)?.parse().ok()
+}
+
+#[cfg(target_os = "macos")]
+fn process_start(pid: u32) -> Option<u64> {
+    // `struct proc_bsdinfo` (sys/proc_info.h): twelve 32-bit fields, `pbi_comm[16]`,
+    // `pbi_name[32]`, five 32-bit fields and `pbi_nice`, then `pbi_start_tvsec` and
+    // `pbi_start_tvusec` (64-bit each) at offsets 120 and 128; 136 bytes in all.
+    const PROC_PIDTBSDINFO: std::ffi::c_int = 3;
+    const SIZE: usize = 136;
+    #[repr(C, align(8))]
+    struct BsdInfo([u8; SIZE]);
+    unsafe extern "C" {
+        fn proc_pidinfo(
+            pid: std::ffi::c_int,
+            flavor: std::ffi::c_int,
+            arg: u64,
+            buffer: *mut std::ffi::c_void,
+            size: std::ffi::c_int,
+        ) -> std::ffi::c_int;
+    }
+    let pid = std::ffi::c_int::try_from(pid).ok()?;
+    let mut info = BsdInfo([0; SIZE]);
+    // SAFETY: `info` has room for the `SIZE` bytes that are asked for.
+    let got = unsafe {
+        proc_pidinfo(
+            pid,
+            PROC_PIDTBSDINFO,
+            0,
+            info.0.as_mut_ptr().cast(),
+            SIZE as std::ffi::c_int,
+        )
+    };
+    if got != SIZE as std::ffi::c_int {
+        return None;
+    }
+    let field = |at: usize| u64::from_ne_bytes(info.0[at..at + 8].try_into().unwrap());
+    field(120).checked_mul(1_000_000)?.checked_add(field(128))
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn process_start(_: u32) -> Option<u64> {
+    None
+}
+
 #[cfg(unix)]
-fn sweep(path: &Path) -> Swept {
+fn sweep(path: &Path, run_start: Option<u64>) -> Swept {
     let mut swept = Swept::default();
     let mut stopped = std::collections::BTreeSet::new();
     let mut reparented_stopped: Vec<StoppedTarget> = Vec::new();
@@ -274,6 +401,7 @@ fn sweep(path: &Path) -> Swept {
                     false
                 };
                 is_left_candidate(pid, me, parent, active_child, subreaper)
+                    && started_since(pid, run_start)
             })
             .collect();
         #[cfg(not(target_os = "linux"))]
@@ -296,7 +424,7 @@ fn sweep(path: &Path) -> Swept {
             if !is_left_candidate(pid, me, parent, active_child, subreaper) {
                 continue;
             }
-            if let Some(target) = stop_verified(pid, path) {
+            if let Some(target) = stop_verified(pid, path, run_start) {
                 stopped_in_pass = true;
                 stopped.insert(pid);
                 if subreaper {
@@ -527,7 +655,7 @@ fn should_fallback_from_pidfd(errno: Option<i32>) -> bool {
 /// On Linux, pins the process with `pidfd_open` before verifying file ownership and
 /// signals via `pidfd_send_signal` to eliminate PID-reuse races.
 #[cfg(target_os = "linux")]
-fn stop_verified(pid: u32, path: &Path) -> Option<StoppedTarget> {
+fn stop_verified(pid: u32, path: &Path, run_start: Option<u64>) -> Option<StoppedTarget> {
     use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
     use std::os::unix::fs::MetadataExt as _;
 
@@ -547,7 +675,8 @@ fn stop_verified(pid: u32, path: &Path) -> Option<StoppedTarget> {
     if raw_fd >= 0 {
         // SAFETY: `raw_fd` is a newly created valid file descriptor owned by this scope.
         let pidfd = unsafe { OwnedFd::from_raw_fd(raw_fd as std::os::fd::RawFd) };
-        if !holds_path_linux(pid, wanted) {
+        // The pinned process: its start is not that of a process that reused the PID.
+        if !holds_path_linux(pid, wanted) || !started_since(pid, run_start) {
             return None;
         }
         // Capture `start_token` before signaling so Linux 5.3 (`waitid(P_PIDFD)` -> `EINVAL`)
@@ -575,7 +704,8 @@ fn stop_verified(pid: u32, path: &Path) -> Option<StoppedTarget> {
         return None;
     }
     let before = start_token(pid);
-    let still_holds = before.is_some() && holds_path_linux(pid, wanted);
+    let still_holds =
+        before.is_some() && holds_path_linux(pid, wanted) && started_since(pid, run_start);
     let after = if still_holds { start_token(pid) } else { None };
     if can_stop_verified(before.as_deref(), still_holds, after.as_deref()) && stop(pid) {
         Some(StoppedTarget {
@@ -828,7 +958,7 @@ fn parent_of(pid: u32) -> Option<u32> {
 }
 
 #[cfg(not(unix))]
-fn sweep(_: &Path) -> Swept {
+fn sweep(_: &Path, _: Option<u64>) -> Swept {
     Swept::default()
 }
 
@@ -1119,6 +1249,143 @@ mod tests {
         assert_eq!(watch.finish(false), Swept::default());
         assert!(alive(helper.0), "the holder of another lock was stopped");
         assert_eq!(holder.finish(true), Swept::default());
+    }
+
+    /// A process of somebody else, started before the run, that opened the run's file by
+    /// its name and then locks it: `script` gets the file and a path that appears when it
+    /// is to lock (`""` for at once), and prints its number when it has done so.
+    /// It is nobody's child here (as such a process would be): it leaves its parent,
+    /// which ends at once.
+    fn locking_by_name(path: &Path, script: &str, go: &Path) -> Option<Child> {
+        Command::new("perl")
+            .args(["-e", &format!("exit 0 if fork; {script}")])
+            .arg(path)
+            .arg(go)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .ok()
+    }
+
+    fn said_number(child: &mut Child) -> u32 {
+        use std::io::BufRead;
+        let mut line = String::new();
+        std::io::BufReader::new(child.stdout.as_mut().unwrap())
+            .read_line(&mut line)
+            .unwrap();
+        line.trim().parse().unwrap()
+    }
+
+    /// After the run let go of its lock, a process that had the file open before the run
+    /// started takes a lock of its own: the sweep sees a held lock, but its holder is
+    /// older than the run and so nobody the run left.
+    #[test]
+    fn a_lock_taken_by_a_process_older_than_the_run_is_never_taken_for_a_leftover() {
+        let scratch = Scratch::new();
+        let path = scratch.file();
+        let go = scratch.0.join("go");
+        let Some(mut older) = locking_by_name(
+            &path,
+            "open(my $f, '+<', $ARGV[0]) or die; $| = 1; \
+             select(undef, undef, undef, 0.02) until -e $ARGV[1]; \
+             flock($f, 6) or die; print \"$$\\n\"; sleep 60",
+            &go,
+        ) else {
+            return; // no perl here
+        };
+        // Started, and with the file open, before the run.
+        std::thread::sleep(Duration::from_millis(300));
+        let mut watch = Watch::new(path.clone());
+        let mut child = watch
+            .spawn(Command::new("true").stdin(Stdio::null()))
+            .unwrap();
+        assert!(child.wait().unwrap().success());
+        fs::write(&go, "").unwrap();
+        let older_pid = said_number(&mut older);
+        let _reaper = Reaper(older_pid);
+        assert!(held(&path).unwrap());
+
+        let swept = watch.finish(false);
+        assert_eq!(swept.stopped, 0, "{swept:?}");
+        assert!(swept.left, "{swept:?}");
+        assert!(alive(older_pid), "a process older than the run was stopped");
+        let _ = older.wait();
+    }
+
+    /// On macOS a description keeps the flag that `lsof` reports after its lock is
+    /// released: a process that locked and unlocked the file before the run is listed
+    /// with the run's leftovers. It is older than the run, and is not stopped.
+    #[test]
+    fn a_process_that_locked_the_file_before_the_run_is_not_stopped_with_its_leftovers() {
+        let scratch = Scratch::new();
+        let path = scratch.file();
+        let Some(mut older) = locking_by_name(
+            &path,
+            "open(my $f, '+<', $ARGV[0]) or die; $| = 1; \
+             flock($f, 6) or die; flock($f, 8) or die; print \"$$\\n\"; sleep 60",
+            Path::new(""),
+        ) else {
+            return; // no perl here
+        };
+        let older_pid = said_number(&mut older);
+        let _older = Reaper(older_pid);
+        assert!(!held(&path).unwrap());
+
+        let mut watch = Watch::new(path.clone());
+        let left = Reaper(left_by(watch.spawn(&mut leaving()).unwrap()));
+        let swept = watch.finish(false);
+        assert!(!swept.left, "{swept:?}");
+        assert!(gone(left.0));
+        assert!(alive(older_pid), "a process older than the run was stopped");
+        let _ = older.wait();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_filesystem_that_cannot_lock_is_told_from_a_lock_that_is_held() {
+        #[cfg(target_os = "linux")]
+        let (enolck, eopnotsupp, ewouldblock) = (37, 95, 11);
+        #[cfg(not(target_os = "linux"))]
+        let (enolck, eopnotsupp, ewouldblock) = (77, 102, 35);
+        assert!(cannot_lock_here(&io::Error::from_raw_os_error(enolck)));
+        assert!(cannot_lock_here(&io::Error::from_raw_os_error(eopnotsupp)));
+        assert!(!cannot_lock_here(&io::Error::from_raw_os_error(
+            ewouldblock
+        )));
+        assert!(!cannot_lock_here(&io::Error::from_raw_os_error(13)));
+    }
+
+    /// A process that the run started started after the run; this process before it.
+    #[test]
+    fn the_start_of_a_process_orders_the_run_before_what_it_started() {
+        let me = process_start(std::process::id());
+        let mut child = Command::new("sleep").arg("1").spawn().unwrap();
+        let start = process_start(child.id());
+        let _ = child.kill();
+        let _ = child.wait();
+        if cfg!(any(target_os = "linux", target_os = "macos")) {
+            assert!(me.is_some() && start.is_some());
+            assert!(me <= start, "{me:?} {start:?}");
+            assert!(started_since(child.id(), me) || process_start(child.id()).is_none());
+            assert!(!started_since(std::process::id(), start));
+        }
+        assert!(!started_since(std::process::id(), None));
+    }
+
+    /// The file of a run, and the directory of such files, are of this user alone.
+    #[cfg(unix)]
+    #[test]
+    fn the_file_of_a_run_is_readable_by_its_user_alone() {
+        use std::os::unix::fs::PermissionsExt;
+        let scratch = Scratch::new();
+        let path = scratch.file();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+        let _watch = Watch::new(path.clone());
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
     }
 
     #[test]

@@ -393,8 +393,6 @@ pub(super) fn parse_test_list(stdout: &str) -> BTreeSet<String> {
 /// remaining responsive to `SIGINT` / `SIGTERM`. If interrupted, stops and reaps the child
 /// process group before returning [`crate::interrupt::Interrupted`].
 pub(crate) fn output_interruptible(command: &mut Command) -> Result<std::process::Output> {
-    use std::io::Read as _;
-
     crate::interrupt::check()?;
     command
         .stdin(Stdio::null())
@@ -406,43 +404,130 @@ pub(crate) fn output_interruptible(command: &mut Command) -> Result<std::process
 
     let mut child = command.spawn()?;
     let group = child.id();
-    let mut exit_waiter = ExitWaiter::new(group);
-    let stdout_pipe = child.stdout.take();
-    let stderr_pipe = child.stderr.take();
-    let stdout_handle = std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        if let Some(mut pipe) = stdout_pipe {
-            let _ = pipe.read_to_end(&mut buf);
-        }
-        buf
-    });
-    let stderr_handle = std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        if let Some(mut pipe) = stderr_pipe {
-            let _ = pipe.read_to_end(&mut buf);
-        }
-        buf
-    });
-
-    let status = loop {
+    let mut stdout = PipeReader::spawn(child.stdout.take());
+    let mut stderr = PipeReader::spawn(child.stderr.take());
+    let mut exited: Option<(std::process::ExitStatus, Instant)> = None;
+    loop {
         if crate::interrupt::is_interrupted() {
             stop_for_interrupt(&mut child, group, false, crate::interrupt::INTERRUPT_GRACE);
-            let _ = stdout_handle.join();
-            let _ = stderr_handle.join();
             return Err(crate::interrupt::Interrupted.into());
         }
-        if let Some(status) = child.try_wait()? {
-            break status;
+        stdout.receive(Duration::from_millis(50), |_| {})?;
+        stderr.receive(Duration::ZERO, |_| {})?;
+        if exited.is_none() {
+            exited = child.try_wait()?.map(|status| (status, Instant::now()));
         }
-        exit_waiter.wait(Duration::from_millis(50));
-    };
-    let stdout = stdout_handle.join().unwrap_or_default();
-    let stderr = stderr_handle.join().unwrap_or_default();
-    Ok(std::process::Output {
-        status,
-        stdout,
-        stderr,
-    })
+        if let Some((status, at)) = exited {
+            if stdout.ended && stderr.ended {
+                return Ok(std::process::Output {
+                    status,
+                    stdout: stdout.bytes,
+                    stderr: stderr.bytes,
+                });
+            }
+            if at.elapsed() >= PIPE_GRACE {
+                bail!(
+                    "{}",
+                    kept_open("the command", &String::from_utf8_lossy(&stderr.bytes))
+                );
+            }
+        }
+    }
+}
+
+/// How long the output of a command that has ended may stay open: a process it started
+/// (in a group of its own, which is not stopped with it) can keep it open for ever.
+pub(super) const PIPE_GRACE: Duration = Duration::from_secs(5);
+
+/// The failure of a command whose output did not end with it.
+pub(super) fn kept_open(what: &str, stderr: &str) -> String {
+    format!(
+        "{what} ended, but a process it started kept its output open for more than {}s; \
+         what it said so far:\n{stderr}",
+        PIPE_GRACE.as_secs()
+    )
+}
+
+/// A pipe read to its end on a thread of its own, line by line. The thread is never
+/// waited for: if a process that outlives the command keeps the pipe open, it is left
+/// to end with that process, and what was read so far is all there is.
+pub(super) struct PipeReader {
+    lines: std::sync::mpsc::Receiver<std::io::Result<Vec<u8>>>,
+    /// All that was read, in order.
+    pub(super) bytes: Vec<u8>,
+    /// The pipe reached its end (or there was none).
+    pub(super) ended: bool,
+}
+
+impl PipeReader {
+    pub(super) fn spawn(pipe: Option<impl std::io::Read + Send + 'static>) -> Self {
+        use std::io::BufRead as _;
+        let (send, lines) = std::sync::mpsc::channel();
+        let ended = pipe.is_none();
+        if let Some(pipe) = pipe {
+            std::thread::spawn(move || {
+                let mut reader = std::io::BufReader::new(pipe);
+                loop {
+                    let mut line = Vec::new();
+                    match reader.read_until(b'\n', &mut line) {
+                        Ok(0) => return,
+                        Ok(_) => {
+                            if send.send(Ok(line)).is_err() {
+                                return;
+                            }
+                        }
+                        Err(err) if err.kind() == std::io::ErrorKind::Interrupted => {}
+                        Err(err) => {
+                            let _ = send.send(Err(err));
+                            return;
+                        }
+                    }
+                }
+            });
+        }
+        Self {
+            lines,
+            bytes: Vec::new(),
+            ended,
+        }
+    }
+
+    /// Takes the lines read so far, waiting up to `wait` for the first; `each` sees them
+    /// one by one.
+    pub(super) fn receive(
+        &mut self,
+        wait: Duration,
+        mut each: impl FnMut(&[u8]),
+    ) -> std::io::Result<()> {
+        use std::sync::mpsc::{RecvTimeoutError, TryRecvError};
+        if self.ended {
+            std::thread::sleep(wait);
+            return Ok(());
+        }
+        let mut next = match self.lines.recv_timeout(wait) {
+            Ok(line) => Some(line),
+            Err(RecvTimeoutError::Timeout) => return Ok(()),
+            Err(RecvTimeoutError::Disconnected) => None,
+        };
+        loop {
+            match next {
+                Some(line) => {
+                    let line = line?;
+                    each(&line);
+                    self.bytes.extend_from_slice(&line);
+                }
+                None => {
+                    self.ended = true;
+                    return Ok(());
+                }
+            }
+            next = match self.lines.try_recv() {
+                Ok(line) => Some(line),
+                Err(TryRecvError::Empty) => return Ok(()),
+                Err(TryRecvError::Disconnected) => None,
+            };
+        }
+    }
 }
 
 /// What makes cargo build the tests (and what they depend on) at an optimisation level.

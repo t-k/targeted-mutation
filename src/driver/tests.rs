@@ -5273,6 +5273,164 @@ fn a_build_that_closes_its_output_is_still_stopped_at_its_limit() {
     );
 }
 
+/// A process that cargo started in a group of its own can keep cargo's output open after
+/// cargo's group was stopped, or after cargo ended: the build ends all the same, a
+/// moment later, and output that never ended makes it fail.
+#[cfg(unix)]
+#[test]
+fn a_build_whose_output_a_helper_keeps_open_still_ends() {
+    // Stopped at its limit while a helper of another group has its output.
+    let mut cmd = Command::new("/bin/sh");
+    cmd.args(["-c", "set -m; sleep 20 & sleep 60"]);
+    let started = Instant::now();
+    let err = run_cargo_with_progress_interval(
+        &mut cmd,
+        false,
+        Duration::from_secs(60),
+        Some(Duration::from_millis(300)),
+        |_| {},
+    )
+    .unwrap_err();
+    assert_eq!(
+        build_timed_out(&err),
+        Some(BuildTimedOut(Duration::from_millis(300)))
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(15),
+        "{:?}",
+        started.elapsed()
+    );
+
+    // Ended by itself, the helper still writing nothing to the output it has.
+    let mut cmd = Command::new("/bin/sh");
+    cmd.args(["-c", "echo built; set -m; sleep 20 & exit 0"]);
+    let started = Instant::now();
+    let err =
+        run_cargo_with_progress_interval(&mut cmd, false, Duration::from_secs(60), None, |_| {})
+            .unwrap_err();
+    assert!(
+        format!("{err:#}").contains("kept its output open"),
+        "{err:#}"
+    );
+    assert!(build_timed_out(&err).is_none());
+    assert!(
+        started.elapsed() < Duration::from_secs(15),
+        "{:?}",
+        started.elapsed()
+    );
+}
+
+/// The same for the short commands whose output is read whole (`cargo metadata`, a
+/// listing of tests).
+#[cfg(unix)]
+#[test]
+fn a_command_whose_output_a_helper_keeps_open_still_ends() {
+    let mut cmd = Command::new("/bin/sh");
+    cmd.args(["-c", "echo listed; set -m; sleep 20 & exit 0"]);
+    let started = Instant::now();
+    let err = output_interruptible(&mut cmd).unwrap_err();
+    assert!(
+        format!("{err:#}").contains("kept its output open"),
+        "{err:#}"
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(15),
+        "{:?}",
+        started.elapsed()
+    );
+
+    // A command whose output ends with it is read whole.
+    let mut cmd = Command::new("/bin/sh");
+    cmd.args(["-c", "echo listed; echo said >&2"]);
+    let output = output_interruptible(&mut cmd).unwrap();
+    assert!(output.status.success());
+    assert_eq!(output.stdout, b"listed\n");
+    assert_eq!(output.stderr, b"said\n");
+}
+
+/// tests/data/outliving_output.pict.tsv (formal/pict/outliving_output.pict): whatever a
+/// helper the command started does with its output, the command ends within the grace
+/// after its own process; it fails if the output did not end, and keeps all it was
+/// told when it did.
+#[cfg(unix)]
+#[test]
+fn a_command_ends_with_its_process_whatever_a_helper_does_with_its_output() {
+    let table = include_str!("../../tests/data/outliving_output.pict.tsv");
+    let rows: Vec<Vec<String>> = table
+        .lines()
+        .skip(1)
+        .map(|line| line.split('\t').map(str::to_owned).collect())
+        .collect();
+    assert_eq!(rows.len(), 7);
+    let runs: Vec<_> = rows
+        .into_iter()
+        .map(|cells| {
+            std::thread::spawn(move || {
+                let [path, end, helper, volume] = &cells[..] else {
+                    panic!("{cells:?}")
+                };
+                let said = match volume.as_str() {
+                    "small" => "echo said >&2",
+                    "over_pipe" => "head -c 200000 /dev/zero | tr '\\0' x >&2",
+                    other => panic!("{other}"),
+                };
+                let helper_script = match helper.as_str() {
+                    "none" => "",
+                    "holds_stdout" => "set -m; sleep 20 2>/dev/null & ",
+                    "holds_stderr" => "set -m; sleep 20 >/dev/null & ",
+                    other => panic!("{other}"),
+                };
+                let ending = match end.as_str() {
+                    "exits" => "exit 0",
+                    "limit" => "sleep 60",
+                    other => panic!("{other}"),
+                };
+                let script = format!("echo out; {said}; {helper_script}{ending}");
+                let mut cmd = Command::new("/bin/sh");
+                cmd.args(["-c", &script]);
+                let started = Instant::now();
+                let result = match path.as_str() {
+                    "build" => run_cargo_with_progress_interval(
+                        &mut cmd,
+                        false,
+                        Duration::from_secs(60),
+                        Some(Duration::from_millis(500)),
+                        |_| {},
+                    ),
+                    "output" => output_interruptible(&mut cmd),
+                    other => panic!("{other}"),
+                };
+                let took = started.elapsed();
+                assert!(took < Duration::from_secs(15), "{cells:?}: {took:?}");
+                match (end.as_str(), helper.as_str(), result) {
+                    ("limit", _, Err(err)) => assert_eq!(
+                        build_timed_out(&err),
+                        Some(BuildTimedOut(Duration::from_millis(500))),
+                        "{cells:?}: {err:#}"
+                    ),
+                    ("exits", "none", Ok(output)) => {
+                        assert!(output.status.success(), "{cells:?}");
+                        assert_eq!(output.stdout, b"out\n", "{cells:?}");
+                        let expected = if volume == "small" { 5 } else { 200_000 };
+                        assert_eq!(output.stderr.len(), expected, "{cells:?}");
+                    }
+                    ("exits", _, Err(err)) => {
+                        assert!(
+                            format!("{err:#}").contains("kept its output open"),
+                            "{cells:?}: {err:#}"
+                        );
+                        assert!(build_timed_out(&err).is_none(), "{cells:?}");
+                    }
+                    (_, _, result) => panic!("{cells:?}: {:?}", result.map(|o| o.status)),
+                }
+            })
+        })
+        .collect();
+    for run in runs {
+        run.join().unwrap();
+    }
+}
+
 /// A mutant can make the compiler itself loop; cargo and all it started are stopped.
 #[cfg(unix)]
 #[test]

@@ -55,6 +55,7 @@ Combinatorial covering arrays generated from PICT models (with mandatory seed ro
 | `abs_overflow.pict` | 3-way | `iN::MIN.abs()` and its mutant by integer width, value class, overflow checks and debug assertions (`tests/runtime_process.rs`) |
 | `unequal_guard.pict` | 3-way | Which operand types let a `!=` guard drop the equal case of an inner comparison (`instrument::tests`) |
 | `prim_shadowing.pict` | 2-way | Primitive type names that a file gives to its own types, seen by a `!=` guard (`instrument::tests`) |
+| `outliving_output.pict` | 2-way | A command whose output a helper in its own group outlives: build or whole-output command, how it ends (exits, build limit), which pipe the helper holds, stderr beyond a pipe's capacity (`driver::tests`) |
 | `source_rebuild.pict` | 2-way | Whether a source mutant's build compiled it: timestamp granularity, clock steps, previous file content and cargo's fresh flag (`driver::tests`) |
 
 ```sh
@@ -76,14 +77,14 @@ Each table under `tests/data` is exactly what its model generates at the order g
 | `TargetCoverage.tla` | Uncompiled source targets remain unevaluated and mutated files are restored before recording verdicts |
 | `OutputFixture.tla` | Unowned output preservation and ownership journaling across interruptions |
 | `WorkLock.tla` | Exclusive cross-process work-directory locking and legacy sentinel isolation |
-| `InterruptReap.tla` | Cooperative stop on SIGINT, SIGTERM, SIGHUP and SIGQUIT (an inherited ignore stays ignored), bounded-grace SIGTERM→SIGKILL worker reaping, and follow-on work-lock reacquisition |
-| `Leftovers.tla` | Only holders of the run's locked description are stopped, never a process that merely opened the mark file; without the system's report of lock holders nobody is stopped; subreaper/PID-1 orphan sweeping (`is_left_candidate`) and draining of leftovers |
+| `InterruptReap.tla` | Cooperative stop on SIGINT, SIGTERM, SIGHUP and SIGQUIT (an inherited ignore stays ignored), bounded-grace SIGTERM→SIGKILL worker reaping, and follow-on work-lock reacquisition, a bounded wait for the output of an ended command that a helper keeps open, and a report that survives a signal while the baseline waits for its lock |
+| `Leftovers.tla` | Only holders of the run's locked description are stopped, never a process that merely opened the mark file; without the system's report of lock holders nobody is stopped; subreaper/PID-1 orphan sweeping (`is_left_candidate`) and draining of leftovers; only holders that started since the run are stopped (a lock taken after the run released its own, and the macOS FHASLOCK flag) |
 | `NextestStop.tla` | Process-group reaping before publishing test verdicts |
 | `WorkspaceRun.tla` | Multi-package workspace scheduling and isolated member error handling |
 | `TestPoll.tla` | Incremental test output polling and timeout termination |
 | `PositionWitness.tla`, `CompoundWitness.tla`, `SharedWitness.tla` | Witness discovery, verification ordering, and shared-build binary preservation |
 | `WeakenedPrecheck.tla` | Lazy earlier-test precheck, `SavedExecutable` preservation, build-count bound (`<=` baseline builds), pure-test-failure exit gating, and SIGINT survivor accounting |
-| `SinceDiff.tla` | `--since`: REV resolved to one commit once, the changes read once for every package, each package's copy checked to be the text they were read from before any of its lines are scoped or undone, and no changed file left silently unevaluated |
+| `SinceDiff.tla` | `--since`: REV resolved to one commit once; the changes, with the text of untracked files, read once for every package; each package's copy (a file an earlier run wrote read once) checked to be the text they were read from before any of its lines are scoped, undone or put back as earlier tests; and no changed or new file left silently unevaluated |
 | `SourceRebuild.tla` | A verdict is recorded only for a binary built from this mutant's source, under coarse timestamps and clock steps; otherwise the mutant is not evaluated |
 | `ProbeReentrancy.tla` | A probe entered while the runtime is already working on the same thread (a global allocator, initialisation, recording) takes the original path, records nothing, and never deadlocks |
 

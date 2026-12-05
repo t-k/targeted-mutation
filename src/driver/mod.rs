@@ -2020,14 +2020,23 @@ fn run_package_inner(
                 preserve_all_existing: true,
             };
             let single_pkg = batch.is_none().then_some(package.name.as_str());
-            let summary = crate::baseline::write_scoped(
+            let written = crate::baseline::write_scoped(
                 path,
                 &package.name,
                 &ws_package_prefix,
                 &[],
                 Some(&partial),
                 single_pkg,
-            )?;
+            );
+            // A signal while the baseline waited for its lock: the report is still given,
+            // only the baseline is left as it was.
+            let summary = match written {
+                Err(err) if crate::interrupt::is_interrupted_err(&err) => {
+                    report.interrupted = true;
+                    crate::baseline::WriteSummary::default()
+                }
+                written => written?,
+            };
             if summary.preserved > 0 {
                 note(&format!(
                     "baseline {}: preserved {} out-of-scope entries (no sites evaluated)",
@@ -2589,6 +2598,13 @@ fn run_package_inner(
     // directory shared with others (the temporary one, between containers that count
     // their processes alike) could hand one run's mark to another.
     let marks = marks_dir(&work)?;
+    // The files by which the runs' leftovers are found: this user's alone.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&marks, fs::Permissions::from_mode(0o700))
+            .with_context(|| format!("making {} private", marks.display()))?;
+    }
     let baseline_jobs = if selection.enabled() {
         options.baseline_jobs
     } else {
@@ -3596,15 +3612,27 @@ fn run_package_inner(
             None => state.remove_if_exists(path, &workspace),
         }
     };
+    // The roots the build of the tests compiles. A source file that none of them
+    // compiles (`src/main.rs` under `--lib`) need not be compiled by the next build:
+    // it only must not be reused stale by a unit that reads it.
+    let built_roots: BTreeSet<PathBuf> = build
+        .artifacts
+        .iter()
+        .map(|(root, _)| comparable_path(root))
+        .collect();
+    let write_source = |file: &SourceFile, text: &str| -> Result<()> {
+        let built = file
+            .compiled_by
+            .iter()
+            .any(|root| built_roots.contains(&comparable_path(root)));
+        if !built && fs::read_to_string(&file.path).map_or(true, |on_disk| on_disk != text) {
+            changed_sources.changed_where_read(&file.path, &file.compiled_by);
+        }
+        changed_sources.write(&state, &file.path, &file.compiled_by, built, text)
+    };
     let write_earlier_sources = |earlier: &[(&SourceFile, String)]| -> Result<()> {
         for (file, text) in earlier {
-            changed_sources.write(
-                &state,
-                &file.path,
-                &file.compiled_by,
-                true,
-                &format!("{text}{}", suffix_for(file)),
-            )?;
+            write_source(file, &format!("{text}{}", suffix_for(file)))?;
         }
         for (path, _, earlier_text) in &earlier_test_modules {
             write_test_module(path, earlier_text)?;
@@ -3614,13 +3642,7 @@ fn run_package_inner(
     let write_current_sources = |earlier: &[(&SourceFile, String)]| -> Result<()> {
         for (file, _) in earlier {
             let rendered = file.rendered.as_ref().expect("rendered before building");
-            changed_sources.write(
-                &state,
-                &file.path,
-                &file.compiled_by,
-                true,
-                &format!("{}{}", rendered.text, suffix_for(file)),
-            )?;
+            write_source(file, &format!("{}{}", rendered.text, suffix_for(file)))?;
         }
         for (path, current_text, _) in &earlier_test_modules {
             write_test_module(path, current_text)?;
@@ -7010,14 +7032,24 @@ fn apply_suppressions_and_finish(
         let single_pkg = write_ctx
             .single_package_run
             .then_some(report.package.as_str());
-        let summary = crate::baseline::write_scoped(
+        let written = crate::baseline::write_scoped(
             path,
             &report.package,
             write_ctx.ws_package_prefix,
             &unignored,
             write_ctx.partial_scope,
             single_pkg,
-        )?;
+        );
+        // A signal while the baseline waited for its lock: the report is still given,
+        // only the baseline is left as it was.
+        let summary = match written {
+            Err(err) if crate::interrupt::is_interrupted_err(&err) => {
+                report.interrupted = true;
+                report.record_evaluation();
+                crate::baseline::WriteSummary::default()
+            }
+            written => written?,
+        };
         if summary.preserved > 0 || summary.removed > 0 {
             (write_ctx.note)(&format!(
                 "baseline {}: {} entries written ({} preserved out of scope, {} resolved removed)",

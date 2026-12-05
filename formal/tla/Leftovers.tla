@@ -29,19 +29,35 @@
 (* run starts (`locking`). Then the run's process cannot take the lock, and a *)
 (* sweep after it would find the outsider's lock and stop it. So the run is   *)
 (* not started at all (`RefuseUnlocked`: `Watch::spawn` fails when the hook's *)
-(* `flock` fails). `RefuseUnlocked = FALSE` is the tool before that fix: TLC  *)
-(* finds the outsider stopped (OnlyTheRuns fails).                            *)
+(* `flock` fails). Since only processes that started after the run are       *)
+(* stopped (below), that outsider is safe without this too: TLC finds no     *)
+(* violation with `RefuseUnlocked = FALSE`; the run is still refused, so that *)
+(* a run that is watched holds the lock.                                     *)
 (*                                                                             *)
-(* Not modelled: an outsider that locks the file after the run's lock was let *)
-(* go, and the flag that macOS leaves on a description after its lock is      *)
-(* released; both need a deliberate use of the run's freshly made file.       *)
+(* An outsider may also lock the file after the run's lock was let go         *)
+(* (`LockByName` in any phase), and unlock it again (`Unlock`). On macOS the   *)
+(* flag that `lsof` reads stays on a description after its lock is released   *)
+(* (`StaleFlag`): such an outsider is listed as a holder while the run's lock *)
+(* is held by a leftover. The sweep stops only processes that started when   *)
+(* the run started or later (`StartFilter`; `Late` are the outsiders that did *)
+(* so). With `StartFilter = FALSE` (the tool before that fix) TLC finds an    *)
+(* outsider that started before the run stopped (OnlyTheRuns fails).          *)
+(*                                                                             *)
+(* What is left: an outsider of the same user that started after the run and *)
+(* locked the run's private file deliberately can be stopped (`OnlyTheRuns`  *)
+(* allows `Late`).                                                            *)
 EXTENDS Naturals, FiniteSets
 
 CONSTANTS Procs,      \* processes the run may start, the run itself included
           Outsiders,  \* processes of somebody else that may open the file by its name
           MaxForks,   \* how many processes may be started after the run began
           Reports,    \* the system says which open descriptions hold the lock
-          RefuseUnlocked \* a run whose process could not take the lock is not started
+          RefuseUnlocked, \* a run whose process could not take the lock is not started
+          Late,       \* the outsiders that start after the run started (the others before)
+          StaleFlag,  \* a description that was locked is still listed after it unlocked (macOS)
+          StartFilter \* only processes that started since the run are stopped
+
+ASSUME Late \subseteq Outsiders
 
 AllProcs == Procs \cup Outsiders
 Parents == Procs \cup {"me", "other", "none"}
@@ -51,14 +67,15 @@ VARIABLES subreaper,  \* whether this tool process is PID 1 or a subreaper
           root,       \* initial direct child process started for the run (or "none")
           has,        \* processes that hold the locked description
           opened,     \* outsiders that have the file open by its name
-          locking,    \* outsiders that locked the file through their own description
+          locking,    \* outsiders that hold a lock through their own description
+          unlocked,   \* outsiders that held one and let it go (the description stays open)
           parent,     \* current parent of every process in AllProcs
           active,     \* ACTIVE_CHILDREN: live direct children started by `Watch::spawn`
           listed,     \* the listing the sweep is working on
           stopped,    \* everything the sweep ever stopped
           forks       \* processes started so far
 
-vars == <<subreaper, phase, root, has, opened, locking, parent, active, listed, stopped, forks>>
+vars == <<subreaper, phase, root, has, opened, locking, unlocked, parent, active, listed, stopped, forks>>
 
 Init == /\ subreaper \in {FALSE, TRUE}
         /\ phase = "open"
@@ -66,6 +83,7 @@ Init == /\ subreaper \in {FALSE, TRUE}
         /\ has = {}
         /\ opened = {}
         /\ locking = {}
+        /\ unlocked = {}
         /\ parent = [p \in AllProcs |-> IF p \in Outsiders THEN "other" ELSE "none"]
         /\ active = {}
         /\ listed = {}
@@ -80,21 +98,31 @@ IsLeftCandidate(p) ==
 
 \* Somebody else opens the file by its name, or closes it again, at any time.
 Open(o) == /\ o \notin opened
+           /\ o \in Late => phase # "open"
            /\ opened' = opened \cup {o}
-           /\ UNCHANGED <<subreaper, phase, root, has, locking, parent, active, listed, stopped, forks>>
+           /\ UNCHANGED <<subreaper, phase, root, has, locking, unlocked, parent, active, listed, stopped, forks>>
 
 \* Closing the file lets go of the lock taken through it.
 Close(o) == /\ o \in opened
             /\ opened' = opened \ {o}
             /\ locking' = locking \ {o}
+            /\ unlocked' = unlocked \ {o}
             /\ UNCHANGED <<subreaper, phase, root, has, parent, active, listed, stopped, forks>>
 
-\* Before the run starts, an outsider that has the file open locks it.
-LockByName(o) == /\ phase = "open"
+\* An outsider that has the file open locks it, whenever nobody holds the lock (until
+\* the sweep is over: what comes after is no business of this run's).
+LockByName(o) == /\ phase \in {"open", "running", "sweeping"}
                  /\ o \in opened
-                 /\ locking = {}
+                 /\ locking = {} /\ has = {}
                  /\ locking' = {o}
+                 /\ unlocked' = unlocked \ {o}
                  /\ UNCHANGED <<subreaper, phase, root, has, opened, parent, active, listed, stopped, forks>>
+
+\* And lets it go again, keeping the file open.
+Unlock(o) == /\ o \in locking
+             /\ locking' = locking \ {o}
+             /\ unlocked' = unlocked \cup {o}
+             /\ UNCHANGED <<subreaper, phase, root, has, opened, parent, active, listed, stopped, forks>>
 
 \* The run starts: its own process opens and locks the file, and `Watch::spawn`
 \* registers it in `active`. If the lock is somebody else's, the process has the file
@@ -106,14 +134,14 @@ Start(p) == /\ phase = "open"
             /\ parent' = [parent EXCEPT ![p] = "me"]
             /\ active' = active \cup {p}
             /\ phase' = "running"
-            /\ UNCHANGED <<subreaper, opened, locking, listed, stopped, forks>>
+            /\ UNCHANGED <<subreaper, opened, locking, unlocked, listed, stopped, forks>>
 
 \* The hook's `flock` fails: the command is not started, and there is no sweep.
 Refused == /\ phase = "open"
            /\ locking # {}
            /\ RefuseUnlocked
            /\ phase' = "refused"
-           /\ UNCHANGED <<subreaper, root, has, opened, locking, parent, active, listed, stopped, forks>>
+           /\ UNCHANGED <<subreaper, root, has, opened, locking, unlocked, parent, active, listed, stopped, forks>>
 
 \* A process with the description starts another, which inherits it with `p` as parent.
 Fork(p, q) == /\ phase \in {"running", "sweeping"}
@@ -123,7 +151,7 @@ Fork(p, q) == /\ phase \in {"running", "sweeping"}
               /\ has' = has \cup {q}
               /\ parent' = [parent EXCEPT ![q] = p]
               /\ forks' = forks + 1
-              /\ UNCHANGED <<subreaper, phase, root, opened, locking, active, listed, stopped>>
+              /\ UNCHANGED <<subreaper, phase, root, opened, locking, unlocked, active, listed, stopped>>
 
 \* Helper: when `p` exits, its living children in `has` are reparented to `"me"` under
 \* PID 1 / subreaper, or to `"other"` (init) otherwise.
@@ -139,30 +167,34 @@ Exit(p) == /\ phase \in {"running", "sweeping"}
            /\ has' = has \ {p}
            /\ parent' = ReparentChildren(p)
            /\ active' = active \ {p}
-           /\ UNCHANGED <<subreaper, phase, root, opened, locking, listed, stopped, forks>>
+           /\ UNCHANGED <<subreaper, phase, root, opened, locking, unlocked, listed, stopped, forks>>
 
 \* The run's direct child has ended and been collected (`Watch::finish` clears its active entry).
 RunOver == /\ phase = "running"
            /\ root \notin has
            /\ phase' = "sweeping"
-           /\ UNCHANGED <<subreaper, root, has, opened, locking, parent, active, listed, stopped, forks>>
+           /\ UNCHANGED <<subreaper, root, has, opened, locking, unlocked, parent, active, listed, stopped, forks>>
 
 \* The lock is free: nobody has a locked description. Who has the file open by its
 \* name without a lock does not keep the sweep from ending.
 Free == /\ phase = "sweeping"
         /\ has = {} /\ locking = {}
         /\ phase' = "done"
-        /\ UNCHANGED <<subreaper, root, has, opened, locking, parent, active, listed, stopped, forks>>
+        /\ UNCHANGED <<subreaper, root, has, opened, locking, unlocked, parent, active, listed, stopped, forks>>
 
 \* The lock is held: of all who have the *file* open (`has \cup opened`), keep those
 \* whose description is locked and who match `IsLeftCandidate`.
-Locked(p) == Reports /\ (p \in has \/ p \in locking)
+Locked(p) == Reports /\ (p \in has \/ p \in locking \/ (StaleFlag /\ p \in unlocked))
+
+\* Started when the run started or later: what the run starts, and the late outsiders.
+StartedSince(p) == p \in Procs \/ p \in Late
 
 List == /\ phase = "sweeping"
         /\ has \cup locking # {}
         /\ listed = {}
-        /\ listed' = {p \in has \cup opened : Locked(p) /\ IsLeftCandidate(p)}
-        /\ UNCHANGED <<subreaper, phase, root, has, opened, locking, parent, active, stopped, forks>>
+        /\ listed' = {p \in has \cup opened : Locked(p) /\ IsLeftCandidate(p)
+                                             /\ (StartFilter => StartedSince(p))}
+        /\ UNCHANGED <<subreaper, phase, root, has, opened, locking, unlocked, parent, active, stopped, forks>>
 
 \* Stop one of the listed. It may have ended since; if it had living children, they reparent.
 Stop(p) == /\ phase = "sweeping"
@@ -170,6 +202,7 @@ Stop(p) == /\ phase = "sweeping"
            /\ listed' = listed \ {p}
            /\ has' = has \ {p}
            /\ locking' = locking \ {p}
+           /\ unlocked' = unlocked \ {p}
            /\ opened' = opened \ {p}
            /\ parent' = ReparentChildren(p)
            /\ active' = active \ {p}
@@ -182,20 +215,21 @@ GiveUp == /\ phase = "sweeping"
           /\ has \cup locking # {}
           /\ listed = {}
           /\ phase' = "left"
-          /\ UNCHANGED <<subreaper, root, has, opened, locking, parent, active, listed, stopped, forks>>
+          /\ UNCHANGED <<subreaper, root, has, opened, locking, unlocked, parent, active, listed, stopped, forks>>
 
 Next == \/ \E o \in Outsiders : Open(o) \/ Close(o)
         \/ \E p \in Procs : Start(p) \/ Exit(p)
         \/ \E p \in AllProcs : Stop(p)
         \/ \E p, q \in Procs : Fork(p, q)
-        \/ \E o \in Outsiders : LockByName(o)
+        \/ \E o \in Outsiders : LockByName(o) \/ Unlock(o)
         \/ RunOver \/ Free \/ List \/ GiveUp \/ Refused
         \/ (phase \in {"done", "left", "refused"} /\ UNCHANGED vars)
 
 Spec == /\ Init /\ [][Next]_vars
         /\ WF_vars(Free) /\ WF_vars(List)
         /\ \A p \in AllProcs : WF_vars(Stop(p))
-        /\ (~Reports => WF_vars(GiveUp))
+        \* The sweep gives up at its deadline, however often a lock comes and goes.
+        /\ SF_vars(GiveUp)
 
 TypeOK == /\ subreaper \in {FALSE, TRUE}
           /\ phase \in {"open", "running", "sweeping", "done", "left", "refused"}
@@ -203,6 +237,7 @@ TypeOK == /\ subreaper \in {FALSE, TRUE}
           /\ has \subseteq Procs
           /\ opened \subseteq Outsiders
           /\ locking \subseteq opened
+          /\ unlocked \subseteq opened
           /\ parent \in [AllProcs -> Parents]
           /\ active \subseteq Procs
           /\ listed \subseteq AllProcs
@@ -210,8 +245,9 @@ TypeOK == /\ subreaper \in {FALSE, TRUE}
 
 \* Nobody but what the run left is ever stopped: not a process that merely has the file
 \* open, not the run's direct child while it is registered, and nothing before the sweep.
-OnlyTheRuns == /\ stopped \cap Outsiders = {}
-               /\ stopped \subseteq Procs
+\* (What is left: a late outsider, which can only be listed after it locked the file.)
+OnlyTheRuns == /\ stopped \cap (Outsiders \ Late) = {}
+               /\ stopped \subseteq Procs \cup Late
                /\ (phase \in {"open", "running"} => stopped = {})
 
 \* Without the system's report of who holds the lock, nobody is stopped at all.
