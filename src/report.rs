@@ -910,11 +910,20 @@ impl Report {
                     .as_ref()
                     .is_some_and(WeakenedChecks::is_incomplete)
                 || (self.analysis.source_only && self.mutants_timed_out > 0)
-                || self
-                    .skipped
-                    .iter()
-                    .any(|entry| entry.reason == SkipReason::UnparseableSource)
+                || self.skipped.iter().any(|entry| {
+                    matches!(
+                        entry.reason,
+                        SkipReason::UnparseableSource | SkipReason::ChangeNotEvaluated
+                    )
+                })
         }
+    }
+
+    /// Under `--since`, the changed files that no analysis accounts for.
+    pub fn unevaluated_changes(&self) -> impl Iterator<Item = &SkippedSite> {
+        self.skipped
+            .iter()
+            .filter(|entry| entry.reason == SkipReason::ChangeNotEvaluated)
     }
 
     pub fn record_evaluation(&mut self) {
@@ -1411,30 +1420,45 @@ fn show_float(v: f64) -> String {
 /// Source-level form of a mutant.
 pub fn describe(site: &Site, m: Mutation) -> String {
     match &site.kind {
-        SiteKind::Stmt => format!("delete `{}`", one_line(&site.text)),
-        SiteKind::Neg { operand, .. } => format!("`{}`", one_line(operand)),
+        SiteKind::Stmt => format!("delete {}", code_span(&one_line(&site.text))),
+        SiteKind::Neg { operand, .. } => code_span(&one_line(operand)),
         SiteKind::Guard { .. } => match m {
             Mutation::Const(value) => {
-                format!("the guard `{}` replaced by `{value}`", one_line(&site.text))
+                format!(
+                    "the guard {} replaced by {}",
+                    code_span(&one_line(&site.text)),
+                    code_span(&value.to_string())
+                )
             }
-            _ => format!("another guard than `{}`", one_line(&site.text)),
+            _ => format!("another guard than {}", code_span(&one_line(&site.text))),
         },
         SiteKind::Field {
             from_base: Some(from_base),
             ..
         } => format!(
-            "without the field `{}` (it is then `{from_base}`)",
-            one_line(&site.text)
+            "without the field {} (it is then {})",
+            code_span(&one_line(&site.text)),
+            code_span(from_base)
         ),
         SiteKind::Field {
             from_base: None, ..
-        } => format!("without the field `{}`", one_line(&site.text)),
-        SiteKind::Body { name, value, .. } => format!("the body of `{name}` replaced by `{value}`"),
-        SiteKind::Not { operand, .. } => format!("`{}`", one_line(operand)),
+        } => format!("without the field {}", code_span(&one_line(&site.text))),
+        SiteKind::Body { name, value, .. } => format!(
+            "the body of {} replaced by {}",
+            code_span(name),
+            code_span(value)
+        ),
+        SiteKind::Not { operand, .. } => code_span(&one_line(operand)),
         SiteKind::Return { name, option, .. } => match (m, option) {
-            (Mutation::Const(false), Some(_)) => format!("`{name}` returning `None`"),
-            (Mutation::Const(value), _) => format!("`{name}` returning `{value}`"),
-            _ => format!("`{name}` returning something else"),
+            (Mutation::Const(false), Some(_)) => format!("{} returning `None`", code_span(name)),
+            (Mutation::Const(value), _) => {
+                format!(
+                    "{} returning {}",
+                    code_span(name),
+                    code_span(&value.to_string())
+                )
+            }
+            _ => format!("{} returning something else", code_span(name)),
         },
         SiteKind::Range {
             inclusive,
@@ -1443,7 +1467,7 @@ pub fn describe(site: &Site, m: Mutation) -> String {
             ..
         } => {
             let dots = if *inclusive { ".." } else { "..=" };
-            format!("`{}{dots}{}`", one_line(lhs), one_line(rhs))
+            code_span(&format!("{}{dots}{}", one_line(lhs), one_line(rhs)))
         }
         SiteKind::RangeContains {
             inclusive,
@@ -1453,14 +1477,17 @@ pub fn describe(site: &Site, m: Mutation) -> String {
             ..
         } => {
             let dots = if *inclusive { ".." } else { "..=" };
-            format!(
-                "`({}{dots}{}).contains({})`",
+            code_span(&format!(
+                "({}{dots}{}).contains({})",
                 one_line(lhs),
                 one_line(rhs),
                 one_line(argument)
-            )
+            ))
         }
-        SiteKind::Arm { pattern, .. } => format!("remove the arm `{} => ..`", one_line(pattern)),
+        SiteKind::Arm { pattern, .. } => format!(
+            "remove the arm {}",
+            code_span(&format!("{} => ..", one_line(pattern)))
+        ),
         SiteKind::MinMax {
             max,
             receiver,
@@ -1468,17 +1495,25 @@ pub fn describe(site: &Site, m: Mutation) -> String {
             ..
         } => {
             let other = if *max { "min" } else { "max" };
-            format!("`{}.{other}({})`", one_line(receiver), one_line(argument))
+            code_span(&format!(
+                "{}.{other}({})",
+                one_line(receiver),
+                one_line(argument)
+            ))
         }
         SiteKind::SliceEnd {
             first, receiver, ..
         } => {
             let other = if *first { "last" } else { "first" };
-            format!("`{}.{other}()`", one_line(receiver))
+            code_span(&format!("{}.{other}()", one_line(receiver)))
         }
         SiteKind::StrAffix {
             receiver, pattern, ..
-        } => format!("`{}.contains({})`", one_line(receiver), one_line(pattern)),
+        } => code_span(&format!(
+            "{}.contains({})",
+            one_line(receiver),
+            one_line(pattern)
+        )),
         SiteKind::StrReplace {
             replace_all,
             receiver,
@@ -1488,9 +1523,9 @@ pub fn describe(site: &Site, m: Mutation) -> String {
         } => {
             let (r, f, t) = (one_line(receiver), one_line(from), one_line(to));
             if *replace_all {
-                format!("`{r}.replacen({f}, {t}, 1)`")
+                code_span(&format!("{r}.replacen({f}, {t}, 1)"))
             } else {
-                format!("`{r}.replace({f}, {t})`")
+                code_span(&format!("{r}.replace({f}, {t})"))
             }
         }
         SiteKind::Clamp {
@@ -1499,15 +1534,17 @@ pub fn describe(site: &Site, m: Mutation) -> String {
             high,
             ..
         } => match m {
-            Mutation::ClampDropLower => format!("`{}.min({})`", one_line(receiver), one_line(high)),
-            _ => format!("`{}.max({})`", one_line(receiver), one_line(low)),
+            Mutation::ClampDropLower => {
+                code_span(&format!("{}.min({})", one_line(receiver), one_line(high)))
+            }
+            _ => code_span(&format!("{}.max({})", one_line(receiver), one_line(low))),
         },
         SiteKind::Rounding { op, receiver, .. } => {
             let alt = match m {
                 Mutation::RoundAlt2 => op.alt2(),
                 _ => op.alt1(),
             };
-            format!("`{}.{}()`", one_line(receiver), alt.name())
+            code_span(&format!("{}.{}()", one_line(receiver), alt.name()))
         }
         SiteKind::Quantifier {
             all,
@@ -1516,7 +1553,11 @@ pub fn describe(site: &Site, m: Mutation) -> String {
             ..
         } => {
             let other = if *all { "any" } else { "all" };
-            format!("`{}.{other}({})`", one_line(receiver), one_line(predicate))
+            code_span(&format!(
+                "{}.{other}({})",
+                one_line(receiver),
+                one_line(predicate)
+            ))
         }
         SiteKind::Position {
             forward,
@@ -1525,42 +1566,48 @@ pub fn describe(site: &Site, m: Mutation) -> String {
             ..
         } => {
             let other = if *forward { "rposition" } else { "position" };
-            format!("`{}.{other}({})`", one_line(receiver), one_line(predicate))
+            code_span(&format!(
+                "{}.{other}({})",
+                one_line(receiver),
+                one_line(predicate)
+            ))
         }
         SiteKind::SaturatingArith {
             op,
             receiver,
             argument,
             ..
-        } => format!(
-            "`{}.{}({})`",
+        } => code_span(&format!(
+            "{}.{}({})",
             one_line(receiver),
             op.swapped().name(),
             one_line(argument)
-        ),
+        )),
         SiteKind::StrTrim { op, receiver, .. } => {
             let alt = match m {
                 Mutation::TrimAlt2 => op.alt2().unwrap_or_else(|| op.alt1()),
                 _ => op.alt1(),
             };
-            format!("`{}.{}()`", one_line(receiver), alt.name())
+            code_span(&format!("{}.{}()", one_line(receiver), alt.name()))
         }
         SiteKind::StrCaseEq {
             receiver, argument, ..
-        } => format!("`{} == {}`", one_line(receiver), one_line(argument)),
-        SiteKind::Abs { receiver, .. } => format!("`{}` (without `.abs()`)", one_line(receiver)),
+        } => code_span(&format!("{} == {}", one_line(receiver), one_line(argument))),
+        SiteKind::Abs { receiver, .. } => {
+            format!("{} (without `.abs()`)", code_span(&one_line(receiver)))
+        }
         SiteKind::IterLimit { take, receiver, .. } => {
             if *take {
-                format!("`{}.take(usize::MAX)`", one_line(receiver))
+                code_span(&format!("{}.take(usize::MAX)", one_line(receiver)))
             } else {
-                format!("`{}.skip(0)`", one_line(receiver))
+                code_span(&format!("{}.skip(0)", one_line(receiver)))
             }
         }
         SiteKind::EndianSwap { op, receiver, .. } => {
-            format!("`{}.{}()`", one_line(receiver), op.swapped().name())
+            code_span(&format!("{}.{}()", one_line(receiver), op.swapped().name()))
         }
         SiteKind::BitCount { op, receiver, .. } => {
-            format!("`{}.{}()`", one_line(receiver), op.swapped().name())
+            code_span(&format!("{}.{}()", one_line(receiver), op.swapped().name()))
         }
         SiteKind::LoopCtrl { is_break } => {
             if *is_break {
@@ -1578,23 +1625,32 @@ pub fn describe(site: &Site, m: Mutation) -> String {
             Mutation::DropLiteralElem(idx) => {
                 if let Some((elem, _, _)) = elements.get(idx as usize) {
                     format!(
-                        "without `{}` in `{}.contains({})`",
-                        one_line(elem),
-                        one_line(receiver),
-                        one_line(argument)
+                        "without {} in {}",
+                        code_span(&one_line(elem)),
+                        code_span(&format!(
+                            "{}.contains({})",
+                            one_line(receiver),
+                            one_line(argument)
+                        ))
                     )
                 } else {
                     format!(
-                        "without a literal element in `{}.contains({})`",
-                        one_line(receiver),
-                        one_line(argument)
+                        "without a literal element in {}",
+                        code_span(&format!(
+                            "{}.contains({})",
+                            one_line(receiver),
+                            one_line(argument)
+                        ))
                     )
                 }
             }
             _ => format!(
-                "without a literal element in `{}.contains({})`",
-                one_line(receiver),
-                one_line(argument)
+                "without a literal element in {}",
+                code_span(&format!(
+                    "{}.contains({})",
+                    one_line(receiver),
+                    one_line(argument)
+                ))
             ),
         },
         SiteKind::Logic { and, lhs, rhs, .. } => {
@@ -1602,10 +1658,10 @@ pub fn describe(site: &Site, m: Mutation) -> String {
             match m {
                 // Both operands are still evaluated whenever the original evaluates them;
                 // only the value of one is ignored. The forms below say exactly that.
-                Mutation::LogicDropRhs if *and => format!("`{lhs} && {{ {rhs}; true }}`"),
-                Mutation::LogicDropRhs => format!("`{lhs} || {{ {rhs}; false }}`"),
-                Mutation::LogicDropLhs => format!("`{{ {lhs}; {rhs} }}`"),
-                _ => format!("`{lhs} {} {rhs}`", if *and { "||" } else { "&&" }),
+                Mutation::LogicDropRhs if *and => code_span(&format!("{lhs} && {{ {rhs}; true }}")),
+                Mutation::LogicDropRhs => code_span(&format!("{lhs} || {{ {rhs}; false }}")),
+                Mutation::LogicDropLhs => code_span(&format!("{{ {lhs}; {rhs} }}")),
+                _ => code_span(&format!("{lhs} {} {rhs}", if *and { "||" } else { "&&" })),
             }
         }
         SiteKind::Arith {
@@ -1620,12 +1676,12 @@ pub fn describe(site: &Site, m: Mutation) -> String {
                 Mutation::ArithSwap2 => op.swapped2().unwrap_or(op.swapped()),
                 _ => op.swapped(),
             };
-            format!(
-                "`{} {}{eq} {}`",
+            code_span(&format!(
+                "{} {}{eq} {}",
                 one_line(lhs),
                 other.symbol(),
                 one_line(rhs)
-            )
+            ))
         }
         SiteKind::Cmp {
             op,
@@ -1637,41 +1693,49 @@ pub fn describe(site: &Site, m: Mutation) -> String {
             let (lhs, rhs) = (one_line(lhs), one_line(rhs));
             let sym = op.symbol();
             match m {
-                Mutation::Const(c) => format!("`{c}`"),
-                Mutation::Op(op2) => format!("`{lhs} {} {rhs}`", op2.symbol()),
+                Mutation::Const(c) => code_span(&c.to_string()),
+                Mutation::Op(op2) => code_span(&format!("{lhs} {} {rhs}", op2.symbol())),
                 Mutation::Shift(d) => {
                     let display = literal_display_kind(&lhs, &rhs, *literal);
                     match literal {
-                        LiteralSide::Rhs(k) => {
-                            format!("`{lhs} {sym} {}`", format_shifted_literal(k + d, display))
-                        }
+                        LiteralSide::Rhs(k) => code_span(&format!(
+                            "{lhs} {sym} {}",
+                            format_shifted_literal(k + d, display)
+                        )),
                         // k op rhs + d  <=>  k - d op rhs
-                        LiteralSide::Lhs(k) => {
-                            format!("`{} {sym} {rhs}`", format_shifted_literal(k - d, display))
-                        }
+                        LiteralSide::Lhs(k) => code_span(&format!(
+                            "{} {sym} {rhs}",
+                            format_shifted_literal(k - d, display)
+                        )),
                         LiteralSide::None => match (op, d) {
-                            (CmpOp::Ge, 1) => format!("`{lhs} > {rhs}`"),
-                            (CmpOp::Gt, -1) => format!("`{lhs} >= {rhs}`"),
-                            (CmpOp::Le, -1) => format!("`{lhs} < {rhs}`"),
-                            (CmpOp::Lt, 1) => format!("`{lhs} <= {rhs}`"),
+                            (CmpOp::Ge, 1) => code_span(&format!("{lhs} > {rhs}")),
+                            (CmpOp::Gt, -1) => code_span(&format!("{lhs} >= {rhs}")),
+                            (CmpOp::Le, -1) => code_span(&format!("{lhs} < {rhs}")),
+                            (CmpOp::Lt, 1) => code_span(&format!("{lhs} <= {rhs}")),
                             // Meant as arithmetic on whole numbers: in the operands' own
                             // type the addition could overflow, the mutant that was run cannot.
                             // tmt:ignore a shift of 0 is never planned, so `>=` is the same
                             (_, d) if d > 0 => {
-                                format!("`{lhs} {sym} {rhs} + {d}` (without overflow)")
+                                format!(
+                                    "{} (without overflow)",
+                                    code_span(&format!("{lhs} {sym} {rhs} + {d}"))
+                                )
                             }
-                            (_, d) => format!("`{lhs} {sym} {rhs} - {}` (without overflow)", -d),
+                            (_, d) => format!(
+                                "{} (without overflow)",
+                                code_span(&format!("{lhs} {sym} {rhs} - {}", -d))
+                            ),
                         },
                     }
                 }
                 Mutation::ShiftF(d) => match (float_literal(&lhs), float_literal(&rhs)) {
-                    (None, Some(k)) => format!("`{lhs} {sym} {}`", show_float(k + d)),
-                    (Some(k), None) => format!("`{} {sym} {rhs}`", show_float(k - d)),
+                    (None, Some(k)) => code_span(&format!("{lhs} {sym} {}", show_float(k + d))),
+                    (Some(k), None) => code_span(&format!("{} {sym} {rhs}", show_float(k - d))),
                     // tmt:ignore a shift of 0 is never planned, so any threshold near it is the same
-                    _ if d > 0.0 => format!("`{lhs} {sym} {rhs} + {}`", show_float(d)),
-                    _ => format!("`{lhs} {sym} {rhs} - {}`", show_float(-d)),
+                    _ if d > 0.0 => code_span(&format!("{lhs} {sym} {rhs} + {}", show_float(d))),
+                    _ => code_span(&format!("{lhs} {sym} {rhs} - {}", show_float(-d))),
                 },
-                _ => format!("`!({lhs} {sym} {rhs})`"),
+                _ => code_span(&format!("!({lhs} {sym} {rhs})")),
             }
         }
     }
@@ -1767,15 +1831,25 @@ fn input_for(lhs: &str, rhs: &str, literal: LiteralSide, d: i128) -> String {
     let display = literal_display_kind(lhs, rhs, literal);
     match (literal, d) {
         (LiteralSide::Rhs(k), d) => {
-            format!("`{lhs}` = {}", format_literal_value(k + d, display))
+            format!(
+                "{} = {}",
+                code_span(lhs),
+                format_literal_value(k + d, display)
+            )
         }
         (LiteralSide::Lhs(k), d) => {
-            format!("`{rhs}` = {}", format_literal_value(k - d, display))
+            format!(
+                "{} = {}",
+                code_span(rhs),
+                format_literal_value(k - d, display)
+            )
         }
-        (LiteralSide::None, 0) => format!("`{lhs}` equal to `{rhs}`"),
+        (LiteralSide::None, 0) => format!("{} equal to {}", code_span(lhs), code_span(rhs)),
         // tmt:ignore 0 is taken by the arm above, so `>=` is the same
-        (LiteralSide::None, d) if d > 0 => format!("`{lhs}` = `{rhs}` + {d}"),
-        (LiteralSide::None, d) => format!("`{lhs}` = `{rhs}` - {}", -d),
+        (LiteralSide::None, d) if d > 0 => {
+            format!("{} = {} + {d}", code_span(lhs), code_span(rhs))
+        }
+        (LiteralSide::None, d) => format!("{} = {} - {}", code_span(lhs), code_span(rhs), -d),
     }
 }
 
@@ -1794,7 +1868,7 @@ fn observed_values(lhs: &str, rhs: &str, literal: LiteralSide, obs: &Obs) -> Opt
                 .iter()
                 .map(|d| format_literal_value(k + d, display))
                 .collect();
-            format!("`{lhs}` = {}", values.join(", "))
+            format!("{} = {}", code_span(lhs), values.join(", "))
         }
         LiteralSide::Lhs(k) => {
             let mut values: Vec<i128> = ds.iter().map(|d| k - d).collect();
@@ -1803,11 +1877,16 @@ fn observed_values(lhs: &str, rhs: &str, literal: LiteralSide, obs: &Obs) -> Opt
                 .iter()
                 .map(|v| format_literal_value(*v, display))
                 .collect();
-            format!("`{rhs}` = {}", values.join(", "))
+            format!("{} = {}", code_span(rhs), values.join(", "))
         }
         LiteralSide::None => {
             let values: Vec<String> = ds.iter().map(i128::to_string).collect();
-            format!("`{lhs}` - `{rhs}` = {}", values.join(", "))
+            format!(
+                "{} - {} = {}",
+                code_span(lhs),
+                code_span(rhs),
+                values.join(", ")
+            )
         }
     };
     Some(format!("nearest values the tests passed: {text}"))
@@ -1852,39 +1931,84 @@ pub fn input_gap_finding(
         InputGap::OneSided { always } => (
             1,
             vec![format!(
-                "an input that makes `{}` {}",
-                one_line(&site.text),
+                "an input that makes {} {}",
+                code_span(&one_line(&site.text)),
                 !always
             )],
         ),
-        InputGap::EqualNeverObserved { flipped, float_gap } => {
+        InputGap::EqualNeverObserved {
+            flipped,
+            float_gap,
+            never_equal,
+        } => {
             if let Some((lo, hi)) = float_gap {
                 observed = Some(match (float_literal(&lhs_text), float_literal(&rhs_text)) {
                     (None, Some(k)) => format!(
-                        "nearest values the tests passed: `{lhs_text}` = {}, {}; any threshold between them passes",
+                        "nearest values the tests passed: {} = {}, {}; any threshold between them passes",
+                        code_span(&lhs_text),
                         show_float(k + lo),
                         show_float(k + hi)
                     ),
                     (Some(k), None) => format!(
-                        "nearest values the tests passed: `{rhs_text}` = {}, {}; any threshold between them passes",
+                        "nearest values the tests passed: {} = {}, {}; any threshold between them passes",
+                        code_span(&rhs_text),
                         show_float(k - hi),
                         show_float(k - lo)
                     ),
                     _ => format!(
-                        "nearest values the tests passed: `{lhs_text}` - `{rhs_text}` = {}, {}",
+                        "nearest values the tests passed: {} - {} = {}, {}",
+                        code_span(&lhs_text),
+                        code_span(&rhs_text),
                         show_float(*lo),
                         show_float(*hi)
                     ),
                 });
             }
-            (
-                survivors.len() as u128,
-                vec![format!(
-                    "`{lhs_text}` equal to `{rhs_text}` (the original gives {}, the mutant {})",
-                    op.eval_d(0),
-                    flipped.eval_d(0)
-                )],
-            )
+            if *never_equal {
+                // Equal operands cannot occur here: ask for the differences, other than
+                // zero, that tell each float shift apart (half the shift).
+                let add: Vec<String> = gap
+                    .survivors()
+                    .into_iter()
+                    .filter_map(|m| match m {
+                        Mutation::ShiftF(s) if moves(s) => Some(s / 2.0),
+                        _ => None,
+                    })
+                    .map(|d| {
+                        let input = match (float_literal(&lhs_text), float_literal(&rhs_text)) {
+                            (None, Some(k)) => {
+                                format!("{} = {}", code_span(&lhs_text), show_float(k + d))
+                            }
+                            (Some(k), None) => {
+                                format!("{} = {}", code_span(&rhs_text), show_float(k - d))
+                            }
+                            _ => format!(
+                                "{} - {} = {}",
+                                code_span(&lhs_text),
+                                code_span(&rhs_text),
+                                show_float(d)
+                            ),
+                        };
+                        let original = op.eval_d(if d > 0.0 { 1 } else { -1 });
+                        format!("{input} (the original gives {original})")
+                    })
+                    .collect();
+                if survivors.is_empty() {
+                    return None;
+                }
+                (survivors.len() as u128, add)
+            } else {
+                (
+                    survivors.len() as u128,
+                    vec![format!(
+                        "{} equal to {} (the original gives {}, the mutant {})",
+                        code_span(&lhs_text),
+                        code_span(&rhs_text),
+                        op.eval_d(0),
+                        flipped.eval_d(0)
+                    )],
+                )
+            }
         }
         InputGap::Boundary {
             min_shift,
@@ -1934,19 +2058,27 @@ pub fn logic_gap_finding(
         (LogicGap::Unreached, _) => return None,
         (LogicGap::RhsNeverDecides, true) => (
             Mutation::LogicDropRhs,
-            format!("a case where `{lhs}` is true and `{rhs}` is false"),
+            format!(
+                "a case where {} is true and {} is false",
+                code_span(&lhs),
+                code_span(&rhs)
+            ),
         ),
         (LogicGap::RhsNeverDecides, false) => (
             Mutation::LogicDropRhs,
-            format!("a case where `{lhs}` is false and `{rhs}` is true"),
+            format!(
+                "a case where {} is false and {} is true",
+                code_span(&lhs),
+                code_span(&rhs)
+            ),
         ),
         (LogicGap::LhsNeverDecides, true) => (
             Mutation::LogicDropLhs,
-            format!("a case where `{lhs}` is false"),
+            format!("a case where {} is false", code_span(&lhs)),
         ),
         (LogicGap::LhsNeverDecides, false) => (
             Mutation::LogicDropLhs,
-            format!("a case where `{lhs}` is true"),
+            format!("a case where {} is true", code_span(&lhs)),
         ),
     };
     Some(Finding::InputGap {
@@ -1971,8 +2103,8 @@ pub fn slice_end_gap_finding(file: &str, site: &Site, verified: bool) -> Option<
         survivors: vec![describe(site, Mutation::OtherEnd)],
         survivor_count: 1,
         add_tests: vec![format!(
-            "`{}` with two or more elements, the first different from the last",
-            one_line(receiver)
+            "{} with two or more elements, the first different from the last",
+            code_span(&one_line(receiver))
         )],
         observed: None,
         tests: vec![],
@@ -1994,9 +2126,9 @@ pub fn min_max_gap_finding(file: &str, site: &Site, verified: bool) -> Option<Fi
         survivors: vec![describe(site, Mutation::MinMax)],
         survivor_count: 1,
         add_tests: vec![format!(
-            "`{}` different from `{}`",
-            one_line(receiver),
-            one_line(argument)
+            "{} different from {}",
+            code_span(&one_line(receiver)),
+            code_span(&one_line(argument))
         )],
         observed: None,
         tests: vec![],
@@ -2023,9 +2155,9 @@ pub fn str_affix_gap_finding(file: &str, site: &Site, verified: bool) -> Option<
         survivors: vec![describe(site, Mutation::StrContains)],
         survivor_count: 1,
         add_tests: vec![format!(
-            "`{}` containing `{}` somewhere other than the {where_else}",
-            one_line(receiver),
-            one_line(pattern)
+            "{} containing {} somewhere other than the {where_else}",
+            code_span(&one_line(receiver)),
+            code_span(&one_line(pattern))
         )],
         observed: None,
         tests: vec![],
@@ -2044,9 +2176,9 @@ pub fn str_replace_gap_finding(file: &str, site: &Site, verified: bool) -> Optio
         survivors: vec![describe(site, Mutation::StrReplaceMultiplicity)],
         survivor_count: 1,
         add_tests: vec![format!(
-            "`{}` containing `{}` more than once",
-            one_line(receiver),
-            one_line(from)
+            "{} containing {} more than once",
+            code_span(&one_line(receiver)),
+            code_span(&one_line(from))
         )],
         observed: None,
         tests: vec![],
@@ -2073,15 +2205,15 @@ pub fn clamp_gap_finding(
     };
     let advice = if mutation == Mutation::ClampDropLower {
         format!(
-            "`{}` below the lower clamp bound `{}`",
-            one_line(receiver),
-            one_line(low)
+            "{} below the lower clamp bound {}",
+            code_span(&one_line(receiver)),
+            code_span(&one_line(low))
         )
     } else {
         format!(
-            "`{}` above the upper clamp bound `{}`",
-            one_line(receiver),
-            one_line(high)
+            "{} above the upper clamp bound {}",
+            code_span(&one_line(receiver)),
+            code_span(&one_line(high))
         )
     };
     Some(Finding::InputGap {
@@ -2129,8 +2261,8 @@ pub fn rounding_gap_finding(
     );
     let likely_equivalent = (*non_negative && floor_trunc_pair).then(|| LikelyEquivalent {
         reason: format!(
-            "`{}` appears non-negative, where `floor()` and `trunc()` agree",
-            one_line(receiver)
+            "{} appears non-negative, where `floor()` and `trunc()` agree",
+            code_span(&one_line(receiver))
         ),
         ignore_comment: format!(
             "// tmt:ignore[input_gap@{}:{}] receiver is non-negative (floor == trunc)",
@@ -2146,7 +2278,10 @@ pub fn rounding_gap_finding(
         } else {
             op.differs_for(alt)
         };
-        vec![format!("`{}` that is {differs}", one_line(receiver))]
+        vec![format!(
+            "{} that is {differs}",
+            code_span(&one_line(receiver))
+        )]
     };
     Some(Finding::InputGap {
         at: location(file, site),
@@ -2177,11 +2312,11 @@ pub fn saturating_gap_finding(file: &str, site: &Site, verified: bool) -> Option
         survivors: vec![describe(site, Mutation::SaturatingSwap)],
         survivor_count: 1,
         add_tests: vec![format!(
-            "`{}` and `{}` where `{}` differs from `{}` ({})",
-            one_line(receiver),
-            one_line(argument),
-            op.name(),
-            op.swapped().name(),
+            "{} and {} where {} differs from {} ({})",
+            code_span(&one_line(receiver)),
+            code_span(&one_line(argument)),
+            code_span(op.name()),
+            code_span(op.swapped().name()),
             op.overflow_phrase()
         )],
         observed: None,
@@ -2211,8 +2346,8 @@ pub fn str_trim_gap_finding(
         survivors: vec![describe(site, mutation)],
         survivor_count: 1,
         add_tests: vec![format!(
-            "`{}` with {}",
-            one_line(receiver),
+            "{} with {}",
+            code_span(&one_line(receiver)),
             op.whitespace_phrase(alt)
         )],
         observed: None,
@@ -2235,9 +2370,9 @@ pub fn str_case_eq_gap_finding(file: &str, site: &Site, verified: bool) -> Optio
         survivors: vec![describe(site, Mutation::StrExactEq)],
         survivor_count: 1,
         add_tests: vec![format!(
-            "`{}` and `{}` that match only when ignoring ASCII case",
-            one_line(receiver),
-            one_line(argument)
+            "{} and {} that match only when ignoring ASCII case",
+            code_span(&one_line(receiver)),
+            code_span(&one_line(argument))
         )],
         observed: None,
         tests: vec![],
@@ -2255,7 +2390,7 @@ pub fn abs_gap_finding(file: &str, site: &Site, verified: bool) -> Option<Findin
         at: location(file, site),
         survivors: vec![describe(site, Mutation::DropAbs)],
         survivor_count: 1,
-        add_tests: vec![format!("negative `{}`", one_line(receiver))],
+        add_tests: vec![format!("negative {}", code_span(&one_line(receiver)))],
         observed: None,
         tests: vec![],
         verified,
@@ -2270,12 +2405,12 @@ pub fn iter_limit_gap_finding(file: &str, site: &Site, verified: bool) -> Option
     };
     let advice = if *take {
         format!(
-            "`{}` smaller than `usize::MAX` with more elements than `{}`",
-            one_line(count),
-            one_line(count)
+            "{} smaller than `usize::MAX` with more elements than {}",
+            code_span(&one_line(count)),
+            code_span(&one_line(count))
         )
     } else {
-        format!("non-zero `{}`", one_line(count))
+        format!("non-zero {}", code_span(&one_line(count)))
     };
     Some(Finding::InputGap {
         at: location(file, site),
@@ -2300,8 +2435,8 @@ pub fn endian_gap_finding(file: &str, site: &Site, verified: bool) -> Option<Fin
         survivors: vec![describe(site, Mutation::EndianSwap)],
         survivor_count: 1,
         add_tests: vec![format!(
-            "`{}` with asymmetric bytes (e.g. `0x0102`)",
-            one_line(receiver)
+            "{} with asymmetric bytes (e.g. `0x0102`)",
+            code_span(&one_line(receiver))
         )],
         observed: None,
         tests: vec![],
@@ -2321,10 +2456,10 @@ pub fn bit_count_gap_finding(file: &str, site: &Site, verified: bool) -> Option<
         survivors: vec![describe(site, Mutation::BitCountSwap)],
         survivor_count: 1,
         add_tests: vec![format!(
-            "`{}` where `{}` differs from `{}`",
-            one_line(receiver),
-            op.name(),
-            op.swapped().name()
+            "{} where {} differs from {}",
+            code_span(&one_line(receiver)),
+            code_span(op.name()),
+            code_span(op.swapped().name())
         )],
         observed: None,
         tests: vec![],
@@ -2352,7 +2487,7 @@ pub fn return_gap_finding(
         at: location(file, site),
         survivors: vec![describe(site, Mutation::Const(always))],
         survivor_count: 1,
-        add_tests: vec![format!("a case where `{name}` returns {other}")],
+        add_tests: vec![format!("a case where {} returns {other}", code_span(name))],
         observed: None,
         tests: vec![],
         verified,
@@ -2375,11 +2510,10 @@ pub fn range_contains_gap_finding(file: &str, site: &Site, verified: bool) -> Op
         survivors: vec![describe(site, Mutation::RangeEnd)],
         survivor_count: 1,
         add_tests: vec![format!(
-            "a case where `{}` equals `{}` (with `{} <= {}`)",
-            one_line(argument),
-            one_line(rhs),
-            one_line(lhs),
-            one_line(rhs)
+            "a case where {} equals {} (with {})",
+            code_span(&one_line(argument)),
+            code_span(&one_line(rhs)),
+            code_span(&format!("{} <= {}", one_line(lhs), one_line(rhs)))
         )],
         observed: None,
         tests: vec![],
@@ -2408,9 +2542,9 @@ pub fn literal_set_gap_finding(
         survivors: vec![describe(site, Mutation::DropLiteralElem(elem_idx))],
         survivor_count: 1,
         add_tests: vec![format!(
-            "a case where `{}` matches `{}`",
-            one_line(argument),
-            one_line(elem)
+            "a case where {} matches {}",
+            code_span(&one_line(argument)),
+            code_span(&one_line(elem))
         )],
         observed: None,
         tests: vec![],
@@ -2426,8 +2560,8 @@ pub fn guard_gap_finding(file: &str, site: &Site, always: bool, verified: bool) 
         survivors: vec![describe(site, Mutation::Const(always))],
         survivor_count: 1,
         add_tests: vec![format!(
-            "a case where the guard `{}` is {}",
-            one_line(&site.text),
+            "a case where the guard {} is {}",
+            code_span(&one_line(&site.text)),
             !always
         )],
         observed: None,
@@ -2463,17 +2597,19 @@ pub fn arith_gap_finding(
     };
     let add = match (op, other) {
         (ArithOp::Add, ArithOp::Sub) | (ArithOp::Sub, ArithOp::Add) => {
-            format!("`{rhs}` other than 0")
+            format!("{} other than 0", code_span(&rhs))
         }
         (ArithOp::BitOr, ArithOp::BitXor) | (ArithOp::BitXor, ArithOp::BitOr) => format!(
-            "operands where `{lhs}` and `{rhs}` share at least one set bit (if their bits are disjoint by construction, `{}` and `{}` are equivalent)",
-            op.symbol(),
-            other.symbol()
+            "operands where {} and {} share at least one set bit (if their bits are disjoint by construction, {} and {} are equivalent)",
+            code_span(&lhs),
+            code_span(&rhs),
+            code_span(op.symbol()),
+            code_span(other.symbol())
         ),
         _ => format!(
-            "operands for which `{lhs} {}{eq} {rhs}` and `{lhs} {}{eq} {rhs}` differ",
-            op.symbol(),
-            other.symbol()
+            "operands for which {} and {} differ",
+            code_span(&format!("{lhs} {}{eq} {rhs}", op.symbol())),
+            code_span(&format!("{lhs} {}{eq} {rhs}", other.symbol()))
         ),
     };
     Some(Finding::InputGap {
@@ -2784,7 +2920,11 @@ fn sarif_run(report: &Report) -> serde_json::Value {
                 "UNTESTED CHANGE" => "untested-change",
                 _ => "survivor",
             };
-            let text = format!("`{}`: {}", at.code, finding_body(finding, false).join("; "));
+            let text = format!(
+                "{}: {}",
+                code_span(&at.code),
+                finding_body(finding, false).join("; ")
+            );
             sarif_result(
                 rule,
                 "warning",
@@ -2800,10 +2940,7 @@ fn sarif_run(report: &Report) -> serde_json::Value {
         results.push(sarif_result(
             "unstable-prediction",
             "error",
-            format!(
-                "`{}`: trace predicted a survivor, but the re-run failed (tests may not be deterministic)",
-                at.code
-            ),
+            format!("{}: trace predicted a survivor, but the re-run failed (tests may not be deterministic)", code_span(&at.code)),
             None,
             prefix,
             at,
@@ -2815,8 +2952,8 @@ fn sarif_run(report: &Report) -> serde_json::Value {
             "weakened-test",
             "warning",
             format!(
-                "`{}`: mutant in unchanged code now survives after test changes",
-                at.code
+                "{}: mutant in unchanged code now survives after test changes",
+                code_span(&at.code)
             ),
             None,
             prefix,
@@ -2830,8 +2967,8 @@ fn sarif_run(report: &Report) -> serde_json::Value {
                 "audit-disagreement",
                 "error",
                 format!(
-                    "`{}`: survived selective tests, but failed when audited against all tests",
-                    at.code
+                    "{}: survived selective tests, but failed when audited against all tests",
+                    code_span(&at.code)
                 ),
                 None,
                 prefix,
@@ -2844,8 +2981,11 @@ fn sarif_run(report: &Report) -> serde_json::Value {
                 "audit-disagreement",
                 "error",
                 format!(
-                    "`{}` ({}): {} as a probe, {} built from source",
-                    diff.at.code, diff.mutant, diff.as_probe, diff.built
+                    "{} ({}): {} as a probe, {} built from source",
+                    code_span(&diff.at.code),
+                    diff.mutant,
+                    diff.as_probe,
+                    diff.built
                 ),
                 None,
                 prefix,
@@ -2856,18 +2996,20 @@ fn sarif_run(report: &Report) -> serde_json::Value {
         for diff in &audit.trace_differences {
             let text = if diff.rerun_failed && diff.records == 0 {
                 format!(
-                    "audit trace re-run for `{}` did not pass (tests may not be deterministic)",
-                    diff.binary
+                    "audit trace re-run for {} did not pass (tests may not be deterministic)",
+                    code_span(&diff.binary)
                 )
             } else if diff.rerun_failed {
                 format!(
-                    "audit trace re-run for `{}` did not pass and differed in {} records",
-                    diff.binary, diff.records
+                    "audit trace re-run for {} did not pass and differed in {} records",
+                    code_span(&diff.binary),
+                    diff.records
                 )
             } else {
                 format!(
-                    "audit trace for `{}` differed between two runs ({} records)",
-                    diff.binary, diff.records
+                    "audit trace for {} differed between two runs ({} records)",
+                    code_span(&diff.binary),
+                    diff.records
                 )
             };
             results.push(serde_json::json!({
@@ -3069,13 +3211,20 @@ fn witness_lines(witness: &VerifiedWitness, sanitize: bool) -> Vec<String> {
         );
         return vec![
             format!(
-                "verified on `{call}` where `{test}` calls it{on}: original returned {orig}, mutant returned {mut_val}",
+                "verified on {} where {} calls it{on}: original returned {orig}, mutant returned {mut_val}",
+                code_span(&call),
+                code_span(&test)
             ),
-            format!("in `{test}`, compare the result of {of} with this value: `{assertion}`"),
+            format!(
+                "in {}, compare the result of {of} with this value: {}",
+                code_span(&test),
+                code_span(&assertion)
+            ),
         ];
     }
     let mut lines = vec![format!(
-        "verified on `{call}`: original returned {orig}, mutant returned {mut_val}",
+        "verified on {}: original returned {orig}, mutant returned {mut_val}",
+        code_span(&call)
     )];
     if let Some(killed) = witness.individually_killed {
         lines.push(format!(
@@ -3083,7 +3232,7 @@ fn witness_lines(witness: &VerifiedWitness, sanitize: bool) -> Vec<String> {
         ));
     }
     lines.extend(witness.guidance.iter().map(|s| clean(s)));
-    lines.push(format!("add a test with `{assertion}`"));
+    lines.push(format!("add a test with {}", code_span(&assertion)));
     lines
 }
 
@@ -3489,19 +3638,11 @@ pub fn render_text(report: &Report, show_unreached: bool) -> String {
         for binary in &audit.trace_differences {
             let name = sanitize_inline(&binary.binary);
             if binary.rerun_failed && binary.records == 0 {
-                out.push_str(&format!(
-                    "audit: recorded once more, `{name}` did not pass: its tests do not always do the same\n"
-                ));
+                out.push_str(&format!("audit: recorded once more, {} did not pass: its tests do not always do the same\n", code_span(&name)));
             } else if binary.rerun_failed {
-                out.push_str(&format!(
-                    "audit: recorded once more, `{name}` did not pass and differs in {} records: its tests do not always do the same\n",
-                    binary.records
-                ));
+                out.push_str(&format!("audit: recorded once more, {} did not pass and differs in {} records: its tests do not always do the same\n", code_span(&name), binary.records));
             } else {
-                out.push_str(&format!(
-                    "audit: recorded once more, `{name}` differs in {} records: its tests do not always do the same\n",
-                    binary.records
-                ));
+                out.push_str(&format!("audit: recorded once more, {} differs in {} records: its tests do not always do the same\n", code_span(&name), binary.records));
             }
         }
     }
@@ -3513,7 +3654,8 @@ pub fn render_text(report: &Report, show_unreached: bool) -> String {
     }
     let not_evaluated = report
         .mutants_not_evaluated
-        .saturating_sub(report.mutants_not_compiled);
+        .saturating_sub(report.mutants_not_compiled)
+        .saturating_sub(report.unevaluated_changes().count());
     if not_evaluated > 0 {
         if report.interrupted {
             out.push_str(&format!(
@@ -3538,6 +3680,21 @@ pub fn render_text(report: &Report, show_unreached: bool) -> String {
             "({} skipped entries with locations and reasons in --json)\n",
             report.skipped.len()
         ));
+    }
+    if report.unevaluated_changes().next().is_some() {
+        out.push_str(
+            "Changes not evaluated (the run cannot pass while they are not; --exclude-file leaves out a file that is not part of the build):\n",
+        );
+        for entry in report.unevaluated_changes() {
+            out.push_str(&format!(
+                "  {}: not evaluated",
+                sanitize_inline(&entry.at.file)
+            ));
+            if let Some(why) = &entry.diagnostic {
+                out.push_str(&format!(": {}", sanitize_inline(why)));
+            }
+            out.push('\n');
+        }
     }
     if report.survivor_breakdown.unreported() > 0 {
         let breakdown = &report.survivor_breakdown;
@@ -3739,18 +3896,29 @@ fn finding_counts(report: &Report) -> (usize, usize, usize) {
 /// Project text as a Markdown code span that it cannot leave: the span is delimited by
 /// a run of backticks one longer than any run in the text (CommonMark 6.1).
 fn md_code(text: &str) -> String {
-    let clean = sanitize_inline(text);
-    if clean.is_empty() {
+    code_span(&sanitize_inline(text))
+}
+
+/// `code` as a code span that holds it whole, in Markdown and to the eye in text: the
+/// fence is one backtick longer than the longest run of backticks inside, and a space
+/// pads the text where it starts or ends with a backtick (or with a space at both ends,
+/// which CommonMark would strip). Every producer that shows source text as code goes
+/// through this, so that a backtick in the source cannot end the span early.
+pub fn code_span(code: &str) -> String {
+    if code.is_empty() {
         // Two backticks with nothing between them are not a span, and would be left
         // free to pair with a later run.
         return "` `".to_string();
     }
-    let max_run = clean.split(|c| c != '`').map(str::len).max().unwrap_or(0);
+    let max_run = code.split(|c| c != '`').map(str::len).max().unwrap_or(0);
     let fence = "`".repeat(max_run + 1);
-    if clean.starts_with('`') || clean.ends_with('`') {
-        format!("{fence} {clean} {fence}")
+    let padded = code.starts_with('`')
+        || code.ends_with('`')
+        || (code.starts_with(' ') && code.ends_with(' ') && !code.chars().all(|c| c == ' '));
+    if padded {
+        format!("{fence} {code} {fence}")
     } else {
-        format!("{fence}{clean}{fence}")
+        format!("{fence}{code}{fence}")
     }
 }
 
@@ -3907,6 +4075,19 @@ fn render_markdown_impl(report: &Report, show_unreached: bool, compact: bool) ->
         }
     } else if report.evaluation == Some(Evaluation::NoMutantsExecuted) {
         out.push_str("> **No mutants executed**: see skipped entries or try `--source-only`.\n\n");
+    }
+    if report.mutants.is_none() && report.unevaluated_changes().next().is_some() {
+        out.push_str(
+            "> **Changes not evaluated**: the run cannot pass while they are not (`--exclude-file` leaves out a file that is not part of the build).\n\n",
+        );
+        for entry in report.unevaluated_changes() {
+            out.push_str(&format!("- {}: not evaluated", md_code(&entry.at.file)));
+            if let Some(why) = &entry.diagnostic {
+                out.push_str(&format!(": {}", md_text(why)));
+            }
+            out.push('\n');
+        }
+        out.push('\n');
     }
 
     if let Some(mutants) = &report.mutants {
@@ -4210,7 +4391,8 @@ fn render_markdown_impl(report: &Report, show_unreached: bool, compact: bool) ->
     }
     let not_evaluated = report
         .mutants_not_evaluated
-        .saturating_sub(report.mutants_not_compiled);
+        .saturating_sub(report.mutants_not_compiled)
+        .saturating_sub(report.unevaluated_changes().count());
     if not_evaluated > 0 {
         notes.push(if report.interrupted {
             format!("{not_evaluated} mutants not evaluated (interrupted before completion)")
@@ -4313,6 +4495,307 @@ mod tests {
     use super::*;
     use crate::instrument::discover;
 
+    /// The code spans of `text` as CommonMark reads them: a run of backticks opens a
+    /// span that the next run of the same length closes; a run that nothing closes is
+    /// text. Returns the contents of the spans and the text outside them.
+    fn read_code_spans(text: &str) -> (Vec<String>, String) {
+        let chars: Vec<char> = text.chars().collect();
+        let (mut spans, mut outside) = (vec![], String::new());
+        let mut i = 0;
+        while i < chars.len() {
+            if chars[i] != '`' {
+                outside.push(chars[i]);
+                i += 1;
+                continue;
+            }
+            let run = chars[i..].iter().take_while(|c| **c == '`').count();
+            let mut j = i + run;
+            let mut close = None;
+            while j < chars.len() {
+                if chars[j] == '`' {
+                    let len = chars[j..].iter().take_while(|c| **c == '`').count();
+                    if len == run {
+                        close = Some(j);
+                        break;
+                    }
+                    j += len;
+                } else {
+                    j += 1;
+                }
+            }
+            match close {
+                Some(end) => {
+                    let mut content: String = chars[i + run..end].iter().collect();
+                    if content.len() >= 2
+                        && content.starts_with(' ')
+                        && content.ends_with(' ')
+                        && !content.chars().all(|c| c == ' ')
+                    {
+                        content = content[1..content.len() - 1].to_string();
+                    }
+                    spans.push(content);
+                    i = end + run;
+                }
+                None => {
+                    outside.extend(&chars[i..i + run]);
+                    i += run;
+                }
+            }
+        }
+        (spans, outside)
+    }
+
+    #[test]
+    fn a_code_span_holds_its_text_whatever_backticks_it_has() {
+        for code in [
+            "a < b",
+            "s.contains(\"`\")",
+            "`",
+            "``",
+            "`a",
+            "a`",
+            "a``b```c",
+            " `a` ",
+            " a ",
+            "  ",
+            "",
+        ] {
+            let span = code_span(code);
+            let (spans, outside) = read_code_spans(&span);
+            assert_eq!(outside, "", "{code:?} as {span:?}");
+            assert_eq!(spans.len(), 1, "{code:?} as {span:?}");
+            // An empty text is shown as one space: two backticks alone are no span.
+            let expected = if code.is_empty() { " " } else { code };
+            assert_eq!(spans[0], expected, "{code:?} as {span:?}");
+        }
+        // Text without backticks is wrapped as before.
+        assert_eq!(code_span("age >= 19"), "`age >= 19`");
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn any_text_without_line_breaks_is_one_code_span(code in "[ `a<>\\[\\]_*\\\\|]{0,12}") {
+            let span = code_span(&code);
+            let (spans, outside) = read_code_spans(&span);
+            proptest::prop_assert_eq!(outside, "");
+            proptest::prop_assert_eq!(spans.len(), 1);
+            if !code.is_empty() {
+                proptest::prop_assert_eq!(&spans[0], &code);
+            }
+        }
+    }
+
+    /// Every mutant description and every line of a finding keeps source text inside
+    /// its code spans, whatever backticks the source has: nothing outside a span is a
+    /// backtick.
+    #[test]
+    fn source_text_with_backticks_stays_inside_its_code_spans() {
+        let src = r#"
+fn f(s: &str, t: &str, n: u32, m: u32, v: &[u32], x: f64, o: Option<u32>) -> bool {
+    let _ = s.contains("`");
+    let _ = s.contains("``a``");
+    let _ = s.starts_with("`");
+    let _ = s.replace("`", "``");
+    let _ = s.replacen("`", "x", 2);
+    let _ = s.trim_start_matches('`');
+    let _ = s.eq_ignore_ascii_case("`");
+    let _ = s == "`";
+    let _ = n.min("`".len() as u32);
+    let _ = n.clamp("`".len() as u32, m);
+    let _ = x.floor() > "`".len() as f64;
+    let _ = n.saturating_sub("`".len() as u32);
+    let _ = v.first() == Some(&("`".len() as u32));
+    let _ = v.iter().take("`".len());
+    let _ = v.iter().all(|e| *e > "`".len() as u32);
+    let _ = v.iter().position(|e| *e == "`".len() as u32);
+    let _ = (n as i32 - "`".len() as i32).abs();
+    let _ = n.to_be_bytes() == "`".len().to_be_bytes();
+    let _ = n.count_ones() > "`".len() as u32;
+    let _ = (0.."`".len()).contains(&(n as usize));
+    let _ = ["`", "``"].contains(&s);
+    let _ = -("`".len() as i32);
+    let _ = !s.is_empty() && t == "`";
+    let _ = s == "`" || t != "``";
+    let _ = n + "`".len() as u32;
+    let _ = n & "`".len() as u32;
+    let mut k = 0;
+    k += "`".len();
+    println!("`{}`", k);
+    match s {
+        "`" => return true,
+        _ => {}
+    }
+    for _ in 0..n {
+        if s == "`" {
+            break;
+        }
+    }
+    if "`".len() > n as usize {
+        return s.len() >= "``".len();
+    }
+    o.is_some() && "`" < s
+}
+
+fn g(s: &str) -> Option<&str> {
+    if s == "`" { None } else { Some("`") }
+}
+"#;
+        let sites = discover(src, 0).unwrap().sites;
+        assert!(sites.len() > 30, "{}", sites.len());
+        let mut mutations = vec![
+            Mutation::Const(true),
+            Mutation::Const(false),
+            Mutation::Negate,
+            Mutation::ShiftF(0.5),
+            Mutation::ShiftF(-0.5),
+            Mutation::Delete,
+            Mutation::LogicSwap,
+            Mutation::LogicDropRhs,
+            Mutation::LogicDropLhs,
+            Mutation::ArithSwap,
+            Mutation::ArithSwap2,
+            Mutation::DropNot,
+            Mutation::RangeEnd,
+            Mutation::MinMax,
+            Mutation::OtherEnd,
+            Mutation::StrContains,
+            Mutation::StrReplaceMultiplicity,
+            Mutation::ClampDropLower,
+            Mutation::ClampDropUpper,
+            Mutation::RoundAlt1,
+            Mutation::RoundAlt2,
+            Mutation::QuantifierSwap,
+            Mutation::SaturatingSwap,
+            Mutation::TrimAlt1,
+            Mutation::TrimAlt2,
+            Mutation::StrExactEq,
+            Mutation::DropAbs,
+            Mutation::IterLimitDrop,
+            Mutation::EndianSwap,
+            Mutation::BitCountSwap,
+            Mutation::LoopCtrlSwap,
+            Mutation::DropLiteralElem(0),
+            Mutation::DropLiteralElem(1),
+            Mutation::PositionSwap,
+        ];
+        mutations.extend(CmpOp::ALL.map(Mutation::Op));
+        mutations.extend([-2, -1, 1, 2].map(Mutation::Shift));
+        let check = |what: &str, text: &str| {
+            let (_, outside) = read_code_spans(text);
+            assert!(
+                !outside.contains('`'),
+                "{what}: a backtick outside the code spans of {text:?} (outside: {outside:?})"
+            );
+        };
+        let check_finding = |what: &str, finding: &Finding| {
+            for line in finding_body(finding, false) {
+                check(what, &line);
+            }
+            let (survivors, more): (&[String], Vec<&String>) = match finding {
+                Finding::InputGap {
+                    survivors,
+                    add_tests,
+                    observed,
+                    ..
+                } => (survivors, add_tests.iter().chain(observed).collect()),
+                Finding::AssertionGap { survivors, .. } => (survivors, vec![]),
+                Finding::Survivor {
+                    survivors, advice, ..
+                } => (survivors, advice.iter().collect()),
+            };
+            for line in survivors.iter().chain(more) {
+                check(what, line);
+            }
+        };
+        let mut findings = 0;
+        for site in &sites {
+            let what = format!("{:?} at {}:{}", site.kind, site.line, site.column);
+            for &m in &mutations {
+                check(&format!("{what} {m:?}"), &describe(site, m));
+            }
+            let file = "src/lib.rs";
+            let mut produced: Vec<Option<Finding>> = vec![
+                slice_end_gap_finding(file, site, true),
+                min_max_gap_finding(file, site, true),
+                str_affix_gap_finding(file, site, true),
+                str_replace_gap_finding(file, site, true),
+                saturating_gap_finding(file, site, true),
+                str_case_eq_gap_finding(file, site, true),
+                abs_gap_finding(file, site, true),
+                iter_limit_gap_finding(file, site, true),
+                endian_gap_finding(file, site, true),
+                bit_count_gap_finding(file, site, true),
+                range_contains_gap_finding(file, site, true),
+                return_gap_finding(file, site, true, true),
+                return_gap_finding(file, site, false, true),
+                literal_set_gap_finding(file, site, 0, true),
+                Some(guard_gap_finding(file, site, true, true)),
+            ];
+            for gap in [
+                LogicGap::Unreached,
+                LogicGap::RhsNeverDecides,
+                LogicGap::LhsNeverDecides,
+            ] {
+                produced.push(logic_gap_finding(file, site, gap, true));
+            }
+            for &m in &mutations {
+                produced.push(clamp_gap_finding(file, site, m, true));
+                produced.push(rounding_gap_finding(file, site, m, true));
+                produced.push(str_trim_gap_finding(file, site, m, true));
+                produced.push(arith_gap_finding(file, site, m, true));
+            }
+            let mut obs = Obs::of_d(-3);
+            obs.merge(&Obs::of_d(4));
+            for gap in [
+                InputGap::OneSided { always: true },
+                InputGap::Boundary {
+                    min_shift: -2,
+                    max_shift: 2,
+                    missing: vec![0, 1],
+                    same: (0, 0),
+                },
+                InputGap::EqualNeverObserved {
+                    flipped: CmpOp::Ge,
+                    float_gap: None,
+                    never_equal: false,
+                },
+            ] {
+                produced.push(input_gap_finding(file, site, &gap, &obs, true));
+            }
+            for finding in produced.into_iter().flatten() {
+                findings += 1;
+                check_finding(&what, &finding);
+            }
+        }
+        assert!(findings > 30, "{findings}");
+
+        // A witness: the call, the test and the assertion are source text.
+        let witness = VerifiedWitness {
+            call: "f(\"`\")".into(),
+            original: "1".into(),
+            mutant: "2".into(),
+            assertion: "assert_eq!(f(\"``\"), 1)".into(),
+            field: None,
+            guidance: None,
+            individually_killed: None,
+            in_test: None,
+            in_test_line: None,
+            in_test_column: None,
+        };
+        for line in witness_lines(&witness, false) {
+            check("witness", &line);
+        }
+        let in_test = VerifiedWitness {
+            in_test: Some("tests::`odd`".into()),
+            in_test_line: Some(3),
+            in_test_column: Some(9),
+            ..witness
+        };
+        for line in witness_lines(&in_test, false) {
+            check("witness in a test", &line);
+        }
+    }
+
     #[test]
     fn evaluation_distinguishes_no_sites_no_mutants_partial_and_completed_work() {
         let mut report = Report::default();
@@ -4361,7 +4844,7 @@ mod tests {
         let header = lines.next().expect("header");
         assert_eq!(
             header,
-            "sites\tmutants_run\tskipped_entries\tskipped_sites\tunparseable_source\tmutants_not_built\tmutants_not_evaluated\tunconfirmed_timeouts\tsource_only_timeout\thas_gaps\tsource_only"
+            "sites\tmutants_run\tskipped_entries\tskipped_sites\tunparseable_source\tmutants_not_built\tmutants_not_evaluated\tunconfirmed_timeouts\tsource_only_timeout\thas_gaps\tsource_only\tchange_not_evaluated"
         );
         let dummy = || Location {
             file: "src/lib.rs".into(),
@@ -4374,15 +4857,16 @@ mod tests {
         for line in lines.filter(|line| !line.trim().is_empty()) {
             rows += 1;
             let cols: Vec<&str> = line.split('\t').collect();
-            assert_eq!(cols.len(), 11, "row: {line}");
-            let skipped = if cols[4] == "true" {
+            assert_eq!(cols.len(), 12, "row: {line}");
+            let change_not_evaluated = cols[11] == "true";
+            let mut skipped = if cols[4] == "true" {
                 vec![SkippedSite::new(
                     dummy(),
                     (1, 2),
                     SkipReason::UnparseableSource,
                     Some("parse error".into()),
                 )]
-            } else if cols[2] == "nonempty" {
+            } else if cols[2] == "nonempty" && !change_not_evaluated {
                 vec![SkippedSite::new(
                     dummy(),
                     (1, 2),
@@ -4392,6 +4876,19 @@ mod tests {
             } else {
                 vec![]
             };
+            if change_not_evaluated {
+                skipped.push(SkippedSite::new(
+                    Location {
+                        file: "src/stray`[x](y).rs".into(),
+                        line: 1,
+                        column: 1,
+                        ..Location::default()
+                    },
+                    (1, 1),
+                    SkipReason::ChangeNotEvaluated,
+                    Some("no module declaration leads to it".into()),
+                ));
+            }
             let source_only_timeout = cols[8] == "true";
             let mut report = Report {
                 sites: usize::from(cols[0] == "nonzero"),
@@ -4433,6 +4930,7 @@ mod tests {
                         || cols[6] == "nonzero"
                         || cols[7] == "nonzero"
                         || source_only_timeout
+                        || change_not_evaluated
                     {
                         Some(Evaluation::Partial)
                     } else {
@@ -4442,6 +4940,34 @@ mod tests {
                 other => panic!("unexpected mutants_run value: {other}"),
             };
             assert_eq!(report.evaluation, expected, "row: {line}");
+            // A change that was not evaluated is named, in every format meant for people.
+            for (format, rendered) in [
+                ("text", render_text(&report, false)),
+                ("markdown", render_markdown(&report, false)),
+                ("markdown-summary", render_markdown_summary(&report, false)),
+            ] {
+                let named = match format {
+                    "text" => rendered.contains("src/stray`[x](y).rs"),
+                    _ => rendered.contains("``src/stray`[x](y).rs``"),
+                };
+                assert_eq!(
+                    named, change_not_evaluated,
+                    "row: {line}: {format}\n{rendered}"
+                );
+                assert_eq!(
+                    rendered.contains("not evaluated: no module declaration leads to it"),
+                    change_not_evaluated,
+                    "row: {line}: {format}\n{rendered}"
+                );
+                // The change is the one thing counted as not evaluated here, and it is
+                // not a mutant.
+                if change_not_evaluated {
+                    assert!(
+                        !rendered.contains("mutants not evaluated"),
+                        "row: {line}: {format}\n{rendered}"
+                    );
+                }
+            }
             assert!(report.counts_reconcile(), "row: {line}");
             let text = render_text(&report, false);
             assert_eq!(
@@ -4666,6 +5192,7 @@ mod tests {
         let gap = InputGap::EqualNeverObserved {
             flipped: CmpOp::Le,
             float_gap: None,
+            never_equal: false,
         };
         let Some(Finding::InputGap {
             survivors,
@@ -4714,6 +5241,7 @@ mod tests {
         let gap = InputGap::EqualNeverObserved {
             flipped: CmpOp::Ge,
             float_gap: obs.float_gap(),
+            never_equal: false,
         };
         let Some(Finding::InputGap {
             survivors,
@@ -4756,6 +5284,7 @@ mod tests {
             &InputGap::EqualNeverObserved {
                 flipped: CmpOp::Le,
                 float_gap: Some((-1.0, 2.0)),
+                never_equal: false,
             },
             &obs,
             false,
@@ -4787,6 +5316,7 @@ mod tests {
         let tiny = InputGap::EqualNeverObserved {
             flipped: CmpOp::Ge,
             float_gap: Some((-2e-300, 2e-300)),
+            never_equal: false,
         };
         let Some(Finding::InputGap { survivors, .. }) =
             input_gap_finding("f.rs", &big, &tiny, &obs, true)
@@ -4794,6 +5324,82 @@ mod tests {
             panic!()
         };
         assert_eq!(survivors, ["`x >= 1e300`"]);
+    }
+
+    /// Inside `if a != b` the operands are never equal: the finding names only the float
+    /// shifts, and asks for differences that can occur, not for equal operands.
+    #[test]
+    fn a_float_gap_of_operands_that_are_never_equal_asks_for_no_equal_operands() {
+        let mut obs = Obs::of_f(-2.0);
+        obs.merge(&Obs::of_f(2.0));
+        let gap = |never_equal| InputGap::EqualNeverObserved {
+            flipped: CmpOp::Ge,
+            float_gap: Some((-2.0, 2.0)),
+            never_equal,
+        };
+        let none = site_of("fn f(a: f64, b: f64) -> bool { a > b }");
+        let Some(Finding::InputGap {
+            survivors,
+            survivor_count,
+            add_tests,
+            ..
+        }) = input_gap_finding("f.rs", &none, &gap(true), &obs, true)
+        else {
+            panic!()
+        };
+        assert_eq!(survivors, ["`a > b + 1.0`", "`a > b - 1.0`"]);
+        assert_eq!(survivor_count, 2);
+        assert_eq!(
+            add_tests,
+            [
+                "`a` - `b` = 0.5 (the original gives true)",
+                "`a` - `b` = -0.5 (the original gives false)",
+            ]
+        );
+        // A literal: the value of the other operand.
+        let rhs = site_of("fn f(t: f64) -> bool { t > 30.5 }");
+        let Some(Finding::InputGap { add_tests, .. }) =
+            input_gap_finding("f.rs", &rhs, &gap(true), &obs, true)
+        else {
+            panic!()
+        };
+        assert_eq!(
+            add_tests,
+            [
+                "`t` = 31.0 (the original gives true)",
+                "`t` = 30.0 (the original gives false)",
+            ]
+        );
+        let lhs = site_of("fn f(t: f64) -> bool { 30.5 < t }");
+        let Some(Finding::InputGap { add_tests, .. }) =
+            input_gap_finding("f.rs", &lhs, &gap(true), &obs, true)
+        else {
+            panic!()
+        };
+        assert_eq!(
+            add_tests,
+            [
+                "`t` = 30.0 (the original gives false)",
+                "`t` = 31.0 (the original gives true)",
+            ]
+        );
+        // Without the mark, equal operands are what to ask for, as before.
+        let Some(Finding::InputGap { add_tests, .. }) =
+            input_gap_finding("f.rs", &none, &gap(false), &obs, true)
+        else {
+            panic!()
+        };
+        assert_eq!(
+            add_tests,
+            ["`a` equal to `b` (the original gives false, the mutant true)"]
+        );
+        // Nothing left that is a mutant: no finding.
+        let bare = InputGap::EqualNeverObserved {
+            flipped: CmpOp::Ge,
+            float_gap: None,
+            never_equal: true,
+        };
+        assert_eq!(input_gap_finding("f.rs", &none, &bare, &obs, true), None);
     }
 
     #[test]
@@ -5697,6 +6303,7 @@ mod tests {
             let gap = InputGap::EqualNeverObserved {
                 flipped: CmpOp::Ge,
                 float_gap: obs.float_gap(),
+                never_equal: false,
             };
             match input_gap_finding("f.rs", &site, &gap, &obs, true) {
                 Some(Finding::InputGap {
@@ -5748,6 +6355,7 @@ mod tests {
         let gap = InputGap::EqualNeverObserved {
             flipped: CmpOp::Ge,
             float_gap: obs.float_gap(),
+            never_equal: false,
         };
         let Some(Finding::InputGap { observed, .. }) =
             input_gap_finding("f.rs", &site, &gap, &obs, true)

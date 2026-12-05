@@ -361,8 +361,8 @@ pub fn resolve_findings<'a>(
     }
 
     bail!(
-        "no finding matching `{}` ({} finding(s) in report)",
-        report::sanitize_inline(query),
+        "no finding matching {} ({} finding(s) in report)",
+        report::code_span(&report::sanitize_inline(query)),
         findings.len()
     )
 }
@@ -378,8 +378,8 @@ pub fn resolve_finding<'a>(
 
 fn ambiguous_error(query: &str, matches: &[&ExplainedFinding]) -> anyhow::Error {
     let mut msg = format!(
-        "ambiguous selector `{}` matched {} findings:\n",
-        report::sanitize_inline(query),
+        "ambiguous selector {} matched {} findings:\n",
+        report::code_span(&report::sanitize_inline(query)),
         matches.len()
     );
     for item in matches.iter().take(10) {
@@ -515,8 +515,8 @@ pub fn render_explanation_text(finding: &ExplainedFinding) -> String {
             .and_then(Value::as_str)
             .unwrap_or("");
         out.push_str(&format!(
-            "  witness: `{}` (original: {}, mutant: {})\n",
-            report::sanitize_inline(call),
+            "  witness: {} (original: {}, mutant: {})\n",
+            report::code_span(&report::sanitize_inline(call)),
             report::sanitize_inline(orig),
             report::sanitize_inline(mutant)
         ));
@@ -710,8 +710,8 @@ pub fn write_todo_stubs(path: &Path, reports: &[Report]) -> Result<usize> {
     };
     if fs::symlink_metadata(path).is_ok() {
         bail!(
-            "refusing to overwrite existing path `{}` (choose a new file path for --emit-todos)",
-            path.display()
+            "refusing to overwrite existing path {} (choose a new file path for --emit-todos)",
+            report::code_span(&path.display().to_string())
         );
     }
     let mut file = OpenOptions::new()
@@ -752,6 +752,40 @@ fn sanitize_ident(path: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn source_text_with_a_backtick_stays_in_its_code_span() {
+        let finding = ExplainedFinding {
+            package: Arc::from("p"),
+            raw: serde_json::json!({
+                "kind": "assertion_gap",
+                "file": "src/lib.rs",
+                "line": 1,
+                "column": 1,
+                "code": "x",
+                "id": "assertion_gap|src/lib.rs|f|x|0",
+                "witness": {
+                    "call": "f(\"`\")",
+                    "original": "1",
+                    "mutant": "2",
+                    "assertion": "assert_eq!(f(\"`\"), 1)",
+                },
+            }),
+        };
+        let text = render_explanation_text(&finding);
+        assert!(
+            text.contains("  witness: ``f(\"`\")`` (original: 1, mutant: 2)\n"),
+            "{text}"
+        );
+        let message = format!(
+            "{:#}",
+            resolve_findings(std::slice::from_ref(&finding), "no`such").unwrap_err()
+        );
+        assert!(
+            message.contains("no finding matching ``no`such``"),
+            "{message}"
+        );
+    }
 
     #[test]
     fn resolve_findings_normalizes_windows_and_posix_path_separators() {

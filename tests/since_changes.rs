@@ -370,7 +370,13 @@ fn a_module_declared_through_a_macro_is_analysed_and_a_file_nothing_leads_to_is_
     }
     let run = tmt(&dir, &["--json", "--quiet", "--rebuild", "--since", "HEAD"]);
     let rebuilt = report(&run);
-    assert_eq!(run.code, 2, "{rebuilt:#}\n{}", run.stderr);
+    // `src/stray.rs` is still a change that nothing evaluated: the gaps are reported,
+    // and the run cannot pass.
+    assert_eq!(run.code, 3, "{rebuilt:#}\n{}", run.stderr);
+    assert_eq!(
+        rebuilt["gate"]["reason"], "unevaluated_changes",
+        "{rebuilt:#}"
+    );
     let undone: Vec<&Value> = rebuilt["findings"]
         .as_array()
         .unwrap()

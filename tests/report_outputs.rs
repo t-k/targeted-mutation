@@ -363,3 +363,214 @@ fn a_jsonl_failure_is_reported_on_stderr_as_well_as_in_the_record() {
     );
     let _ = fs::remove_dir_all(&dir);
 }
+
+fn git(dir: &Path, args: &[&str]) {
+    let out = std::process::Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "git {args:?}: {}", text(&out.stderr));
+}
+
+/// A tight boundary that every mutant of breaks a test.
+const TIGHT: &str = "pub fn limit(n: u32) -> bool {
+    n > 3
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn edges() {
+        assert!(super::limit(4));
+        assert!(!super::limit(3));
+    }
+}
+";
+
+#[test]
+fn a_change_that_was_not_evaluated_keeps_the_run_from_passing() {
+    let dir = scratch("unevaluated-change");
+    package(&dir, "unevaluated-change", TIGHT);
+    write(&dir.join(".gitignore"), "target/\nCargo.lock\nwork/\n");
+    // A file of the package that no module declaration leads to.
+    write(
+        &dir.join("src/stray`x.rs"),
+        "pub fn stray() -> u32 {\n    1\n}\n",
+    );
+    git(&dir, &["init", "-q"]);
+    git(&dir, &["add", "-A"]);
+    git(
+        &dir,
+        &[
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.com",
+            "commit",
+            "-q",
+            "-m",
+            "base",
+        ],
+    );
+    // Both change: the one that is analysed has every mutant killed and its change
+    // undone fails a test; the other is analysed by nothing.
+    write(
+        &dir.join("src/lib.rs"),
+        &TIGHT
+            .replace("n > 3", "n > 4")
+            .replace("limit(4)", "limit(5)")
+            .replace("limit(3)", "limit(4)"),
+    );
+    write(
+        &dir.join("src/stray`x.rs"),
+        "pub fn stray() -> u32 {\n    2\n}\n",
+    );
+
+    let base = [".", "--quiet", "--work-dir", "work", "--since", "HEAD"];
+    let run = |extra: &[&str]| {
+        let mut args = base.to_vec();
+        args.extend_from_slice(extra);
+        let out = tmt_in(&dir, &args);
+        let (stdout, stderr) = (text(&out.stdout), text(&out.stderr));
+        assert_eq!(
+            out.status.code(),
+            Some(3),
+            "{extra:?}: stdout: {stdout}\nstderr: {stderr}"
+        );
+        stdout
+    };
+
+    let single: serde_json::Value = serde_json::from_str(&run(&["--format", "json"])).unwrap();
+    assert!(
+        single["findings"].as_array().unwrap().is_empty(),
+        "{single:#}"
+    );
+    assert!(single["mutants_killed"].as_u64().unwrap() > 0, "{single:#}");
+    assert_eq!(
+        single["gate"]["reason"], "unevaluated_changes",
+        "{single:#}"
+    );
+    assert_eq!(single["gate"]["exit_code"], 3, "{single:#}");
+    assert_eq!(single["evaluation"], "partial", "{single:#}");
+
+    let stdout = run(&["--format", "text"]);
+    assert!(
+        stdout.contains("src/stray`x.rs: not evaluated"),
+        "text: {stdout}"
+    );
+    for format in ["markdown", "markdown-summary"] {
+        let stdout = run(&["--format", format]);
+        assert!(
+            stdout.contains("- ``src/stray`x.rs``: not evaluated"),
+            "{format}: {stdout}"
+        );
+    }
+
+    let workspace: serde_json::Value =
+        serde_json::from_str(&run(&["--workspace", "--format", "json"])).unwrap();
+    assert_eq!(
+        workspace["packages"][0]["gate"]["reason"], "unevaluated_changes",
+        "{workspace:#}"
+    );
+    let jsonl = run(&["--workspace", "--format", "jsonl"]);
+    let record: serde_json::Value = serde_json::from_str(jsonl.lines().next().unwrap()).unwrap();
+    assert_eq!(
+        record["report"]["gate"]["reason"], "unevaluated_changes",
+        "{record:#}"
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// Whether process `pid` is still there.
+#[cfg(unix)]
+fn alive(pid: &str) -> bool {
+    std::process::Command::new("kill")
+        .args(["-0", pid])
+        .stderr(std::process::Stdio::null())
+        .status()
+        .unwrap()
+        .success()
+}
+
+#[cfg(unix)]
+#[test]
+fn a_signal_stops_the_package_section_check_and_the_cargo_it_started() {
+    use std::os::unix::fs::PermissionsExt as _;
+    use std::time::{Duration, Instant};
+    for (signal, code) in [("TERM", 143), ("HUP", 129), ("QUIT", 131), ("INT", 130)] {
+        let dir = scratch("metadata-signal");
+        package(&dir, "my-crate", TIGHT);
+        write(
+            &dir.join("tmt.toml"),
+            "[package.my-crate]\nrebuild = true\n",
+        );
+        // A `cargo` that never answers, as one stuck on a lock or a network mount.
+        let bin_dir = dir.join("bin");
+        let pid_file = dir.join("cargo.pid");
+        write(
+            &bin_dir.join("cargo"),
+            &format!(
+                "#!/bin/sh\necho $$ > {:?}.tmp && mv {:?}.tmp {:?}\nexec sleep 60\n",
+                pid_file, pid_file, pid_file
+            ),
+        );
+        fs::set_permissions(bin_dir.join("cargo"), fs::Permissions::from_mode(0o755)).unwrap();
+        let path = format!(
+            "{}:{}",
+            bin_dir.display(),
+            std::env::var("PATH").unwrap_or_default()
+        );
+        let mut child = common::fixture_command(bin())
+            .current_dir(&dir)
+            .args([".", "--quiet", "--work-dir", "work"])
+            .env("PATH", path)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let started = Instant::now();
+        while !pid_file.exists() {
+            assert!(
+                started.elapsed() < Duration::from_secs(30),
+                "{signal}: cargo metadata was never started"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let cargo_pid = fs::read_to_string(&pid_file).unwrap().trim().to_string();
+        let status = std::process::Command::new("kill")
+            .args([format!("-{signal}"), child.id().to_string()])
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let signalled = Instant::now();
+        let exit = loop {
+            if let Some(exit) = child.try_wait().unwrap() {
+                break exit;
+            }
+            if signalled.elapsed() > Duration::from_secs(20) {
+                let _ = child.kill();
+                let _ = std::process::Command::new("kill")
+                    .args(["-KILL", &cargo_pid])
+                    .status();
+                panic!("{signal}: cargo tmt kept waiting for cargo metadata");
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        assert_eq!(exit.code(), Some(code), "{signal}");
+        // The `cargo` it started was stopped with it, not left behind.
+        let gone = Instant::now();
+        while alive(&cargo_pid) {
+            if gone.elapsed() > Duration::from_secs(10) {
+                let _ = std::process::Command::new("kill")
+                    .args(["-KILL", &cargo_pid])
+                    .status();
+                panic!("{signal}: cargo metadata ({cargo_pid}) was left running");
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(!dir.join("work").exists(), "{signal}: the run had started");
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

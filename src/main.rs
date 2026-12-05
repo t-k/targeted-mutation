@@ -34,7 +34,8 @@ Exit codes:
   0  No gaps found
   1  Analysis or CLI error (invalid arguments or baseline tests failed)
   2  Test gaps, unstable predictions, or audit discrepancies found
-  3  Incomplete evaluation (unconfirmed timeouts, no mutants executed, or source-only timeout/unevaluated)
+  3  Incomplete evaluation (unconfirmed timeouts, no mutants executed, source-only timeout/unevaluated,
+     or a file changed since --since REV that was not evaluated)
 
 Config file:
   Auto-discovered from the target directory upward to the nearest workspace root
@@ -1032,8 +1033,15 @@ fn main() -> ExitCode {
         }
     };
     // A `[package.<name>]` section that names no package would be a run with defaults.
-    if let Some(cfg) = loaded.as_ref().filter(|cfg| !cfg.file.package.is_empty())
-        && let Some(workspace) = config::workspace_packages(&target_dir)
+    let workspace = match loaded.as_ref().filter(|cfg| !cfg.file.package.is_empty()) {
+        Some(_) => match config::workspace_packages(&target_dir) {
+            Ok(workspace) => workspace,
+            Err(_) => return exit_interrupted(false),
+        },
+        None => None,
+    };
+    if let Some(cfg) = loaded.as_ref()
+        && let Some(workspace) = workspace
     {
         match cfg.check_package_sections(&workspace) {
             Ok(warnings) => {
@@ -1294,6 +1302,23 @@ fn incomplete_source_run(result: &report::Report) -> bool {
             && (result.mutants_timed_out > 0 || result.mutants_not_evaluated > 0))
 }
 
+/// Under `--since`, a changed file that no analysis accounts for: the run said nothing
+/// about it, so it cannot pass, whatever became of the rest. (`--list` evaluates nothing
+/// and names such files among its skipped entries without failing.)
+fn has_unevaluated_changes(result: &report::Report) -> bool {
+    result.mutants.is_none()
+        && result
+            .skipped
+            .iter()
+            .any(|entry| entry.reason == report::SkipReason::ChangeNotEvaluated)
+}
+
+/// A run whose evaluation is missing something that keeps it from passing, even when
+/// another member of a workspace has gaps: it exits `3`.
+fn incomplete_run(result: &report::Report) -> bool {
+    incomplete_source_run(result) || has_unevaluated_changes(result)
+}
+
 fn report_exit_with_reason(
     result: &report::Report,
     ignore_likely_equivalent: bool,
@@ -1302,6 +1327,8 @@ fn report_exit_with_reason(
         (targeted_mutation::interrupt::exit_code(), "interrupted")
     } else if incomplete_source_run(result) {
         (3, "incomplete_evaluation")
+    } else if has_unevaluated_changes(result) {
+        (3, "unevaluated_changes")
     } else if result.has_gaps_with_options(ignore_likely_equivalent) {
         (2, "gaps_found")
     } else if result.evaluation == Some(report::Evaluation::NoMutantsExecuted) {
@@ -1338,11 +1365,11 @@ fn check_destinations(
     cwd: &std::path::Path,
 ) -> Result<()> {
     if let (Some(todos), Some(json)) = (emit_todos, json_out)
-        && cwd.join(todos) == cwd.join(json)
+        && destination_identity(todos, cwd) == destination_identity(json, cwd)
     {
         bail!(
-            "--emit-todos and --json-out name the same file `{}`",
-            todos.display()
+            "--emit-todos and --json-out name the same file {}",
+            report::code_span(&todos.display().to_string())
         );
     }
     if let Some(path) = emit_todos {
@@ -1352,6 +1379,23 @@ fn check_destinations(
         check_destination("--json-out", path, cwd, true)?;
     }
     Ok(())
+}
+
+/// What a destination path names, for telling whether two of them are one file: its
+/// directory, canonical (through `..`, `.` and symlinks), and its file name. Where the
+/// directory cannot be resolved (it does not exist), the path as given; the check of
+/// the directory then refuses it anyway.
+fn destination_identity(path: &std::path::Path, cwd: &std::path::Path) -> std::path::PathBuf {
+    let full = cwd.join(path);
+    let (Some(parent), Some(name)) = (full.parent(), full.file_name()) else {
+        return full;
+    };
+    let parent = if parent.as_os_str().is_empty() {
+        std::path::Path::new(".")
+    } else {
+        parent
+    };
+    std::fs::canonicalize(parent).map_or(full.clone(), |dir| dir.join(name))
 }
 
 fn check_destination(
@@ -1365,8 +1409,8 @@ fn check_destination(
     if let Ok(meta) = std::fs::symlink_metadata(&full) {
         if !may_overwrite {
             bail!(
-                "refusing to overwrite existing path `{}` (choose a new file path for {flag})",
-                path.display()
+                "refusing to overwrite existing path {} (choose a new file path for {flag})",
+                report::code_span(&path.display().to_string())
             );
         }
         if meta.file_type().is_symlink() {
@@ -1411,6 +1455,19 @@ fn check_destination(
             parent.display()
         ),
     }
+    try_directory(flag, path, &parent, |probe| std::fs::remove_file(probe))
+}
+
+/// Tries that a file can be created in `parent`, with a file that is removed again. A
+/// file that cannot be removed (a directory where files can be added but not deleted)
+/// is an error that names it, so that it is not left behind unseen.
+fn try_directory(
+    flag: &str,
+    path: &std::path::Path,
+    parent: &std::path::Path,
+    remove: impl FnOnce(&std::path::Path) -> std::io::Result<()>,
+) -> Result<()> {
+    use anyhow::Context as _;
     static PROBES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     let probe = parent.join(format!(
         ".tmt-write-check-{}-{}",
@@ -1428,22 +1485,91 @@ fn check_destination(
                 parent.display()
             )
         })?;
-    let _ = std::fs::remove_file(&probe);
-    Ok(())
+    remove(&probe).with_context(|| {
+        format!(
+            "{flag} {}: could not remove the file {} that tried the directory; remove it, and give a directory where files can be deleted",
+            path.display(),
+            probe.display()
+        )
+    })
 }
+
+/// `O_NOFOLLOW` where its value is known: opening a symlink then fails, in the same
+/// call that creates or truncates the file.
+#[cfg(any(
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "freebsd",
+    target_os = "netbsd",
+    target_os = "openbsd",
+    target_os = "dragonfly"
+))]
+const O_NOFOLLOW: i32 = 0x0100;
+#[cfg(all(
+    target_os = "linux",
+    any(
+        target_arch = "x86_64",
+        target_arch = "x86",
+        target_arch = "riscv64",
+        target_arch = "loongarch64",
+        target_arch = "s390x"
+    )
+))]
+const O_NOFOLLOW: i32 = 0o400000;
+#[cfg(all(
+    target_os = "linux",
+    any(
+        target_arch = "aarch64",
+        target_arch = "arm",
+        target_arch = "powerpc64"
+    )
+))]
+const O_NOFOLLOW: i32 = 0o100000;
+#[cfg(not(any(
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "freebsd",
+    target_os = "netbsd",
+    target_os = "openbsd",
+    target_os = "dragonfly",
+    all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "x86", target_arch = "aarch64")
+    )
+)))]
+const O_NOFOLLOW: i32 = 0;
 
 fn write_json_out(path: &std::path::Path, value: &serde_json::Value) -> Result<()> {
     use anyhow::Context as _;
-    if let Ok(meta) = std::fs::symlink_metadata(path)
-        && meta.file_type().is_symlink()
-    {
+    use std::io::Write as _;
+    let symlink =
+        || std::fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_symlink());
+    // Where the flag is not known, the check before opening is what there is.
+    if O_NOFOLLOW == 0 && symlink() {
         anyhow::bail!(
             "refusing to write --json-out through symlink {}",
             path.display()
         );
     }
     let rendered = serde_json::to_string_pretty(value).context("serialising JSON report")?;
-    std::fs::write(path, format!("{rendered}\n"))
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::custom_flags(&mut options, O_NOFOLLOW);
+    let mut file = match options.open(path) {
+        Ok(file) => file,
+        // The open refused to follow it: a symlink, put there before or after the check
+        // at the start of the run.
+        Err(_) if symlink() => anyhow::bail!(
+            "refusing to write --json-out through symlink {}",
+            path.display()
+        ),
+        Err(err) => {
+            return Err(err).with_context(|| format!("writing --json-out {}", path.display()));
+        }
+    };
+    file.write_all(format!("{rendered}\n").as_bytes())
+        .and_then(|()| file.flush())
         .with_context(|| format!("writing --json-out {}", path.display()))
 }
 
@@ -1543,15 +1669,7 @@ fn stream_reports(
                 if result.mutants.is_none() {
                     result.record_gate(ignore_le, code, reason);
                 }
-                let priority = if incomplete_source_run(&result) {
-                    3
-                } else {
-                    match code {
-                        2 => 2,
-                        3 => 1,
-                        _ => 0,
-                    }
-                };
+                let rank = member_rank(&result, code);
                 let mut record = serde_json::json!({
                     "schema_version": report::SCHEMA_VERSION,
                     "package": result.package,
@@ -1560,7 +1678,7 @@ fn stream_reports(
                 if emit_todos.is_some() || json_out.is_some() {
                     collected.push(result);
                 }
-                (record, (priority, code))
+                (record, rank)
             }
             Err(err) => {
                 if targeted_mutation::interrupt::is_interrupted()
@@ -1832,9 +1950,20 @@ fn show_workspace(
             .unwrap_or(default_ignore_likely_equivalent);
         report_exit(report, ignore_le)
     };
-    ExitCode::from(if has_errors {
+    ExitCode::from(workspace_exit(has_errors, &reports, exit_for))
+}
+
+/// The exit code of a workspace run from its members' reports: a member that failed
+/// outright, then a member whose evaluation cannot pass (see [`incomplete_run`]), then
+/// gaps, then a member that ran nothing.
+fn workspace_exit(
+    has_errors: bool,
+    reports: &[report::Report],
+    exit_for: impl Fn(&report::Report) -> u8,
+) -> u8 {
+    if has_errors {
         1
-    } else if reports.iter().any(incomplete_source_run) {
+    } else if reports.iter().any(incomplete_run) {
         3
     } else if reports.iter().any(|report| exit_for(report) == 2) {
         2
@@ -1842,7 +1971,22 @@ fn show_workspace(
         3
     } else {
         0
-    })
+    }
+}
+
+/// How a member's outcome ranks in a JSONL stream, whose exit code is the code of the
+/// highest-ranked member: the same order as [`workspace_exit`].
+fn member_rank(result: &report::Report, code: u8) -> (u8, u8) {
+    let priority = if incomplete_run(result) {
+        3
+    } else {
+        match code {
+            2 => 2,
+            3 => 1,
+            _ => 0,
+        }
+    };
+    (priority, code)
 }
 
 /// The arguments as they were meant. Cargo starts `cargo tmt --json` as
@@ -2198,8 +2342,9 @@ mod tests {
         };
         for line in lines.filter(|line| !line.trim().is_empty()) {
             let cols: Vec<&str> = line.split('\t').collect();
-            assert_eq!(cols.len(), 11, "row: {line}");
-            let skipped = if cols[4] == "true" {
+            assert_eq!(cols.len(), 12, "row: {line}");
+            let change_not_evaluated = cols[11] == "true";
+            let mut skipped = if cols[4] == "true" {
                 vec![report::SkippedSite {
                     at: dummy(),
                     end_line: 1,
@@ -2207,7 +2352,7 @@ mod tests {
                     reason: report::SkipReason::UnparseableSource,
                     diagnostic: Some("parse error".into()),
                 }]
-            } else if cols[2] == "nonempty" {
+            } else if cols[2] == "nonempty" && !change_not_evaluated {
                 vec![report::SkippedSite {
                     at: dummy(),
                     end_line: 1,
@@ -2218,6 +2363,15 @@ mod tests {
             } else {
                 vec![]
             };
+            if change_not_evaluated {
+                skipped.push(report::SkippedSite {
+                    at: dummy(),
+                    end_line: 1,
+                    end_column: 1,
+                    reason: report::SkipReason::ChangeNotEvaluated,
+                    diagnostic: Some("no module declaration leads to it".into()),
+                });
+            }
             let source_only_timeout = cols[8] == "true";
             let mut rep = report::Report {
                 sites: usize::from(cols[0] == "nonzero"),
@@ -2274,15 +2428,55 @@ mod tests {
             let expected = if cols[7] == "nonzero"
                 || (cols[10] == "true" && (source_only_timeout || cols[6] == "nonzero"))
             {
-                3
+                (3, "incomplete_evaluation")
+            } else if change_not_evaluated {
+                // Whatever else the run found: a change it did not evaluate keeps it
+                // from passing.
+                (3, "unevaluated_changes")
             } else if cols[9] == "true" {
-                2
+                (2, "gaps_found")
             } else if rep.evaluation == Some(report::Evaluation::NoMutantsExecuted) {
-                3
+                (3, "no_mutants_executed")
             } else {
-                0
+                (0, "ok")
             };
-            assert_eq!(report_exit(&rep, false), expected, "row: {line}");
+            assert_eq!(
+                report_exit_with_reason(&rep, false),
+                expected,
+                "row: {line}"
+            );
+            // A workspace or JSONL run that has this report among its members ends the
+            // same way, whatever the other members did.
+            let clean = report::Report {
+                mutants_run: 1,
+                mutants_killed: 1,
+                ..report::Report::default()
+            };
+            let with_gaps = report::Report {
+                mutants_run: 1,
+                mutants_survived: 1,
+                unstable: vec![dummy()],
+                ..report::Report::default()
+            };
+            let blocks = matches!(expected.1, "incomplete_evaluation" | "unevaluated_changes");
+            for (others, alone) in [
+                (&clean, expected.0),
+                (&with_gaps, if blocks { 3 } else { 2 }),
+            ] {
+                let members = [others.clone(), rep.clone()];
+                assert_eq!(
+                    workspace_exit(false, &members, |r| report_exit(r, false)),
+                    alone,
+                    "row: {line}"
+                );
+                let streamed = members
+                    .iter()
+                    .map(|r| member_rank(r, report_exit(r, false)))
+                    .max()
+                    .unwrap()
+                    .1;
+                assert_eq!(streamed, alone, "row: {line}");
+            }
         }
     }
 
@@ -2656,6 +2850,127 @@ mod tests {
         assert!(message.contains("name the same file"), "{message}");
         assert!(check_destinations(None, None, &dir).is_ok());
         assert!(std::fs::read_dir(&dir).unwrap().next().is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Two spellings of one file are one file: through `..`, `.`, a symlinked directory,
+    /// or an absolute path, whichever flag is given which.
+    #[test]
+    fn one_file_spelt_two_ways_cannot_be_both_destinations() {
+        use std::path::Path;
+        let dir =
+            std::env::temp_dir().join(format!("tmt-aliased-destination-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        std::fs::create_dir_all(dir.join("real")).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(dir.join("real"), dir.join("link")).unwrap();
+        let absolute = dir.join("out");
+        let mut pairs: Vec<(&Path, &Path)> = vec![
+            (Path::new("sub/../out"), Path::new("out")),
+            (Path::new("./out"), Path::new("out")),
+            (Path::new("sub/./../out"), Path::new("./out")),
+            (absolute.as_path(), Path::new("out")),
+        ];
+        if cfg!(unix) {
+            pairs.push((Path::new("link/out"), Path::new("real/out")));
+            pairs.push((Path::new("link/../real/out"), Path::new("real/out")));
+        }
+        for (one, other) in pairs {
+            for (todos, json) in [(one, other), (other, one)] {
+                let outcome = check_destinations(Some(todos), Some(json), &dir);
+                let message = format!("{:#}", outcome.expect_err(&format!("{todos:?} {json:?}")));
+                assert!(
+                    message.contains("name the same file"),
+                    "{todos:?} {json:?}: {message}"
+                );
+            }
+        }
+        // Different files in one directory, reached through a symlink or not, are fine.
+        assert!(
+            check_destinations(Some(Path::new("sub/../a")), Some(Path::new("b")), &dir).is_ok()
+        );
+        #[cfg(unix)]
+        assert!(
+            check_destinations(Some(Path::new("link/a")), Some(Path::new("real/b")), &dir).is_ok()
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The file that tries a directory is removed again, or the run is refused, naming
+    /// the file that is left.
+    #[test]
+    fn a_probe_that_cannot_be_removed_is_an_error_naming_it() {
+        let dir = std::env::temp_dir().join(format!("tmt-probe-kept-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = std::path::Path::new("out.json");
+        let refused = |_: &std::path::Path| Err(std::io::Error::other("not permitted"));
+        let message = format!(
+            "{:#}",
+            try_directory("--json-out", path, &dir, refused).unwrap_err()
+        );
+        let left: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect();
+        assert_eq!(left.len(), 1, "{left:?}");
+        assert!(left[0].starts_with(".tmt-write-check-"), "{left:?}");
+        assert!(
+            message.contains("--json-out out.json")
+                && message.contains(&left[0])
+                && message.contains("not permitted"),
+            "{message}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // A directory where files can be created but not removed (append-only).
+        #[cfg(target_os = "macos")]
+        {
+            let dir = std::env::temp_dir().join(format!("tmt-probe-append-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let chflags = |flag: &str| {
+                std::process::Command::new("chflags")
+                    .arg(flag)
+                    .arg(&dir)
+                    .status()
+                    .is_ok_and(|status| status.success())
+            };
+            if chflags("uappnd") {
+                let outcome = check_destinations(None, Some(path), &dir);
+                chflags("nouappnd");
+                let message = format!("{:#}", outcome.unwrap_err());
+                assert!(message.contains(".tmt-write-check-"), "{message}");
+            }
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// The JSON file is opened without following a symlink, in the same call that
+    /// creates or truncates it: nothing is checked first and then opened.
+    #[cfg(unix)]
+    #[test]
+    fn json_out_is_never_written_through_a_symlink() {
+        let dir = std::env::temp_dir().join(format!("tmt-json-out-link-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("elsewhere.txt");
+        std::fs::write(&target, "kept").unwrap();
+        let link = dir.join("out.json");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let value = serde_json::json!({"a": 1});
+        let message = format!("{:#}", write_json_out(&link, &value).unwrap_err());
+        assert!(message.contains("through symlink"), "{message}");
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "kept");
+        // A plain file is created, then replaced.
+        let plain = dir.join("plain.json");
+        write_json_out(&plain, &value).unwrap();
+        write_json_out(&plain, &serde_json::json!({"b": 2})).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&plain).unwrap(),
+            "{\n  \"b\": 2\n}\n"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

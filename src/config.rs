@@ -168,9 +168,12 @@ pub struct WorkspacePackages {
     pub names: Vec<String>,
 }
 
-/// Asks Cargo for the members of the workspace that `dir` is in. `None` where Cargo
+/// Asks Cargo for the members of the workspace that `dir` is in. `Ok(None)` where Cargo
 /// cannot say (no manifest, a manifest it rejects): the run itself reports that.
-pub fn workspace_packages(dir: &Path) -> Option<WorkspacePackages> {
+///
+/// Cargo runs the way the driver runs it, in a process group of its own that a signal
+/// to `cargo tmt` stops; the error is then [`crate::interrupt::Interrupted`].
+pub fn workspace_packages(dir: &Path) -> anyhow::Result<Option<WorkspacePackages>> {
     #[derive(Deserialize)]
     struct Package {
         name: String,
@@ -180,21 +183,26 @@ pub fn workspace_packages(dir: &Path) -> Option<WorkspacePackages> {
         packages: Vec<Package>,
         workspace_root: PathBuf,
     }
-    let output = std::process::Command::new("cargo")
+    let mut command = std::process::Command::new("cargo");
+    command
         .args(["metadata", "--no-deps", "--format-version", "1"])
-        .current_dir(dir)
-        .stdin(std::process::Stdio::null())
-        .output()
-        .ok()?;
+        .current_dir(dir);
+    let output = match crate::driver::output_interruptible(&mut command) {
+        Ok(output) => output,
+        Err(err) if crate::interrupt::is_interrupted_err(&err) => return Err(err),
+        Err(_) => return Ok(None),
+    };
     if !output.status.success() {
-        return None;
+        return Ok(None);
     }
-    let metadata: Metadata = serde_json::from_slice(&output.stdout).ok()?;
+    let Ok(metadata) = serde_json::from_slice::<Metadata>(&output.stdout) else {
+        return Ok(None);
+    };
     let mut names: Vec<String> = metadata.packages.into_iter().map(|p| p.name).collect();
     names.sort();
     names.dedup();
     let root = fs::canonicalize(&metadata.workspace_root).unwrap_or(metadata.workspace_root);
-    Some(WorkspacePackages { root, names })
+    Ok(Some(WorkspacePackages { root, names }))
 }
 
 /// Cargo treats `-` and `_` alike in many places and people type either; case is the
@@ -728,14 +736,20 @@ impl Settings {
         if let Some(fixtures) = &self.copy_output_fixture {
             for spec in fixtures {
                 Fixture::from_str(spec).with_context(|| {
-                    format!("{context}: invalid `copy_output_fixture` entry `{spec}`")
+                    format!(
+                        "{context}: invalid `copy_output_fixture` entry {}",
+                        crate::report::code_span(spec)
+                    )
                 })?;
             }
         }
         if let Some(externals) = &self.stage_external {
             for spec in externals {
                 StageExternal::from_str(spec).with_context(|| {
-                    format!("{context}: invalid `stage_external` entry `{spec}`")
+                    format!(
+                        "{context}: invalid `stage_external` entry {}",
+                        crate::report::code_span(spec)
+                    )
                 })?;
             }
         }
@@ -1427,13 +1441,15 @@ mod tests {
             write(&ws.join("crates").join(name).join("src/lib.rs"), "");
         }
         // From a member, the whole workspace is known.
-        let found = workspace_packages(&ws.join("crates/other")).expect("cargo metadata");
+        let found = workspace_packages(&ws.join("crates/other"))
+            .unwrap()
+            .expect("cargo metadata");
         assert_eq!(found.names, ["my-crate", "other"]);
         assert_eq!(found.root, fs::canonicalize(&ws).unwrap());
         // Where Cargo has nothing to say, the check is left to the run itself.
         let empty = root.join("empty");
         fs::create_dir_all(&empty).unwrap();
-        assert!(workspace_packages(&empty).is_none());
+        assert!(workspace_packages(&empty).unwrap().is_none());
         let _ = fs::remove_dir_all(&root);
     }
 
