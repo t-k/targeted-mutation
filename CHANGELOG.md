@@ -26,7 +26,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Mutant builds are bounded**:
   - With `--rebuild` or `--source-only`, a mutant build is stopped after ten times the longest build of the crate seen so far (at least two minutes) and counted as timed out. A mutated loop in a procedural macro could make the compiler, and the campaign, run forever.
 - **Code of a global allocator is mutated by building**:
-  - Bodies of `unsafe impl GlobalAlloc` get no runtime probes; their mutants are built from source with `--rebuild`, like other sites that cannot be probed.
+  - Bodies of the crate's global allocator get no runtime probes; their mutants are built from source with `--rebuild`, like other sites that cannot be probed. The allocator is recognised as `unsafe impl GlobalAlloc` by any path (`std::alloc::GlobalAlloc`, `core::alloc::GlobalAlloc`), under a name it is imported as (`use std::alloc::GlobalAlloc as Alloc`), and as any `unsafe impl` for the type of a `#[global_allocator]` static in the same file.
 - **The library target is not a supported API**:
   - The `targeted-mutation` library exists for the `cargo-tmt` binary and its tests; its modules are hidden from the documentation and exempt from SemVer. The supported interfaces are the command line, `tmt.toml` and the JSON/JSONL/SARIF output.
 - **Supported platforms are stated**:
@@ -62,7 +62,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **`iN::MIN.abs()` under non-default profiles**:
   - Whether `MIN.abs()` differs from its mutant was decided by `debug_assertions` as a proxy for overflow checks; with `overflow-checks = true` and `debug-assertions = false` a killable mutant could be planned as surviving. It is now counted as differing in every profile.
 - **`!=` guards on types whose equality and order disagree**:
-  - A boundary gap inside `if a != b { .. a < b .. }` was dropped as unreachable for any operand type. It is now dropped only for primitive operands, where `!=` and the order agree.
+  - A boundary gap inside `if a != b { .. a < b .. }` was dropped as unreachable for any operand type. It is now dropped only for primitive operands, where `!=` and the order agree. A primitive's name that the file gives to a type of its own (`type f64 = Release;`, `use model::Release as u32;`, a struct, enum, union or trait of that name, or a type parameter `fn f<u32: Ord>`) no longer counts as primitive. For floats only the operator with the other treatment of "equal" is no mutant: the gap between the differences the tests gave is still reported.
 - **`--write-baseline` left a lock file in the source tree**:
   - `.<name>.tmt-lock` was created beside the baseline and never removed. On Unix the baseline's directory is locked instead, and no file is left.
 - **The published crate's tests did not compile**:

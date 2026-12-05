@@ -54,6 +54,7 @@ Combinatorial covering arrays generated from PICT models (with mandatory seed ro
 | `since_changes.pict` | 2-way | Where a change lies (plain module, macro-declared module, include, submodule, untracked) × inherited git environment × diff configuration under `--since` (`tests/since_changes.rs`) |
 | `abs_overflow.pict` | 3-way | `iN::MIN.abs()` and its mutant by integer width, value class, overflow checks and debug assertions (`tests/runtime_process.rs`) |
 | `unequal_guard.pict` | 3-way | Which operand types let a `!=` guard drop the equal case of an inner comparison (`instrument::tests`) |
+| `prim_shadowing.pict` | 2-way | Primitive type names that a file gives to its own types, seen by a `!=` guard (`instrument::tests`) |
 | `source_rebuild.pict` | 2-way | Whether a source mutant's build compiled it: timestamp granularity, clock steps, previous file content and cargo's fresh flag (`driver::tests`) |
 
 ```sh
