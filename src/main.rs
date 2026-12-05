@@ -109,8 +109,8 @@ struct ExplainCli {
     #[arg(long, value_name = "FILE")]
     from: Option<PathBuf>,
 
-    /// Output format (default: text).
-    #[arg(long, value_enum, default_value_t = ExplainFormat::Text)]
+    /// Output format.
+    #[arg(long, value_enum, value_name = "FORMAT", default_value_t = ExplainFormat::Text)]
     format: ExplainFormat,
 }
 
