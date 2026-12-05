@@ -899,3 +899,50 @@ fn a_test_module_edited_after_the_diff_is_not_put_back_as_the_earlier_tests() {
     assert_ne!(run.code, 0, "{json:#}");
     fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn packages_that_share_a_root_include_from_their_own_manifest_directory() {
+    let dir = scratch("since-shared-root");
+    repository(&dir);
+    fs::write(
+        dir.join("Cargo.toml"),
+        "[workspace]\nmembers = [\"a\", \"b\"]\nresolver = \"2\"\n",
+    )
+    .unwrap();
+    fs::write(dir.join(".gitignore"), "target/\nCargo.lock\n").unwrap();
+    fs::create_dir_all(dir.join("shared")).unwrap();
+    fs::write(
+        dir.join("shared/lib.rs"),
+        "include!(concat!(env!(\"CARGO_MANIFEST_DIR\"), \"/src/rules.rs\"));\n",
+    )
+    .unwrap();
+    for name in ["a", "b"] {
+        fs::create_dir_all(dir.join(name).join("src")).unwrap();
+        fs::write(
+            dir.join(name).join("Cargo.toml"),
+            format!(
+                "[package]\nname = \"shared-{name}\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\
+                 [lib]\npath = \"../shared/lib.rs\"\n"
+            ),
+        )
+        .unwrap();
+        fs::write(dir.join(name).join("src/rules.rs"), UNCHANGED).unwrap();
+    }
+    commit_all(&dir, "base");
+    // The second package's own rules change: cargo includes them only into its library.
+    fs::write(dir.join("b/src/rules.rs"), CHANGED).unwrap();
+
+    let run = tmt(
+        &dir,
+        &[
+            "-p", "shared-b", "--list", "--json", "--quiet", "--since", "HEAD",
+        ],
+    );
+    assert_eq!(run.code, 0, "{}", run.stderr);
+    let (lines, not_evaluated) = listed(&report(&run), "src/rules.rs");
+    assert!(not_evaluated.is_empty(), "{not_evaluated:?}");
+    // The function that changed, and nothing else.
+    assert!(lines.contains(&2), "{lines:?}");
+    assert!(lines.iter().all(|line| *line <= 3), "{lines:?}");
+    fs::remove_dir_all(dir).unwrap();
+}

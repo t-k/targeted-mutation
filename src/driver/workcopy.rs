@@ -1116,7 +1116,8 @@ pub(super) fn workspace_source_files(
     copy: &Path,
     original: impl FnMut(&Path) -> Result<Option<String>>,
 ) -> Result<HashSet<PathBuf>> {
-    let mut roots: BTreeMap<PathBuf, (bool, Option<PathBuf>)> = BTreeMap::new();
+    // A root shared by packages is a root of each, with its own `CARGO_MANIFEST_DIR`.
+    let mut roots: BTreeMap<(PathBuf, Option<PathBuf>), bool> = BTreeMap::new();
     for owner in &metadata.packages {
         let manifest_dir = owner
             .manifest_path
@@ -1126,17 +1127,15 @@ pub(super) fn workspace_source_files(
             if let Ok(path) = in_copy(&target.src_path)
                 && path.is_file()
             {
-                let root = roots
-                    .entry(path)
-                    .or_insert_with(|| (false, manifest_dir.clone()));
-                root.0 |= owner.name == package && target.is_production();
+                let root = roots.entry((path, manifest_dir.clone())).or_insert(false);
+                *root |= owner.name == package && target.is_production();
             }
         }
     }
     known_outside_production(
         roots
             .into_iter()
-            .map(|(root, (production, manifest_dir))| (root, production, manifest_dir)),
+            .map(|((root, manifest_dir), production)| (root, production, manifest_dir)),
         copy,
         original,
     )

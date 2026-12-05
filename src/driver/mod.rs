@@ -953,17 +953,17 @@ fn run_package_inner(
             if let Ok(path) = in_copy(&target.src_path)
                 && path.is_file()
             {
-                let selected = roots
-                    .entry(path)
-                    .or_insert_with(|| (false, manifest_dir.clone()));
-                selected.0 |= production;
+                // A root shared by packages is a root of each, with its own
+                // `CARGO_MANIFEST_DIR`.
+                let selected = roots.entry((path, manifest_dir.clone())).or_insert(false);
+                *selected |= production;
             }
         }
     }
     let paths = source_graph_of_targets(
         roots
             .into_iter()
-            .map(|(root, (production, manifest_dir))| (root, production, manifest_dir)),
+            .map(|((root, manifest_dir), production)| (root, production, manifest_dir)),
         &copy,
         |path| state.original(path, &workspace),
     )?;
@@ -1018,7 +1018,7 @@ fn run_package_inner(
             since.statuses.clone(),
             since.untracked.clone(),
         );
-        let mut curr_ws_roots: BTreeMap<PathBuf, (bool, bool, Option<PathBuf>)> = BTreeMap::new();
+        let mut curr_ws_roots: BTreeMap<(PathBuf, Option<PathBuf>), (bool, bool)> = BTreeMap::new();
         for owner in &metadata.packages {
             let pkg_copy_dir = owner.manifest_path.parent().and_then(|d| in_copy(d).ok());
             for target in &owner.targets {
@@ -1028,8 +1028,8 @@ fn run_package_inner(
                     && path.is_file()
                 {
                     let entry = curr_ws_roots
-                        .entry(path)
-                        .or_insert_with(|| (false, false, pkg_copy_dir.clone()));
+                        .entry((path, pkg_copy_dir.clone()))
+                        .or_insert((false, false));
                     entry.0 |= prod;
                     entry.1 |= non_test;
                 }
@@ -1044,7 +1044,7 @@ fn run_package_inner(
         let curr_ws_graph = source_graph_with_non_test(
             curr_ws_roots
                 .iter()
-                .map(|(p, (prod, non_test, mdir))| (p.clone(), *prod, *non_test, mdir.clone())),
+                .map(|((p, mdir), (prod, non_test))| (p.clone(), *prod, *non_test, mdir.clone())),
             &copy,
             |p| p.is_file(),
             |path| state.original(path, &workspace),
