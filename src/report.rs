@@ -1973,12 +1973,15 @@ pub fn input_gap_finding(
             }
             if *never_equal {
                 // Equal operands cannot occur here: ask for the differences, other than
-                // zero, that tell each float shift apart (half the shift).
+                // zero, that tell each float shift apart (half the shift, or the shift
+                // itself where half rounds away).
                 let add: Vec<String> = gap
                     .survivors()
                     .into_iter()
                     .filter_map(|m| match m {
-                        Mutation::ShiftF(s) if moves(s) => Some(s / 2.0),
+                        Mutation::ShiftF(s) if moves(s) => float_gap.and_then(|range| {
+                            crate::plan::float_shift_witness(*op, s, range, true)
+                        }),
                         _ => None,
                     })
                     .map(|d| {
@@ -5497,6 +5500,34 @@ fn g(s: &str) -> Option<&str> {
             never_equal: true,
         };
         assert_eq!(input_gap_finding("f.rs", &none, &bare, &obs, true), None);
+        // On the smallest floats half a shift rounds to zero: the difference asked for
+        // is the shift itself then, never zero, which the guard rules out.
+        let tiny = f64::from_bits(2);
+        let mut obs = Obs::of_f(-tiny);
+        obs.merge(&Obs::of_f(tiny));
+        let subnormal = InputGap::EqualNeverObserved {
+            flipped: CmpOp::Ge,
+            float_gap: Some((-tiny, tiny)),
+            never_equal: true,
+        };
+        let Some(Finding::InputGap {
+            survivor_count,
+            add_tests,
+            ..
+        }) = input_gap_finding("f.rs", &none, &subnormal, &obs, true)
+        else {
+            panic!("a shift of the least float is a mutant here")
+        };
+        assert_eq!(add_tests.len() as u128, survivor_count, "{add_tests:?}");
+        for asked in &add_tests {
+            let value = asked
+                .split(" = ")
+                .nth(1)
+                .and_then(|rest| rest.split(' ').next())
+                .expect(asked);
+            let d: f64 = value.parse().expect(asked);
+            assert!(d != 0.0 && -tiny < d && d < tiny, "{asked}");
+        }
     }
 
     #[test]
