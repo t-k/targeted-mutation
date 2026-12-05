@@ -2034,7 +2034,7 @@ fn run_package_inner(
     }
     let mut rounds = 0;
     let mut newly_disabled = HashSet::new();
-    let build = loop {
+    let (build, baseline_build) = loop {
         for file in &mut files {
             let suffix = if file.path == root_file {
                 root_suffix.as_str()
@@ -2054,7 +2054,9 @@ fn run_package_inner(
         } else {
             "rebuilding without the sites that failed to compile"
         });
+        let build_started = Instant::now();
         let output = cargo_build()?;
+        let build_elapsed = build_started.elapsed();
         let names: Vec<&str> = test_packages.iter().map(|p| p.name.as_str()).collect();
         let build = parse_build_output(&String::from_utf8_lossy(&output.stdout), &names);
         if output.status.success() {
@@ -2079,7 +2081,7 @@ fn run_package_inner(
                     .collect();
                 let _ = repair_cache::save(&work, fingerprint, &cached_entries);
             }
-            break build;
+            break (build, build_elapsed);
         }
         let diagnostics = || {
             [
@@ -2868,6 +2870,23 @@ fn run_package_inner(
             Err(other) => return Err(other),
         },
     };
+    let baseline_test: Duration = session
+        .binaries
+        .iter()
+        .fold(Duration::ZERO, |acc, b| acc.saturating_add(b.baseline));
+    let probe_work = |batch: &[Job], binaries: &[TestBinary]| -> Duration {
+        batch.iter().fold(Duration::ZERO, |acc, job| {
+            let job_time = job.tests.iter().fold(Duration::ZERO, |sum, (bin, _)| {
+                sum.saturating_add(binaries.get(*bin).map_or(Duration::ZERO, |b| b.baseline))
+            });
+            acc.saturating_add(job_time)
+        })
+    };
+    let source_work = |count: usize| -> Duration {
+        baseline_build
+            .saturating_add(baseline_test)
+            .saturating_mul(u32::try_from(count).unwrap_or(u32::MAX))
+    };
 
     // 6. Plan every site, run the mutants, and put the findings together.
     for file in &files {
@@ -3451,11 +3470,17 @@ fn run_package_inner(
     let mut beyond_slots: Vec<Option<JobResult>> = vec![None; beyond_order.len()];
 
     if beyond_order.is_empty() {
-        session.note(&format!(
-            "running {} mutants on {} thread(s)",
+        if let Some(msg) = progress::format_initial_estimate(
+            options.progress,
+            "mutant(s)",
             jobs.len(),
-            options.jobs.max(1)
-        ));
+            options.jobs,
+            baseline_build,
+            baseline_test,
+            probe_work(&jobs, &session.binaries),
+        ) {
+            session.note(&msg);
+        }
         let probe_checkpoint = probe_phase("probe", &jobs)?;
         results = session.run_jobs(&jobs, options.jobs, "mutants", probe_checkpoint.as_ref())?;
         if crate::interrupt::is_interrupted() {
@@ -3480,6 +3505,17 @@ fn run_package_inner(
                     tests: jobs[j].tests.clone(),
                 })
                 .collect();
+            if let Some(msg) = progress::format_initial_estimate(
+                options.progress,
+                "scoped mutant(s)",
+                scoped_jobs.len(),
+                options.jobs,
+                baseline_build,
+                baseline_test,
+                probe_work(&scoped_jobs, &session.binaries),
+            ) {
+                session.note(&msg);
+            }
             let scoped_cp = probe_phase("probe", &scoped_jobs)?;
             let scoped_results = session.run_jobs(
                 &scoped_jobs,
@@ -3505,6 +3541,17 @@ fn run_package_inner(
                     tests: jobs[j].tests.clone(),
                 })
                 .collect();
+            if let Some(msg) = progress::format_initial_estimate(
+                options.progress,
+                "unchanged mutant(s)",
+                beyond_jobs.len(),
+                options.jobs,
+                baseline_build,
+                baseline_test,
+                probe_work(&beyond_jobs, &session.binaries),
+            ) {
+                session.note(&msg);
+            }
             let beyond_cp = probe_phase("probe_beyond", &beyond_jobs)?;
 
             if !can_preserve_binaries {
@@ -4384,10 +4431,17 @@ fn run_package_inner(
         } else {
             None
         };
-        session.note(&format!(
-            "building {} mutants one by one (code a probe cannot be put in, or to compare with the probe)",
-            built.len()
-        ));
+        if let Some(msg) = progress::format_initial_estimate(
+            options.progress,
+            "source mutant(s)",
+            built.len(),
+            1,
+            baseline_build,
+            baseline_test,
+            source_work(built.len()),
+        ) {
+            session.note(&msg);
+        }
         let instrumented = |file: &SourceFile, text: &str, suffix: &str| {
             if file.path == root_file {
                 format!("{text}{suffix}")
@@ -5240,6 +5294,17 @@ fn run_package_inner(
             let mut survivors = vec![];
             let mut claimed = BTreeSet::new();
             let mut witness_loop_interrupted = false;
+            if let Some(msg) = progress::format_initial_estimate(
+                options.progress,
+                "source witness mutant(s)",
+                witness_candidates.len(),
+                1,
+                baseline_build,
+                baseline_test,
+                source_work(witness_candidates.len()),
+            ) {
+                session.note(&msg);
+            }
             progress::track(
                 options.progress,
                 "source witness mutants",

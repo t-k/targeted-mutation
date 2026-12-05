@@ -1,0 +1,9 @@
+Mode	Mutants	Jobs	BaselineBuild	BaselineTest	Quiet
+probe	many	one	seconds	seconds	false
+probe	one	four	subsec	seconds	false
+probe	few	zero	seconds	subsec	false
+probe	zero	one	seconds	seconds	false
+probe	many	four	seconds	seconds	true
+source_rebuild	few	one	seconds	seconds	false
+source_rebuild	many	one	minutes	minutes	false
+probe	one	one	zero	subsec	false

@@ -4,6 +4,67 @@ use std::time::{Duration, Instant};
 
 const UPDATE_INTERVAL: Duration = Duration::from_secs(5);
 
+/// Formats a measured baseline duration compactly (`0.0s`, `2.5s`, `12s`, `1m30s`, `1h5m`).
+pub(crate) fn format_measured_duration(duration: Duration) -> String {
+    let secs = duration.as_secs_f64();
+    if secs < 9.95 {
+        return format!("{secs:.1}s");
+    }
+    let rounded = secs.round() as u64;
+    if rounded < 60 {
+        format!("{rounded}s")
+    } else if rounded < 3600 {
+        format!("{}m{}s", rounded / 60, rounded % 60)
+    } else {
+        format!("{}h{}m", rounded / 3600, (rounded % 3600) / 60)
+    }
+}
+
+/// Formats an approximate ETA duration (`0s`, `<1s`, `12s`, `1m30s`, `1h5m`).
+pub(crate) fn format_approx_duration(duration: Duration) -> String {
+    if duration.is_zero() {
+        return "0s".to_string();
+    }
+    let rounded = duration.as_secs_f64().round() as u64;
+    if rounded == 0 {
+        "<1s".to_string()
+    } else if rounded < 60 {
+        format!("{rounded}s")
+    } else if rounded < 3600 {
+        format!("{}m{}s", rounded / 60, rounded % 60)
+    } else {
+        format!("{}h{}m", rounded / 3600, (rounded % 3600) / 60)
+    }
+}
+
+/// Formats the initial evaluation estimate emitted before running a batch of mutants.
+///
+/// `total_work` is the estimated aggregate serial work across all `total` mutants
+/// (for probe evaluation, the sum of per-job test durations; for source rebuilds,
+/// `total * (baseline_build + baseline_test)`).
+/// Returns `None` when progress reporting is disabled or `total == 0`.
+pub(crate) fn format_initial_estimate(
+    enabled: bool,
+    label: &str,
+    total: usize,
+    jobs: usize,
+    baseline_build: Duration,
+    baseline_test: Duration,
+    total_work: Duration,
+) -> Option<String> {
+    if !enabled || total == 0 {
+        return None;
+    }
+    let effective_jobs = jobs.max(1).min(total);
+    let est = total_work.div_f64(effective_jobs as f64);
+    Some(format!(
+        "evaluating {total} {label} (jobs={effective_jobs}, baseline build={}, test={}, est. ~{})...",
+        format_measured_duration(baseline_build),
+        format_measured_duration(baseline_test),
+        format_approx_duration(est),
+    ))
+}
+
 fn format_eta(completed: usize, cached: usize, total: usize, elapsed: Duration) -> String {
     let executed = completed.saturating_sub(cached);
     if executed == 0 || completed >= total {
@@ -279,5 +340,132 @@ mod tests {
             format_eta(1, 0, 100, Duration::from_secs(60)),
             ", ~1h39m remaining"
         );
+    }
+
+    #[test]
+    fn duration_formatters_handle_rounding_boundaries() {
+        assert_eq!(format_measured_duration(Duration::ZERO), "0.0s");
+        assert_eq!(format_measured_duration(Duration::from_millis(350)), "0.3s");
+        assert_eq!(
+            format_measured_duration(Duration::from_millis(9_940)),
+            "9.9s"
+        );
+        assert_eq!(
+            format_measured_duration(Duration::from_millis(9_950)),
+            "10s"
+        );
+        assert_eq!(
+            format_measured_duration(Duration::from_millis(59_499)),
+            "59s"
+        );
+        assert_eq!(
+            format_measured_duration(Duration::from_millis(59_500)),
+            "1m0s"
+        );
+        assert_eq!(
+            format_measured_duration(Duration::from_millis(3_599_499)),
+            "59m59s"
+        );
+        assert_eq!(
+            format_measured_duration(Duration::from_millis(3_599_500)),
+            "1h0m"
+        );
+        assert_eq!(format_measured_duration(Duration::from_secs(3925)), "1h5m");
+
+        assert_eq!(format_approx_duration(Duration::ZERO), "0s");
+        assert_eq!(format_approx_duration(Duration::from_millis(1)), "<1s");
+        assert_eq!(format_approx_duration(Duration::from_millis(499)), "<1s");
+        assert_eq!(format_approx_duration(Duration::from_millis(500)), "1s");
+        assert_eq!(format_approx_duration(Duration::from_millis(59_499)), "59s");
+        assert_eq!(
+            format_approx_duration(Duration::from_millis(59_500)),
+            "1m0s"
+        );
+        assert_eq!(
+            format_approx_duration(Duration::from_millis(3_599_499)),
+            "59m59s"
+        );
+        assert_eq!(
+            format_approx_duration(Duration::from_millis(3_599_500)),
+            "1h0m"
+        );
+        assert_eq!(format_approx_duration(Duration::from_secs(3925)), "1h5m");
+    }
+
+    #[test]
+    fn initial_estimate_pict_matrix() {
+        let table = include_str!("../tests/data/initial_eta.pict.tsv");
+        let parse_duration = |tag: &str| match tag {
+            "zero" => Duration::ZERO,
+            "subsec" => Duration::from_millis(250),
+            "seconds" => Duration::from_secs(12),
+            "minutes" => Duration::from_secs(95),
+            other => panic!("unexpected duration tag: {other}"),
+        };
+        let mut rows = 0usize;
+        for line in table.lines().skip(1).filter(|l| !l.trim().is_empty()) {
+            let cols: Vec<&str> = line.split('\t').collect();
+            let [mode, mutants_tag, jobs_tag, build_tag, test_tag, quiet_tag] = cols.as_slice()
+            else {
+                panic!("unexpected PICT row: {line}");
+            };
+            rows += 1;
+            let total = match *mutants_tag {
+                "zero" => 0,
+                "one" => 1,
+                "few" => 3,
+                "many" => 20,
+                other => panic!("unexpected mutants tag: {other}"),
+            };
+            let jobs = match *jobs_tag {
+                "zero" => 0,
+                "one" => 1,
+                "four" => 4,
+                other => panic!("unexpected jobs tag: {other}"),
+            };
+            let baseline_build = parse_duration(build_tag);
+            let baseline_test = parse_duration(test_tag);
+            let enabled = match *quiet_tag {
+                "false" => true,
+                "true" => false,
+                other => panic!("unexpected quiet tag: {other}"),
+            };
+            let (label, per_mutant) = match *mode {
+                "probe" => ("mutant(s)", baseline_test),
+                "source_rebuild" => (
+                    "source mutant(s)",
+                    baseline_build.saturating_add(baseline_test),
+                ),
+                other => panic!("unexpected mode tag: {other}"),
+            };
+            let total_work = per_mutant.saturating_mul(total as u32);
+            let actual = format_initial_estimate(
+                enabled,
+                label,
+                total,
+                jobs,
+                baseline_build,
+                baseline_test,
+                total_work,
+            );
+            if !enabled || total == 0 {
+                assert_eq!(actual, None, "row {rows}: {line}");
+                continue;
+            }
+            let effective_jobs = jobs.max(1).min(total);
+            let expected_est = total_work.div_f64(effective_jobs as f64);
+            let expected = format!(
+                "evaluating {total} {label} (jobs={effective_jobs}, baseline build={}, test={}, est. ~{})...",
+                format_measured_duration(baseline_build),
+                format_measured_duration(baseline_test),
+                format_approx_duration(expected_est),
+            );
+            assert_eq!(
+                actual.as_deref(),
+                Some(expected.as_str()),
+                "row {rows}: {line}"
+            );
+        }
+        assert!(rows >= 20, "expected full PICT matrix, got {rows} rows");
     }
 }

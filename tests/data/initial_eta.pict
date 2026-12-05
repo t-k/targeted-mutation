@@ -1,0 +1,6 @@
+Mode: probe, source_rebuild
+Mutants: zero, one, few, many
+Jobs: zero, one, four
+BaselineBuild: zero, subsec, seconds, minutes
+BaselineTest: zero, subsec, seconds, minutes
+Quiet: false, true
