@@ -909,10 +909,18 @@ pub fn within_reach(
 /// primitive numbers, `bool` and `char`. For a type that defines them itself the two may
 /// disagree, and this must not be asked.
 ///
-/// `a > b` and `a >= b` answer alike then, and so do `a < b` and `a <= b`: the operator
-/// with the other treatment of "equal" is no mutant, and equal operands are no input to
-/// ask for. A threshold moved further is one, where a difference other than zero lies
-/// between the differences the tests gave.
+/// `a > b` and `a >= b` answer alike then, and so do `a < b` and `a <= b`, for every
+/// relation but "equal" (no order included): the operator with the other treatment of
+/// "equal" is no mutant, and equal operands are no input to ask for. A threshold moved
+/// further is one, where a difference other than zero lies between the differences the
+/// tests gave.
+///
+/// What is dropped: of an integer boundary gap, the shifts that no difference other than
+/// zero tells apart (a difference other than zero is at least one); and a gap that names
+/// only the operator with the other treatment of "equal". A gap of floats that names a
+/// float shift is kept whole: any difference between those the tests gave can be made,
+/// and the float shifts there are mutants (the gap then also names that operator, which
+/// is no mutant).
 pub fn never_equal(gap: InputGap, op: CmpOp, obs: &Obs) -> Option<InputGap> {
     const EQUAL: u8 = 0b0010;
     // The tests saw equal operands: whatever was read from the source does not hold.
@@ -920,11 +928,10 @@ pub fn never_equal(gap: InputGap, op: CmpOp, obs: &Obs) -> Option<InputGap> {
         return Some(gap);
     }
     match gap {
-        InputGap::EqualNeverObserved { flipped, .. }
-            if op.truth_mask() ^ flipped.truth_mask() == EQUAL =>
-        {
-            None
-        }
+        InputGap::EqualNeverObserved {
+            flipped,
+            float_gap: None,
+        } if op.truth_mask() ^ flipped.truth_mask() == EQUAL => None,
         gap @ InputGap::Boundary { .. } => boundary_among(gap, op, obs, Among::NotZero, 0, true),
         other => Some(other),
     }
@@ -2957,11 +2964,6 @@ mod tests {
             }
             assert_ne!(op.eval_rel(Rel::Equal), flipped.eval_rel(Rel::Equal));
             assert_eq!(never_equal(gap, op, &unvalued), None);
-            let mut floats = Obs::of_f(-2.5);
-            floats.merge(&Obs::of_f(0.5));
-            let gap = plan_cmp(op, &floats, None).gap.unwrap();
-            assert!(matches!(gap, InputGap::EqualNeverObserved { .. }));
-            assert_eq!(never_equal(gap, op, &floats), None);
             // The tests gave equal operands after all: what was read from the source
             // does not hold, and nothing is dropped on its word.
             let obs = obs_of(&[-3, 0, 3]);
@@ -2974,6 +2976,73 @@ mod tests {
             let gap = plan_cmp(op, &obs, None).gap.unwrap();
             assert_eq!(never_equal(gap.clone(), op, &obs), Some(gap));
         }
+    }
+
+    /// Floats that are never equal still have every difference between those the tests
+    /// gave: "a difference other than zero is at least one" holds for integers only. A
+    /// threshold moved by a float (`ShiftF`) inside the gap is a mutant there, and the
+    /// gap that names it is kept.
+    #[test]
+    fn floats_that_are_never_equal_keep_the_differences_between_those_given() {
+        // As the runtime applies `ShiftF(s)`: the operator on the difference less `s`.
+        let eval_f = |op: CmpOp, d: f64| {
+            op.eval_rel(match d.partial_cmp(&0.0) {
+                Some(std::cmp::Ordering::Less) => Rel::Less,
+                Some(std::cmp::Ordering::Equal) => Rel::Equal,
+                Some(std::cmp::Ordering::Greater) => Rel::Greater,
+                None => Rel::Unordered,
+            })
+        };
+        for op in ORDERINGS {
+            for (below, above) in [(-2.0, 2.0), (-2.5, 0.5), (-0.25, 8.0), (-1e-3, 1e-3)] {
+                let mut obs = Obs::of_f(below);
+                obs.merge(&Obs::of_f(above));
+                let ctx = format!("{op:?} given {below}, {above}");
+                let gap = plan_cmp(op, &obs, None).gap.expect(&ctx);
+                assert!(
+                    matches!(
+                        gap,
+                        InputGap::EqualNeverObserved {
+                            float_gap: Some(_),
+                            ..
+                        }
+                    ),
+                    "{ctx}: {gap:?}"
+                );
+                let answer = never_equal(gap.clone(), op, &obs);
+                assert_eq!(answer, Some(gap.clone()), "{ctx}");
+                // Each float shift named passes the tests and is told apart by a
+                // difference other than zero that no test gave.
+                let shifts: Vec<f64> = gap
+                    .survivors()
+                    .into_iter()
+                    .filter_map(|m| match m {
+                        Mutation::ShiftF(s) => Some(s),
+                        _ => None,
+                    })
+                    .collect();
+                assert_eq!(shifts.len(), 2, "{ctx}");
+                for s in shifts {
+                    for d in [below, above] {
+                        assert_eq!(eval_f(op, d), eval_f(op, d - s), "{ctx}: {s} found out");
+                    }
+                    let tells = s / 2.0;
+                    assert!(tells != 0.0 && below < tells && tells < above, "{ctx}");
+                    assert_ne!(eval_f(op, tells), eval_f(op, tells - s), "{ctx}: {s}");
+                }
+            }
+        }
+        // The case of the review: differences -2 and 2 leave a shift by 1, and a
+        // difference of 0.5 finds it out.
+        let mut obs = Obs::of_f(-2.0);
+        obs.merge(&Obs::of_f(2.0));
+        let gap = plan_cmp(CmpOp::Gt, &obs, None).gap.unwrap();
+        let kept = never_equal(gap, CmpOp::Gt, &obs).expect("kept");
+        assert!(
+            kept.survivors().contains(&Mutation::ShiftF(1.0)),
+            "{kept:?}"
+        );
+        assert_ne!(eval_f(CmpOp::Gt, 0.5), eval_f(CmpOp::Gt, 0.5 - 1.0));
     }
 
     /// What `instrument::reach` reads from the last operation of an expression, at the
