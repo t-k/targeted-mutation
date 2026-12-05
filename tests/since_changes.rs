@@ -297,7 +297,31 @@ fn a_module_declared_through_a_macro_is_analysed_and_a_file_nothing_leads_to_is_
     for name in ["unix", "windows", "stray"] {
         fs::write(dir.join(format!("src/{name}.rs")), limit).unwrap();
     }
+    // Files of the package directory that are accounted for without being analysed: an
+    // example (another target), an integration test, a crate of its own.
+    fs::create_dir_all(dir.join("examples")).unwrap();
+    fs::create_dir_all(dir.join("tests")).unwrap();
+    fs::create_dir_all(dir.join("nested/src")).unwrap();
+    fs::write(dir.join("examples/demo.rs"), "fn main() {}\n").unwrap();
+    fs::write(dir.join("tests/it.rs"), "#[test]\nfn it() {}\n").unwrap();
+    fs::write(
+        dir.join("nested/Cargo.toml"),
+        "[package]\nname = \"nested\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[workspace]\n",
+    )
+    .unwrap();
+    fs::write(dir.join("nested/src/lib.rs"), limit).unwrap();
     commit_all(&dir, "base");
+    fs::write(
+        dir.join("examples/demo.rs"),
+        "fn main() {\n    let _ = 1;\n}\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.join("tests/it.rs"),
+        "#[test]\nfn it() {\n    assert!(true);\n}\n",
+    )
+    .unwrap();
+    fs::write(dir.join("nested/src/lib.rs"), limit.replace("> 3", "> 5")).unwrap();
 
     // Only a file that nothing leads to changed: the run says nothing of the change, and
     // says so. It is not a clean run.
@@ -306,6 +330,7 @@ fn a_module_declared_through_a_macro_is_analysed_and_a_file_nothing_leads_to_is_
     let only_stray = report(&run);
     assert_eq!(run.code, 3, "{only_stray:#}");
     assert_eq!(only_stray["evaluation"], "no_mutants_executed");
+    assert_eq!(only_stray["skipped"].as_array().unwrap().len(), 1);
     assert_eq!(only_stray["skipped"][0]["file"], "src/stray.rs");
     assert_eq!(only_stray["skipped"][0]["reason"], "change_not_evaluated");
     assert!(
