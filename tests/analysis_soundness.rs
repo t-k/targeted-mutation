@@ -125,3 +125,55 @@ fn a_crate_with_instrumented_code_under_its_global_allocator_is_analysed_to_the_
         "{built:#}"
     );
 }
+
+fn findings_at<'a>(report: &'a Value, code: &str) -> Vec<&'a Value> {
+    report["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|finding| finding["code"] == code)
+        .collect()
+}
+
+#[test]
+fn a_guard_of_unequal_operands_hides_no_gap_of_a_type_whose_order_disagrees() {
+    let dir = fixture("disagreeing", "soundness-disagreeing");
+    let (code, found) = report(&dir, &[]);
+    assert_eq!(code, 2, "{found:#}");
+    // `Release`: `!=` looks at the label, the order does not. Two releases of one number
+    // pass the guard, and there `>` and `>=` part. No test has such a pair, so the
+    // mutant passes them all: that is reported.
+    let of_releases = findings_at(&found, "theirs > ours");
+    assert_eq!(of_releases.len(), 1, "{found:#}");
+    assert_eq!(of_releases[0]["kind"], "input_gap", "{found:#}");
+    assert_eq!(
+        of_releases[0]["survivors"],
+        serde_json::json!(["`theirs >= ours`"]),
+        "{found:#}"
+    );
+    assert_eq!(of_releases[0]["verified"], true, "{found:#}");
+    // Numbers: the guard does rule out the equal case. Nothing is asked for, and
+    // nothing passed the tests.
+    assert!(
+        findings_at(&found, "bid > standing").is_empty(),
+        "{found:#}"
+    );
+    assert_eq!(found["findings"].as_array().unwrap().len(), 1, "{found:#}");
+
+    // The test that was missing closes the gap.
+    let lib = dir.join("src/lib.rs");
+    let text = fs::read_to_string(&lib).unwrap();
+    let marker = "    // No test compares two releases of one number with different labels.\n";
+    assert!(text.contains(marker));
+    let text = text.replace(
+        marker,
+        "    #[test]\n    fn another_label_of_the_same_number_does_not_supersede() {\n        assert!(!supersedes(release(1, 1), release(1, 0)));\n    }\n\n",
+    );
+    fs::write(&lib, text).unwrap();
+    let (code, closed) = report(&dir, &[]);
+    assert_eq!(code, 0, "{closed:#}");
+    assert!(
+        closed["findings"].as_array().unwrap().is_empty(),
+        "{closed:#}"
+    );
+}
