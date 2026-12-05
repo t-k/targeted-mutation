@@ -105,13 +105,25 @@ NothingLost ==
         seen[t] # None => seen[t] \in written \cup {kept[t], pend[t]}
 
 \* The process may exit at any moment with threads alive (a pool that is never joined),
-\* and nothing is written at the exit. What the trace lacks then is only what a backlog
-\* holds, and a backlog only holds a distance nearer than one the trace already has for
-\* that thread: the site is in the trace, further from zero than it was observed
-\* (`tests/runtime_process.rs` shows it on a process).
+\* and nothing is written at the exit. A backlog only holds a distance nearer than one
+\* the trace already has: what a backlog loses at the exit leaves the site in the trace,
+\* further from zero than it was observed (`tests/runtime_process.rs` shows it on a
+\* process).
 OnlyNearerIsKept ==
     \A t \in Threads :
         kept[t] # None => \E d \in written : d > kept[t]
+
+\* All that an exit can take from the trace: of each thread, a nearer distance its
+\* backlog keeps, or the one observation it is writing at that moment (`pend`, the
+\* tracer's lock not yet taken). That one may be the thread's first observation, and
+\* then nothing of it is in the trace: with `seen` and `written` checked against
+\* `(\E t \in Threads : seen[t] # None) => written # {}`, TLC finds such a state.
+ExitLosesLittle ==
+    \A t \in Threads :
+        (seen[t] # None /\ seen[t] \notin written) =>
+            \/ pend[t] = seen[t]
+            \/ /\ kept[t] = seen[t]
+               /\ \E d \in written : d > seen[t]
 
 \* When every thread has ended, the trace has the nearest distance.
 CompleteAtTheEnd ==
