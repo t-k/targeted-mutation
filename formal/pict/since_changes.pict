@@ -1,0 +1,21 @@
+# One Rust file of a package that changed since HEAD, and the git around `cargo tmt --since HEAD`.
+# Whatever the environment and the configuration, the change is analysed, is known to be
+# of the tests only, or is named as not evaluated: it is never passed over in silence.
+# tests/data/since_changes.pict.tsv is generated from this model with the seed file
+# (pict formal/pict/since_changes.pict /e:formal/pict/since_changes.seed.tsv) and replayed
+# by tests/since_changes.rs.
+
+# How the crate root leads to the file: a module declaration, one in the tokens of a
+# macro invocation (the shape of cfg_if!, items passed through), one that a macro of the
+# crate expands to (cannot be followed), an include, a module in a git submodule, nothing.
+Location:   plain, macro_cfg_if, macro_items, macro_rules_expansion, include, submodule, unreferenced
+Kind:       production, test_only
+# A changed line, a new file made as a copy of a changed one (staged), a new untracked file.
+Change:     modified, copied, untracked
+# What cargo tmt inherits, as from a hook or a wrapper script.
+GitEnv:     clean, literal_pathspecs, glob_pathspecs, icase_pathspecs, git_dir, git_index_file, diff_opts
+# What the repository (and the submodule) has configured.
+DiffConfig: default, renames_copies, noprefix, submodule_diff, ignore_submodules
+
+# Whether a file that nothing is known to lead to is of the tests cannot be told.
+IF [Location] IN {"macro_rules_expansion", "unreferenced"} THEN [Kind] = "production";

@@ -1878,7 +1878,6 @@ fn run_package_inner(
         }),
         ..Report::default()
     };
-    report.mutants_not_evaluated += unevaluated_changes.len();
     if options.list {
         if catalogue.is_none() {
             state.settle(&workspace)?;
@@ -4883,6 +4882,10 @@ fn run_package_inner(
             });
         }
     }
+
+    // A change that nothing accounts for is one that was not evaluated. (A run that ends
+    // before this ran no mutant, and is not a clean one for the skipped entry alone.)
+    report.mutants_not_evaluated += unevaluated_changes.len();
 
     // Each change since the revision, undone: do the tests tell it from what was there?
     if !report.interrupted
