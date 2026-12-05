@@ -5302,7 +5302,11 @@ fn a_build_whose_output_was_kept_open_is_a_failed_build() {
         "{built:?}"
     );
     // Any other error still ends the campaign.
-    assert!(changed.build(true, |_| Err(anyhow::anyhow!("other"))).is_err());
+    assert!(
+        changed
+            .build(true, |_| Err(anyhow::anyhow!("other")))
+            .is_err()
+    );
 }
 
 /// A wrapper of cargo can close its output and still wait for a compiler that hangs: the
@@ -5488,6 +5492,52 @@ fn a_command_ends_with_its_process_whatever_a_helper_does_with_its_output() {
     for run in runs {
         run.join().unwrap();
     }
+}
+
+/// What a pipe says is taken a bounded amount at a time, so that the loop that reads it
+/// also watches the command; and a line that is not ended yet is taken all the same.
+#[cfg(unix)]
+#[test]
+fn a_pipe_is_read_a_bounded_amount_at_a_time_and_to_its_last_byte() {
+    // Plenty, all at once.
+    let plenty = std::io::Cursor::new(vec![b'x'; 64 << 20]);
+    let mut reader = super::runner::PipeReader::spawn(Some(plenty));
+    std::thread::sleep(Duration::from_millis(500));
+    reader.receive(Duration::from_secs(1), |_| {}).unwrap();
+    assert!(
+        reader.bytes.len() <= super::runner::PipeReader::MOST_AT_ONCE,
+        "{} bytes at once",
+        reader.bytes.len()
+    );
+    assert!(!reader.ended);
+
+    // A line that is not ended, from a pipe that is still open.
+    let mut child = Command::new("/bin/sh")
+        .args(["-c", "printf 'one\\npartial'; sleep 5"])
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut reader = super::runner::PipeReader::spawn(child.stdout.take());
+    let mut lines = Vec::new();
+    let started = Instant::now();
+    while started.elapsed() < Duration::from_secs(2) {
+        reader
+            .receive(Duration::from_millis(50), |line| lines.push(line.to_vec()))
+            .unwrap();
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+    assert_eq!(reader.bytes, b"one\npartial");
+    assert_eq!(lines, [b"one\n".to_vec()]);
+    // And at the end, the last line is a line.
+    let mut reader = super::runner::PipeReader::spawn(Some(std::io::Cursor::new(b"a\nb".to_vec())));
+    let mut lines = Vec::new();
+    while !reader.ended {
+        reader
+            .receive(Duration::from_millis(50), |line| lines.push(line.to_vec()))
+            .unwrap();
+    }
+    assert_eq!(lines, [b"a\n".to_vec(), b"b".to_vec()]);
 }
 
 /// A mutant can make the compiler itself loop; cargo and all it started are stopped.

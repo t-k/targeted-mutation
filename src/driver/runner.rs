@@ -468,31 +468,43 @@ pub(super) fn kept_open(what: &str, stderr: &str) -> String {
     )
 }
 
-/// A pipe read to its end on a thread of its own, line by line. The thread is never
-/// waited for: if a process that outlives the command keeps the pipe open, it is left
-/// to end with that process, and what was read so far is all there is.
+/// A pipe read to its end on a thread of its own, a chunk at a time, and handed out
+/// line by line.
+///
+/// The thread is never waited for. A process that outlives the command (in a group of
+/// its own, which is not stopped with it) can keep the pipe open for as long as it
+/// lives; the thread then stays blocked in `read`, holding its end of the pipe, until
+/// that process closes it or this one ends. What was read so far, an unended last line
+/// included, is all there is.
 pub(super) struct PipeReader {
-    lines: std::sync::mpsc::Receiver<std::io::Result<Vec<u8>>>,
+    chunks: std::sync::mpsc::Receiver<std::io::Result<Vec<u8>>>,
     /// All that was read, in order.
     pub(super) bytes: Vec<u8>,
+    /// Where the line not yet handed out starts in `bytes`.
+    line_start: usize,
     /// The pipe reached its end (or there was none).
     pub(super) ended: bool,
 }
 
 impl PipeReader {
+    /// How much is read from the pipe at once.
+    const CHUNK: usize = 64 << 10;
+    /// The most that one `receive` takes: a loop that reads also watches the command,
+    /// however fast it writes.
+    pub(super) const MOST_AT_ONCE: usize = 16 * Self::CHUNK;
+
     pub(super) fn spawn(pipe: Option<impl std::io::Read + Send + 'static>) -> Self {
-        use std::io::BufRead as _;
-        let (send, lines) = std::sync::mpsc::channel();
+        let (send, chunks) = std::sync::mpsc::channel();
         let ended = pipe.is_none();
-        if let Some(pipe) = pipe {
+        if let Some(mut pipe) = pipe {
             std::thread::spawn(move || {
-                let mut reader = std::io::BufReader::new(pipe);
                 loop {
-                    let mut line = Vec::new();
-                    match reader.read_until(b'\n', &mut line) {
+                    let mut chunk = vec![0; Self::CHUNK];
+                    match pipe.read(&mut chunk) {
                         Ok(0) => return,
-                        Ok(_) => {
-                            if send.send(Ok(line)).is_err() {
+                        Ok(read) => {
+                            chunk.truncate(read);
+                            if send.send(Ok(chunk)).is_err() {
                                 return;
                             }
                         }
@@ -506,14 +518,15 @@ impl PipeReader {
             });
         }
         Self {
-            lines,
+            chunks,
             bytes: Vec::new(),
+            line_start: 0,
             ended,
         }
     }
 
-    /// Takes the lines read so far, waiting up to `wait` for the first; `each` sees them
-    /// one by one.
+    /// Takes what was read so far, up to `MOST_AT_ONCE`, waiting up to `wait` for the
+    /// first of it; `each` sees the lines it completes, and the last line at the end.
     pub(super) fn receive(
         &mut self,
         wait: Duration,
@@ -524,25 +537,41 @@ impl PipeReader {
             std::thread::sleep(wait);
             return Ok(());
         }
-        let mut next = match self.lines.recv_timeout(wait) {
-            Ok(line) => Some(line),
+        let mut next = match self.chunks.recv_timeout(wait) {
+            Ok(chunk) => Some(chunk),
             Err(RecvTimeoutError::Timeout) => return Ok(()),
             Err(RecvTimeoutError::Disconnected) => None,
         };
+        let mut taken = 0;
         loop {
             match next {
-                Some(line) => {
-                    let line = line?;
-                    each(&line);
-                    self.bytes.extend_from_slice(&line);
+                Some(chunk) => {
+                    let chunk = chunk?;
+                    taken += chunk.len();
+                    self.bytes.extend_from_slice(&chunk);
+                    while let Some(at) = self.bytes[self.line_start..]
+                        .iter()
+                        .position(|&byte| byte == b'\n')
+                    {
+                        let end = self.line_start + at + 1;
+                        each(&self.bytes[self.line_start..end]);
+                        self.line_start = end;
+                    }
                 }
                 None => {
                     self.ended = true;
+                    if self.line_start < self.bytes.len() {
+                        each(&self.bytes[self.line_start..]);
+                        self.line_start = self.bytes.len();
+                    }
                     return Ok(());
                 }
             }
-            next = match self.lines.try_recv() {
-                Ok(line) => Some(line),
+            if taken + Self::CHUNK > Self::MOST_AT_ONCE {
+                return Ok(());
+            }
+            next = match self.chunks.try_recv() {
+                Ok(chunk) => Some(chunk),
                 Err(TryRecvError::Empty) => return Ok(()),
                 Err(TryRecvError::Disconnected) => None,
             };
