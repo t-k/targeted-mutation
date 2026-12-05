@@ -9,7 +9,16 @@
 //! to whatever it starts: through `fork` and `exec`, into other groups and sessions, and
 //! past the end of the parent. The file is locked through that one open description, and
 //! the lock lasts as long as any process has it. After the run, a lock that is still held
-//! means that somebody is left, and whoever has the file open is stopped.
+//! means that somebody is left, and whoever has *that open description* is stopped.
+//!
+//! The description is opened and locked by the run's own process, between its `fork` and
+//! its `exec`: this process never has it, so neither has any other command it starts.
+//! Whoever has it got it from the run. A process that opened the file by its name (a
+//! file watcher, an indexer, a backup) has a description of its own, without the lock,
+//! and is nobody the run left: only a holder of the locked description is ever sent a
+//! signal (`/proc/<pid>/fdinfo` on Linux, the file flags `lsof` reports elsewhere).
+//! Where the system does not say who holds the lock, nobody is stopped and the sweep
+//! reports that somebody was left.
 //!
 //! What this does not see: a process that closes the files it was given (a daemon that
 //! detaches properly, a child of Python's `subprocess`, which closes them by default).
@@ -28,9 +37,8 @@ pub(crate) static STOPPED: AtomicUsize = AtomicUsize::new(0);
 /// Runs after which somebody was still left and could not be stopped or found.
 pub(crate) static NOT_STOPPED: AtomicUsize = AtomicUsize::new(0);
 
-/// One run is started at a time. Between `fork` and `exec` a child has a copy of every
-/// file of this process, the file of another run included; it must be gone before that
-/// other run is over and asks who has its file.
+/// One run is started at a time, so that the sweep of another run sees a child either
+/// not yet started or registered in `ACTIVE_CHILDREN`, never in between.
 static STARTING: Mutex<()> = Mutex::new(());
 /// Direct child PIDs of active `Watch` runs, so a subreaper/PID-1 process can tell its
 /// still-running sibling children apart from reparented orphans.
@@ -42,7 +50,7 @@ static PENDING_REAP: Mutex<VecDeque<StoppedTarget>> = Mutex::new(VecDeque::new()
 
 /// How long those who have the file are stopped again and again before giving up.
 const PATIENCE: Duration = Duration::from_secs(5);
-/// A copy held by a child of this process that has not reached its `exec` goes by itself.
+/// A process that is just ending lets go of the file by itself.
 const SETTLE: Duration = Duration::from_millis(50);
 
 /// What a sweep did.
@@ -81,26 +89,33 @@ impl Watch {
     }
 
     /// Starts the command with the file open and locked.
+    ///
+    /// The command's own process opens and locks it, after `fork` and before `exec`:
+    /// this process never holds the description, so no other command that it starts in
+    /// the meantime (from another thread) has a copy of it either.
     pub(crate) fn spawn(&mut self, command: &mut Command) -> io::Result<Child> {
         let _one_at_a_time = STARTING.lock().unwrap_or_else(|e| e.into_inner());
         #[cfg(unix)]
-        let file = {
-            use std::os::fd::AsRawFd;
+        {
+            use std::os::unix::ffi::OsStrExt;
             use std::os::unix::process::CommandExt;
 
             // Without the file the run is as it was before: nothing is watched.
-            let file = File::open(&self.path)
-                .and_then(|file| crate::work_lock::lock_open_file(&file).map(|()| file))
-                .ok();
-            if let Some(file) = &file {
-                let fd = file.as_raw_fd();
-                // SAFETY: the hook only clears a flag of a descriptor, which is
-                // async-signal-safe, and the file is open until the child exists.
-                unsafe { command.pre_exec(move || crate::work_lock::inherit_lock(fd)) };
+            if let (true, Ok(path)) = (
+                self.path.is_file(),
+                std::ffi::CString::new(self.path.as_os_str().as_bytes()),
+            ) {
+                // SAFETY: the hook makes two system calls that are async-signal-safe
+                // and allocates nothing; the path was made before the `fork`.
+                unsafe {
+                    command.pre_exec(move || {
+                        open_and_lock(&path);
+                        Ok(())
+                    })
+                };
                 self.started = true;
             }
-            file
-        };
+        }
         let child = command.spawn();
         if let Ok(ref spawned) = child {
             let pid = spawned.id();
@@ -110,9 +125,6 @@ impl Watch {
                 .unwrap_or_else(|e| e.into_inner())
                 .insert(pid);
         }
-        // This process lets go: from here on only the run and what it started hold it.
-        #[cfg(unix)]
-        drop(file);
         // A command that did not start has passed the file on to nobody: the sweep finds
         // the lock free.
         child
@@ -135,6 +147,35 @@ impl Watch {
 impl Drop for Watch {
     fn drop(&mut self) {
         self.clear_active_child();
+    }
+}
+
+/// Opens the file and locks it through the new description, which stays open across
+/// `exec` and is passed on to whatever the process starts. Run between `fork` and
+/// `exec`. A file that cannot be opened or locked leaves the run unwatched.
+#[cfg(unix)]
+fn open_and_lock(path: &std::ffi::CStr) {
+    use std::ffi::c_int;
+
+    unsafe extern "C" {
+        fn open(path: *const std::ffi::c_char, flags: c_int, ...) -> c_int;
+        fn flock(fd: c_int, operation: c_int) -> c_int;
+        fn close(fd: c_int) -> c_int;
+    }
+    const O_RDONLY: c_int = 0;
+    const LOCK_EX: c_int = 2;
+    const LOCK_NB: c_int = 4;
+    // SAFETY: `path` is a NUL-terminated string that outlives the call. Without
+    // `O_CLOEXEC`, so that the descriptor is inherited.
+    let fd = unsafe { open(path.as_ptr(), O_RDONLY) };
+    if fd < 0 {
+        return;
+    }
+    // tmt:ignore the lock of a file that nothing else uses is not refused; without the lock the file would only be open, which the sweep takes for free
+    // SAFETY: `fd` was just opened.
+    if unsafe { flock(fd, LOCK_EX | LOCK_NB) } != 0 {
+        // SAFETY: as above.
+        unsafe { close(fd) };
     }
 }
 
@@ -626,29 +667,51 @@ fn parse_ps_snapshot(listing: &str) -> std::collections::HashMap<u32, PsEntry> {
     table
 }
 
+/// Whether the process has the file open through a description that holds a `flock`
+/// lock: the one the run was started with. A description of the same file that a
+/// process opened for itself has no lock (the run's is exclusive).
 #[cfg(target_os = "linux")]
 fn holds_path_linux(pid: u32, wanted: (u64, u64)) -> bool {
     use std::os::unix::fs::MetadataExt as _;
 
+    // A process of somebody else, or one that has just ended, cannot be read: it is
+    // not one of the run's.
     let Ok(files) = fs::read_dir(format!("/proc/{pid}/fd")) else {
         return false;
     };
     files.flatten().any(|file| {
         let entry = file.path();
+        // Skip pseudo-descriptors (`socket:[...]`, `pipe:[...]`, `anon_inode:[...]`)
+        // without discarding renamed or hard-linked paths to the same inode.
         if let Ok(target) = fs::read_link(&entry)
             && !target.is_absolute()
         {
             return false;
         }
         fs::metadata(&entry).is_ok_and(|open| (open.dev(), open.ino()) == wanted)
+            && fs::read_to_string(format!(
+                "/proc/{pid}/fdinfo/{}",
+                file.file_name().to_string_lossy()
+            ))
+            .is_ok_and(|info| description_is_locked(&info))
     })
 }
 
-/// Whether a process that has the file is one the run left.
+/// Whether `/proc/<pid>/fdinfo/<fd>` lists a `flock` lock of the open description
+/// (`lock:\t1: FLOCK  ADVISORY  WRITE ...`, Linux 4.1 and later).
+#[cfg(any(test, target_os = "linux"))]
+fn description_is_locked(fdinfo: &str) -> bool {
+    fdinfo
+        .lines()
+        .any(|line| line.starts_with("lock:") && line.split_whitespace().any(|w| w == "FLOCK"))
+}
+
+/// Whether a process that has the locked description is one the run left.
 ///
-/// Not this process, and not a child of it: such a child is another command of this
-/// process on its way from `fork` to `exec`, where it lets go of the file by itself. (The
-/// run itself was a child too, and has been collected by now.) When this process is PID 1
+/// Not this process, and not a child of it: the run itself was a child, and has been
+/// collected by now; another command of this process never has the description (the
+/// run opens it after its own `fork`), so this is a second line of defence. When this
+/// process is PID 1
 /// or a subreaper, reparented orphans also report `parent == me`, so active sibling
 /// children are excluded via `ACTIVE_CHILDREN` instead of skipping every `parent == me`.
 /// A process whose parent cannot be told has just ended.
@@ -755,7 +818,7 @@ fn held(path: &Path) -> io::Result<bool> {
     }
 }
 
-/// The processes that have the file open.
+/// The processes that have the file open through the description that was locked.
 #[cfg(target_os = "linux")]
 fn holders(path: &Path) -> io::Result<Vec<u32>> {
     use std::os::unix::fs::MetadataExt;
@@ -767,57 +830,59 @@ fn holders(path: &Path) -> io::Result<Vec<u32>> {
         let Some(pid) = process.file_name().to_str().and_then(|n| n.parse().ok()) else {
             continue;
         };
-        // A process of somebody else, or one that has just ended, cannot be read: it is
-        // not one of the run's.
-        let Ok(files) = fs::read_dir(process.path().join("fd")) else {
-            continue;
-        };
-        let has = files.flatten().any(|file| {
-            let entry = file.path();
-            // Skip pseudo-descriptors (`socket:[...]`, `pipe:[...]`, `anon_inode:[...]`)
-            // without discarding renamed or hard-linked paths to the same inode.
-            if let Ok(target) = fs::read_link(&entry)
-                && !target.is_absolute()
-            {
-                return false;
-            }
-            fs::metadata(&entry).is_ok_and(|open| (open.dev(), open.ino()) == wanted)
-        });
-        if has {
+        if holds_path_linux(pid, wanted) {
             pids.push(pid);
         }
     }
     Ok(pids)
 }
 
-/// The processes that have the file open, as `lsof` lists them.
+/// The processes that have the file open through the description that was locked, as
+/// `lsof` lists them with the flags of each open file.
 #[cfg(all(unix, not(target_os = "linux")))]
 fn holders(path: &Path) -> io::Result<Vec<u32>> {
     let mut last = io::Error::from(io::ErrorKind::NotFound);
     for lsof in ["lsof", "/usr/sbin/lsof", "/usr/bin/lsof"] {
         match Command::new(lsof)
-            .args(["-n", "-P", "-w", "-t", "--"])
+            .args(["-n", "-P", "-w", "-F", "pG", "--"])
             .arg(path)
             .stdin(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
             .output()
         {
             // It ends with a failure when nobody has the file: its output is what counts.
-            Ok(output) => return Ok(pids(&String::from_utf8_lossy(&output.stdout))),
+            Ok(output) => return Ok(locked_holders(&String::from_utf8_lossy(&output.stdout))),
             Err(error) => last = error,
         }
     }
     Err(last)
 }
 
-/// The process numbers in the lines of a listing; anything else in it is no process.
+/// The processes of an `lsof -F pG` listing that have a file open whose description
+/// holds a `flock` lock. A process is a `p<pid>` line followed by its files, each with
+/// a `G<flags of the description>;<flags of the descriptor>` line in hexadecimal; the
+/// BSDs and macOS set `FHASLOCK` on a description that was locked. Anything else in the
+/// listing is no process, and a file without flags is not known to be locked.
 #[cfg(any(test, all(unix, not(target_os = "linux"))))]
-fn pids(listing: &str) -> Vec<u32> {
-    listing
-        .lines()
-        .filter_map(|line| line.trim().parse().ok())
-        .filter(|pid| *pid > 1)
-        .collect()
+fn locked_holders(listing: &str) -> Vec<u32> {
+    const FHASLOCK: u64 = 0x4000;
+    let mut pids: Vec<u32> = vec![];
+    let mut process: Option<u32> = None;
+    for line in listing.lines() {
+        if let Some(pid) = line.strip_prefix('p') {
+            process = pid.trim().parse().ok().filter(|pid| *pid > 1);
+        } else if let (Some(flags), Some(pid)) = (line.strip_prefix('G'), process) {
+            let of_description = flags.split(';').next().unwrap_or_default().trim();
+            let locked = of_description
+                .strip_prefix("0x")
+                .and_then(|hex| u64::from_str_radix(hex, 16).ok())
+                .is_some_and(|flags| flags & FHASLOCK != 0);
+            if locked && !pids.contains(&pid) {
+                pids.push(pid);
+            }
+        }
+    }
+    pids
 }
 
 #[cfg(unix)]
@@ -973,6 +1038,40 @@ mod tests {
         assert!(alive(other.0));
     }
 
+    /// A process that has the file open without having got it from the run (a file
+    /// watcher, an indexer, a backup, `tail -f`) is nobody the run left.
+    #[test]
+    fn a_process_that_only_opened_the_file_is_not_stopped() {
+        let scratch = Scratch::new();
+        let path = scratch.file();
+        // Opens the file by its name, passes that on to a process in a group of its
+        // own, says which one and ends: the process is then nobody's child.
+        let mut opening = Command::new("sh");
+        opening
+            .args([
+                "-c",
+                "exec 3<\"$0\"; set -m; sleep 60 >/dev/null 2>&1 & echo $!",
+            ])
+            .arg(&path)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        let bystander = Reaper(left_by(opening.spawn().unwrap()));
+        assert!(alive(bystander.0));
+        assert!(!held(&path).unwrap(), "an open file is not a lock");
+
+        let mut watch = Watch::new(path);
+        let left = Reaper(left_by(watch.spawn(&mut leaving()).unwrap()));
+        let swept = watch.finish(false);
+        assert!(!swept.left, "{swept:?}");
+        assert!(gone(left.0));
+        assert!((1..=2).contains(&swept.stopped), "{swept:?}");
+        assert!(
+            alive(bystander.0),
+            "a process that only had the file open was stopped"
+        );
+    }
+
     #[test]
     fn leftovers_are_left_when_asked_and_a_run_that_did_not_start_has_none() {
         let scratch = Scratch::new();
@@ -1063,12 +1162,46 @@ mod tests {
     }
 
     #[test]
-    fn a_listing_gives_process_numbers_and_nothing_that_names_a_group() {
+    fn a_listing_gives_only_the_processes_whose_description_is_locked() {
+        // Recorded on macOS: 88384 inherited the locked description, 88388 opened the
+        // file by its name.
         assert_eq!(
-            pids("120\n 77 \n\nlsof: warning\n0\n1\n2\n-5\n4000000000\n"),
-            [120, 77, 2, 4000000000]
+            locked_holders("p88384\nf3\nG0x4001;0x0\np88388\nf3\nG0x1;0x0\n"),
+            [88384]
         );
-        assert!(pids("").is_empty());
+        // Several files of one process, flags without a descriptor part, no flags at
+        // all, and what names no process (0, 1, a group, a warning).
+        assert_eq!(
+            locked_holders(
+                "p120\nf3\nG0x1;0x0\nf7\nG0x4000\nf9\nG0x4002;0x1\n\
+                 p77\nf3\n\
+                 lsof: warning\n\
+                 p0\nf3\nG0x4001;0x0\np1\nf3\nG0x4001;0x0\np-5\nf3\nG0x4001;0x0\n\
+                 p4000000000\nf3\nG0x4001;0x0\n\
+                 p2\nf3\nGLCK\nf4\nG0x;0x0\n"
+            ),
+            [120, 4000000000]
+        );
+        assert!(locked_holders("").is_empty());
+        assert!(
+            locked_holders("G0x4001;0x0\n").is_empty(),
+            "a file of no process"
+        );
+    }
+
+    #[test]
+    fn a_description_is_locked_when_its_fdinfo_lists_a_flock() {
+        assert!(description_is_locked(
+            "pos:\t0\nflags:\t0100000\nmnt_id:\t29\nino:\t1234\nlock:\t1: FLOCK  ADVISORY  WRITE 4242 08:02:1234 0 EOF\n"
+        ));
+        // Opened by name: no lock. A record lock of the process is not the run's lock.
+        assert!(!description_is_locked(
+            "pos:\t0\nflags:\t0100000\nmnt_id:\t29\nino:\t1234\n"
+        ));
+        assert!(!description_is_locked(
+            "pos:\t0\nflags:\t02\nlock:\t1: POSIX  ADVISORY  WRITE 4242 08:02:1234 0 EOF\n"
+        ));
+        assert!(!description_is_locked("flags:\tFLOCK\n"));
     }
 
     #[test]
