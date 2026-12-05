@@ -25,6 +25,7 @@ use crate::trace::Trace;
 use crate::work_lock::WorkLock;
 use crate::{git_index, leftovers, progress, reverts, witness};
 
+pub(crate) use runner::output_interruptible;
 pub use runner::summarize_baseline_log;
 
 /// Structured error returned when baseline test execution fails or exceeds its timeout budget.

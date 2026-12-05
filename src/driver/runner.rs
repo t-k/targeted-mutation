@@ -392,7 +392,7 @@ pub(super) fn parse_test_list(stdout: &str) -> BTreeSet<String> {
 /// Runs `command` in its own process group (on Unix), collecting stdout and stderr while
 /// remaining responsive to `SIGINT` / `SIGTERM`. If interrupted, stops and reaps the child
 /// process group before returning [`crate::interrupt::Interrupted`].
-pub(super) fn output_interruptible(command: &mut Command) -> Result<std::process::Output> {
+pub(crate) fn output_interruptible(command: &mut Command) -> Result<std::process::Output> {
     use std::io::Read as _;
 
     crate::interrupt::check()?;

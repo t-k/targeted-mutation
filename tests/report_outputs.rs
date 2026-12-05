@@ -482,3 +482,92 @@ fn a_change_that_was_not_evaluated_keeps_the_run_from_passing() {
     );
     let _ = fs::remove_dir_all(&dir);
 }
+
+/// Whether process `pid` is still there.
+#[cfg(unix)]
+fn alive(pid: &str) -> bool {
+    std::process::Command::new("kill")
+        .args(["-0", pid])
+        .stderr(std::process::Stdio::null())
+        .status()
+        .unwrap()
+        .success()
+}
+
+#[cfg(unix)]
+#[test]
+fn a_signal_stops_the_package_section_check_and_the_cargo_it_started() {
+    use std::os::unix::fs::PermissionsExt as _;
+    use std::time::{Duration, Instant};
+    for (signal, code) in [("TERM", 143), ("HUP", 129), ("QUIT", 131), ("INT", 130)] {
+        let dir = scratch("metadata-signal");
+        package(&dir, "my-crate", TIGHT);
+        write(&dir.join("tmt.toml"), "[package.my-crate]\nrebuild = true\n");
+        // A `cargo` that never answers, as one stuck on a lock or a network mount.
+        let bin_dir = dir.join("bin");
+        let pid_file = dir.join("cargo.pid");
+        write(
+            &bin_dir.join("cargo"),
+            &format!(
+                "#!/bin/sh\necho $$ > {:?}.tmp && mv {:?}.tmp {:?}\nexec sleep 60\n",
+                pid_file, pid_file, pid_file
+            ),
+        );
+        fs::set_permissions(bin_dir.join("cargo"), fs::Permissions::from_mode(0o755)).unwrap();
+        let path = format!(
+            "{}:{}",
+            bin_dir.display(),
+            std::env::var("PATH").unwrap_or_default()
+        );
+        let mut child = common::fixture_command(bin())
+            .current_dir(&dir)
+            .args([".", "--quiet", "--work-dir", "work"])
+            .env("PATH", path)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let started = Instant::now();
+        while !pid_file.exists() {
+            assert!(
+                started.elapsed() < Duration::from_secs(30),
+                "{signal}: cargo metadata was never started"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let cargo_pid = fs::read_to_string(&pid_file).unwrap().trim().to_string();
+        let status = std::process::Command::new("kill")
+            .args([format!("-{signal}"), child.id().to_string()])
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let signalled = Instant::now();
+        let exit = loop {
+            if let Some(exit) = child.try_wait().unwrap() {
+                break exit;
+            }
+            if signalled.elapsed() > Duration::from_secs(20) {
+                let _ = child.kill();
+                let _ = std::process::Command::new("kill")
+                    .args(["-KILL", &cargo_pid])
+                    .status();
+                panic!("{signal}: cargo tmt kept waiting for cargo metadata");
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        assert_eq!(exit.code(), Some(code), "{signal}");
+        // The `cargo` it started was stopped with it, not left behind.
+        let gone = Instant::now();
+        while alive(&cargo_pid) {
+            if gone.elapsed() > Duration::from_secs(10) {
+                let _ = std::process::Command::new("kill")
+                    .args(["-KILL", &cargo_pid])
+                    .status();
+                panic!("{signal}: cargo metadata ({cargo_pid}) was left running");
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(!dir.join("work").exists(), "{signal}: the run had started");
+        let _ = fs::remove_dir_all(&dir);
+    }
+}
