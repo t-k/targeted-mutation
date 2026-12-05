@@ -1,5 +1,6 @@
 //! Cargo metadata, JSON build output parsing, dependency tracking, and built-source reachability.
 
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -512,6 +513,371 @@ pub(super) fn source_build(output: &std::process::Output) -> SourceBuild {
     SourceBuild::Failed(format!("{} ({})", last.join(" / "), output.status))
 }
 
+/// One compilation that cargo reported for a build: the root file of its target, what
+/// it produced, and whether cargo reused an earlier compilation instead of running the
+/// compiler ("fresh").
+#[derive(Debug, Clone, PartialEq)]
+pub(super) struct BuiltUnit {
+    pub(super) root: PathBuf,
+    pub(super) outputs: Vec<PathBuf>,
+    pub(super) fresh: bool,
+}
+
+pub(super) fn built_units(stdout: &str) -> Vec<BuiltUnit> {
+    stdout
+        .lines()
+        .filter_map(|line| {
+            let msg = serde_json::from_str::<CargoMessage>(line).ok()?;
+            if msg.reason != "compiler-artifact" {
+                return None;
+            }
+            Some(BuiltUnit {
+                root: comparable_path(&msg.target?.src_path?),
+                outputs: msg.filenames,
+                fresh: msg.fresh,
+            })
+        })
+        .collect()
+}
+
+/// What deciding whether a build is of the present source needs of the filesystem. A
+/// test has its own, with the timestamps of a filesystem that keeps whole seconds.
+pub(super) trait SourceDisk {
+    fn modified(&self, path: &Path) -> std::io::Result<std::time::SystemTime>;
+    fn set_modified(&self, path: &Path, time: std::time::SystemTime) -> std::io::Result<()>;
+    /// Whether the compilation that a unit's outputs are of read `file`. True when that
+    /// cannot be told.
+    fn compiled(&self, unit: &BuiltUnit, file: &Path) -> bool;
+}
+
+/// The working copy on disk.
+pub(super) struct OnDisk<'a> {
+    pub(super) copy: &'a Path,
+}
+
+impl SourceDisk for OnDisk<'_> {
+    fn modified(&self, path: &Path) -> std::io::Result<std::time::SystemTime> {
+        fs::metadata(path)?.modified()
+    }
+
+    fn set_modified(&self, path: &Path, time: std::time::SystemTime) -> std::io::Result<()> {
+        fs::OpenOptions::new()
+            .write(true)
+            .open(path)?
+            .set_modified(time)
+    }
+
+    fn compiled(&self, unit: &BuiltUnit, file: &Path) -> bool {
+        let file = comparable_path(file);
+        // tmt:ignore the root is among the inputs of its own compilation as well: this only spares reading them
+        if unit.root == file {
+            return true;
+        }
+        unit.outputs
+            .iter()
+            .map(|output| artifact_inputs(output, &unit.root, self.copy))
+            .find(|inputs| !inputs.is_empty())
+            .is_none_or(|inputs| inputs.contains(&file))
+    }
+}
+
+/// The steps by which a modification time is moved past a moment, smallest first: a
+/// filesystem keeps what it can of the time it is given (nanoseconds, whole seconds on
+/// HFS+, two seconds on FAT), and the smallest step that it keeps is the one to take.
+const MTIME_STEPS: [std::time::Duration; 6] = [
+    std::time::Duration::from_nanos(1),
+    std::time::Duration::from_micros(1),
+    std::time::Duration::from_millis(1),
+    std::time::Duration::from_secs(1),
+    std::time::Duration::from_secs(2),
+    std::time::Duration::from_secs(4),
+];
+
+/// Gives `path` a modification time that the filesystem keeps as later than `floor`.
+///
+/// Cargo recompiles a crate only if one of its sources is *strictly* newer than the
+/// start of the crate's last compilation, as the filesystem recorded both. A source
+/// written within the same second as that start on a filesystem that keeps seconds, or
+/// after the clock was set back, is not newer: cargo ends with success and the old
+/// binary.
+pub(super) fn advance_past(
+    disk: &dyn SourceDisk,
+    path: &Path,
+    floor: std::time::SystemTime,
+) -> std::io::Result<()> {
+    if disk.modified(path)? > floor {
+        return Ok(());
+    }
+    for step in MTIME_STEPS {
+        disk.set_modified(path, floor + step)?;
+        if disk.modified(path)? > floor {
+            return Ok(());
+        }
+    }
+    Err(std::io::Error::other(format!(
+        "the filesystem keeps no later modification time for {}",
+        path.display()
+    )))
+}
+
+/// The latest moment at which a cargo build of this process is known to have run: no
+/// compilation of such a build started after it.
+static BUILDS_SEEN_UNTIL: std::sync::Mutex<Option<std::time::SystemTime>> =
+    std::sync::Mutex::new(None);
+
+fn builds_seen_until() -> Option<std::time::SystemTime> {
+    *BUILDS_SEEN_UNTIL.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Never moves back: after the clock is set back, the earlier builds are still there.
+fn saw_a_build_at(time: std::time::SystemTime) {
+    let mut seen = BUILDS_SEEN_UNTIL.lock().unwrap_or_else(|e| e.into_inner());
+    if seen.is_none_or(|until| until < time) {
+        *seen = Some(time);
+    }
+}
+
+/// Records, when it goes, that a build ran until now.
+struct BuildSeen;
+
+impl Drop for BuildSeen {
+    fn drop(&mut self) {
+        saw_a_build_at(std::time::SystemTime::now());
+    }
+}
+
+/// Called for every file that is written into a working copy: whatever was built
+/// before is older than the file from here on, so the next build compiles it. What
+/// cannot be done here is found out after the build (`ChangedSources::build`).
+pub(super) fn written_after_builds(path: &Path) {
+    if let Some(until) = builds_seen_until() {
+        let _ = advance_past(
+            &OnDisk {
+                copy: Path::new(""),
+            },
+            path,
+            until,
+        );
+    }
+}
+
+/// A build of a mutant that takes this many times the longest build so far has hung.
+const BUILD_LIMIT_FACTOR: u32 = 10;
+/// No build is stopped sooner than this, however quick the builds so far were.
+const BUILD_LIMIT_FLOOR: std::time::Duration = std::time::Duration::from_secs(120);
+/// The limit while no build was seen to compile the crate (the baseline build may have
+/// been cached entirely): as long as the tests of the baseline are given by default.
+const BUILD_LIMIT_UNKNOWN: std::time::Duration = super::runner::DEFAULT_BASELINE_TIMEOUT;
+
+/// How long the build of a mutant may take, from the longest build in which the crate
+/// was seen to be compiled. A mutant can make the compiler itself loop (a changed loop
+/// condition in a procedural macro runs during expansion), and nothing else bounds that.
+pub(super) fn mutant_build_limit(
+    longest_rebuild: Option<std::time::Duration>,
+) -> std::time::Duration {
+    match longest_rebuild {
+        Some(longest) => longest
+            .saturating_mul(BUILD_LIMIT_FACTOR)
+            .max(BUILD_LIMIT_FLOOR),
+        None => BUILD_LIMIT_UNKNOWN,
+    }
+}
+
+/// A build was stopped because it took longer than its limit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct BuildTimedOut(pub(super) std::time::Duration);
+
+impl std::fmt::Display for BuildTimedOut {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "the build was stopped after its limit of {}s",
+            self.0.as_secs()
+        )
+    }
+}
+
+impl std::error::Error for BuildTimedOut {}
+
+pub(super) fn build_timed_out(err: &anyhow::Error) -> Option<BuildTimedOut> {
+    err.chain()
+        .find_map(|cause| cause.downcast_ref::<BuildTimedOut>())
+        .copied()
+}
+
+/// The source files that changed since a build was last seen to compile them, and the
+/// builds that have to compile them (formal/tla/SourceRebuild.tla).
+///
+/// A verdict on a mutant is a statement about the binary that the tests ran. Cargo
+/// decides by modification times whether to compile, and reports success either way;
+/// only its `fresh` flag says which it was. So a build counts as a build of the changed
+/// source only if every unit that compiles a changed file was compiled in it. Otherwise
+/// the file is made newer than what cargo compared it with and the build is run once
+/// more; if cargo still reuses the old compilation, the build says nothing.
+pub(super) struct ChangedSources<'a> {
+    disk: &'a dyn SourceDisk,
+    /// The changed files, each with the roots of the targets it belongs to.
+    pending: RefCell<BTreeMap<PathBuf, BTreeSet<PathBuf>>>,
+    /// The longest build so far in which the mutated target was compiled.
+    longest_rebuild: std::cell::Cell<Option<std::time::Duration>>,
+}
+
+impl<'a> ChangedSources<'a> {
+    pub(super) fn new(disk: &'a dyn SourceDisk) -> Self {
+        Self {
+            disk,
+            pending: RefCell::default(),
+            longest_rebuild: std::cell::Cell::new(None),
+        }
+    }
+
+    /// The text of a file that the build compiles has changed. `owners` are the roots
+    /// of the targets it belongs to.
+    pub(super) fn changed(&self, path: &Path, owners: &BTreeSet<PathBuf>) {
+        self.pending.borrow_mut().insert(
+            comparable_path(path),
+            owners.iter().map(|root| comparable_path(root)).collect(),
+        );
+    }
+
+    /// Writes a file of the working copy and, if that changes its text and the build
+    /// compiles it (`built`), remembers that a build has to compile it anew.
+    pub(super) fn write(
+        &self,
+        state: &WorkCopy,
+        path: &Path,
+        owners: &BTreeSet<PathBuf>,
+        built: bool,
+        content: &str,
+    ) -> Result<()> {
+        let differs = fs::read_to_string(path).map_or(true, |on_disk| on_disk != content);
+        // Before the write: a write that fails halfway has changed the file too.
+        if differs && built {
+            self.changed(path, owners);
+        }
+        state.write(path, content)
+    }
+
+    /// A build ended with success after this long: if it compiled the target at `root`
+    /// (a root of the targets that are mutated), that is how long such a build takes.
+    pub(super) fn timed(&self, stdout: &str, root: &Path, elapsed: std::time::Duration) {
+        let root = comparable_path(root);
+        let compiled = built_units(stdout)
+            .iter()
+            .any(|unit| unit.root == root && !unit.fresh);
+        if compiled
+            && self
+                .longest_rebuild
+                .get()
+                .is_none_or(|longest| longest < elapsed)
+        {
+            self.longest_rebuild.set(Some(elapsed));
+        }
+    }
+
+    pub(super) fn build_limit(&self) -> std::time::Duration {
+        mutant_build_limit(self.longest_rebuild.get())
+    }
+
+    /// The changed files that the build did not compile in every unit they belong to,
+    /// each with the outputs of the units that cargo reused. `compiled` are the outputs
+    /// of the units that a build was seen to compile since the files were written: the
+    /// build adds its own, and a unit among them is not compiled twice.
+    fn reused(
+        &self,
+        stdout: &str,
+        compiled: &mut BTreeSet<Vec<PathBuf>>,
+    ) -> Vec<(PathBuf, Vec<PathBuf>)> {
+        let mut units = built_units(stdout);
+        for unit in &mut units {
+            if !unit.fresh {
+                compiled.insert(unit.outputs.clone());
+            } else if compiled.contains(&unit.outputs) {
+                unit.fresh = false;
+            }
+        }
+        self.pending
+            .borrow()
+            .iter()
+            .filter_map(|(file, owners)| {
+                let of_owners = || units.iter().filter(|unit| owners.contains(&unit.root));
+                let compiled = of_owners().any(|unit| !unit.fresh);
+                let reused: Vec<&BuiltUnit> = of_owners()
+                    .filter(|unit| unit.fresh && self.disk.compiled(unit, file))
+                    .collect();
+                // No unit of the file at all is no build of it either.
+                (!compiled || !reused.is_empty()).then(|| {
+                    (
+                        file.clone(),
+                        reused
+                            .iter()
+                            .flat_map(|unit| unit.outputs.iter().cloned())
+                            .collect(),
+                    )
+                })
+            })
+            .collect()
+    }
+
+    /// Makes a file newer than the outputs of the compilations that cargo reused for
+    /// it: it compared the file with the start of those, which was before their end.
+    fn force_newer(&self, file: &Path, outputs: &[PathBuf]) {
+        let floor = outputs
+            .iter()
+            .filter_map(|output| self.disk.modified(output).ok())
+            .chain(self.disk.modified(file).ok())
+            .max();
+        if let Some(floor) = floor {
+            saw_a_build_at(floor);
+            let _ = advance_past(self.disk, file, floor);
+        }
+    }
+
+    /// Runs `build` (given its time limit) on the changed source and says what it came
+    /// to. `Built` only if every changed file was compiled; a build that cargo answered
+    /// from an earlier compilation twice is `Failed`, which no verdict is taken from.
+    ///
+    /// `settles`: the build is of everything the tests run (not of the observer alone),
+    /// so the files it compiled need no further build.
+    pub(super) fn build(
+        &self,
+        settles: bool,
+        mut build: impl FnMut(std::time::Duration) -> Result<std::process::Output>,
+    ) -> Result<(SourceBuild, std::process::Output)> {
+        let mut output = build(self.build_limit())?;
+        let mut built = source_build(&output);
+        if built == SourceBuild::Built {
+            let mut compiled = BTreeSet::new();
+            let reused = self.reused(&String::from_utf8_lossy(&output.stdout), &mut compiled);
+            if !reused.is_empty() {
+                for (file, outputs) in &reused {
+                    self.force_newer(file, outputs);
+                }
+                output = build(self.build_limit())?;
+                built = source_build(&output);
+                let again = self.reused(&String::from_utf8_lossy(&output.stdout), &mut compiled);
+                if built == SourceBuild::Built && !again.is_empty() {
+                    let names: Vec<String> = again
+                        .iter()
+                        .map(|(file, _)| crate::report::sanitize_inline(&file.to_string_lossy()))
+                        .collect();
+                    return Ok((
+                        SourceBuild::Failed(format!(
+                            "cargo reused an earlier compilation although {} had changed (twice, the second time with the file made newer); the binary is not of this source",
+                            names.join(", ")
+                        )),
+                        output,
+                    ));
+                }
+            }
+        }
+        if built == SourceBuild::Built && settles {
+            self.pending.borrow_mut().clear();
+        }
+        Ok((built, output))
+    }
+}
+
 /// The workspace packages that depend on `package`, directly or through others.
 pub(super) fn dependents_of(package: &str, packages: &[Package]) -> Vec<String> {
     let dir_by_name: BTreeMap<&str, Option<PathBuf>> = packages
@@ -1007,11 +1373,14 @@ impl BuildProgressState {
 
 const BUILD_PROGRESS_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5);
 
+/// `limit`: the build is stopped, with all it started, when it takes longer, and the
+/// error is a [`BuildTimedOut`].
 pub(super) fn run_cargo_with_progress(
     command: &mut Command,
     progress: bool,
+    limit: Option<std::time::Duration>,
 ) -> Result<std::process::Output> {
-    run_cargo_with_progress_interval(command, progress, BUILD_PROGRESS_INTERVAL, |line| {
+    run_cargo_with_progress_interval(command, progress, BUILD_PROGRESS_INTERVAL, limit, |line| {
         eprintln!("tmt: {line}");
     })
 }
@@ -1020,6 +1389,7 @@ pub(super) fn run_cargo_with_progress_interval(
     command: &mut Command,
     progress: bool,
     interval: std::time::Duration,
+    limit: Option<std::time::Duration>,
     mut emit: impl FnMut(&str) + Send,
 ) -> Result<std::process::Output> {
     use std::io::{BufRead, BufReader, Read};
@@ -1036,6 +1406,9 @@ pub(super) fn run_cargo_with_progress_interval(
         .stderr(std::process::Stdio::piped())
         .spawn()
         .context("running cargo test --no-run")?;
+    // Whichever way this ends, no compilation of this build starts after it.
+    let _seen = BuildSeen;
+    let timed_out = std::sync::atomic::AtomicBool::new(false);
     let group = child.id();
     let stdout = child.stdout.take().expect("stdout is piped");
     let mut stderr = child.stderr.take().expect("stderr is piped");
@@ -1049,6 +1422,7 @@ pub(super) fn run_cargo_with_progress_interval(
         });
         let (done_tx, done_rx) = mpsc::channel::<()>();
         let state_ref = &state;
+        let timed_out = &timed_out;
         let reporter = scope.spawn(move || {
             let started = std::time::Instant::now();
             let mut last_line: Option<String> = None;
@@ -1071,6 +1445,13 @@ pub(super) fn run_cargo_with_progress_interval(
                                 break;
                             }
                             continue;
+                        }
+                        // tmt:ignore at exactly the limit either is right
+                        if limit.is_some_and(|limit| started.elapsed() >= limit) {
+                            // The whole group: the compiler is what hangs, not cargo.
+                            timed_out.store(true, std::sync::atomic::Ordering::SeqCst);
+                            super::runner::kill_test_group(group);
+                            break;
                         }
                         if progress && last_emit.elapsed() >= interval {
                             let line = state_ref
@@ -1165,6 +1546,9 @@ pub(super) fn run_cargo_with_progress_interval(
         }
         std::thread::sleep(std::time::Duration::from_millis(10));
     };
+    if let Some(limit) = limit.filter(|_| timed_out.load(std::sync::atomic::Ordering::SeqCst)) {
+        return Err(BuildTimedOut(limit).into());
+    }
     Ok(std::process::Output {
         status,
         stdout: stdout_bytes,
