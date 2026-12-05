@@ -635,3 +635,64 @@ fn blocks_under_mutant_only() {{
         String::from_utf8_lossy(&follow_on.stderr)
     );
 }
+
+/// A signal that comes while the finished campaign waits for the lock of its baseline
+/// leaves the baseline unwritten, and the report is given all the same.
+#[cfg(unix)]
+#[test]
+fn a_signal_while_the_baseline_waits_for_its_lock_still_gives_the_report() {
+    use std::io::BufRead;
+    use std::os::fd::AsRawFd;
+    unsafe extern "C" {
+        fn flock(fd: i32, operation: i32) -> i32;
+    }
+    let path = temp_crate(
+        "baseline-lock-signal",
+        "pub fn positive(x: i32) -> bool {\n    x > 0\n}\n\n#[test]\nfn one_is_positive() {\n    assert!(positive(1));\n}\n",
+    );
+    let baselines = path.join("baselines");
+    fs::create_dir_all(&baselines).unwrap();
+    // Another writer of a baseline in that directory, for the whole run.
+    let other = fs::File::open(&baselines).unwrap();
+    assert_eq!(unsafe { flock(other.as_raw_fd(), 2 | 4) }, 0); // LOCK_EX | LOCK_NB
+    let baseline = baselines.join("baseline.json");
+
+    let mut child = tmt_command(&path, &["--write-baseline"])
+        .arg(&baseline)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let stdout = child.stdout.take().unwrap();
+    let reading = std::thread::spawn(move || {
+        let mut text = String::new();
+        let _ = std::io::Read::read_to_string(&mut { stdout }, &mut text);
+        text
+    });
+    let mut said = String::new();
+    let mut lines = std::io::BufReader::new(child.stderr.take().unwrap()).lines();
+    for line in lines.by_ref() {
+        let line = line.unwrap();
+        said.push_str(&line);
+        said.push('\n');
+        // All mutants are done: what is left is the baseline, which waits.
+        if let Some(count) = line.strip_prefix("tmt: mutants: ")
+            && let Some((done, rest)) = count.split_once('/')
+            && rest.starts_with(&format!("{done} completed"))
+        {
+            break;
+        }
+    }
+    // The rest is read too: a closed pipe would end the run otherwise.
+    let rest = std::thread::spawn(move || lines.map_while(Result::ok).collect::<Vec<_>>());
+    std::thread::sleep(Duration::from_millis(1500));
+    assert!(child.try_wait().unwrap().is_none(), "{said}");
+    assert_eq!(send_signal(child.id(), 15), 0);
+    let status = child.wait().unwrap();
+    let report = reading.join().unwrap();
+    said.push_str(&rest.join().unwrap().join("\n"));
+    assert_eq!(status.code(), Some(143), "{said}\n{report}");
+    assert!(report.contains("positive"), "no report: {report}");
+    assert!(!baseline.exists());
+    drop(other);
+}

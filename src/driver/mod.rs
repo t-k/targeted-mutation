@@ -2003,14 +2003,23 @@ fn run_package_inner(
                 preserve_all_existing: true,
             };
             let single_pkg = batch.is_none().then_some(package.name.as_str());
-            let summary = crate::baseline::write_scoped(
+            let written = crate::baseline::write_scoped(
                 path,
                 &package.name,
                 &ws_package_prefix,
                 &[],
                 Some(&partial),
                 single_pkg,
-            )?;
+            );
+            // A signal while the baseline waited for its lock: the report is still given,
+            // only the baseline is left as it was.
+            let summary = match written {
+                Err(err) if crate::interrupt::is_interrupted_err(&err) => {
+                    report.interrupted = true;
+                    crate::baseline::WriteSummary::default()
+                }
+                written => written?,
+            };
             if summary.preserved > 0 {
                 note(&format!(
                     "baseline {}: preserved {} out-of-scope entries (no sites evaluated)",
@@ -6992,14 +7001,24 @@ fn apply_suppressions_and_finish(
         let single_pkg = write_ctx
             .single_package_run
             .then_some(report.package.as_str());
-        let summary = crate::baseline::write_scoped(
+        let written = crate::baseline::write_scoped(
             path,
             &report.package,
             write_ctx.ws_package_prefix,
             &unignored,
             write_ctx.partial_scope,
             single_pkg,
-        )?;
+        );
+        // A signal while the baseline waited for its lock: the report is still given,
+        // only the baseline is left as it was.
+        let summary = match written {
+            Err(err) if crate::interrupt::is_interrupted_err(&err) => {
+                report.interrupted = true;
+                report.record_evaluation();
+                crate::baseline::WriteSummary::default()
+            }
+            written => written?,
+        };
         if summary.preserved > 0 || summary.removed > 0 {
             (write_ctx.note)(&format!(
                 "baseline {}: {} entries written ({} preserved out of scope, {} resolved removed)",

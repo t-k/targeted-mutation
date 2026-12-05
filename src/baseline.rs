@@ -566,6 +566,18 @@ fn normalize_workspace_file(package_prefix: &str, file: &str) -> String {
 /// (left there). Where that file exists already, left by such a writer or by a writer
 /// of 0.25.2 (which always locks it), it is locked as well, without ever being created.
 /// A writer of 0.25.2 that creates it after this one looked is not excluded.
+/// The error of a filesystem that does not lock directories (for every writer alike):
+/// `EOPNOTSUPP`, `ENOTSUP`, `ENOLCK` or `EINVAL`.
+#[cfg(unix)]
+fn cannot_lock_directories(err: &std::io::Error) -> bool {
+    #[cfg(target_os = "linux")]
+    const CODES: [i32; 3] = [95, 37, 22];
+    #[cfg(not(target_os = "linux"))]
+    const CODES: [i32; 4] = [102, 45, 77, 22];
+    err.kind() == std::io::ErrorKind::Unsupported
+        || err.raw_os_error().is_some_and(|code| CODES.contains(&code))
+}
+
 struct BaselineWriteLock {
     _directory: Option<std::fs::File>,
     _beside: Option<std::fs::File>,
@@ -594,7 +606,10 @@ impl BaselineWriteLock {
             Ok(()) => Ok(Some(directory)),
             Err(err) if crate::work_lock::contended(&err) => Err(err),
             // tmt:ignore a filesystem that refuses to lock a directory (NFS wants a file open for writing) is not one a test has
-            Err(_) => Ok(None),
+            Err(err) if cannot_lock_directories(&err) => Ok(None),
+            // Refused (EACCES, EPERM under a security module): the next writer may be
+            // let, and they would not exclude each other.
+            Err(err) => Err(err),
         }
     }
 
@@ -640,10 +655,6 @@ impl BaselineWriteLock {
             Err(err) if crate::work_lock::contended(&err) => Ok(None),
             Err(err) => Err(err),
         }
-    }
-
-    fn acquire(path: &Path) -> Result<Self> {
-        Self::acquire_unless(path, &crate::interrupt::is_interrupted)
     }
 
     /// Waits for the lock, unless `interrupted` says the run is to stop: then, whether the
@@ -733,6 +744,9 @@ fn entry_in_evaluated_scope(
 ///   baselines cannot be partially merged and are rejected without modifying the file.
 /// - When `single_package` is `Some(pkg)` and all resulting entries belong to `pkg`,
 ///   the top-level `package` metadata is set so misdirected single-package baselines are caught.
+///
+/// A signal that comes before the new text replaces the old ([`crate::interrupt`]) leaves
+/// the file as it was, with [`crate::interrupt::Interrupted`].
 pub fn write_scoped(
     path: &Path,
     package: &str,
@@ -741,7 +755,27 @@ pub fn write_scoped(
     partial: Option<&PartialScope<'_>>,
     single_package: Option<&str>,
 ) -> Result<WriteSummary> {
-    let _lock = BaselineWriteLock::acquire(path)?;
+    write_scoped_unless(
+        path,
+        package,
+        workspace_package_prefix,
+        findings,
+        partial,
+        single_package,
+        &crate::interrupt::is_interrupted,
+    )
+}
+
+fn write_scoped_unless(
+    path: &Path,
+    package: &str,
+    workspace_package_prefix: &str,
+    findings: &[Finding],
+    partial: Option<&PartialScope<'_>>,
+    single_package: Option<&str>,
+    interrupted: &dyn Fn() -> bool,
+) -> Result<WriteSummary> {
+    let _lock = BaselineWriteLock::acquire_unless(path, interrupted)?;
     let existing = read_existing(path)?;
     if let Some(parsed) = &existing
         && parsed.is_legacy_fingerprints
@@ -897,6 +931,11 @@ pub fn write_scoped(
     if let Err(err) = std::fs::write(&tmp, &text) {
         let _ = std::fs::remove_file(&tmp);
         return Err(err).with_context(|| format!("writing {}", path.display()));
+    }
+    // The last moment the old text can be kept.
+    if interrupted() {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(crate::interrupt::Interrupted.into());
     }
     if let Err(err) = std::fs::rename(&tmp, path) {
         let _ = std::fs::remove_file(&tmp);
@@ -2301,6 +2340,63 @@ fn f() {
         assert!(crate::interrupt::is_interrupted_err(&err), "{err:#}");
         assert!(BaselineWriteLock::acquire_unless(&baseline_path, &|| false).is_ok());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A signal that comes after the lock was had, while the new text is made, still
+    /// leaves the baseline as it was.
+    #[test]
+    fn a_writer_interrupted_after_it_has_the_lock_replaces_nothing() {
+        let dir = fresh_dir("interrupted-late");
+        let baseline_path = dir.join("baseline.json");
+        write_scoped(&baseline_path, "pkg", "", &[], None, Some("pkg")).unwrap();
+        let before = std::fs::read(&baseline_path).unwrap();
+        let asked = std::sync::atomic::AtomicUsize::new(0);
+        // Not yet when the lock is waited for, nor when it is had; then the signal.
+        let err = write_scoped_unless(
+            &baseline_path,
+            "pkg",
+            "",
+            &[gap(3, "a < b", &["`a <= b`"])],
+            None,
+            Some("pkg"),
+            &|| asked.fetch_add(1, std::sync::atomic::Ordering::SeqCst) >= 2,
+        )
+        .err()
+        .expect("nothing written once interrupted");
+        assert!(crate::interrupt::is_interrupted_err(&err), "{err:#}");
+        assert!(asked.load(std::sync::atomic::Ordering::SeqCst) >= 3);
+        assert_eq!(std::fs::read(&baseline_path).unwrap(), before);
+        let left: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.contains("tmt-tmp"))
+            .collect();
+        assert!(left.is_empty(), "{left:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Only a filesystem that cannot lock directories at all moves the lock beside the
+    /// baseline; a lock that is refused (EACCES, EPERM under a security module) fails.
+    #[cfg(unix)]
+    #[test]
+    fn only_a_filesystem_that_cannot_lock_directories_moves_the_lock_beside() {
+        #[cfg(target_os = "linux")]
+        let (eopnotsupp, enotsup, enolck) = (95, 95, 37);
+        #[cfg(not(target_os = "linux"))]
+        let (eopnotsupp, enotsup, enolck) = (102, 45, 77);
+        for code in [eopnotsupp, enotsup, enolck, 22] {
+            assert!(
+                cannot_lock_directories(&std::io::Error::from_raw_os_error(code)),
+                "{code}"
+            );
+        }
+        for code in [1, 13, 5] {
+            assert!(
+                !cannot_lock_directories(&std::io::Error::from_raw_os_error(code)),
+                "{code}"
+            );
+        }
     }
 
     /// Each writer reads the file, merges its package in and writes the whole file back:
