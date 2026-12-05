@@ -2,65 +2,91 @@
 EXTENDS Naturals, FiniteSets
 
 \* What `--since REV` is compared with, and when, over the packages of one process
-\* (src/driver/scope_blame.rs `SinceChanges`, src/driver/mod.rs `run_package_inner`).
+\* (src/driver/scope_blame.rs `SinceChanges`, src/driver/workcopy.rs `WorkCopy`,
+\* src/driver/mod.rs `run_package_inner`).
 \*
 \* The user goes on working while the run goes on: commits (the name REV may then mean
-\* another commit) and edits files, also back to what they were. The run asks git what
-\* REV means once and uses that commit for every later question; it takes the changes
-\* once for the whole process (`SinceChanges::pinned`), of the files as they are just
-\* before the first package copies them. Each package copies the files when it starts,
-\* later for each package. After its copy, each package checks every file it analyses
-\* or that is in its directory against the text the changes were taken of
-\* (`SinceChanges::misfits`); a file that is not that text is named as not evaluated,
-\* has no lines in the scope, and has no hunks undone in it. The scope is made after the
-\* check.
+\* another commit) and edits files, also back to what they were, and makes new ones. The
+\* run asks git what REV means once and uses that commit for every later question; it
+\* takes the changes once for the whole process (`SinceChanges::pinned`), of the files as
+\* they are just before the first package copies them, with the text of each file git
+\* does not track. Each package copies the files when it starts, later for each package.
+\* After its copy, each package checks every file it analyses or that is in its directory
+\* against the text the changes were taken of (`SinceChanges::misfits`): a file git tracks
+\* by its hunks and its text at REV, one it did not track by its text then, and one made
+\* since (neither at REV nor among the changes) is not that text. A file that is not the
+\* text is named as not evaluated, has no lines in the scope, has no hunks undone in it,
+\* and is not put back as one of the earlier tests. The scope is made after the check.
 \*
-\* `Fixed = FALSE` is the run as it was before: REV by name in every git call (before
-\* 0.26.0); and, in the 0.26.0 candidate, the changes taken again by each package, the
-\* scope made from the hunks before the copy, and the copy checked only for files with
-\* hunks, by `scope::fits`, which can accept a text the hunks are not of (a line put above
-\* a hunk that only removes lines): modelled as a check that may let a different text
-\* through. TLC finds each invariant violated then.
+\* A file that an earlier run instrumented is read from the user's tree, not from the
+\* copy, every time the run asks for its text (a "warm" file). The run reads it once
+\* (`WorkCopy::original` keeps what it read): what is checked is what is analysed, undone
+\* and built. The model reads the user's tree for every file at the check and again when
+\* the file is analysed, so that a run that read it twice would see an edit between.
 \*
-\* Abstraction: a file's text is a version number; version 0 is its text at REV, so a
-\* file whose diffed version is 0 has no hunks. The check of the implementation is
-\* `scope::is_diffed_text(copy, hunks, text at REV)`: the hunks fit the copy and, undone
-\* in it, give the text at REV. That holds exactly when the copy is the text the hunks
-\* were taken of (the lines between hunks are those of the old text at places the hunks
-\* fix, the lines of the hunks are their new lines), which is version equality here.
-\* Line ends are compared without a carriage return before a line feed, as git does where
-\* it converts them; that difference is not modelled.
+\* `Mode` is which run is modelled:
+\*   "old": before 0.26.0. REV by name in every git call, the changes taken again for each
+\*          package, the scope made from the hunks before the copy, only files with hunks
+\*          checked, by `scope::fits`, which can accept a text the hunks are not of.
+\*   "r1":  the 0.26.0 candidate after the first review. One commit, one diff, the scope
+\*          after an exact check of the files git tracks; but an untracked file was
+\*          scoped whole whatever its text, a file made since was skipped, a warm file was
+\*          read again for analysis (and only `fits` checked then), and a test module
+\*          that failed the check could still be put back as an earlier test.
+\*   "now": as above.
+\* TLC finds an invariant violated for "old" and "r1" and none for "now".
+\*
+\* Abstraction: a file's text is a version number; version 0 is its text at REV, or "no
+\* such file" for one that git does not track (`Untracked`) or that is made later
+\* (`Created`). The check of a tracked file is `scope::is_diffed_text(copy, hunks, text at
+\* REV)`: the hunks fit the copy and, undone in it, give the text at REV. That holds exactly
+\* when the copy is the text the hunks were taken of (the lines between hunks are those of
+\* the old text at places the hunks fix, the lines of the hunks are their new lines), which
+\* is version equality here. An untracked file is compared with the text it had, also
+\* version equality. A file the copy does not have is not checked (it is in no build), as
+\* an untracked or created file at version 0 is not. Line ends are compared without a
+\* carriage return before a line feed, as git does where it converts them; that is not
+\* modelled.
 
 CONSTANTS
     Files,      \* the Rust files a package analyses or has in its directory
+    Untracked,  \* those git does not track when the changes are taken
+    Created,    \* those that are not there when the changes are taken
     Packages,   \* how many packages the process runs, one after another
     MaxVersion, \* the versions a file's text can take (0: as at REV)
     MaxCommit,  \* how often the user may commit (moving REV)
-    Fixed       \* BOOLEAN: the run as it is now
+    Mode        \* "old" | "r1" | "now"
+
+ASSUME Untracked \subseteq Files /\ Created \subseteq Files /\ Untracked \cap Created = {}
 
 VARIABLES
-    ref,      \* the commit the name REV means right now
-    tree,     \* [Files -> 0..MaxVersion]: the user's files
-    phase,    \* "start" | "diff" | "copying" | "checking" | "running" | "done"
-    package,  \* the package that runs now, 1..Packages
-    pinned,   \* the commit REV meant at the start (0: not asked yet)
-    asked,    \* the commits git was asked about as "REV"
-    diffs,    \* how many times the changes were taken
-    diffed,   \* [Files -> version]: the text the changes in use were taken of
-    copyOf,   \* [Files -> version or None]: the text of a file in this package's copy
-    fit,      \* [Files -> "unknown" | "fits" | "misfit"]
-    scoped,   \* files whose changed lines are in this package's scope
-    undone,   \* files whose hunks were undone in this package's copy
-    named     \* files this package reports as not evaluated
+    ref,        \* the commit the name REV means right now
+    tree,       \* [Files -> 0..MaxVersion]: the user's files
+    phase,      \* "start" | "diff" | "copying" | "checking" | "analysing" | "running" | "done"
+    package,    \* the package that runs now, 1..Packages
+    pinned,     \* the commit REV meant at the start (0: not asked yet)
+    asked,      \* the commits git was asked about as "REV"
+    diffs,      \* how many times the changes were taken
+    diffed,     \* [Files -> version]: the text the changes in use were taken of
+    copyOf,     \* [Files -> version or None]: the text of a file the check read
+    analysedOf, \* [Files -> version or None]: the text of a file the analysis read
+    fit,        \* [Files -> "unknown" | "fits" | "misfit" | "skip"]
+    scoped,     \* files whose changed lines are in this package's scope
+    undone,     \* files whose hunks were undone in this package's copy
+    restored,   \* files put back as they were for the earlier tests
+    named       \* files this package reports as not evaluated
 
-vars == <<ref, tree, phase, package, pinned, asked, diffs, diffed, copyOf, fit, scoped,
-          undone, named>>
+vars == <<ref, tree, phase, package, pinned, asked, diffs, diffed, copyOf, analysedOf, fit,
+          scoped, undone, restored, named>>
 
 None == MaxVersion + 1
+New == Untracked \cup Created
 
 Init ==
     /\ ref = 1
-    /\ tree \in [Files -> 0..1]   \* some files changed since REV when the run starts
+    /\ tree \in [Files -> 0..1]
+    /\ \A f \in Created : tree[f] = 0
+    /\ \A f \in Untracked : tree[f] = 1
     /\ phase = "start"
     /\ package = 1
     /\ pinned = 0
@@ -68,112 +94,161 @@ Init ==
     /\ diffs = 0
     /\ diffed = [f \in Files |-> 0]
     /\ copyOf = [f \in Files |-> None]
+    /\ analysedOf = [f \in Files |-> None]
     /\ fit = [f \in Files |-> "unknown"]
     /\ scoped = {}
     /\ undone = {}
+    /\ restored = {}
     /\ named = {}
+
+Rest == <<pinned, asked, diffs, diffed, copyOf, analysedOf, fit, scoped, undone, restored,
+          named>>
 
 \* The user, at any time: any text, the one at REV included.
 UserEdit(f) ==
     /\ \E v \in (0..MaxVersion) \ {tree[f]} : tree' = [tree EXCEPT ![f] = v]
-    /\ UNCHANGED <<ref, phase, package, pinned, asked, diffs, diffed, copyOf, fit, scoped,
-                   undone, named>>
+    /\ UNCHANGED <<ref, phase, package>>
+    /\ UNCHANGED Rest
 
 UserCommit ==
     /\ ref < MaxCommit
     /\ ref' = ref + 1
-    /\ UNCHANGED <<tree, phase, package, pinned, asked, diffs, diffed, copyOf, fit, scoped,
-                   undone, named>>
+    /\ UNCHANGED <<tree, phase, package>>
+    /\ UNCHANGED Rest
 
 \* The commit a git call of the run is about.
-Base == IF Fixed THEN pinned ELSE ref
+Base == IF Mode = "old" THEN ref ELSE pinned
 
 \* `pinned_since`: REV is resolved once.
 Pin ==
     /\ phase = "start"
     /\ pinned' = ref
     /\ phase' = "diff"
-    /\ UNCHANGED <<ref, tree, package, asked, diffs, diffed, copyOf, fit, scoped, undone,
-                   named>>
+    /\ UNCHANGED <<ref, tree, package, asked, diffs, diffed, copyOf, analysedOf, fit, scoped,
+                   undone, restored, named>>
 
 \* `SinceChanges::pinned`: the changes, taken by the first package of the process and
 \* reused by the others. The run before took them again for each package, and made the
 \* scope of the hunks then, before its copy.
 TakeDiff ==
     /\ phase = "diff"
-    /\ IF Fixed /\ diffs > 0
+    /\ IF Mode # "old" /\ diffs > 0
        THEN UNCHANGED <<asked, diffs, diffed>>
        ELSE /\ asked' = asked \cup {Base}
             /\ diffs' = diffs + 1
             /\ diffed' = tree
-    /\ scoped' = IF Fixed THEN {} ELSE {f \in Files : tree[f] # 0}
+    /\ scoped' = IF Mode = "old" THEN {f \in Files : tree[f] # 0} ELSE {}
     /\ phase' = "copying"
-    /\ UNCHANGED <<ref, tree, package, pinned, copyOf, fit, undone, named>>
+    /\ UNCHANGED <<ref, tree, package, pinned, copyOf, analysedOf, fit, undone, restored,
+                   named>>
 
-\* The copy is made file by file, a moment later.
+\* The copy is made, and the check reads the user's text, file by file.
 Copy(f) ==
     /\ phase = "copying"
     /\ copyOf[f] = None
     /\ copyOf' = [copyOf EXCEPT ![f] = tree[f]]
     /\ phase' = IF \A g \in Files \ {f} : copyOf[g] # None THEN "checking" ELSE phase
-    /\ UNCHANGED <<ref, tree, package, pinned, asked, diffs, diffed, fit, scoped, undone,
-                   named>>
+    /\ UNCHANGED <<ref, tree, package, pinned, asked, diffs, diffed, analysedOf, fit, scoped,
+                   undone, restored, named>>
 
-\* Is the copy of a file the text the changes were taken of? Now: `misfits`, for every
-\* file, exactly; the scope gets the lines of a file that is. Before: only files with
-\* hunks, and `fits` could say yes to another text.
+\* Is the copy of a file the text the changes were taken of?
+Verdicts(f) ==
+    IF f \in New /\ copyOf[f] = 0 THEN {"skip"}   \* not in the copy
+    ELSE CASE Mode = "now" ->
+                {IF copyOf[f] = diffed[f] THEN "fits" ELSE "misfit"}
+           [] Mode = "r1" ->
+                IF f \in Untracked THEN {"fits"}
+                ELSE IF f \in Created /\ diffed[f] = 0 THEN {"skip"}
+                ELSE {IF copyOf[f] = diffed[f] THEN "fits" ELSE "misfit"}
+           [] Mode = "old" ->
+                IF diffed[f] = 0 \/ copyOf[f] = diffed[f] THEN {"fits"}
+                ELSE {"fits", "misfit"}
+
 Check(f) ==
     /\ phase = "checking"
     /\ fit[f] = "unknown"
-    /\ \E verdict \in {"fits", "misfit"} :
-        /\ IF Fixed
-           THEN verdict = IF copyOf[f] = diffed[f] THEN "fits" ELSE "misfit"
-           ELSE IF diffed[f] = 0 \/ copyOf[f] = diffed[f]
-                THEN verdict = "fits"
-                ELSE TRUE
+    /\ \E verdict \in Verdicts(f) :
         /\ fit' = [fit EXCEPT ![f] = verdict]
         /\ named' = IF verdict = "misfit" THEN named \cup {f} ELSE named
-        /\ scoped' = IF Fixed /\ verdict = "fits" /\ diffed[f] # 0
+        /\ scoped' = IF Mode # "old" /\ verdict = "fits" /\ diffed[f] # 0
                      THEN scoped \cup {f}
                      ELSE scoped
-    /\ phase' = IF \A g \in Files \ {f} : fit[g] # "unknown" THEN "running" ELSE phase
-    /\ UNCHANGED <<ref, tree, package, pinned, asked, diffs, diffed, copyOf, undone>>
+    /\ phase' = IF \A g \in Files \ {f} : fit[g] # "unknown" THEN "analysing" ELSE phase
+    /\ UNCHANGED <<ref, tree, package, pinned, asked, diffs, diffed, copyOf, analysedOf,
+                   undone, restored>>
+
+\* Discovery reads the text it analyses (and undoes the hunks in): now the one the check
+\* read; before, the user's tree again, with only `fits` asked then (a later misfit drops
+\* the file's sites, but may let a different text through).
+Analyse(f) ==
+    /\ phase = "analysing"
+    /\ analysedOf[f] = None
+    /\ IF Mode = "now"
+       THEN /\ analysedOf' = [analysedOf EXCEPT ![f] = copyOf[f]]
+            /\ UNCHANGED <<fit, scoped, named>>
+       ELSE /\ analysedOf' = [analysedOf EXCEPT ![f] = tree[f]]
+            /\ \/ UNCHANGED <<fit, scoped, named>>
+               \/ /\ tree[f] # copyOf[f]
+                  /\ fit[f] = "fits"
+                  /\ diffed[f] # 0
+                  /\ fit' = [fit EXCEPT ![f] = "misfit"]
+                  /\ scoped' = scoped \ {f}
+                  /\ named' = named \cup {f}
+    /\ phase' = IF \A g \in Files \ {f} : analysedOf[g] # None THEN "running" ELSE phase
+    /\ UNCHANGED <<ref, tree, package, pinned, asked, diffs, diffed, copyOf, undone,
+                   restored>>
 
 \* `SinceChanges::text_at_revision`: a file as it was at REV, asked much later.
 ShowAtRevision ==
     /\ phase = "running"
     /\ asked' = asked \cup {Base}
-    /\ UNCHANGED <<ref, tree, phase, package, pinned, diffs, diffed, copyOf, fit, scoped,
-                   undone, named>>
+    /\ UNCHANGED <<ref, tree, phase, package, pinned, diffs, diffed, copyOf, analysedOf, fit,
+                   scoped, undone, restored, named>>
 
-\* The revert phase, after the mutants: the hunks of a file undone in its copy.
+\* The revert phase, after the mutants: the hunks of a file undone in the text analysed.
 Undo(f) ==
     /\ phase = "running"
     /\ fit[f] = "fits"
     /\ diffed[f] # 0
+    /\ f \notin New
     /\ f \notin undone
     /\ undone' = undone \cup {f}
-    /\ UNCHANGED <<ref, tree, phase, package, pinned, asked, diffs, diffed, copyOf, fit,
-                   scoped, named>>
+    /\ UNCHANGED <<ref, tree, phase, package, pinned, asked, diffs, diffed, copyOf,
+                   analysedOf, fit, scoped, restored, named>>
+
+\* The earlier tests: a changed test module put back as it was. Now only one that is the
+\* text the changes were taken of; before, any changed one.
+Restore(f) ==
+    /\ phase = "running"
+    /\ diffed[f] # 0 \/ copyOf[f] # 0
+    /\ f \notin New
+    /\ fit[f] # "skip"
+    /\ Mode # "now" \/ fit[f] = "fits"
+    /\ f \notin restored
+    /\ restored' = restored \cup {f}
+    /\ UNCHANGED <<ref, tree, phase, package, pinned, asked, diffs, diffed, copyOf,
+                   analysedOf, fit, scoped, undone, named>>
 
 \* The package is done; the next one takes its turn with a copy of its own.
 Finish ==
     /\ phase = "running"
-    /\ \A f \in Files : f \in undone \/ fit[f] = "misfit" \/ diffed[f] = 0
     /\ IF package < Packages
        THEN /\ package' = package + 1
             /\ phase' = "diff"
             /\ copyOf' = [f \in Files |-> None]
+            /\ analysedOf' = [f \in Files |-> None]
             /\ fit' = [f \in Files |-> "unknown"]
             /\ scoped' = {}
             /\ undone' = {}
+            /\ restored' = {}
             /\ named' = {}
        ELSE /\ phase' = "done"
-            /\ UNCHANGED <<package, copyOf, fit, scoped, undone, named>>
+            /\ UNCHANGED <<package, copyOf, analysedOf, fit, scoped, undone, restored, named>>
     /\ UNCHANGED <<ref, tree, pinned, asked, diffs, diffed>>
 
 Next ==
-    \/ \E f \in Files : UserEdit(f) \/ Copy(f) \/ Check(f) \/ Undo(f)
+    \/ \E f \in Files :
+        UserEdit(f) \/ Copy(f) \/ Check(f) \/ Analyse(f) \/ Undo(f) \/ Restore(f)
     \/ UserCommit
     \/ Pin
     \/ TakeDiff
@@ -191,8 +266,10 @@ TypeOK ==
     /\ asked \subseteq 1..MaxCommit
     /\ diffed \in [Files -> 0..MaxVersion]
     /\ copyOf \in [Files -> 0..None]
+    /\ analysedOf \in [Files -> 0..None]
     /\ scoped \subseteq Files
     /\ undone \subseteq Files
+    /\ restored \subseteq Files
     /\ named \subseteq Files
 
 \* Every git call of the run is about the same commit.
@@ -201,13 +278,20 @@ OneCommit == Cardinality(asked) <= 1
 \* The changes are taken once, for every package.
 OneDiff == diffs <= 1
 
-Checked == phase \in {"running", "done"}
+Checked == phase \in {"analysing", "running", "done"}
 
 \* Hunks are undone only in the text they were taken from.
-HunksMatchSnapshot == \A f \in undone : copyOf[f] = diffed[f]
+HunksMatchSnapshot == \A f \in undone : analysedOf[f] = diffed[f]
 
-\* The changed lines in the scope are lines of the text the changes were taken of.
-ScopeOfDiffedText == Checked => \A f \in scoped : copyOf[f] = diffed[f]
+\* The changed lines in the scope are lines of the text the changes were taken of, in the
+\* text the check read and in the one analysed.
+ScopeOfDiffedText ==
+    Checked => \A f \in scoped :
+                  /\ copyOf[f] = diffed[f]
+                  /\ analysedOf[f] \in {None, diffed[f]}
+
+\* The earlier tests are put together only of texts the changes were taken of.
+EarlierTestsOfDiffedText == \A f \in restored : copyOf[f] = diffed[f]
 
 \* A file of the copy that differs from REV is analysed as a change of the text it is,
 \* or named; a named one is never also tried undone.

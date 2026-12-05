@@ -33,6 +33,17 @@ pub(crate) struct ExternalScan {
     /// True when an `include!`, `include_str!`, or `include_bytes!` outside `#[cfg(test)]`
     /// used a macro/expression argument that could not be resolved statically.
     pub(crate) has_unresolvable_non_test_include: bool,
+    /// True when an `include!` of the production code names its file by an expression
+    /// that cannot be followed (such as an environment variable a build script sets): it
+    /// may be any file of the package. One under `OUT_DIR`, where generated code goes, is
+    /// never a source file, and does not count.
+    pub(crate) unresolved_production_include: bool,
+}
+
+/// Whether an `include!` that cannot be followed could include a source file: not one
+/// whose argument starts from `OUT_DIR`.
+fn may_include_a_source(tokens: &proc_macro2::TokenStream) -> bool {
+    !tokens.to_string().contains("\"OUT_DIR\"")
 }
 
 fn eval_include_tokens(
@@ -89,6 +100,8 @@ struct Place<'a> {
     inline: Vec<PathBuf>,
     active: bool,
     non_test_active: bool,
+    /// Set when a production `include!` here cannot be followed (`ExternalScan`).
+    unresolved_production_include: bool,
 }
 
 impl Place<'_> {
@@ -257,8 +270,13 @@ fn scan_macro_tokens(
                                     non_test: place.non_test_active,
                                     is_module: is_mod,
                                 });
-                            } else if place.non_test_active {
-                                *has_unresolvable_non_test_include = true;
+                            } else {
+                                if place.non_test_active {
+                                    *has_unresolvable_non_test_include = true;
+                                }
+                                if is_mod && place.active && may_include_a_source(&group.stream()) {
+                                    place.unresolved_production_include = true;
+                                }
                             }
                             attrs.clear();
                             i += 3;
@@ -359,12 +377,14 @@ pub(crate) fn external_with_manifest(
         return ExternalScan {
             modules: vec![],
             has_unresolvable_non_test_include: false,
+            unresolved_production_include: false,
         };
     }
     let Ok(parsed) = syn::parse_file(source) else {
         return ExternalScan {
             modules: vec![],
             has_unresolvable_non_test_include: false,
+            unresolved_production_include: false,
         };
     };
     struct Modules<'a> {
@@ -376,6 +396,7 @@ pub(crate) fn external_with_manifest(
         non_test_active: bool,
         result: Vec<Module>,
         has_unresolvable_non_test_include: bool,
+        unresolved_production_include: bool,
     }
 
     impl<'a> Modules<'a> {
@@ -387,6 +408,7 @@ pub(crate) fn external_with_manifest(
                 inline: self.inline.clone(),
                 active: self.active,
                 non_test_active: self.non_test_active,
+                unresolved_production_include: false,
             }
         }
 
@@ -462,8 +484,13 @@ pub(crate) fn external_with_manifest(
                         non_test: self.non_test_active,
                         is_module: true,
                     });
-                } else if self.non_test_active {
-                    self.has_unresolvable_non_test_include = true;
+                } else {
+                    if self.non_test_active {
+                        self.has_unresolvable_non_test_include = true;
+                    }
+                    if self.active && may_include_a_source(&node.tokens) {
+                        self.unresolved_production_include = true;
+                    }
                 }
             } else if node.path.is_ident("include_str") || node.path.is_ident("include_bytes") {
                 if let Some(file) = eval_include_arg(node, self.file_dir, self.manifest_dir) {
@@ -486,6 +513,7 @@ pub(crate) fn external_with_manifest(
                     &mut self.result,
                     &mut self.has_unresolvable_non_test_include,
                 );
+                self.unresolved_production_include |= place.unresolved_production_include;
             }
         }
     }
@@ -499,11 +527,13 @@ pub(crate) fn external_with_manifest(
         non_test_active: non_test(&parsed.attrs),
         result: vec![],
         has_unresolvable_non_test_include: false,
+        unresolved_production_include: false,
     };
     modules.visit_file(&parsed);
     ExternalScan {
         modules: modules.result,
         has_unresolvable_non_test_include: modules.has_unresolvable_non_test_include,
+        unresolved_production_include: modules.unresolved_production_include,
     }
 }
 
@@ -712,6 +742,34 @@ pub const B: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/data.
         Some(Path::new("/ws")),
     );
     assert!(unres_scan.has_unresolvable_non_test_include);
+    // `include_str!` reads no code; an `include!` may, unless it is of generated code.
+    assert!(!unres_scan.unresolved_production_include);
+    for (source, may_be_a_source) in [
+        (
+            r#"include!(concat!(env!("CARGO_MANIFEST_DIR"), env!("RULES")));"#,
+            true,
+        ),
+        (
+            r#"include!(concat!(env!("OUT_DIR"), "/generated.rs"));"#,
+            false,
+        ),
+        (r#"#[cfg(test)] include!(env!("RULES"));"#, false),
+        (
+            r#"cfg_if::cfg_if! { if #[cfg(unix)] { include!(env!("RULES")); } }"#,
+            true,
+        ),
+    ] {
+        let scan = external_with_manifest(
+            source,
+            Path::new("/ws/src/lib.rs"),
+            Path::new("/ws/src"),
+            Some(Path::new("/ws")),
+        );
+        assert_eq!(
+            scan.unresolved_production_include, may_be_a_source,
+            "{source}"
+        );
+    }
 }
 
 #[cfg(test)]

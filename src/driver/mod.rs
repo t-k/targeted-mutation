@@ -953,21 +953,24 @@ fn run_package_inner(
             if let Ok(path) = in_copy(&target.src_path)
                 && path.is_file()
             {
-                let selected = roots
-                    .entry(path)
-                    .or_insert_with(|| (false, manifest_dir.clone()));
-                selected.0 |= production;
+                // A root shared by packages is a root of each, with its own
+                // `CARGO_MANIFEST_DIR`.
+                let selected = roots.entry((path, manifest_dir.clone())).or_insert(false);
+                *selected |= production;
             }
         }
     }
     let paths = source_graph_of_targets(
         roots
             .into_iter()
-            .map(|(root, (production, manifest_dir))| (root, production, manifest_dir)),
+            .map(|((root, manifest_dir), production)| (root, production, manifest_dir)),
         &copy,
         |path| state.original(path, &workspace),
     )?;
     let analysed_graph: HashSet<PathBuf> = paths.keys().cloned().collect();
+    let unresolved_production_include = paths
+        .values()
+        .any(|owners| owners.unresolved_production_include);
     // A file of the package (or analysed with it) whose copy is not the text the changes
     // were taken of, because it was edited after they were taken (while the run was
     // starting, or while an earlier package of the run went on): its hunks are not used
@@ -980,14 +983,8 @@ fn run_package_inner(
                     let relative = path.strip_prefix(&copy).ok()?;
                     Some(relative.to_string_lossy().replace('\\', "/"))
                 })),
-            |file| {
-                let path = copy.join(file);
-                if path.is_file() {
-                    state.original(&path, &workspace)
-                } else {
-                    Ok(None)
-                }
-            },
+            |file| state.copied(&copy.join(file), &workspace),
+            &|file| analysed_graph.contains(&copy.join(file)),
         )?,
         None => BTreeSet::new(),
     };
@@ -1024,7 +1021,7 @@ fn run_package_inner(
             since.statuses.clone(),
             since.untracked.clone(),
         );
-        let mut curr_ws_roots: BTreeMap<PathBuf, (bool, bool, Option<PathBuf>)> = BTreeMap::new();
+        let mut curr_ws_roots: BTreeMap<(PathBuf, Option<PathBuf>), (bool, bool)> = BTreeMap::new();
         for owner in &metadata.packages {
             let pkg_copy_dir = owner.manifest_path.parent().and_then(|d| in_copy(d).ok());
             for target in &owner.targets {
@@ -1034,8 +1031,8 @@ fn run_package_inner(
                     && path.is_file()
                 {
                     let entry = curr_ws_roots
-                        .entry(path)
-                        .or_insert_with(|| (false, false, pkg_copy_dir.clone()));
+                        .entry((path, pkg_copy_dir.clone()))
+                        .or_insert((false, false));
                     entry.0 |= prod;
                     entry.1 |= non_test;
                 }
@@ -1050,7 +1047,7 @@ fn run_package_inner(
         let curr_ws_graph = source_graph_with_non_test(
             curr_ws_roots
                 .iter()
-                .map(|(p, (prod, non_test, mdir))| (p.clone(), *prod, *non_test, mdir.clone())),
+                .map(|((p, mdir), (prod, non_test))| (p.clone(), *prod, *non_test, mdir.clone())),
             &copy,
             |p| p.is_file(),
             |path| state.original(path, &workspace),
@@ -1366,6 +1363,12 @@ fn run_package_inner(
                     .unwrap_or(&path)
                     .to_string_lossy()
                     .into_owned();
+                // Not the text the changes were taken of (named as not evaluated): the
+                // tests as they were cannot be put together from it.
+                if since_misfits.contains(&rel_str.replace('\\', "/")) {
+                    earlier_test_modules_valid = false;
+                    continue;
+                }
                 let of_file: Vec<scope::Hunk> = since_hunks
                     .iter()
                     .filter(|h| h.file == rel_str)
@@ -1616,19 +1619,24 @@ fn run_package_inner(
     let mut unevaluated_changes: Vec<UnevaluatedChange> = vec![];
     if let Some(since) = &since {
         let mut workspace_files: Option<HashSet<PathBuf>> = None;
+        let excluded_in_copy = |path: &Path| {
+            scope::matches_any_exclude(
+                &options.exclude_files,
+                &relative_source(path, &package_dir).display().to_string(),
+                Some(&package_dir),
+                Some(&copy),
+            )
+        };
+        let reached: Vec<PathBuf> = analysed_graph
+            .iter()
+            .filter_map(|path| Some(workspace.join(path.strip_prefix(&copy).ok()?)))
+            .collect();
         unevaluated_changes = unattributed_changes(
             since,
             package_orig_dir,
-            &|full| {
-                in_copy(full).is_ok_and(|path| {
-                    scope::matches_any_exclude(
-                        &options.exclude_files,
-                        &relative_source(&path, &package_dir).display().to_string(),
-                        Some(&package_dir),
-                        Some(&copy),
-                    )
-                })
-            },
+            &reached,
+            unresolved_production_include,
+            &|full| in_copy(full).is_ok_and(|path| excluded_in_copy(&path)),
             &|full| in_copy(full).is_ok_and(|path| analysed_graph.contains(&path)),
             &mut |full| {
                 if workspace_files.is_none() {
@@ -1647,15 +1655,21 @@ fn run_package_inner(
                 }))
             },
         )?;
-        unevaluated_changes.extend(since_misfits.iter().map(|file| {
-            UnevaluatedChange {
+        // A file the user excluded is not asked about; one that is named already is not
+        // named twice.
+        let misfits: Vec<UnevaluatedChange> = since_misfits
+            .iter()
+            .filter(|file| !excluded_in_copy(&copy.join(file)))
+            .filter(|file| !unevaluated_changes.iter().any(|named| named.path == **file))
+            .map(|file| UnevaluatedChange {
                 path: file.clone(),
                 why: "edited after the run read what changed since the revision: the copy is \
                       not the text those changes are of, so they are neither analysed nor \
                       tried undone; run again"
                     .to_string(),
-            }
-        }));
+            })
+            .collect();
+        unevaluated_changes.extend(misfits);
     }
     // The one list that is named and counted: a file is in it once, however many of the
     // detectors above found it.
