@@ -68,6 +68,11 @@ jobs:
         run: cargo clippy --all-targets --locked -- -D warnings
       - name: Unit tests and the parity check
         run: cargo test --locked --lib --bins --test parity
+      # The signal and process-group handling differs on macOS (kqueue, lsof).
+      - name: Signal and leftover-process tests
+        run: |
+          cargo test --locked --test interrupt_and_baseline_timeout -- --test-threads=2
+          cargo test --locked --test e2e what_a_failed_test_left_running_in_another_group_is_stopped
 
   # Windows is not a supported platform (there is no process-tree handling for it), but
   # the code that is compiled there has to keep compiling.

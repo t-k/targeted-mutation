@@ -61,6 +61,28 @@ check_table() { # model seed order table
   else
     echo "PICT $(basename "$1"): $4 is not what the model generates" >&2; failed=1
   fi
+  # PICT leaves out a seed row that a constraint excludes, without a word: every
+  # mandatory combination must be in the table.
+  if [ -f "$2" ] && ! seeds_in_table "$2" "$4"; then
+    echo "PICT $(basename "$1"): a seed row of $2 is not in $4" >&2; failed=1
+  fi
+}
+# Every row of a seed file (empty cells match anything) is a row of the table.
+seeds_in_table() { # seed table
+  python3 - "$1" "$2" <<'PY'
+import sys
+def rows(path):
+    lines = [l.rstrip("\r\n") for l in open(path, encoding="utf-8") if l.strip()]
+    head = lines[0].split("\t")
+    return head, [dict(zip(head, l.split("\t"))) for l in lines[1:]]
+_, seeds = rows(sys.argv[1])
+_, table = rows(sys.argv[2])
+missing = [s for s in seeds
+           if not any(all(v == "" or t.get(k) == v for k, v in s.items()) for t in table)]
+for s in missing:
+    print("  missing seed row:", "\t".join(s.values()), file=sys.stderr)
+sys.exit(1 if missing else 0)
+PY
 }
 for model in formal/pict/*.pict; do
   name="$(basename "$model" .pict)"
