@@ -309,3 +309,118 @@ fn abs_of_the_least_value_differs_from_its_mutant_in_every_profile() {
     }
     assert_eq!(built.len(), 4);
 }
+
+/// A worker with a name counts towards a bound it does not reach (`i < 1000` at site 5,
+/// true in every round: the difference comes nearer to zero and nothing else is new) and
+/// tells `main` when it is done. What happens
+/// then is the argument: `exit` leaves at once with the worker alive, `join` lets the
+/// worker end first, `wait` leaves the worker alive and waits for the argument's file to
+/// have the nearest difference.
+const COUNTING_WORKER: &str = r#"
+use crate::__tmt_rt::{ValAny, ValNum};
+
+fn below(i: u64, bound: u64) -> bool {
+    (match (&i, &bound) { (__tmt_l, __tmt_r) => {
+        #[allow(unused_imports)] use crate::__tmt_rt::{ValAny as _, ValNum as _};
+        crate::__tmt_rt::ord(5u32, 0u8, __tmt_l, __tmt_r, (&crate::__tmt_rt::W(__tmt_l)).tmt_val(), (&crate::__tmt_rt::W(__tmt_r)).tmt_val()) } })
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    let stay = args[1] != "join";
+    let (done, is_done) = std::sync::mpsc::channel();
+    let worker = std::thread::Builder::new()
+        .name("pool-worker".to_string())
+        .spawn(move || {
+            let mut rounds = 0u64;
+            for round in 0..1000 {
+                rounds += below(round, 1000) as u64;
+            }
+            done.send(rounds).unwrap();
+            while stay {
+                std::thread::park();
+            }
+        })
+        .unwrap();
+    assert_eq!(is_done.recv().unwrap(), 1000);
+    match args[1].as_str() {
+        "exit" => {}
+        "join" => worker.join().unwrap(),
+        _ => {
+            let nearest = "\t-1\t";
+            let started = std::time::Instant::now();
+            while !std::fs::read_to_string(&args[2]).unwrap().contains(nearest) {
+                assert!(started.elapsed() < std::time::Duration::from_secs(30), "never written");
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        }
+    }
+}
+"#;
+
+/// The differences below zero that the trace has for the worker at site 5.
+fn worker_distances(trace: &Path) -> Vec<i128> {
+    let trace = fs::read_to_string(trace).unwrap();
+    let lines = lines_of(&trace, "O", 5);
+    assert!(
+        lines.iter().all(|fields| fields[0] == "pool-worker"),
+        "{trace}"
+    );
+    // The one outcome there was, in every line.
+    assert!(lines.iter().all(|fields| fields[1] == "1"), "{trace}");
+    lines
+        .iter()
+        .filter_map(|fields| fields[3].parse().ok())
+        .collect()
+}
+
+/// A known limit, kept here so that a change of it is seen. A thread with a name keeps
+/// back the summaries that only bring a known difference nearer to zero; they are written
+/// when a thread ends and every 20 ms. A process that exits with such a thread alive,
+/// sooner than that, leaves without them. What the trace then says is less than what
+/// happened, never more: the site is there with every outcome that was seen (news of
+/// that kind is written at once, with the nearest differences known by then), with a
+/// difference further from zero. The analysis may ask for an input a test already gave (a
+/// gap that is not one); it cannot miss a gap for it.
+///
+/// The runtime has no way to write at the exit of the process: it is injected as source
+/// without dependencies and without `unsafe` (a crate may forbid it), and the standard
+/// library has no exit hook.
+#[test]
+fn a_thread_alive_at_the_exit_may_leave_nearer_differences_unwritten_but_no_outcome() {
+    let dir = work_dir("exit-backlog");
+    let exe = build(&dir, "worker", &[], COUNTING_WORKER);
+    let trace = dir.join("trace-exit");
+    let ended = run(&exe, &["exit"], &[("TMT_TRACE", &trace)], LIMIT).unwrap();
+    assert_eq!(ended.code, Some(0), "{}", ended.stderr);
+    let distances = worker_distances(&trace);
+    // The site and its outcome are in the trace with the first difference: that was
+    // news of its own kind, written at once. The nearest one (-1) is there only if the
+    // 20 ms came round before the exit; nothing nearer than what happened ever is.
+    assert!(distances.contains(&-1000), "{distances:?}");
+    assert!(
+        distances.iter().all(|d| (-1000..=-1).contains(d)),
+        "{distances:?}"
+    );
+
+    // With the worker ended before the exit, the nearest difference is written by its end.
+    let trace = dir.join("trace-join");
+    let ended = run(&exe, &["join"], &[("TMT_TRACE", &trace)], LIMIT).unwrap();
+    assert_eq!(ended.code, Some(0), "{}", ended.stderr);
+    let distances = worker_distances(&trace);
+    assert!(distances.contains(&-1), "{distances:?}");
+
+    // With the worker alive and the process going on, it is written within the 20 ms
+    // (the program waits until it reads it in the trace).
+    let trace = dir.join("trace-wait");
+    let ended = run(
+        &exe,
+        &["wait", trace.to_str().unwrap()],
+        &[("TMT_TRACE", &trace)],
+        LIMIT,
+    )
+    .unwrap();
+    assert_eq!(ended.code, Some(0), "{}", ended.stderr);
+    let distances = worker_distances(&trace);
+    assert!(distances.contains(&-1), "{distances:?}");
+}
