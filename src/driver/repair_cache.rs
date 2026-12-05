@@ -97,17 +97,6 @@ fn hash_tree(
     }
 }
 
-fn is_git_ignored(dir: &Path, path: &Path) -> bool {
-    Command::new("git")
-        .args(["check-ignore", "-q", "--"])
-        .arg(path)
-        .current_dir(dir)
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status()
-        .is_ok_and(|s| s.success())
-}
-
 fn hash_external_dep(hash: &mut Sha256, root: &Path, dir: &Path, visited: &mut BTreeSet<PathBuf>) {
     let Ok(canonical) = dir.canonicalize() else {
         return;
@@ -134,15 +123,6 @@ fn hash_external_dep(hash: &mut Sha256, root: &Path, dir: &Path, visited: &mut B
         let Ok(meta) = fs::metadata(&path) else {
             continue;
         };
-        if meta.is_dir()
-            && path.file_name().is_some_and(|n| n == "node_modules")
-            && path
-                .parent()
-                .is_some_and(|parent| parent.join("package.json").is_file())
-            && is_git_ignored(root, &path)
-        {
-            continue;
-        }
         let rel = path.strip_prefix(root).unwrap_or(&path);
         if meta.is_dir() {
             if path.join("CACHEDIR.TAG").exists() {

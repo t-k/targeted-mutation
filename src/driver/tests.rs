@@ -4420,11 +4420,19 @@ fn try_reap_child_cleans_descendant_in_group_before_reaping() {
             .output()
             .expect("ps must be executable to verify descendant termination");
         if !out.status.success() {
-            // `ps -p <pid>` exits non-zero when the PID no longer exists.
+            // `ps -p <pid>` exits 1 with empty stdout/stderr when the PID no longer exists.
+            assert_eq!(
+                out.status.code(),
+                Some(1),
+                "unexpected ps exit status: {:?}, stderr: {}",
+                out.status,
+                String::from_utf8_lossy(&out.stderr)
+            );
             assert!(
-                out.stdout.is_empty(),
-                "unexpected ps failure output: {}",
-                String::from_utf8_lossy(&out.stdout)
+                out.stdout.is_empty() && out.stderr.is_empty(),
+                "unexpected ps failure output: stdout={:?}, stderr={:?}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
             );
             return false;
         }
