@@ -493,8 +493,15 @@ impl SinceChanges {
                     .map(|(_, commit)| commit),
                 None => None,
             };
-            if let Err(why) = self.read_submodule(&dir, recorded, &git_rel, diff) {
-                self.unread_submodules.push((git_rel, format!("{why:#}")));
+            match self.read_submodule(&dir, recorded, &git_rel, diff) {
+                // What changed is what changed in it, by its files: the moved commit of
+                // the submodule as a whole says nothing more (and a test-only change in
+                // it is not taken for a change of everything else).
+                Ok(()) => {
+                    self.statuses.remove(&git_rel);
+                }
+                // The submodule itself is the change that could not be looked into.
+                Err(why) => self.unread_submodules.push((git_rel, format!("{why:#}"))),
             }
         }
         Ok(())
@@ -989,6 +996,59 @@ mod since_tests {
         assert_eq!(misfit_files(&taken.hunks, read).unwrap().len(), 1);
         assert!(misfit_files(&taken.hunks, |_| bail!("unreadable")).is_err());
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_submodule_whose_changes_were_read_is_known_by_its_files_alone() {
+        let (dir, _) = repository("gitlink");
+        let origin = dir.with_extension("origin");
+        let _ = fs::remove_dir_all(&origin);
+        fs::create_dir_all(&origin).unwrap();
+        git(&origin, &["init", "-q"]);
+        git(&origin, &["config", "user.name", "Test"]);
+        git(&origin, &["config", "user.email", "test@example.com"]);
+        fs::write(origin.join("inner.rs"), "a\nb\n").unwrap();
+        git(&origin, &["add", "-A"]);
+        git(&origin, &["commit", "-q", "-m", "inner"]);
+        git(
+            &dir,
+            &[
+                "-c",
+                "protocol.file.allow=always",
+                "submodule",
+                "add",
+                "-q",
+                origin.to_str().unwrap(),
+                "src/sub",
+            ],
+        );
+        git(&dir, &["commit", "-q", "-m", "submodule"]);
+        let sub = dir.join("src/sub");
+        git(&sub, &["config", "user.name", "Test"]);
+        git(&sub, &["config", "user.email", "test@example.com"]);
+        fs::write(sub.join("inner.rs"), "a\nB\n").unwrap();
+        git(&sub, &["commit", "-q", "-a", "-m", "change"]);
+
+        // The outer repository sees the submodule's commit move. What changed is what
+        // changed in it: the file, and not the submodule as a whole.
+        let read = SinceChanges::take(&dir, "HEAD").unwrap();
+        assert!(read.unread_submodules.is_empty());
+        assert_eq!(
+            read.statuses.keys().collect::<Vec<_>>(),
+            ["src/sub/inner.rs"]
+        );
+
+        // When the submodule cannot be read inside, the submodule itself is the change.
+        let orphan = git(&sub, &["commit-tree", "-m", "unrelated", "HEAD^{tree}"]);
+        git(&sub, &["update-ref", "HEAD", &orphan]);
+        git(&sub, &["remote", "remove", "origin"]);
+        git(&sub, &["reflog", "expire", "--expire=now", "--all"]);
+        git(&sub, &["gc", "-q", "--prune=now"]);
+        let unread = SinceChanges::take(&dir, "HEAD").unwrap();
+        assert_eq!(unread.unread_submodules.len(), 1);
+        assert_eq!(unread.statuses.keys().collect::<Vec<_>>(), ["src/sub"]);
+        fs::remove_dir_all(dir).unwrap();
+        fs::remove_dir_all(origin).unwrap();
     }
 
     #[test]

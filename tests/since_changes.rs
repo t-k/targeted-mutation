@@ -652,3 +652,52 @@ fn a_change_in_a_submodule_is_tried_undone_or_named_when_it_cannot_be_read() {
     );
     fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn a_change_of_the_tests_alone_inside_a_submodule_is_one_of_the_tests() {
+    let root = scratch("since-submodule-tests-only");
+    let dir = root.join("repo");
+    repository(&dir);
+    package(
+        &dir,
+        "since-submodule-tests-only",
+        "#[path = \"sub/checks.rs\"]\nmod checks;\npub use checks::check_limit;\n",
+    );
+    let broken = "pub fn check_limit(x: i32) -> bool {\n    x >= 10\n}\n\n\
+                  #[cfg(test)]\nmod tests {\n    use super::*;\n\n    #[test]\n    fn t() {\n        assert!(check_limit(20));\n        assert!(!check_limit(5));\n        assert!(check_limit(0), \"broken at the revision\");\n    }\n}\n";
+    add_submodule(
+        &dir,
+        &root.join("subrepo"),
+        "src/sub",
+        &[("checks.rs", broken)],
+    );
+    commit_all(&dir, "base");
+    // Only the test is mended, in a commit of the submodule.
+    let sub = dir.join("src/sub");
+    git(&sub, &["config", "user.name", "Test"]);
+    git(&sub, &["config", "user.email", "test@example.com"]);
+    fs::write(
+        sub.join("checks.rs"),
+        broken.replace(
+            "        assert!(check_limit(0), \"broken at the revision\");\n",
+            "",
+        ),
+    )
+    .unwrap();
+    commit_all(&sub, "mend the test");
+
+    // The earlier tests fail against code that did not change: what they would have said
+    // of the mutants is not known, and the run is not complete.
+    let run = tmt(
+        &dir,
+        &["--json", "--quiet", "--no-effects", "--since", "HEAD"],
+    );
+    let json = report(&run);
+    assert_eq!(
+        json["weakened_checks"]["skipped_reason"], "previous_tests_failed",
+        "{json:#}\n{}",
+        run.stderr
+    );
+    assert_eq!(run.code, 3, "{json:#}");
+    fs::remove_dir_all(root).unwrap();
+}
