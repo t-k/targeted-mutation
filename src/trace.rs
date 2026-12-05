@@ -1466,4 +1466,32 @@ mod tests {
         }
         assert_eq!(tmt_rt::parse_mutant("7:dle8"), None);
     }
+
+    #[test]
+    fn work_inside_the_runtime_is_marked_for_its_thread_until_the_outermost_work_ends() {
+        assert!(!tmt_rt::inside());
+        {
+            let _recording = tmt_rt::Inside::enter();
+            assert!(tmt_rt::inside());
+            {
+                let _writing = tmt_rt::Inside::enter();
+                assert!(tmt_rt::inside());
+            }
+            // Work inside of work puts back the mark it found: a probe entered from the
+            // allocator after the inner work ended still stands aside.
+            assert!(tmt_rt::inside());
+            // The mark is that of one thread.
+            std::thread::spawn(|| assert!(!tmt_rt::inside()))
+                .join()
+                .unwrap();
+        }
+        assert!(!tmt_rt::inside());
+        // The same when the work ends by a panic (a trace that cannot be parsed, say).
+        let ended = std::panic::catch_unwind(|| {
+            let _recording = tmt_rt::Inside::enter();
+            panic!("the work ends here");
+        });
+        assert!(ended.is_err());
+        assert!(!tmt_rt::inside());
+    }
 }

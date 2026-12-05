@@ -285,7 +285,10 @@ theorem cmp_const_differs_iff (op : CmpOp) (c : Bool) (rels : BitVec 4) :
       ∃ r : Fin 4, relIn r rels = true ∧ op.evalRel r ≠ c := by
   cases op <;> cases c <;> revert rels <;> decide
 
-/-! ## Domain-universal equivalence of comparison mutations (`src/plan.rs`, `src/driver/session.rs`)
+/-! ## Domain-universal equivalence of comparison mutations (`domain_equivalent` in `src/plan.rs`)
+
+Proved here and tested in `src/plan.rs`, but not applied: no analysis drops a mutant on
+the word of `domain_equivalent`.
 
 When the integer difference `D = lhs - rhs` is restricted to `[lo, hi]` by the operand
 types (e.g. `x > 0` on unsigned `x` has `lo = 0`), two distinct mutations can agree on
@@ -353,6 +356,52 @@ theorem interval_equiv_from_samples (p q : Int → Bool) (lo hi : Int)
       · exact h_neg1 hd1 hd2
       · exact h_zero hd1 hd2
       · exact h_pos1 hd1 hd2
+
+/-! ## Operands that are never equal (`never_equal` in `src/plan.rs`)
+
+Inside `if a != b { .. }`, for operands of a primitive type, the difference is never
+zero: the set `R` of "Values the expression cannot be" above is `D ≠ 0`. The operator
+with the other treatment of "equal" then answers like the original (`>` and `>=` are the
+thresholds 1 and 0 of the up family, `<` and `<=` the thresholds -1 and 0 of the down
+family), and it is the only threshold that does: one moved further is told apart by the
+difference -1 or 1. -/
+
+theorem gt_ge_same_when_nonzero (D : Int) (h : D ≠ 0) :
+    evalCmpInt .gt D = evalCmpInt .ge D := by
+  unfold evalCmpInt
+  by_cases hgt : D > 0 <;> simp [hgt] <;> omega
+
+theorem lt_le_same_when_nonzero (D : Int) (h : D ≠ 0) :
+    evalCmpInt .lt D = evalCmpInt .le D := by
+  unfold evalCmpInt
+  by_cases hlt : D < 0 <;> simp [hlt] <;> omega
+
+theorem up_same_never_equal (t0 t : Int) (h0 : t0 = 0 ∨ t0 = 1) (ht : t = 0 ∨ t = 1) :
+    ∀ D, D ≠ 0 → (up t0 D ↔ up t D) := by
+  intro D hD
+  unfold up
+  omega
+
+theorem down_same_never_equal (t0 t : Int) (h0 : t0 = -1 ∨ t0 = 0) (ht : t = -1 ∨ t = 0) :
+    ∀ D, D ≠ 0 → (down t0 D ↔ down t D) := by
+  intro D hD
+  unfold down
+  omega
+
+/-- A threshold outside of those two is a mutant: the difference next to zero on its
+side is not zero, and tells it from the original. -/
+theorem up_told_apart_never_equal (t0 t : Int) (h0 : t0 = 0 ∨ t0 = 1) (ht : t < 0 ∨ 1 < t) :
+    ∃ D, D ≠ 0 ∧ ¬ (up t0 D ↔ up t D) := by
+  rcases ht with ht | ht
+  · exact ⟨-1, by omega, by unfold up; omega⟩
+  · exact ⟨1, by omega, by unfold up; omega⟩
+
+theorem down_told_apart_never_equal (t0 t : Int) (h0 : t0 = -1 ∨ t0 = 0)
+    (ht : t < -1 ∨ 0 < t) :
+    ∃ D, D ≠ 0 ∧ ¬ (down t0 D ↔ down t D) := by
+  rcases ht with ht | ht
+  · exact ⟨-1, by omega, by unfold down; omega⟩
+  · exact ⟨1, by omega, by unfold down; omega⟩
 
 /-! ## BitVec disjoint-bit identities (`src/instrument/cfg.rs`)
 

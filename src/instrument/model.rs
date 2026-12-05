@@ -49,7 +49,9 @@ pub enum SiteKind {
         /// Byte range of the operator and the whitespace around it.
         gap: (usize, usize),
         /// True when an immediately enclosing `if lhs != rhs { ... }` (with no mutations to
-        /// either side) guarantees `lhs != rhs` at this site, making `lhs == rhs` unreachable.
+        /// either side) guarantees `lhs != rhs` at this site, making `lhs == rhs` unreachable,
+        /// and the operands are known to be of a primitive type: only there does `!=` say
+        /// that the order does not call them equal either.
         guarded_ne: bool,
     },
     /// `lhs && rhs` or `lhs || rhs`.

@@ -424,8 +424,30 @@ fn program() -> impl Strategy<Value = String> {
     })
 }
 
+/// How many cases each property below is tried with: `PROPTEST_CASES` when it is set to
+/// a number, 2000 otherwise (proptest's own default of 256 finds too few of the rare
+/// shapes among generated programs).
+fn cases() -> u32 {
+    cases_from(std::env::var("PROPTEST_CASES").ok().as_deref())
+}
+
+fn cases_from(setting: Option<&str>) -> u32 {
+    setting
+        .and_then(|cases| cases.trim().parse().ok())
+        .unwrap_or(2000)
+}
+
+#[test]
+fn the_number_of_cases_is_taken_from_the_environment() {
+    assert_eq!(cases_from(None), 2000);
+    assert_eq!(cases_from(Some("256")), 256);
+    assert_eq!(cases_from(Some(" 64\n")), 64);
+    assert_eq!(cases_from(Some("many")), 2000);
+    assert_eq!(cases_from(Some("")), 2000);
+}
+
 proptest! {
-    #![proptest_config(ProptestConfig { cases: 2000, max_shrink_iters: 300, ..ProptestConfig::default() })]
+    #![proptest_config(ProptestConfig { cases: cases(), max_shrink_iters: 300, ..ProptestConfig::default() })]
 
     #[test]
     fn generated_programs(source in program()) {
