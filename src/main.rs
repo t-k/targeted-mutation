@@ -1033,8 +1033,15 @@ fn main() -> ExitCode {
         }
     };
     // A `[package.<name>]` section that names no package would be a run with defaults.
-    if let Some(cfg) = loaded.as_ref().filter(|cfg| !cfg.file.package.is_empty())
-        && let Some(workspace) = config::workspace_packages(&target_dir)
+    let workspace = match loaded.as_ref().filter(|cfg| !cfg.file.package.is_empty()) {
+        Some(_) => match config::workspace_packages(&target_dir) {
+            Ok(workspace) => workspace,
+            Err(_) => return exit_interrupted(false),
+        },
+        None => None,
+    };
+    if let Some(cfg) = loaded.as_ref()
+        && let Some(workspace) = workspace
     {
         match cfg.check_package_sections(&workspace) {
             Ok(warnings) => {

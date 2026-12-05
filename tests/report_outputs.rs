@@ -502,7 +502,10 @@ fn a_signal_stops_the_package_section_check_and_the_cargo_it_started() {
     for (signal, code) in [("TERM", 143), ("HUP", 129), ("QUIT", 131), ("INT", 130)] {
         let dir = scratch("metadata-signal");
         package(&dir, "my-crate", TIGHT);
-        write(&dir.join("tmt.toml"), "[package.my-crate]\nrebuild = true\n");
+        write(
+            &dir.join("tmt.toml"),
+            "[package.my-crate]\nrebuild = true\n",
+        );
         // A `cargo` that never answers, as one stuck on a lock or a network mount.
         let bin_dir = dir.join("bin");
         let pid_file = dir.join("cargo.pid");
