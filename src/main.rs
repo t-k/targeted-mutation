@@ -1365,7 +1365,7 @@ fn check_destinations(
     cwd: &std::path::Path,
 ) -> Result<()> {
     if let (Some(todos), Some(json)) = (emit_todos, json_out)
-        && cwd.join(todos) == cwd.join(json)
+        && destination_identity(todos, cwd) == destination_identity(json, cwd)
     {
         bail!(
             "--emit-todos and --json-out name the same file `{}`",
@@ -1379,6 +1379,23 @@ fn check_destinations(
         check_destination("--json-out", path, cwd, true)?;
     }
     Ok(())
+}
+
+/// What a destination path names, for telling whether two of them are one file: its
+/// directory, canonical (through `..`, `.` and symlinks), and its file name. Where the
+/// directory cannot be resolved (it does not exist), the path as given; the check of
+/// the directory then refuses it anyway.
+fn destination_identity(path: &std::path::Path, cwd: &std::path::Path) -> std::path::PathBuf {
+    let full = cwd.join(path);
+    let (Some(parent), Some(name)) = (full.parent(), full.file_name()) else {
+        return full;
+    };
+    let parent = if parent.as_os_str().is_empty() {
+        std::path::Path::new(".")
+    } else {
+        parent
+    };
+    std::fs::canonicalize(parent).map_or(full.clone(), |dir| dir.join(name))
 }
 
 fn check_destination(
@@ -1438,6 +1455,19 @@ fn check_destination(
             parent.display()
         ),
     }
+    try_directory(flag, path, &parent, |probe| std::fs::remove_file(probe))
+}
+
+/// Tries that a file can be created in `parent`, with a file that is removed again. A
+/// file that cannot be removed (a directory where files can be added but not deleted)
+/// is an error that names it, so that it is not left behind unseen.
+fn try_directory(
+    flag: &str,
+    path: &std::path::Path,
+    parent: &std::path::Path,
+    remove: impl FnOnce(&std::path::Path) -> std::io::Result<()>,
+) -> Result<()> {
+    use anyhow::Context as _;
     static PROBES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     let probe = parent.join(format!(
         ".tmt-write-check-{}-{}",
@@ -1455,22 +1485,91 @@ fn check_destination(
                 parent.display()
             )
         })?;
-    let _ = std::fs::remove_file(&probe);
-    Ok(())
+    remove(&probe).with_context(|| {
+        format!(
+            "{flag} {}: could not remove the file {} that tried the directory; remove it, and give a directory where files can be deleted",
+            path.display(),
+            probe.display()
+        )
+    })
 }
+
+/// `O_NOFOLLOW` where its value is known: opening a symlink then fails, in the same
+/// call that creates or truncates the file.
+#[cfg(any(
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "freebsd",
+    target_os = "netbsd",
+    target_os = "openbsd",
+    target_os = "dragonfly"
+))]
+const O_NOFOLLOW: i32 = 0x0100;
+#[cfg(all(
+    target_os = "linux",
+    any(
+        target_arch = "x86_64",
+        target_arch = "x86",
+        target_arch = "riscv64",
+        target_arch = "loongarch64",
+        target_arch = "s390x"
+    )
+))]
+const O_NOFOLLOW: i32 = 0o400000;
+#[cfg(all(
+    target_os = "linux",
+    any(
+        target_arch = "aarch64",
+        target_arch = "arm",
+        target_arch = "powerpc64"
+    )
+))]
+const O_NOFOLLOW: i32 = 0o100000;
+#[cfg(not(any(
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "freebsd",
+    target_os = "netbsd",
+    target_os = "openbsd",
+    target_os = "dragonfly",
+    all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "x86", target_arch = "aarch64")
+    )
+)))]
+const O_NOFOLLOW: i32 = 0;
 
 fn write_json_out(path: &std::path::Path, value: &serde_json::Value) -> Result<()> {
     use anyhow::Context as _;
-    if let Ok(meta) = std::fs::symlink_metadata(path)
-        && meta.file_type().is_symlink()
-    {
+    use std::io::Write as _;
+    let symlink =
+        || std::fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_symlink());
+    // Where the flag is not known, the check before opening is what there is.
+    if O_NOFOLLOW == 0 && symlink() {
         anyhow::bail!(
             "refusing to write --json-out through symlink {}",
             path.display()
         );
     }
     let rendered = serde_json::to_string_pretty(value).context("serialising JSON report")?;
-    std::fs::write(path, format!("{rendered}\n"))
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::custom_flags(&mut options, O_NOFOLLOW);
+    let mut file = match options.open(path) {
+        Ok(file) => file,
+        // The open refused to follow it: a symlink, put there before or after the check
+        // at the start of the run.
+        Err(_) if symlink() => anyhow::bail!(
+            "refusing to write --json-out through symlink {}",
+            path.display()
+        ),
+        Err(err) => {
+            return Err(err).with_context(|| format!("writing --json-out {}", path.display()));
+        }
+    };
+    file.write_all(format!("{rendered}\n").as_bytes())
+        .and_then(|()| file.flush())
         .with_context(|| format!("writing --json-out {}", path.display()))
 }
 
@@ -2751,6 +2850,127 @@ mod tests {
         assert!(message.contains("name the same file"), "{message}");
         assert!(check_destinations(None, None, &dir).is_ok());
         assert!(std::fs::read_dir(&dir).unwrap().next().is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Two spellings of one file are one file: through `..`, `.`, a symlinked directory,
+    /// or an absolute path, whichever flag is given which.
+    #[test]
+    fn one_file_spelt_two_ways_cannot_be_both_destinations() {
+        use std::path::Path;
+        let dir =
+            std::env::temp_dir().join(format!("tmt-aliased-destination-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        std::fs::create_dir_all(dir.join("real")).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(dir.join("real"), dir.join("link")).unwrap();
+        let absolute = dir.join("out");
+        let mut pairs: Vec<(&Path, &Path)> = vec![
+            (Path::new("sub/../out"), Path::new("out")),
+            (Path::new("./out"), Path::new("out")),
+            (Path::new("sub/./../out"), Path::new("./out")),
+            (absolute.as_path(), Path::new("out")),
+        ];
+        if cfg!(unix) {
+            pairs.push((Path::new("link/out"), Path::new("real/out")));
+            pairs.push((Path::new("link/../real/out"), Path::new("real/out")));
+        }
+        for (one, other) in pairs {
+            for (todos, json) in [(one, other), (other, one)] {
+                let outcome = check_destinations(Some(todos), Some(json), &dir);
+                let message = format!("{:#}", outcome.expect_err(&format!("{todos:?} {json:?}")));
+                assert!(
+                    message.contains("name the same file"),
+                    "{todos:?} {json:?}: {message}"
+                );
+            }
+        }
+        // Different files in one directory, reached through a symlink or not, are fine.
+        assert!(
+            check_destinations(Some(Path::new("sub/../a")), Some(Path::new("b")), &dir).is_ok()
+        );
+        #[cfg(unix)]
+        assert!(
+            check_destinations(Some(Path::new("link/a")), Some(Path::new("real/b")), &dir).is_ok()
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The file that tries a directory is removed again, or the run is refused, naming
+    /// the file that is left.
+    #[test]
+    fn a_probe_that_cannot_be_removed_is_an_error_naming_it() {
+        let dir = std::env::temp_dir().join(format!("tmt-probe-kept-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = std::path::Path::new("out.json");
+        let refused = |_: &std::path::Path| Err(std::io::Error::other("not permitted"));
+        let message = format!(
+            "{:#}",
+            try_directory("--json-out", path, &dir, refused).unwrap_err()
+        );
+        let left: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect();
+        assert_eq!(left.len(), 1, "{left:?}");
+        assert!(left[0].starts_with(".tmt-write-check-"), "{left:?}");
+        assert!(
+            message.contains("--json-out out.json")
+                && message.contains(&left[0])
+                && message.contains("not permitted"),
+            "{message}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // A directory where files can be created but not removed (append-only).
+        #[cfg(target_os = "macos")]
+        {
+            let dir = std::env::temp_dir().join(format!("tmt-probe-append-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let chflags = |flag: &str| {
+                std::process::Command::new("chflags")
+                    .arg(flag)
+                    .arg(&dir)
+                    .status()
+                    .is_ok_and(|status| status.success())
+            };
+            if chflags("uappnd") {
+                let outcome = check_destinations(None, Some(path), &dir);
+                chflags("nouappnd");
+                let message = format!("{:#}", outcome.unwrap_err());
+                assert!(message.contains(".tmt-write-check-"), "{message}");
+            }
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// The JSON file is opened without following a symlink, in the same call that
+    /// creates or truncates it: nothing is checked first and then opened.
+    #[cfg(unix)]
+    #[test]
+    fn json_out_is_never_written_through_a_symlink() {
+        let dir = std::env::temp_dir().join(format!("tmt-json-out-link-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("elsewhere.txt");
+        std::fs::write(&target, "kept").unwrap();
+        let link = dir.join("out.json");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let value = serde_json::json!({"a": 1});
+        let message = format!("{:#}", write_json_out(&link, &value).unwrap_err());
+        assert!(message.contains("through symlink"), "{message}");
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "kept");
+        // A plain file is created, then replaced.
+        let plain = dir.join("plain.json");
+        write_json_out(&plain, &value).unwrap();
+        write_json_out(&plain, &serde_json::json!({"b": 2})).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&plain).unwrap(),
+            "{\n  \"b\": 2\n}\n"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
