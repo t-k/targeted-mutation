@@ -1,6 +1,6 @@
 //! Isolated working copy synchronization, fixture confinement, module graph, and mark files.
 
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -983,6 +983,9 @@ pub(super) struct ModuleOwners {
     /// Reached as production code, and has an `include!` that cannot be followed and may
     /// be of any source file (`modules::ExternalScan::unresolved_production_include`).
     pub(super) unresolved_production_include: bool,
+    /// The roots that lead here through a `#[path]` or an include on the way
+    /// (`modules::Module::named`): a file an include that cannot be followed may also be.
+    pub(super) named_by: BTreeSet<PathBuf>,
 }
 
 #[cfg(test)]
@@ -1029,10 +1032,17 @@ pub(super) fn source_graph_with_non_test(
     let mut edges = BTreeMap::new();
     for (root, production, non_test_root, manifest_dir) in roots {
         let directory = root.parent().expect("Cargo target directory").to_path_buf();
-        let mut pending = VecDeque::from([(root.clone(), directory, production, non_test_root)]);
+        let mut pending =
+            VecDeque::from([(root.clone(), directory, production, non_test_root, false)]);
         let mut seen = HashSet::new();
-        while let Some((path, directory, active, non_test_active)) = pending.pop_front() {
-            if !seen.insert((path.clone(), directory.clone(), active, non_test_active)) {
+        while let Some((path, directory, active, non_test_active, named)) = pending.pop_front() {
+            if !seen.insert((
+                path.clone(),
+                directory.clone(),
+                active,
+                non_test_active,
+                named,
+            )) {
                 continue;
             }
             // A file can resolve relative modules differently as a target root or a module.
@@ -1062,6 +1072,7 @@ pub(super) fn source_graph_with_non_test(
                                             module.production,
                                             module.non_test,
                                             module.is_module,
+                                            module.named,
                                         ))
                                     })
                                     .collect::<Vec<_>>();
@@ -1079,6 +1090,9 @@ pub(super) fn source_graph_with_non_test(
             };
             let record = files.entry(path).or_default();
             record.consumers.insert(root.clone());
+            if named {
+                record.named_by.insert(root.clone());
+            }
             if active {
                 record.production.insert(root.clone());
                 record.unresolved_production_include |= *unresolved_production;
@@ -1089,13 +1103,14 @@ pub(super) fn source_graph_with_non_test(
                     record.unresolvable_non_test_include = true;
                 }
             }
-            for (child, child_dir, mod_prod, mod_non_test, is_mod) in children {
+            for (child, child_dir, mod_prod, mod_non_test, is_mod, by_name) in children {
                 if *is_mod {
                     pending.push_back((
                         child.clone(),
                         child_dir.clone(),
                         active && *mod_prod,
                         non_test_active && *mod_non_test,
+                        named || *by_name,
                     ));
                 } else if non_test_active && *mod_non_test {
                     let child_record = files.entry(child.clone()).or_default();
@@ -1123,9 +1138,9 @@ pub(super) fn workspace_source_files(
     in_copy: &dyn Fn(&Path) -> Result<PathBuf>,
     copy: &Path,
     original: impl FnMut(&Path) -> Result<Option<String>>,
-) -> Result<HashSet<PathBuf>> {
+) -> Result<HashMap<PathBuf, bool>> {
     // A root shared by packages is a root of each, with its own `CARGO_MANIFEST_DIR`.
-    let mut roots: BTreeMap<(PathBuf, Option<PathBuf>), bool> = BTreeMap::new();
+    let mut roots: BTreeMap<(PathBuf, Option<PathBuf>), (bool, bool)> = BTreeMap::new();
     for owner in &metadata.packages {
         let manifest_dir = owner
             .manifest_path
@@ -1135,31 +1150,46 @@ pub(super) fn workspace_source_files(
             if let Ok(path) = in_copy(&target.src_path)
                 && path.is_file()
             {
-                let root = roots.entry((path, manifest_dir.clone())).or_insert(false);
-                *root |= owner.name == package && target.is_production();
+                let root = roots
+                    .entry((path, manifest_dir.clone()))
+                    .or_insert((false, false));
+                root.0 |= owner.name == package && target.is_production();
+                root.1 |= owner.name == package;
             }
         }
     }
     known_outside_production(
         roots
             .into_iter()
-            .map(|((root, manifest_dir), production)| (root, production, manifest_dir)),
+            .map(|((root, manifest_dir), (production, of_package))| {
+                (root, production, of_package, manifest_dir)
+            }),
         copy,
         original,
     )
 }
 
 /// The files the roots lead to that no production root (`true`) leads to as code to be
-/// mutated.
+/// mutated, each with whether an include of the production code that cannot be followed
+/// may be the file too: one that a root of the package (the third value) leads to through
+/// a `#[path]` or an include, that is no target's root. What cargo finds by the name of a
+/// module, or builds as a target, an include does not.
 pub(super) fn known_outside_production(
-    roots: impl IntoIterator<Item = (PathBuf, bool, Option<PathBuf>)>,
+    roots: impl IntoIterator<Item = (PathBuf, bool, bool, Option<PathBuf>)>,
     copy: &Path,
     original: impl FnMut(&Path) -> Result<Option<String>>,
-) -> Result<HashSet<PathBuf>> {
+) -> Result<HashMap<PathBuf, bool>> {
+    let roots: Vec<_> = roots.into_iter().collect();
+    let all_roots: HashSet<PathBuf> = roots.iter().map(|(root, ..)| root.clone()).collect();
+    let package_roots: HashSet<PathBuf> = roots
+        .iter()
+        .filter(|(_, _, of_package, _)| *of_package)
+        .map(|(root, ..)| root.clone())
+        .collect();
     let graph = source_graph_with_non_test(
         roots
             .into_iter()
-            .map(|(root, production, manifest_dir)| (root, production, true, manifest_dir)),
+            .map(|(root, production, _, manifest_dir)| (root, production, true, manifest_dir)),
         copy,
         |path| path.is_file(),
         original,
@@ -1167,7 +1197,14 @@ pub(super) fn known_outside_production(
     Ok(graph
         .into_iter()
         .filter(|(_, owners)| owners.production.is_empty())
-        .map(|(path, _)| path)
+        .map(|(path, owners)| {
+            let may_be_included = !all_roots.contains(&path)
+                && owners
+                    .named_by
+                    .iter()
+                    .any(|root| package_roots.contains(root));
+            (path, may_be_included)
+        })
         .collect())
 }
 
@@ -1425,13 +1462,18 @@ mod graph_tests {
         let rules = package.join("src/rules.rs");
         let test = package.join("tests/it.rs");
         let helper = package.join("tests/helper.rs");
+        let named = package.join("tests/named.rs");
         let example = package.join("examples/demo.rs");
         let include = "include!(concat!(env!(\"CARGO_MANIFEST_DIR\"), \"/src/rules.rs\"));\n";
         let sources = BTreeMap::from([
             (lib.clone(), include.to_string()),
             (rules.clone(), "pub fn limit() {}\n".to_string()),
-            (test.clone(), format!("{include}mod helper;\n")),
+            (
+                test.clone(),
+                format!("{include}mod helper;\n#[path = \"named.rs\"]\nmod named;\n"),
+            ),
             (helper.clone(), "fn help() {}\n".to_string()),
+            (named.clone(), "fn named() {}\n".to_string()),
             (example.clone(), "fn main() {}\n".to_string()),
         ]);
         for path in sources.keys() {
@@ -1451,12 +1493,32 @@ mod graph_tests {
         assert!(graph.contains_key(&rules), "{:?}", graph.keys());
         // A file that only the tests or an example compile is accounted for without being
         // analysed; one that the production code compiles never is, whoever else does too.
-        let known = known_outside_production(roots(), &copy, original).unwrap();
-        assert!(known.contains(&helper) && known.contains(&example) && known.contains(&test));
+        let known = known_outside_production(
+            roots()
+                .into_iter()
+                .map(|(root, production, manifest_dir)| (root, production, true, manifest_dir)),
+            &copy,
+            original,
+        )
+        .unwrap();
         assert!(
-            !known.contains(&rules) && !known.contains(&lib),
+            [&helper, &example, &test, &named]
+                .iter()
+                .all(|file| known.contains_key(*file)),
             "{known:?}"
         );
+        assert!(
+            !known.contains_key(&rules) && !known.contains_key(&lib),
+            "{known:?}"
+        );
+        // Of those, an include that cannot be followed may be the file a test names by a
+        // `#[path]`; not a root, nor a module a test finds by its name.
+        let may_be_included: BTreeSet<&PathBuf> = known
+            .iter()
+            .filter(|(_, may)| **may)
+            .map(|(path, _)| path)
+            .collect();
+        assert_eq!(may_be_included, BTreeSet::from([&named]));
         fs::remove_dir_all(copy.parent().unwrap()).unwrap();
     }
 }

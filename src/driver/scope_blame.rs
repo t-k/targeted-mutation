@@ -1033,9 +1033,12 @@ pub(super) struct UnevaluatedChange {
 /// that crate's, and a file the user excluded is not asked about.
 ///
 /// `reached` are the files of the user's tree that are analysed: a submodule that one of
-/// them is in is the package's, wherever it is. With `unresolved_include` (the analysed
-/// code has an `include!` that cannot be followed and may be of any source file), a file
-/// that other targets compile is not taken for theirs alone.
+/// them is in is the package's, wherever it is. `known` tells a file some other target
+/// compiles (`Some`), and whether an include that cannot be followed may be that file too
+/// (`Some(true)`: the package reaches it by a `#[path]` or an include, and it is no
+/// target's root). With `unresolved_include` (the analysed code has an `include!` that
+/// cannot be followed and may be of any source file), such a file is not taken for the
+/// other targets' alone, inside the package's directory or out of it.
 pub(super) fn unattributed_changes(
     since: &SinceChanges,
     package_orig_dir: &Path,
@@ -1043,7 +1046,7 @@ pub(super) fn unattributed_changes(
     unresolved_include: bool,
     excluded: &dyn Fn(&Path) -> bool,
     analysed: &dyn Fn(&Path) -> bool,
-    known: &mut dyn FnMut(&Path) -> Result<bool>,
+    known: &mut dyn FnMut(&Path) -> Result<Option<bool>>,
 ) -> Result<Vec<UnevaluatedChange>> {
     let package_dir = package_orig_dir
         .canonicalize()
@@ -1070,9 +1073,23 @@ pub(super) fn unattributed_changes(
         .chain(since.untracked_in_workspace())
         .filter(|file| file.ends_with(".rs"))
         .collect();
+    let may_be_included = "changed since the revision; the code of the package includes a \
+                           file named by an expression that cannot be followed (such as a \
+                           variable a build script sets), which may be this one: it was not \
+                           analysed";
     for file in changed {
         let full = since.workspace.join(&file);
-        if !full.starts_with(&package_dir) || !full.is_file() {
+        if !full.is_file() || excluded(&full) || analysed(&full) {
+            continue;
+        }
+        if !full.starts_with(&package_dir) {
+            // Of another package, unless the package may include it.
+            if unresolved_include && known(&full)? == Some(true) {
+                found.push(UnevaluatedChange {
+                    path: file,
+                    why: may_be_included.to_string(),
+                });
+            }
             continue;
         }
         let of_another_crate = full
@@ -1080,17 +1097,14 @@ pub(super) fn unattributed_changes(
             .skip(1)
             .take_while(|dir| *dir != package_dir)
             .any(|dir| dir.join("Cargo.toml").is_file());
-        if of_another_crate || excluded(&full) || analysed(&full) {
+        if of_another_crate {
             continue;
         }
-        if known(&full)? {
-            if unresolved_include {
+        if let Some(may) = known(&full)? {
+            if unresolved_include && may {
                 found.push(UnevaluatedChange {
                     path: file,
-                    why: "changed since the revision; the code of the package includes a file \
-                          named by an expression that cannot be followed (such as a variable a \
-                          build script sets), which may be this one: it was not analysed"
-                        .to_string(),
+                    why: may_be_included.to_string(),
                 });
             }
             continue;

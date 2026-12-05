@@ -1021,3 +1021,111 @@ fn a_submodule_that_cannot_be_read_is_named_by_a_package_that_reaches_into_it() 
     assert_eq!(not_evaluated, ["../vendor"], "{}", run.stdout);
     fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn a_file_included_by_the_full_path_of_the_macro_is_analysed() {
+    let dir = scratch("since-std-include");
+    repository(&dir);
+    package(
+        &dir,
+        "since-std-include",
+        "std::include!(concat!(env!(\"CARGO_MANIFEST_DIR\"), \"/src/rules.rs\"));\n",
+    );
+    fs::write(dir.join("src/rules.rs"), UNCHANGED).unwrap();
+    fs::create_dir_all(dir.join("tests")).unwrap();
+    fs::write(
+        dir.join("tests/it.rs"),
+        "#[path = \"../src/rules.rs\"]\nmod rules;\n#[test]\nfn t() {\n    assert!(rules::limit(9));\n}\n",
+    )
+    .unwrap();
+    commit_all(&dir, "base");
+    fs::write(dir.join("src/rules.rs"), CHANGED).unwrap();
+
+    let run = tmt(&dir, &["--list", "--json", "--quiet", "--since", "HEAD"]);
+    assert_eq!(run.code, 0, "{}", run.stderr);
+    let (lines, not_evaluated) = listed(&report(&run), "src/rules.rs");
+    assert!(not_evaluated.is_empty(), "{not_evaluated:?}");
+    assert!(lines.contains(&2), "{}", run.stdout);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+/// A package whose library includes a file named by a variable its build script sets.
+fn package_with_an_unresolved_include(dir: &Path, name: &str, rules: &str) {
+    package(
+        dir,
+        name,
+        "include!(concat!(env!(\"CARGO_MANIFEST_DIR\"), env!(\"RULES\")));\n",
+    );
+    fs::write(
+        dir.join("build.rs"),
+        format!("fn main() {{\n    println!(\"cargo:rustc-env=RULES={rules}\");\n}}\n"),
+    )
+    .unwrap();
+}
+
+#[test]
+fn a_test_an_unresolved_include_cannot_reach_is_not_named() {
+    let dir = scratch("since-unresolved-include-tests");
+    repository(&dir);
+    package_with_an_unresolved_include(&dir, "since-unresolved-include-tests", "/src/rules.rs");
+    fs::write(dir.join("src/rules.rs"), UNCHANGED).unwrap();
+    fs::create_dir_all(dir.join("tests/common")).unwrap();
+    fs::write(
+        dir.join("tests/common/mod.rs"),
+        "pub fn nine() -> u32 {\n    9\n}\n",
+    )
+    .unwrap();
+    let test = |n: u32| {
+        format!("mod common;\n#[test]\nfn t() {{\n    assert_eq!(common::nine(), {n});\n}}\n")
+    };
+    fs::write(dir.join("tests/it.rs"), test(9)).unwrap();
+    commit_all(&dir, "base");
+    // A test root and a module it declares change: an include of the library cannot be
+    // either of them as cargo builds them, and neither is named.
+    fs::write(dir.join("tests/it.rs"), test(9) + "// more\n").unwrap();
+    fs::write(
+        dir.join("tests/common/mod.rs"),
+        "pub fn nine() -> u32 {\n    4 + 5\n}\n",
+    )
+    .unwrap();
+
+    let run = tmt(&dir, &["--list", "--json", "--quiet", "--since", "HEAD"]);
+    assert_eq!(run.code, 0, "{}", run.stderr);
+    let (_, not_evaluated) = listed(&report(&run), "src/rules.rs");
+    assert!(not_evaluated.is_empty(), "{}", run.stdout);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn a_shared_file_an_unresolved_include_may_reach_is_named_outside_the_package_too() {
+    let dir = scratch("since-unresolved-include-shared");
+    repository(&dir);
+    fs::write(
+        dir.join("Cargo.toml"),
+        "[workspace]\nmembers = [\"pkg\"]\nresolver = \"2\"\n",
+    )
+    .unwrap();
+    fs::write(dir.join(".gitignore"), "target/\nCargo.lock\n").unwrap();
+    let pkg = dir.join("pkg");
+    package_with_an_unresolved_include(
+        &pkg,
+        "since-unresolved-include-shared",
+        "/../shared/rules.rs",
+    );
+    fs::create_dir_all(dir.join("shared")).unwrap();
+    fs::write(dir.join("shared/rules.rs"), UNCHANGED).unwrap();
+    fs::create_dir_all(pkg.join("tests")).unwrap();
+    fs::write(
+        pkg.join("tests/it.rs"),
+        "#[path = \"../../shared/rules.rs\"]\nmod rules;\n#[test]\nfn t() {\n    assert!(rules::limit(9));\n}\n",
+    )
+    .unwrap();
+    commit_all(&dir, "base");
+    fs::write(dir.join("shared/rules.rs"), CHANGED).unwrap();
+
+    let run = tmt(&dir, &["--list", "--json", "--quiet", "--since", "HEAD"]);
+    assert_eq!(run.code, 0, "{}", run.stderr);
+    let (_, not_evaluated) = listed(&report(&run), "../shared/rules.rs");
+    assert_eq!(not_evaluated, ["../shared/rules.rs"], "{}", run.stdout);
+    fs::remove_dir_all(dir).unwrap();
+}

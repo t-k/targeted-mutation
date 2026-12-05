@@ -1618,7 +1618,7 @@ fn run_package_inner(
     // accounts for is named, and counted as not evaluated.
     let mut unevaluated_changes: Vec<UnevaluatedChange> = vec![];
     if let Some(since) = &since {
-        let mut workspace_files: Option<HashSet<PathBuf>> = None;
+        let mut workspace_files: Option<std::collections::HashMap<PathBuf, bool>> = None;
         let excluded_in_copy = |path: &Path| {
             scope::matches_any_exclude(
                 &options.exclude_files,
@@ -1648,10 +1648,10 @@ fn run_package_inner(
                         |path| state.original(path, &workspace),
                     )?);
                 }
-                Ok(in_copy(full).is_ok_and(|path| {
+                Ok(in_copy(full).ok().and_then(|path| {
                     workspace_files
                         .as_ref()
-                        .is_some_and(|files| files.contains(&path))
+                        .and_then(|files| files.get(&path).copied())
                 }))
             },
         )?;
