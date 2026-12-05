@@ -2062,7 +2062,7 @@ fn a_build_that_failed_is_not_code_the_compiler_refused() {
         stdout: stdout.as_bytes().to_vec(),
         stderr: stderr.as_bytes().to_vec(),
     };
-    let refusal = r#"{"reason":"compiler-message","message":{"level":"error","message":"mismatched types","rendered":"error: mismatched types","spans":[]}}"#;
+    let refusal = r#"{"reason":"compiler-message","message":{"level":"error","message":"mismatched types","rendered":"error: mismatched types","spans":[{"file_name":"src/lib.rs","byte_start":10,"line_start":2,"is_primary":true}]}}"#;
     let warning = r#"{"reason":"compiler-message","message":{"level":"warning","message":"unused","rendered":"warning: unused","spans":[]}}"#;
     // A wait status: exit code 101 is 101 << 8, a signal is its number.
     assert_eq!(source_build(&output(0, warning, "")), SourceBuild::Built);
@@ -2084,6 +2084,45 @@ fn a_build_that_failed_is_not_code_the_compiler_refused() {
     assert!(
         matches!(&cargo, SourceBuild::Failed(why) if why.contains("no space left")),
         "{cargo:?}"
+    );
+
+    // Errors the compiler gives without pointing at the workspace's code are no
+    // refusal of it: the linker, a full disk while writing an output, a summary, an
+    // error only in a file outside the workspace (the standard library, a registry).
+    let spanless = |message: &str| {
+        format!(
+            r#"{{"reason":"compiler-message","message":{{"level":"error","message":"{message}","rendered":"error: {message}","spans":[]}}}}"#
+        )
+    };
+    let elsewhere = |file: &str| {
+        format!(
+            r#"{{"reason":"compiler-message","message":{{"level":"error","message":"x","rendered":"error: x","spans":[{{"file_name":"{file}","byte_start":0,"line_start":1,"is_primary":true}}]}}}}"#
+        )
+    };
+    let secondary_only = r#"{"reason":"compiler-message","message":{"level":"error","message":"x","rendered":"error: x","spans":[{"file_name":"src/lib.rs","byte_start":0,"line_start":1,"is_primary":false}]}}"#;
+    for stdout in [
+        spanless("linking with `cc` failed: exit status: 1"),
+        spanless("failed to write output: No space left on device (os error 28)"),
+        spanless("aborting due to 1 previous error"),
+        elsewhere("/rustc/0123/library/core/src/lib.rs"),
+        elsewhere("/home/u/.cargo/registry/src/x/lib.rs"),
+        elsewhere("<anon>"),
+        secondary_only.to_owned(),
+    ] {
+        let built = source_build(&output(101 << 8, &stdout, "error: could not compile"));
+        assert!(
+            matches!(built, SourceBuild::Failed(_)),
+            "{stdout}: {built:?}"
+        );
+    }
+    // One error in the workspace's code among them is a refusal.
+    let mixed = format!(
+        "{}\n{refusal}",
+        spanless("aborting due to 1 previous error")
+    );
+    assert_eq!(
+        source_build(&output(101 << 8, &mixed, "")),
+        SourceBuild::Refused
     );
 }
 
@@ -4969,7 +5008,7 @@ impl SimulatedCargo<'_> {
                 "timed_out" => Err(BuildTimedOut(Duration::from_secs(1)).into()),
                 "refused" => Ok(build_output(
                     101,
-                    r#"{"reason":"compiler-message","message":{"level":"error","message":"mismatched types","rendered":"error: mismatched types","spans":[],"code":null}}"#.to_string(),
+                    r#"{"reason":"compiler-message","message":{"level":"error","message":"mismatched types","rendered":"error: mismatched types","spans":[{"file_name":"src/lib.rs","byte_start":1,"line_start":1,"is_primary":true}],"code":null}}"#.to_string(),
                 )),
                 "failed" => Ok(build_output(101, String::new())),
                 "built" => {

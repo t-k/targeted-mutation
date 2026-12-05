@@ -501,15 +501,27 @@ pub(super) fn source_build(output: &std::process::Output) -> SourceBuild {
     if output.status.success() {
         return SourceBuild::Built;
     }
-    let refused = !parse_build_output(&String::from_utf8_lossy(&output.stdout), &[])
-        .diagnostics
-        .is_empty();
+    let parsed = parse_build_output(&String::from_utf8_lossy(&output.stdout), &[]);
+    // The compiler refused the code only if one of its errors points at the code of the
+    // workspace: rustc names the files of workspace members relative to the workspace,
+    // and others (the standard library, a registry) by an absolute path. An error with
+    // no such span (the linker, a full disk while writing an output, a summary) says
+    // nothing against the code.
+    let refused = parsed.errors.iter().any(|error| {
+        error
+            .primary
+            .iter()
+            .any(|span| !span.file.starts_with('<') && Path::new(&span.file).is_relative())
+    });
     if refused {
         return SourceBuild::Refused;
     }
     let said = String::from_utf8_lossy(&output.stderr);
     let last: Vec<&str> = said.lines().rev().take(3).collect();
-    let last: Vec<&str> = last.into_iter().rev().collect();
+    let mut last: Vec<&str> = last.into_iter().rev().collect();
+    if let Some(first) = parsed.diagnostics.first() {
+        last.insert(0, first.lines().next().unwrap_or_default());
+    }
     SourceBuild::Failed(format!("{} ({})", last.join(" / "), output.status))
 }
 
