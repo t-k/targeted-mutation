@@ -1937,7 +1937,9 @@ pub fn input_gap_finding(
             )],
         ),
         InputGap::EqualNeverObserved {
-            flipped, float_gap, ..
+            flipped,
+            float_gap,
+            never_equal,
         } => {
             if let Some((lo, hi)) = float_gap {
                 observed = Some(match (float_literal(&lhs_text), float_literal(&rhs_text)) {
@@ -1962,16 +1964,51 @@ pub fn input_gap_finding(
                     ),
                 });
             }
-            (
-                survivors.len() as u128,
-                vec![format!(
-                    "{} equal to {} (the original gives {}, the mutant {})",
-                    code_span(&lhs_text),
-                    code_span(&rhs_text),
-                    op.eval_d(0),
-                    flipped.eval_d(0)
-                )],
-            )
+            if *never_equal {
+                // Equal operands cannot occur here: ask for the differences, other than
+                // zero, that tell each float shift apart (half the shift).
+                let add: Vec<String> = gap
+                    .survivors()
+                    .into_iter()
+                    .filter_map(|m| match m {
+                        Mutation::ShiftF(s) if moves(s) => Some(s / 2.0),
+                        _ => None,
+                    })
+                    .map(|d| {
+                        let input = match (float_literal(&lhs_text), float_literal(&rhs_text)) {
+                            (None, Some(k)) => {
+                                format!("{} = {}", code_span(&lhs_text), show_float(k + d))
+                            }
+                            (Some(k), None) => {
+                                format!("{} = {}", code_span(&rhs_text), show_float(k - d))
+                            }
+                            _ => format!(
+                                "{} - {} = {}",
+                                code_span(&lhs_text),
+                                code_span(&rhs_text),
+                                show_float(d)
+                            ),
+                        };
+                        let original = op.eval_d(if d > 0.0 { 1 } else { -1 });
+                        format!("{input} (the original gives {original})")
+                    })
+                    .collect();
+                if survivors.is_empty() {
+                    return None;
+                }
+                (survivors.len() as u128, add)
+            } else {
+                (
+                    survivors.len() as u128,
+                    vec![format!(
+                        "{} equal to {} (the original gives {}, the mutant {})",
+                        code_span(&lhs_text),
+                        code_span(&rhs_text),
+                        op.eval_d(0),
+                        flipped.eval_d(0)
+                    )],
+                )
+            }
         }
         InputGap::Boundary {
             min_shift,
@@ -5287,6 +5324,82 @@ fn g(s: &str) -> Option<&str> {
             panic!()
         };
         assert_eq!(survivors, ["`x >= 1e300`"]);
+    }
+
+    /// Inside `if a != b` the operands are never equal: the finding names only the float
+    /// shifts, and asks for differences that can occur, not for equal operands.
+    #[test]
+    fn a_float_gap_of_operands_that_are_never_equal_asks_for_no_equal_operands() {
+        let mut obs = Obs::of_f(-2.0);
+        obs.merge(&Obs::of_f(2.0));
+        let gap = |never_equal| InputGap::EqualNeverObserved {
+            flipped: CmpOp::Ge,
+            float_gap: Some((-2.0, 2.0)),
+            never_equal,
+        };
+        let none = site_of("fn f(a: f64, b: f64) -> bool { a > b }");
+        let Some(Finding::InputGap {
+            survivors,
+            survivor_count,
+            add_tests,
+            ..
+        }) = input_gap_finding("f.rs", &none, &gap(true), &obs, true)
+        else {
+            panic!()
+        };
+        assert_eq!(survivors, ["`a > b + 1.0`", "`a > b - 1.0`"]);
+        assert_eq!(survivor_count, 2);
+        assert_eq!(
+            add_tests,
+            [
+                "`a` - `b` = 0.5 (the original gives true)",
+                "`a` - `b` = -0.5 (the original gives false)",
+            ]
+        );
+        // A literal: the value of the other operand.
+        let rhs = site_of("fn f(t: f64) -> bool { t > 30.5 }");
+        let Some(Finding::InputGap { add_tests, .. }) =
+            input_gap_finding("f.rs", &rhs, &gap(true), &obs, true)
+        else {
+            panic!()
+        };
+        assert_eq!(
+            add_tests,
+            [
+                "`t` = 31.0 (the original gives true)",
+                "`t` = 30.0 (the original gives false)",
+            ]
+        );
+        let lhs = site_of("fn f(t: f64) -> bool { 30.5 < t }");
+        let Some(Finding::InputGap { add_tests, .. }) =
+            input_gap_finding("f.rs", &lhs, &gap(true), &obs, true)
+        else {
+            panic!()
+        };
+        assert_eq!(
+            add_tests,
+            [
+                "`t` = 30.0 (the original gives false)",
+                "`t` = 31.0 (the original gives true)",
+            ]
+        );
+        // Without the mark, equal operands are what to ask for, as before.
+        let Some(Finding::InputGap { add_tests, .. }) =
+            input_gap_finding("f.rs", &none, &gap(false), &obs, true)
+        else {
+            panic!()
+        };
+        assert_eq!(
+            add_tests,
+            ["`a` equal to `b` (the original gives false, the mutant true)"]
+        );
+        // Nothing left that is a mutant: no finding.
+        let bare = InputGap::EqualNeverObserved {
+            flipped: CmpOp::Ge,
+            float_gap: None,
+            never_equal: true,
+        };
+        assert_eq!(input_gap_finding("f.rs", &none, &bare, &obs, true), None);
     }
 
     #[test]
