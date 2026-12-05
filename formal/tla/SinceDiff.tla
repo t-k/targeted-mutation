@@ -205,7 +205,7 @@ Check(f) ==
 Analyse(f) ==
     /\ phase = "analysing"
     /\ analysedOf[f] = None
-    /\ IF Mode = "now"
+    /\ IF Mode \in {"r2", "now"}
        THEN /\ analysedOf' = [analysedOf EXCEPT ![f] = copyOf[f]]
             /\ UNCHANGED <<fit, scoped, named>>
        ELSE /\ analysedOf' = [analysedOf EXCEPT ![f] = tree[f]]
