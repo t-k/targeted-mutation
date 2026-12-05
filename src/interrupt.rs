@@ -1,5 +1,12 @@
-//! Cooperative SIGINT/SIGTERM handling so active test workers are stopped and reaped
-//! before `cargo tmt` exits.
+//! Cooperative handling of SIGINT, SIGTERM, SIGHUP and SIGQUIT so active test workers
+//! are stopped and reaped before `cargo tmt` exits.
+//!
+//! The children of a run live in process groups of their own, so a signal sent to this
+//! process (or to its foreground group when a terminal closes) does not reach them. If
+//! this process died by a signal's default action they would be left without the parent
+//! that enforces their timeout, still holding the work directory's lock. Every signal
+//! that can be caught and normally ends a process is therefore handled the same way.
+//! SIGKILL and an out-of-memory kill cannot be caught: see `runner::die_with_parent`.
 
 use std::fmt;
 use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
@@ -10,10 +17,12 @@ use std::time::Duration;
 pub const INTERRUPT_GRACE: Duration = Duration::from_secs(2);
 
 const SIG_NONE: u8 = 0;
+const SIG_HUP: u8 = 1;
 const SIG_INT: u8 = 2;
+const SIG_QUIT: u8 = 3;
 const SIG_TERM: u8 = 15;
 
-/// Error returned when execution stops due to SIGINT or SIGTERM.
+/// Error returned when execution stops due to an interrupting signal.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Interrupted;
 
@@ -25,43 +34,89 @@ impl fmt::Display for Interrupted {
 
 impl std::error::Error for Interrupted {}
 
-static INTERRUPT_COUNT: AtomicUsize = AtomicUsize::new(0);
-static FIRST_SIGNAL: AtomicU8 = AtomicU8::new(SIG_NONE);
+/// What the signal handler records: how many interrupting signals arrived, and which
+/// one was first. The process has one (`RECEIVED`); a test makes its own, so that it
+/// never changes what the rest of the process polls.
+struct Received {
+    count: AtomicUsize,
+    first: AtomicU8,
+}
+
+impl Received {
+    const fn new() -> Self {
+        Self {
+            count: AtomicUsize::new(0),
+            first: AtomicU8::new(SIG_NONE),
+        }
+    }
+
+    /// Records one signal. Only atomic operations: safe in a signal handler.
+    fn record(&self, signal: u8) {
+        let _ = self
+            .first
+            .compare_exchange(SIG_NONE, signal, Ordering::SeqCst, Ordering::Acquire);
+        self.count.fetch_add(1, Ordering::SeqCst);
+    }
+
+    fn is_interrupted(&self) -> bool {
+        self.count.load(Ordering::Acquire) > 0
+    }
+
+    fn force_kill_requested(&self) -> bool {
+        self.count.load(Ordering::Acquire) >= 2
+    }
+
+    fn signal_name(&self) -> &'static str {
+        match self.first.load(Ordering::Acquire) {
+            SIG_TERM => "SIGTERM",
+            SIG_HUP => "SIGHUP",
+            SIG_QUIT => "SIGQUIT",
+            _ => "SIGINT",
+        }
+    }
+
+    /// `128 + signal`, as a shell reports a process that a signal ended.
+    fn exit_code(&self) -> u8 {
+        match self.first.load(Ordering::Acquire) {
+            SIG_TERM => 143,
+            SIG_HUP => 129,
+            SIG_QUIT => 131,
+            _ => 130,
+        }
+    }
+}
+
+static RECEIVED: Received = Received::new();
 
 /// Returns true if `err` (or any cause in its chain) is [`Interrupted`].
 pub fn is_interrupted_err(err: &anyhow::Error) -> bool {
     err.chain().any(|cause| cause.is::<Interrupted>())
 }
 
-/// Returns true once at least one SIGINT or SIGTERM has been received.
+/// Returns true once at least one interrupting signal has been received.
 pub fn is_interrupted() -> bool {
-    INTERRUPT_COUNT.load(Ordering::Acquire) > 0
+    RECEIVED.is_interrupted()
 }
 
-/// Returns true if a second (or subsequent) SIGINT/SIGTERM requested immediate SIGKILL
-/// escalation without waiting out the grace period.
+/// Returns true if a second (or subsequent) interrupting signal requested immediate
+/// SIGKILL escalation without waiting out the grace period.
 pub fn force_kill_requested() -> bool {
-    INTERRUPT_COUNT.load(Ordering::Acquire) >= 2
+    RECEIVED.force_kill_requested()
 }
 
-/// Name of the first interrupting signal received (`"SIGTERM"` or `"SIGINT"`).
+/// Name of the first interrupting signal received (`"SIGINT"`, `"SIGTERM"`, `"SIGHUP"`
+/// or `"SIGQUIT"`).
 pub fn signal_name() -> &'static str {
-    match FIRST_SIGNAL.load(Ordering::Acquire) {
-        SIG_TERM => "SIGTERM",
-        _ => "SIGINT",
-    }
+    RECEIVED.signal_name()
 }
 
-/// Process exit code corresponding to the first interrupting signal (`143` for
-/// SIGTERM, `130` for SIGINT).
+/// Process exit code corresponding to the first interrupting signal (`130` for SIGINT,
+/// `143` for SIGTERM, `129` for SIGHUP, `131` for SIGQUIT).
 pub fn exit_code() -> u8 {
-    match FIRST_SIGNAL.load(Ordering::Acquire) {
-        SIG_TERM => 143,
-        _ => 130,
-    }
+    RECEIVED.exit_code()
 }
 
-/// Returns `Err(Interrupted)` if a SIGINT or SIGTERM has been received.
+/// Returns `Err(Interrupted)` if an interrupting signal has been received.
 pub fn check() -> anyhow::Result<()> {
     if is_interrupted() {
         Err(Interrupted.into())
@@ -77,10 +132,14 @@ mod unix {
     use std::sync::Once;
     use std::sync::atomic::{AtomicI32, Ordering};
 
-    use super::{FIRST_SIGNAL, INTERRUPT_COUNT, SIG_INT, SIG_TERM};
+    use super::{RECEIVED, SIG_HUP, SIG_INT, SIG_QUIT, SIG_TERM};
 
+    const SIGHUP: c_int = 1;
     const SIGINT: c_int = 2;
+    const SIGQUIT: c_int = 3;
     const SIGTERM: c_int = 15;
+    /// `SIG_IGN`, the disposition of a signal that is ignored.
+    const IGNORED: usize = 1;
     const F_SETFD: c_int = 2;
     const FD_CLOEXEC: c_int = 1;
     const F_GETFL: c_int = 3;
@@ -135,14 +194,17 @@ mod unix {
         fn close(fd: c_int) -> c_int;
         fn fcntl(fd: c_int, cmd: c_int, ...) -> c_int;
         fn write(fd: c_int, buf: *const std::ffi::c_void, count: usize) -> isize;
-        fn signal(sig: c_int, handler: extern "C" fn(c_int)) -> usize;
+        fn signal(sig: c_int, handler: usize) -> usize;
         fn siginterrupt(sig: c_int, flag: c_int) -> c_int;
     }
 
     extern "C" fn handle_signal(sig: c_int) {
-        let code = if sig == SIGTERM { SIG_TERM } else { SIG_INT };
-        let _ = FIRST_SIGNAL.compare_exchange(0, code, Ordering::SeqCst, Ordering::Acquire);
-        INTERRUPT_COUNT.fetch_add(1, Ordering::SeqCst);
+        RECEIVED.record(match sig {
+            SIGTERM => SIG_TERM,
+            SIGHUP => SIG_HUP,
+            SIGQUIT => SIG_QUIT,
+            _ => SIG_INT,
+        });
         let fd = WAKE_WRITE_FD.load(Ordering::Acquire);
         if fd >= 0 {
             let byte: u8 = 1;
@@ -182,11 +244,25 @@ mod unix {
             }
             // SAFETY: `handle_signal` only performs async-signal-safe operations
             // (atomic RMW and non-blocking 1-byte `write(2)`).
+            let handler = handle_signal as extern "C" fn(c_int) as usize;
             unsafe {
-                let _ = signal(SIGINT, handle_signal);
+                let _ = signal(SIGINT, handler);
                 let _ = siginterrupt(SIGINT, 1);
-                let _ = signal(SIGTERM, handle_signal);
+                let _ = signal(SIGTERM, handler);
                 let _ = siginterrupt(SIGTERM, 1);
+            }
+            for sig in [SIGHUP, SIGQUIT] {
+                // A signal that whoever started this process had ignored stays ignored
+                // (`nohup`, a shell's background job). It is ignored first and handled
+                // second, so that there is no moment at which a run that was to survive
+                // a hangup is stopped by one.
+                // SAFETY: as above.
+                unsafe {
+                    if signal(sig, IGNORED) != IGNORED {
+                        let _ = signal(sig, handler);
+                        let _ = siginterrupt(sig, 1);
+                    }
+                }
             }
         });
     }
@@ -197,45 +273,16 @@ mod unix {
     }
 }
 
-/// Installs the process-wide SIGINT handler. Safe to call multiple times.
+/// Installs the process-wide signal handlers. Safe to call multiple times.
 pub fn install() {
     #[cfg(unix)]
     unix::install();
 }
 
-/// Returns the non-blocking self-pipe read descriptor woken on SIGINT, if installed.
+/// Returns the non-blocking self-pipe read descriptor woken on an interrupting signal, if installed.
 #[cfg(unix)]
 pub(crate) fn wake_read_fd() -> Option<std::os::fd::RawFd> {
     unix::wake_read_fd()
-}
-
-#[cfg(test)]
-pub(crate) mod test_support {
-    use std::sync::{Mutex, MutexGuard};
-
-    use super::*;
-
-    static LOCK: Mutex<()> = Mutex::new(());
-
-    pub(crate) struct Guard {
-        _guard: MutexGuard<'static, ()>,
-    }
-
-    impl Guard {
-        pub(crate) fn set(count: usize) -> Self {
-            let guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
-            FIRST_SIGNAL.store(SIG_NONE, Ordering::SeqCst);
-            INTERRUPT_COUNT.store(count, Ordering::SeqCst);
-            Self { _guard: guard }
-        }
-    }
-
-    impl Drop for Guard {
-        fn drop(&mut self) {
-            INTERRUPT_COUNT.store(0, Ordering::SeqCst);
-            FIRST_SIGNAL.store(SIG_NONE, Ordering::SeqCst);
-        }
-    }
 }
 
 #[cfg(test)]
@@ -244,44 +291,76 @@ mod tests {
 
     #[test]
     fn interrupt_flags_and_error_detection_follow_signal_count() {
-        let _guard = test_support::Guard::set(0);
-        assert!(!is_interrupted());
-        assert!(!force_kill_requested());
-        assert_eq!(signal_name(), "SIGINT");
-        assert_eq!(exit_code(), 130);
-        assert!(check().is_ok());
+        let received = Received::new();
+        assert!(!received.is_interrupted());
+        assert!(!received.force_kill_requested());
+        assert_eq!(received.signal_name(), "SIGINT");
+        assert_eq!(received.exit_code(), 130);
 
-        INTERRUPT_COUNT.store(1, Ordering::SeqCst);
-        assert!(is_interrupted());
-        assert!(!force_kill_requested());
-        let err = check().unwrap_err();
-        assert!(is_interrupted_err(&err));
-        assert_eq!(err.to_string(), "interrupted by SIGINT");
-        let wrapped = err.context("running baseline");
-        assert!(is_interrupted_err(&wrapped));
-        assert!(!is_interrupted_err(&anyhow::anyhow!("other error")));
+        received.record(SIG_INT);
+        assert!(received.is_interrupted());
+        assert!(!received.force_kill_requested());
+        assert_eq!(received.signal_name(), "SIGINT");
+        assert_eq!(received.exit_code(), 130);
 
-        INTERRUPT_COUNT.store(2, Ordering::SeqCst);
-        assert!(is_interrupted());
-        assert!(force_kill_requested());
+        received.record(SIG_INT);
+        assert!(received.is_interrupted());
+        assert!(received.force_kill_requested());
     }
 
     #[test]
-    fn sigterm_records_exit_code_143_and_preserves_first_signal() {
-        let _guard = test_support::Guard::set(0);
-        let _ = FIRST_SIGNAL.compare_exchange(0, SIG_TERM, Ordering::SeqCst, Ordering::Acquire);
-        INTERRUPT_COUNT.fetch_add(1, Ordering::SeqCst);
-        assert!(is_interrupted());
-        assert!(!force_kill_requested());
-        assert_eq!(signal_name(), "SIGTERM");
-        assert_eq!(exit_code(), 143);
-        assert_eq!(check().unwrap_err().to_string(), "interrupted by SIGTERM");
+    fn interrupted_is_found_anywhere_in_an_error_chain() {
+        let err = anyhow::Error::from(Interrupted);
+        assert!(is_interrupted_err(&err));
+        assert!(err.to_string().starts_with("interrupted by SIG"));
+        let wrapped = err.context("running baseline");
+        assert!(is_interrupted_err(&wrapped));
+        assert!(!is_interrupted_err(&anyhow::anyhow!("other error")));
+    }
 
-        // A subsequent SIGINT escalates to force-kill without overwriting the first signal.
-        let _ = FIRST_SIGNAL.compare_exchange(0, SIG_INT, Ordering::SeqCst, Ordering::Acquire);
-        INTERRUPT_COUNT.fetch_add(1, Ordering::SeqCst);
-        assert!(force_kill_requested());
-        assert_eq!(signal_name(), "SIGTERM");
-        assert_eq!(exit_code(), 143);
+    #[test]
+    fn each_signal_has_its_name_and_the_exit_code_a_shell_would_report() {
+        for (signal, name, code) in [
+            (SIG_HUP, "SIGHUP", 129),
+            (SIG_INT, "SIGINT", 130),
+            (SIG_QUIT, "SIGQUIT", 131),
+            (SIG_TERM, "SIGTERM", 143),
+        ] {
+            let received = Received::new();
+            received.record(signal);
+            assert!(received.is_interrupted());
+            assert!(!received.force_kill_requested());
+            assert_eq!(received.signal_name(), name);
+            assert_eq!(received.exit_code(), code);
+            assert_eq!(u32::from(code), 128 + u32::from(signal));
+        }
+    }
+
+    #[test]
+    fn a_second_signal_escalates_without_replacing_the_first() {
+        let received = Received::new();
+        received.record(SIG_TERM);
+        received.record(SIG_INT);
+        assert!(received.force_kill_requested());
+        assert_eq!(received.signal_name(), "SIGTERM");
+        assert_eq!(received.exit_code(), 143);
+
+        let received = Received::new();
+        received.record(SIG_HUP);
+        received.record(SIG_QUIT);
+        assert!(received.force_kill_requested());
+        assert_eq!(received.signal_name(), "SIGHUP");
+        assert_eq!(received.exit_code(), 129);
+    }
+
+    /// The tests above never touch what the rest of the process polls.
+    #[test]
+    fn the_state_of_a_test_is_not_the_state_of_the_process() {
+        let received = Received::new();
+        received.record(SIG_TERM);
+        received.record(SIG_TERM);
+        assert!(!is_interrupted());
+        assert!(!force_kill_requested());
+        assert!(check().is_ok());
     }
 }

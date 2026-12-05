@@ -2066,7 +2066,13 @@ fn run_package_inner(
         .iter()
         .map(|p| p.cargo_spec(&metadata.packages))
         .collect();
-    let build_test_binaries = |observer: bool| {
+    // What changed in the working copy since a build compiled it, and how long a build
+    // that compiles the crate takes (formal/tla/SourceRebuild.tla).
+    let source_disk = OnDisk { copy: &copy };
+    let changed_sources = ChangedSources::new(&source_disk);
+    let build_test_binaries = |observer: bool,
+                               limit: Option<Duration>|
+     -> Result<std::process::Output> {
         let mut command = Command::new("cargo");
         isolate_copy_command(&mut command, &work);
         if let Some(lock) = &work_lock {
@@ -2082,9 +2088,36 @@ fn run_package_inner(
             .env("CARGO_TARGET_DIR", &build_target)
             .env("CARGO_BUILD_BUILD_DIR", &build_target)
             .envs(profile_env(options.opt_level));
-        run_cargo_with_progress(&mut command, options.progress && !observer)
+        let started = Instant::now();
+        let output = run_cargo_with_progress(&mut command, options.progress && !observer, limit)?;
+        if output.status.success() {
+            changed_sources.timed(
+                &String::from_utf8_lossy(&output.stdout),
+                &root_file,
+                started.elapsed(),
+            );
+        }
+        Ok(output)
     };
-    let cargo_build = || build_test_binaries(false);
+    let cargo_build = || build_test_binaries(false, None);
+    // The build of a mutant: of the changed source or of nothing, and within a limit.
+    // `None`: it was stopped at the limit, as tests that do not end are.
+    let build_changed = |observer: bool| -> Result<Option<(SourceBuild, std::process::Output)>> {
+        match changed_sources.build(!observer, |limit| {
+            build_test_binaries(observer, Some(limit))
+        }) {
+            Ok(done) => Ok(Some(done)),
+            Err(err) => match build_timed_out(&err) {
+                Some(stopped) => {
+                    note(&format!(
+                        "{stopped} (ten times the longest build so far, at least two minutes); its mutant is counted as timed out"
+                    ));
+                    Ok(None)
+                }
+                None => Err(err),
+            },
+        }
+    };
     let has_probe_sites = !options.source_only && files.iter().any(|f| !f.sites.is_empty());
     let repair_fingerprint = has_probe_sites.then(|| {
         let test_pkg_names: Vec<&str> = test_packages.iter().map(|p| p.name.as_str()).collect();
@@ -4663,12 +4696,17 @@ fn run_package_inner(
                         );
                         // `None`: it does not build. Otherwise what stopped it, if anything did.
                         let mut attempt = || -> Result<Option<Outcome>> {
-                            state.write(
+                            changed_sources.write(
+                                &state,
                                 &file.path,
+                                &file.owners,
+                                true,
                                 &instrumented(file, &mutated, root_mutant_suffix),
                             )?;
-                            let build_out = cargo_build()?;
-                            match source_build(&build_out) {
+                            let Some((built, build_out)) = build_changed(false)? else {
+                                return Ok(Some(Outcome::Timeout));
+                            };
+                            match built {
                                 SourceBuild::Built => run_source_tests(&by_speed).map(Some),
                                 SourceBuild::Refused => {
                                     if matched_error_expr.is_some() {
@@ -4704,8 +4742,11 @@ fn run_package_inner(
                         let attempted = attempt();
                         // The file as it was, before another one is changed and whatever went wrong.
                         let rendered = file.rendered.as_ref().expect("rendered before building");
-                        state.write(
+                        changed_sources.write(
+                            &state,
                             &file.path,
+                            &file.owners,
+                            true,
                             &instrumented(file, &rendered.text, &root_suffix),
                         )?;
                         let outcome = match attempted {
@@ -5344,14 +5385,33 @@ fn run_package_inner(
                     return Ok(false);
                 };
                 let suffix = if in_root { root_mutant_suffix } else { "" };
-                state.write(&file.path, &format!("{source}{suffix}"))?;
+                changed_sources.write(
+                    &state,
+                    &file.path,
+                    &file.owners,
+                    built_sources.contains(file),
+                    &format!("{source}{suffix}"),
+                )?;
                 Ok(true)
+            };
+            // The file as it was: the next build has to compile that too.
+            let write_restored = |restore: &str| -> Result<()> {
+                changed_sources.write(
+                    &state,
+                    &file.path,
+                    &file.owners,
+                    built_sources.contains(file),
+                    restore,
+                )
             };
             let suite = |edits: &[witness::Edit]| -> Result<Option<Outcome>> {
                 if !write_edits(edits)? {
                     return Ok(None);
                 }
-                Ok(match source_build(&cargo_build()?) {
+                let Some((built, _)) = build_changed(false)? else {
+                    return Ok(Some(Outcome::Timeout));
+                };
+                Ok(match built {
                     SourceBuild::Built => Some(run_source_tests(&by_speed)?),
                     SourceBuild::Refused => None,
                     SourceBuild::Failed(why) => {
@@ -5366,10 +5426,10 @@ fn run_package_inner(
                 if !write_edits(edits)? {
                     return Ok(None);
                 }
-                let build = build_test_binaries(true)?;
-                if !build.status.success() {
+                // An observer that cargo did not rebuild observes the previous source.
+                let Some((SourceBuild::Built, build)) = build_changed(true)? else {
                     return Ok(None);
-                }
+                };
                 let artifacts = parse_build_output(
                     &String::from_utf8_lossy(&build.stdout),
                     &[package.name.as_str()],
@@ -5581,7 +5641,7 @@ fn run_package_inner(
                                 Ok(suite(&candidate.edits)?
                                     .map_or(WitnessTrial::Unviable, WitnessTrial::Evaluated))
                             })();
-                            state.write(&file.path, &restore)?;
+                            write_restored(&restore)?;
                             let trial = match attempted {
                                 Ok(trial) => trial,
                                 Err(err)
@@ -5727,7 +5787,7 @@ fn run_package_inner(
                 note,
             );
             if !survivors.is_empty() {
-                state.write(&file.path, &restore)?;
+                write_restored(&restore)?;
             }
             let originals = match originals {
                 Ok(originals) => originals,
@@ -5964,7 +6024,7 @@ fn run_package_inner(
                                 )),
                             }
                         }
-                        state.write(&file.path, &restore)?;
+                        write_restored(&restore)?;
                         progress.complete(Outcome::Pass.into());
                         if let Some(index) = survivor.existing {
                             if let Some(evidence) = evidence {

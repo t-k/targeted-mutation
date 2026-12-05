@@ -1,0 +1,21 @@
+# A verdict on a source mutant is only taken from a binary that cargo built from that mutant (src/driver/cargo.rs: advance_past, ChangedSources; formal/tla/SourceRebuild.tla).
+# Timestamps: what the filesystem and the clock do with modification times. Cargo recompiles a unit only if a source is strictly newer than the start of the unit's last compilation.
+#   nanoseconds, one_second, two_seconds: the granularity the filesystem keeps (APFS/ext4, HFS+, FAT); the write falls into the same tick as the last build.
+#   clock_set_back: the last compilation was stamped later than any time the tool has seen since.
+#   never_advance: the source's time cannot be moved at all (the worst case; nothing the tool does makes cargo recompile).
+# Previous: what the file held before this mutant was written.
+#   original: the last build was of the original and nothing was written since.
+#   other_mutant: the last build was of another mutant, and the original was written back without a build.
+#   same_text: the mutant's text is what is on disk and was built (nothing is written).
+# Owner: the units that compile the file.
+#   tested_package: the library of the tested package, as a dependency of its tests and as its unit tests.
+#   dependency: the library of another workspace package that the tested one depends on.
+#   second_unit_without_the_file: as tested_package, plus a unit of the same root that does not compile the file (its features leave the module out) and so stays fresh.
+# Outcome: what the compiler does when it is run on the mutant.
+Timestamps: nanoseconds, one_second, two_seconds, clock_set_back, never_advance
+Previous:   original, other_mutant, same_text
+Owner:      tested_package, dependency, second_unit_without_the_file
+Outcome:    built, refused, failed, timed_out
+
+# Nothing is compiled when nothing changed, so the compiler has no say.
+IF [Previous] = "same_text" THEN [Outcome] = "built";

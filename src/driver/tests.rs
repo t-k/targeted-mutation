@@ -3052,6 +3052,7 @@ fn build_progress_tracks_compiled_and_cached_artifacts() {
             &mut cmd,
             true,
             std::time::Duration::from_millis(30),
+            None,
             |line| lines.push(line.to_string()),
         )
         .unwrap();
@@ -3240,11 +3241,14 @@ fn build_progress_handles_non_utf8_stdout_identically_to_quiet() {
         let mut cmd = Command::new("/bin/sh");
         cmd.args(["-c", "printf '{\"reason\":\"compiler-artifact\",\"target\":{\"name\":\"demo\",\"kind\":[\"lib\"]}}\\n\\377\\376\\n'"]);
         let mut lines = Vec::new();
-        let out =
-            run_cargo_with_progress_interval(&mut cmd, true, Duration::from_secs(60), |line| {
-                lines.push(line.to_string())
-            })
-            .unwrap();
+        let out = run_cargo_with_progress_interval(
+            &mut cmd,
+            true,
+            Duration::from_secs(60),
+            None,
+            |line| lines.push(line.to_string()),
+        )
+        .unwrap();
         assert!(out.status.success());
         assert!(out.stdout.windows(2).any(|w| w == [0xff, 0xfe]));
     }
@@ -4452,5 +4456,755 @@ fn try_reap_child_cleans_descendant_in_group_before_reaping() {
         "descendant {desc_pid} survived try_reap_child"
     );
 
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[cfg(target_os = "linux")]
+const DIE_WITH_PARENT_REPORT: &str = "TMT_DIE_WITH_PARENT_UNIT_TEST_REPORT";
+
+/// Run as a process of its own by the test below: starts a command that is to die with
+/// it, says which one, and waits to be killed.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_helper_starts_a_command_that_is_to_die_with_it() {
+    let Some(report) = std::env::var_os(DIE_WITH_PARENT_REPORT) else {
+        return;
+    };
+    let report = PathBuf::from(report);
+    let mut command = Command::new("sleep");
+    command.arg("60");
+    die_with_parent(&mut command);
+    let child = command.spawn().unwrap();
+    let unfinished = report.with_extension("tmp");
+    fs::write(&unfinished, child.id().to_string()).unwrap();
+    fs::rename(&unfinished, &report).unwrap();
+    std::thread::sleep(Duration::from_secs(60));
+}
+
+/// SIGKILL runs no handler in the tool, so nothing there can stop the children: the
+/// kernel has to.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_direct_child_is_killed_by_the_kernel_when_the_tool_is_killed() {
+    let dir = scratch("die-with-parent");
+    let report = dir.join("child.pid");
+    let module = module_path!().split_once("::").unwrap().1;
+    let mut helper = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            &format!("{module}::a_helper_starts_a_command_that_is_to_die_with_it"),
+            "--nocapture",
+        ])
+        .env(DIE_WITH_PARENT_REPORT, &report)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let started = Instant::now();
+    let child: u32 = loop {
+        if let Ok(text) = fs::read_to_string(&report) {
+            break text.trim().parse().unwrap();
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(20),
+            "the helper never started its command"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    let running = |pid: u32| {
+        // A process that has ended and is not yet collected is a zombie ("Z").
+        fs::read_to_string(format!("/proc/{pid}/stat"))
+            .ok()
+            .and_then(|stat| {
+                stat[stat.rfind(')')? + 1..]
+                    .split_whitespace()
+                    .next()
+                    .map(|state| state != "Z")
+            })
+            .unwrap_or(false)
+    };
+    assert!(running(child), "the command is running under the helper");
+    helper.kill().unwrap();
+    helper.wait().unwrap();
+    let killed = Instant::now();
+    while running(child) && killed.elapsed() < Duration::from_secs(10) {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let survived = running(child);
+    if survived {
+        signal_test_group(child, 9);
+        let _ = Command::new("kill")
+            .args(["-9", &child.to_string()])
+            .status();
+    }
+    assert!(
+        !survived,
+        "the command outlived the process that started it"
+    );
+}
+
+/// A filesystem that keeps modification times to a granularity, with a clock of its
+/// own: what the rebuild decisions are tested against.
+struct SimulatedDisk {
+    granularity: Duration,
+    /// No modification time can be changed any more.
+    frozen: std::cell::Cell<bool>,
+    now: std::cell::Cell<std::time::SystemTime>,
+    mtimes: RefCell<BTreeMap<PathBuf, std::time::SystemTime>>,
+    /// Outputs of compilations that do not read the changed file.
+    without_the_file: BTreeSet<PathBuf>,
+}
+
+impl SimulatedDisk {
+    fn new(granularity: Duration) -> Self {
+        Self {
+            granularity,
+            frozen: std::cell::Cell::new(false),
+            // A tenth of a second into a second, so that a build and the write after
+            // it fall into one second.
+            now: std::cell::Cell::new(
+                std::time::UNIX_EPOCH + Duration::from_millis(1_000_000_000_100),
+            ),
+            mtimes: RefCell::default(),
+            without_the_file: BTreeSet::new(),
+        }
+    }
+
+    /// The time as this filesystem keeps it.
+    fn stamp(&self, time: std::time::SystemTime) -> std::time::SystemTime {
+        let since = time.duration_since(std::time::UNIX_EPOCH).unwrap();
+        let kept = since.as_nanos() / self.granularity.as_nanos() * self.granularity.as_nanos();
+        std::time::UNIX_EPOCH + Duration::from_nanos(u64::try_from(kept).unwrap())
+    }
+
+    fn pass(&self, time: Duration) {
+        self.now.set(self.now.get() + time);
+    }
+
+    fn touch(&self, path: &Path, ahead: Duration) {
+        if !self.frozen.get() {
+            self.mtimes
+                .borrow_mut()
+                .insert(path.to_path_buf(), self.stamp(self.now.get() + ahead));
+        }
+    }
+}
+
+impl SourceDisk for SimulatedDisk {
+    fn modified(&self, path: &Path) -> std::io::Result<std::time::SystemTime> {
+        self.mtimes
+            .borrow()
+            .get(path)
+            .copied()
+            .ok_or_else(|| std::io::ErrorKind::NotFound.into())
+    }
+
+    fn set_modified(&self, path: &Path, time: std::time::SystemTime) -> std::io::Result<()> {
+        if !self.frozen.get() {
+            self.mtimes
+                .borrow_mut()
+                .insert(path.to_path_buf(), self.stamp(time));
+        }
+        Ok(())
+    }
+
+    fn compiled(&self, unit: &BuiltUnit, _: &Path) -> bool {
+        !unit
+            .outputs
+            .iter()
+            .any(|output| self.without_the_file.contains(output))
+    }
+}
+
+#[test]
+fn a_written_source_is_made_newer_than_the_last_build_at_every_granularity() {
+    let file = Path::new("/copy/src/lib.rs");
+    for granularity in [
+        Duration::from_nanos(1),
+        Duration::from_micros(1),
+        Duration::from_secs(1),
+        Duration::from_secs(2),
+    ] {
+        let disk = SimulatedDisk::new(granularity);
+        // The build started and ended, and the file is written, within one tick.
+        let build_started = disk.stamp(disk.now.get());
+        disk.pass(Duration::from_millis(300));
+        let build_seen_until = disk.now.get();
+        disk.touch(file, Duration::ZERO);
+        if granularity >= Duration::from_secs(1) {
+            assert!(
+                disk.modified(file).unwrap() <= build_started,
+                "the write alone is not newer than the build at {granularity:?}: cargo would not recompile"
+            );
+        }
+        advance_past(&disk, file, build_seen_until).unwrap();
+        let modified = disk.modified(file).unwrap();
+        assert!(modified > build_seen_until, "{granularity:?}");
+        assert!(modified > build_started, "{granularity:?}");
+        // No further into the future than it has to be: cargo would otherwise take the
+        // file for changed again and again until the clock had caught up.
+        assert!(
+            modified <= build_seen_until + granularity.max(Duration::from_nanos(1)),
+            "{granularity:?}: {modified:?}"
+        );
+        // A file that is newer already is left alone.
+        advance_past(&disk, file, build_seen_until).unwrap();
+        assert_eq!(disk.modified(file).unwrap(), modified);
+    }
+
+    // After the clock was set back the file is older than the builds: moved as well.
+    let disk = SimulatedDisk::new(Duration::from_nanos(1));
+    let build_seen_until = disk.now.get() + Duration::from_secs(3600);
+    disk.touch(file, Duration::ZERO);
+    advance_past(&disk, file, build_seen_until).unwrap();
+    assert!(disk.modified(file).unwrap() > build_seen_until);
+
+    // A time that cannot be moved is an error, not a silent success.
+    let disk = SimulatedDisk::new(Duration::from_secs(1));
+    disk.touch(file, Duration::ZERO);
+    disk.frozen.set(true);
+    assert!(advance_past(&disk, file, disk.now.get()).is_err());
+    assert!(advance_past(&disk, Path::new("/copy/absent.rs"), disk.now.get()).is_err());
+}
+
+#[test]
+fn the_modification_time_of_a_real_file_is_moved_past_a_moment() {
+    let dir = scratch("advance-past");
+    let file = dir.join("lib.rs");
+    fs::write(&file, "pub fn f() {}\n").unwrap();
+    let disk = OnDisk { copy: &dir };
+    // As after a clock that was set back: the builds are an hour ahead of the file.
+    let until = std::time::SystemTime::now() + Duration::from_secs(3600);
+    advance_past(&disk, &file, until).unwrap();
+    assert!(fs::metadata(&file).unwrap().modified().unwrap() > until);
+    assert_eq!(fs::read_to_string(&file).unwrap(), "pub fn f() {}\n");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+fn artifact_line(root: &str, output: &str, fresh: bool, test: bool) -> String {
+    serde_json::json!({
+        "reason": "compiler-artifact",
+        "package_id": "path+file:///copy#demo@0.1.0",
+        "target": {"name": "demo", "kind": ["lib"], "src_path": root},
+        "profile": {"test": test},
+        "filenames": [output],
+        "executable": null,
+        "fresh": fresh,
+        "features": [],
+    })
+    .to_string()
+}
+
+#[cfg(unix)]
+fn build_output(code: i32, stdout: String) -> std::process::Output {
+    use std::os::unix::process::ExitStatusExt as _;
+    std::process::Output {
+        status: std::process::ExitStatus::from_raw(code << 8),
+        stdout: stdout.into_bytes(),
+        stderr: b"error: could not compile `demo`".to_vec(),
+    }
+}
+
+/// Recorded from cargo: on a filesystem with coarse timestamps the unit whose
+/// compilation started in an earlier second is recompiled and the other is not.
+#[cfg(unix)]
+#[test]
+fn a_build_that_reuses_one_unit_of_a_changed_file_is_not_a_build_of_it() {
+    let file = Path::new("/copy/src/math.rs");
+    let owners = BTreeSet::from([PathBuf::from("/copy/src/lib.rs")]);
+    let lib = "/copy/target/debug/deps/libdemo-1.rlib";
+    let unit_tests = "/copy/target/debug/deps/demo-2";
+    let other = artifact_line(
+        "/copy/other/src/lib.rs",
+        "/copy/target/libother.rlib",
+        true,
+        false,
+    );
+    let build_with = |lib_fresh: bool, tests_fresh: bool| {
+        [
+            artifact_line("/copy/src/lib.rs", lib, lib_fresh, false),
+            artifact_line("/copy/src/lib.rs", unit_tests, tests_fresh, true),
+            other.clone(),
+            r#"{"reason":"build-finished","success":true}"#.to_string(),
+        ]
+        .join("\n")
+    };
+    assert_eq!(
+        built_units(&build_with(true, false)),
+        [
+            BuiltUnit {
+                root: PathBuf::from("/copy/src/lib.rs"),
+                outputs: vec![PathBuf::from(lib)],
+                fresh: true,
+            },
+            BuiltUnit {
+                root: PathBuf::from("/copy/src/lib.rs"),
+                outputs: vec![PathBuf::from(unit_tests)],
+                fresh: false,
+            },
+            BuiltUnit {
+                root: PathBuf::from("/copy/other/src/lib.rs"),
+                outputs: vec![PathBuf::from("/copy/target/libother.rlib")],
+                fresh: true,
+            },
+        ]
+    );
+
+    for (lib_fresh, tests_fresh, is_build) in [
+        (false, false, true),
+        (true, false, false),
+        (false, true, false),
+        (true, true, false),
+    ] {
+        let disk = SimulatedDisk::new(Duration::from_secs(1));
+        disk.frozen.set(true);
+        let changed = ChangedSources::new(&disk);
+        changed.changed(file, &owners);
+        let mut builds = 0;
+        let (built, _) = changed
+            .build(true, |_| {
+                builds += 1;
+                Ok(build_output(0, build_with(lib_fresh, tests_fresh)))
+            })
+            .unwrap();
+        if is_build {
+            assert_eq!(built, SourceBuild::Built);
+            assert_eq!(builds, 1);
+        } else {
+            let SourceBuild::Failed(why) = built else {
+                panic!("lib fresh: {lib_fresh}, unit tests fresh: {tests_fresh}: {built:?}")
+            };
+            assert!(why.contains("cargo reused an earlier compilation"), "{why}");
+            assert!(why.contains("/copy/src/math.rs"), "{why}");
+            assert_eq!(builds, 2, "tried once more before giving up");
+        }
+    }
+
+    // The second build compiles the unit that the first one reused, and reuses the one
+    // that the first one compiled: together they are a build of the file.
+    let disk = SimulatedDisk::new(Duration::from_secs(1));
+    let changed = ChangedSources::new(&disk);
+    changed.changed(file, &owners);
+    let mut builds = 0;
+    let (built, _) = changed
+        .build(true, |_| {
+            builds += 1;
+            Ok(build_output(0, build_with(builds == 1, builds == 2)))
+        })
+        .unwrap();
+    assert_eq!(built, SourceBuild::Built);
+    assert_eq!(builds, 2);
+
+    // With nothing changed, a build that compiles nothing is the build of what is there.
+    let disk = SimulatedDisk::new(Duration::from_secs(1));
+    let changed = ChangedSources::new(&disk);
+    let (built, _) = changed
+        .build(true, |_| Ok(build_output(0, build_with(true, true))))
+        .unwrap();
+    assert_eq!(built, SourceBuild::Built);
+
+    // A build without any unit of the changed file is not a build of it.
+    let changed = ChangedSources::new(&disk);
+    changed.changed(file, &owners);
+    let (built, _) = changed
+        .build(true, |_| Ok(build_output(0, other.clone())))
+        .unwrap();
+    assert!(matches!(built, SourceBuild::Failed(_)), "{built:?}");
+
+    // What a build did not compile stays to be compiled: the next build is asked the
+    // same, and one that compiles it settles it.
+    let (built, _) = changed
+        .build(true, |_| Ok(build_output(0, build_with(true, true))))
+        .unwrap();
+    assert!(matches!(built, SourceBuild::Failed(_)), "{built:?}");
+    let (built, _) = changed
+        .build(true, |_| Ok(build_output(0, build_with(false, false))))
+        .unwrap();
+    assert_eq!(built, SourceBuild::Built);
+    let (built, _) = changed
+        .build(true, |_| Ok(build_output(0, build_with(true, true))))
+        .unwrap();
+    assert_eq!(built, SourceBuild::Built, "settled by the build before");
+
+    // The build of the observer alone settles nothing for the build of all the tests.
+    let changed = ChangedSources::new(&disk);
+    changed.changed(file, &owners);
+    let (built, _) = changed
+        .build(false, |_| Ok(build_output(0, build_with(false, false))))
+        .unwrap();
+    assert_eq!(built, SourceBuild::Built);
+    let (built, _) = changed
+        .build(true, |_| Ok(build_output(0, build_with(true, true))))
+        .unwrap();
+    assert!(matches!(built, SourceBuild::Failed(_)), "{built:?}");
+}
+
+/// One unit of the simulated build.
+#[cfg(unix)]
+struct SimulatedUnit {
+    root: &'static str,
+    output: &'static str,
+    /// Its compilation reads the changed file; otherwise it follows the units that do
+    /// (`follows`) or is never recompiled.
+    reads: bool,
+    follows: bool,
+    /// The start of its last compilation, as the filesystem kept it.
+    started: std::time::SystemTime,
+    /// The text of the file that its last compilation read.
+    holds: String,
+}
+
+/// Cargo's decision, on the simulated filesystem: a unit is recompiled if the file is
+/// strictly newer than the start of the unit's last compilation.
+#[cfg(unix)]
+struct SimulatedCargo<'a> {
+    disk: &'a SimulatedDisk,
+    file: &'static Path,
+    text: RefCell<String>,
+    units: RefCell<Vec<SimulatedUnit>>,
+    builds: std::cell::Cell<usize>,
+    /// How far ahead of the clock the compilations are stamped (a clock that is set
+    /// back afterwards).
+    ahead: std::cell::Cell<Duration>,
+    /// Until when the tool has seen builds run.
+    seen_until: std::cell::Cell<std::time::SystemTime>,
+}
+
+#[cfg(unix)]
+impl SimulatedCargo<'_> {
+    fn build(&self, outcome: &str) -> Result<std::process::Output> {
+        self.builds.set(self.builds.get() + 1);
+        let modified = self.disk.modified(self.file).unwrap();
+        let mut units = self.units.borrow_mut();
+        let dirty: Vec<bool> = {
+            let read: Vec<bool> = units
+                .iter()
+                .map(|unit| unit.reads && modified > unit.started)
+                .collect();
+            let any = read.iter().any(|dirty| *dirty);
+            units
+                .iter()
+                .zip(&read)
+                .map(|(unit, read)| *read || unit.follows && any)
+                .collect()
+        };
+        let result: Result<std::process::Output> = if dirty.iter().any(|dirty| *dirty) {
+            match outcome {
+                "timed_out" => Err(BuildTimedOut(Duration::from_secs(1)).into()),
+                "refused" => Ok(build_output(
+                    101,
+                    r#"{"reason":"compiler-message","message":{"level":"error","message":"mismatched types","rendered":"error: mismatched types","spans":[],"code":null}}"#.to_string(),
+                )),
+                "failed" => Ok(build_output(101, String::new())),
+                "built" => {
+                    for (unit, _) in units.iter_mut().zip(&dirty).filter(|(_, dirty)| **dirty) {
+                        unit.started = self.disk.stamp(self.disk.now.get() + self.ahead.get());
+                        unit.holds = self.text.borrow().clone();
+                        self.disk.pass(Duration::from_millis(300));
+                        let was_frozen = self.disk.frozen.replace(false);
+                        self.disk.touch(Path::new(unit.output), self.ahead.get());
+                        self.disk.frozen.set(was_frozen);
+                    }
+                    Ok(build_output(0, String::new()))
+                }
+                other => panic!("unknown outcome {other}"),
+            }
+        } else {
+            Ok(build_output(0, String::new()))
+        };
+        let result = result.map(|mut output| {
+            if output.status.success() {
+                output.stdout = units
+                    .iter()
+                    .zip(&dirty)
+                    .map(|(unit, dirty)| artifact_line(unit.root, unit.output, !dirty, false))
+                    .collect::<Vec<_>>()
+                    .join("\n")
+                    .into_bytes();
+            }
+            output
+        });
+        self.disk.pass(Duration::from_millis(200));
+        self.seen_until.set(self.disk.now.get());
+        result
+    }
+
+    /// The tool writes the file as `WorkCopy::write` does: only a text that differs,
+    /// and newer than the builds it has seen.
+    fn write(&self, text: &str, changed: &ChangedSources<'_>, owners: &BTreeSet<PathBuf>) {
+        if *self.text.borrow() == text {
+            return;
+        }
+        *self.text.borrow_mut() = text.to_string();
+        self.disk.touch(self.file, Duration::ZERO);
+        let _ = advance_past(self.disk, self.file, self.seen_until.get());
+        changed.changed(self.file, owners);
+    }
+}
+
+/// tests/data/source_rebuild.pict.tsv (formal/pict/source_rebuild.pict): whatever the
+/// filesystem does with timestamps, a build counts as built only if every unit that
+/// compiles the file holds the text that was written.
+#[cfg(unix)]
+#[test]
+fn a_build_of_changed_source_is_built_only_from_the_text_that_was_written() {
+    let table = include_str!("../../tests/data/source_rebuild.pict.tsv");
+    let mut rows = 0;
+    for line in table.lines().skip(1) {
+        let cells: Vec<&str> = line.split('\t').collect();
+        let [timestamps, previous, owner, outcome] = cells[..] else {
+            panic!("{line}")
+        };
+        rows += 1;
+        let granularity = match timestamps {
+            "one_second" => Duration::from_secs(1),
+            "two_seconds" => Duration::from_secs(2),
+            "nanoseconds" | "clock_set_back" | "never_advance" => Duration::from_nanos(1),
+            other => panic!("{other}"),
+        };
+        let mut disk = SimulatedDisk::new(granularity);
+        let unit = |root, output, reads, follows| SimulatedUnit {
+            root,
+            output,
+            reads,
+            follows,
+            started: std::time::UNIX_EPOCH,
+            holds: String::new(),
+        };
+        let root = "/copy/dep/src/lib.rs";
+        let units = match owner {
+            "tested_package" => vec![
+                unit(root, "/copy/target/libdep.rlib", true, false),
+                unit(root, "/copy/target/dep-tests", true, false),
+            ],
+            "dependency" => vec![
+                unit(root, "/copy/target/libdep.rlib", true, false),
+                unit(
+                    "/copy/app/src/lib.rs",
+                    "/copy/target/app-tests",
+                    false,
+                    true,
+                ),
+            ],
+            "second_unit_without_the_file" => {
+                disk.without_the_file
+                    .insert(PathBuf::from("/copy/target/libdep-plain.rlib"));
+                vec![
+                    unit(root, "/copy/target/libdep.rlib", true, false),
+                    unit(root, "/copy/target/dep-tests", true, false),
+                    unit(root, "/copy/target/libdep-plain.rlib", false, false),
+                ]
+            }
+            other => panic!("{other}"),
+        };
+        let owners = BTreeSet::from([PathBuf::from(root)]);
+        let disk = disk;
+        let cargo = SimulatedCargo {
+            disk: &disk,
+            file: Path::new("/copy/dep/src/math.rs"),
+            text: RefCell::new("original".to_string()),
+            units: RefCell::new(units),
+            builds: std::cell::Cell::new(0),
+            ahead: std::cell::Cell::new(if timestamps == "clock_set_back" {
+                Duration::from_secs(100)
+            } else {
+                Duration::ZERO
+            }),
+            seen_until: std::cell::Cell::new(disk.now.get()),
+        };
+        let changed = ChangedSources::new(&disk);
+
+        // The baseline: everything is compiled from the original.
+        disk.touch(cargo.file, Duration::ZERO);
+        cargo.build("built").unwrap();
+        if timestamps == "never_advance" {
+            disk.frozen.set(true);
+        }
+        if previous == "other_mutant" {
+            // Another mutant was built and judged, and the original written back.
+            cargo.write("another mutant", &changed, &owners);
+            let _ = changed.build(true, |_| cargo.build("built")).unwrap();
+            cargo.write("original", &changed, &owners);
+        }
+        cargo.ahead.set(Duration::ZERO);
+
+        let text = if previous == "same_text" {
+            "original"
+        } else {
+            "this mutant"
+        };
+        cargo.write(text, &changed, &owners);
+        let before = cargo.builds.get();
+        let result = changed.build(true, |_| cargo.build(outcome));
+        let builds = cargo.builds.get() - before;
+
+        // The first build compiles the mutant where the write could be made newer than
+        // the last build; after a clock that was set back only the second one does;
+        // where no time can be moved, none.
+        let compiles_at = match (previous, timestamps) {
+            ("same_text", _) | (_, "never_advance") => None,
+            (_, "clock_set_back") => Some(2),
+            _ => Some(1),
+        };
+        match (compiles_at, outcome) {
+            (None, _) if previous == "same_text" => {
+                assert_eq!(result.unwrap().0, SourceBuild::Built, "{line}");
+                assert_eq!(builds, 1, "{line}");
+            }
+            (None, _) => {
+                let SourceBuild::Failed(why) = result.unwrap().0 else {
+                    panic!("{line}")
+                };
+                assert!(
+                    why.contains("cargo reused an earlier compilation"),
+                    "{line}: {why}"
+                );
+                assert_eq!(builds, 2, "{line}");
+            }
+            (Some(at), "built") => {
+                assert_eq!(result.unwrap().0, SourceBuild::Built, "{line}");
+                assert_eq!(builds, at, "{line}");
+            }
+            (Some(at), "refused") => {
+                assert_eq!(result.unwrap().0, SourceBuild::Refused, "{line}");
+                assert_eq!(builds, at, "{line}");
+            }
+            (Some(at), "failed") => {
+                let SourceBuild::Failed(why) = result.unwrap().0 else {
+                    panic!("{line}")
+                };
+                assert!(!why.contains("cargo reused"), "{line}: {why}");
+                assert_eq!(builds, at, "{line}");
+            }
+            (Some(at), "timed_out") => {
+                assert!(build_timed_out(&result.unwrap_err()).is_some(), "{line}");
+                assert_eq!(builds, at, "{line}");
+            }
+            other => panic!("{other:?}"),
+        }
+        // The invariant: a build that counts holds the written text in every unit that
+        // reads the file. (Checked on a fresh run of the same build, so that it also
+        // holds for the rows whose compiler refused.)
+        if let Ok((SourceBuild::Built, _)) = changed.build(true, |_| cargo.build("built")) {
+            for unit in cargo.units.borrow().iter().filter(|unit| unit.reads) {
+                assert_eq!(unit.holds, text, "{line}: {}", unit.output);
+            }
+        } else {
+            assert_eq!(timestamps, "never_advance", "{line}");
+            assert_ne!(previous, "same_text", "{line}");
+        }
+    }
+    assert_eq!(rows, 28);
+}
+
+#[test]
+fn the_limit_of_a_mutant_build_follows_the_longest_build_that_compiled_the_crate() {
+    // Nothing known (the baseline build may have been answered from the cache): the
+    // default limit of the baseline's tests.
+    assert_eq!(mutant_build_limit(None), DEFAULT_BASELINE_TIMEOUT);
+    // Never less than two minutes, and ten times the longest build.
+    assert_eq!(
+        mutant_build_limit(Some(Duration::from_millis(300))),
+        Duration::from_secs(120)
+    );
+    assert_eq!(
+        mutant_build_limit(Some(Duration::from_secs(12))),
+        Duration::from_secs(120)
+    );
+    assert_eq!(
+        mutant_build_limit(Some(Duration::from_secs(13))),
+        Duration::from_secs(130)
+    );
+    assert_eq!(mutant_build_limit(Some(Duration::MAX)), Duration::MAX);
+
+    let disk = SimulatedDisk::new(Duration::from_nanos(1));
+    let changed = ChangedSources::new(&disk);
+    let root = Path::new("/copy/src/lib.rs");
+    assert_eq!(changed.build_limit(), DEFAULT_BASELINE_TIMEOUT);
+    // A build that reused the crate says nothing about how long compiling it takes,
+    // and neither does the compilation of another crate.
+    changed.timed(
+        &artifact_line("/copy/src/lib.rs", "/copy/target/libdemo.rlib", true, false),
+        root,
+        Duration::from_secs(40),
+    );
+    changed.timed(
+        &artifact_line("/copy/other.rs", "/copy/target/libother.rlib", false, false),
+        root,
+        Duration::from_secs(40),
+    );
+    assert_eq!(changed.build_limit(), DEFAULT_BASELINE_TIMEOUT);
+    let compiled = artifact_line(
+        "/copy/src/lib.rs",
+        "/copy/target/libdemo.rlib",
+        false,
+        false,
+    );
+    changed.timed(&compiled, root, Duration::from_secs(40));
+    assert_eq!(changed.build_limit(), Duration::from_secs(400));
+    // The longest counts: a quicker build afterwards does not tighten the limit.
+    changed.timed(&compiled, root, Duration::from_secs(20));
+    assert_eq!(changed.build_limit(), Duration::from_secs(400));
+    changed.timed(&compiled, root, Duration::from_secs(50));
+    assert_eq!(changed.build_limit(), Duration::from_secs(500));
+}
+
+/// A mutant can make the compiler itself loop; cargo and all it started are stopped.
+#[cfg(unix)]
+#[test]
+fn a_build_that_exceeds_its_limit_is_stopped_with_everything_it_started() {
+    let dir = scratch("build-limit");
+    let report = dir.join("grandchild.pid");
+    let mut cmd = Command::new("/bin/sh");
+    cmd.arg("-c")
+        .arg(format!("sleep 60 & echo $! > '{}'; wait", report.display()));
+    let started = Instant::now();
+    let err = run_cargo_with_progress_interval(
+        &mut cmd,
+        false,
+        Duration::from_secs(60),
+        Some(Duration::from_millis(300)),
+        |_| {},
+    )
+    .unwrap_err();
+    assert_eq!(
+        build_timed_out(&err),
+        Some(BuildTimedOut(Duration::from_millis(300)))
+    );
+    assert!(!crate::interrupt::is_interrupted_err(&err));
+    assert!(
+        started.elapsed() < Duration::from_secs(30),
+        "stopped at the limit, not at the end of the command"
+    );
+    let grandchild: i32 = fs::read_to_string(&report).unwrap().trim().parse().unwrap();
+    unsafe extern "C" {
+        fn kill(pid: i32, signal: i32) -> i32;
+    }
+    let gone = Instant::now();
+    // SAFETY: signal 0 only asks whether the process is there.
+    while unsafe { kill(grandchild, 0) } == 0 && gone.elapsed() < Duration::from_secs(10) {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_ne!(
+        unsafe { kill(grandchild, 0) },
+        0,
+        "what the build started outlived it"
+    );
+
+    // Within its limit a build is what it was without one.
+    let mut cmd = Command::new("/bin/sh");
+    cmd.args(["-c", "echo done"]);
+    let output = run_cargo_with_progress_interval(
+        &mut cmd,
+        false,
+        Duration::from_secs(60),
+        Some(Duration::from_secs(60)),
+        |_| {},
+    )
+    .unwrap();
+    assert!(output.status.success());
+    assert_eq!(output.stdout, b"done\n");
+    assert!(build_timed_out(&anyhow!("another error")).is_none());
     let _ = fs::remove_dir_all(&dir);
 }

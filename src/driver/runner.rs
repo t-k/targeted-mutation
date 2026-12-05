@@ -402,6 +402,7 @@ pub(super) fn output_interruptible(command: &mut Command) -> Result<std::process
         .stderr(Stdio::piped());
     #[cfg(unix)]
     std::os::unix::process::CommandExt::process_group(command, 0);
+    die_with_parent(command);
 
     let mut child = command.spawn()?;
     let group = child.id();
@@ -740,6 +741,7 @@ pub(super) fn run_binary(
     // Its own process group, so that a timeout can stop whatever the tests started too.
     #[cfg(unix)]
     std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
+    die_with_parent(&mut cmd);
     // What the tests leave running outside their group is found by a file they pass on.
     let mut watch = leftovers::Watch::new(reserve_file(&bin.marks, "held", &RUNS)?);
     let mut child = match watch.spawn(&mut cmd) {
@@ -1619,6 +1621,51 @@ pub(super) fn signal_test_group(id: u32, signal: i32) {
     #[cfg(not(unix))]
     let _ = (id, signal);
 }
+
+/// Has the kernel kill the command when this process dies, however it dies.
+///
+/// A signal that can be caught is answered by stopping and reaping every child
+/// (`crate::interrupt`). SIGKILL and an out-of-memory kill run no handler: the children,
+/// in process groups of their own, would run on with nobody to enforce their timeout,
+/// holding the work directory's lock. On Linux `PR_SET_PDEATHSIG` closes that for the
+/// direct child. It is not inherited through `fork`, so what the child started itself
+/// (the tests under a wrapper or `cargo nextest`, `rustc` under `cargo`) is not covered,
+/// and other systems have nothing like it.
+///
+/// The kernel sends the signal when the *thread* that started the child ends. Every
+/// caller waits for its child on the thread that started it, so that thread is there
+/// for as long as the child is.
+#[cfg(target_os = "linux")]
+pub(super) fn die_with_parent(command: &mut Command) {
+    use std::os::unix::process::CommandExt as _;
+
+    unsafe extern "C" {
+        fn prctl(option: std::ffi::c_int, ...) -> std::ffi::c_int;
+        fn getppid() -> std::ffi::c_int;
+    }
+    const PR_SET_PDEATHSIG: std::ffi::c_int = 1;
+    const SIGKILL: std::ffi::c_ulong = 9;
+    let parent = std::process::id();
+    // SAFETY: `prctl` and `getppid` are plain system calls, safe between `fork` and
+    // `exec`; the closure allocates nothing.
+    unsafe {
+        command.pre_exec(move || {
+            if prctl(PR_SET_PDEATHSIG, SIGKILL) == -1 {
+                // Not being able to ask is no reason not to run the command.
+                return Ok(());
+            }
+            // The parent may have died before the request was made: then nothing will
+            // ever be sent, and the command must not start.
+            if u32::try_from(getppid()).ok() != Some(parent) {
+                return Err(std::io::Error::other("the parent process is gone"));
+            }
+            Ok(())
+        });
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+pub(super) fn die_with_parent(_: &mut Command) {}
 
 pub(super) const DEFAULT_BASELINE_TIMEOUT: Duration = Duration::from_secs(3600);
 

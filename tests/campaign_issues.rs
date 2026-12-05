@@ -1080,8 +1080,10 @@ fn fast_test() {
             "--no-effects",
             "--include-test",
             "fast_test",
+            // Far above what the fast test takes, so that a loaded machine starting the
+            // test binary slowly does not turn it into a timeout.
             "--timeout",
-            "1",
+            "5",
         ],
     )
     .output()
@@ -1938,4 +1940,73 @@ fn exercises_all_rules() {
             "unexpected custom_methods finding for {needle}: {findings:#?}"
         );
     }
+}
+
+/// Cargo decides by modification times whether to compile, and ends with success either
+/// way. Here a source that the tool writes never becomes newer than the last build (as
+/// on a filesystem that keeps whole seconds, or after the clock was set back): every
+/// mutant's build is answered with the binary of the original, whose tests pass.
+#[cfg(unix)]
+#[test]
+fn a_mutant_is_never_judged_by_a_binary_that_cargo_did_not_rebuild() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let path = package("stale-binary");
+    write(
+        &path,
+        "src/lib.rs",
+        "pub fn value() -> u32 { 9 }\npub fn positive(x: i32) -> bool { x > 0 }\n\
+         #[test] fn exact_value() { assert_eq!(value(), 9); }\n\
+         #[test] fn sign() { assert!(positive(1)); assert!(!positive(0)); assert!(!positive(-1)); }\n",
+    );
+    let shim = path.join("shim");
+    write(
+        &shim,
+        "cargo",
+        "#!/bin/sh\n\
+         if [ \"$1\" = test ]; then\n\
+           find . -name '*.rs' -exec touch -t 200001010000 {} +\n\
+         fi\n\
+         exec \"$TMT_TEST_REAL_CARGO\" \"$@\"\n",
+    );
+    fs::set_permissions(shim.join("cargo"), fs::Permissions::from_mode(0o755)).unwrap();
+    let search = std::env::join_paths(
+        std::iter::once(shim.clone())
+            .chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())),
+    )
+    .unwrap();
+    let work = path.join("work");
+    let run = command(
+        &path,
+        &[
+            "--source-only",
+            "--json",
+            "--work-dir",
+            work.to_str().unwrap(),
+        ],
+    )
+    .env("PATH", search)
+    .env("TMT_TEST_REAL_CARGO", env!("CARGO"))
+    .output()
+    .unwrap();
+    let stderr = String::from_utf8_lossy(&run.stderr);
+    let report: Value =
+        serde_json::from_slice(&run.stdout).unwrap_or_else(|err| panic!("{err}\n{stderr}"));
+    // The tests of this package kill every mutant: a survivor can only come from tests
+    // that ran the binary of the original.
+    assert_eq!(
+        report["findings"].as_array().map(Vec::len),
+        Some(0),
+        "{report:#}\n{stderr}"
+    );
+    assert_eq!(report["mutants_killed"], 0, "{report:#}\n{stderr}");
+    assert!(
+        report["mutants_not_evaluated"].as_u64().unwrap() > 0,
+        "{report:#}\n{stderr}"
+    );
+    assert!(
+        stderr.contains("cargo reused an earlier compilation"),
+        "{stderr}"
+    );
+    assert_eq!(run.status.code(), Some(3), "{stderr}");
 }

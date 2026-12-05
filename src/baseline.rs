@@ -537,40 +537,87 @@ fn normalize_workspace_file(package_prefix: &str, file: &str) -> String {
     parts.join("/")
 }
 
-/// OS-enforced advisory/exclusive file lock around baseline read-merge-write cycles.
-/// Automatically released by the OS even if the holder process is forcefully terminated.
+/// OS-enforced exclusive lock around baseline read-merge-write cycles, released by the
+/// OS even if the holder is killed.
+///
+/// On Unix the lock is taken on the directory that holds the baseline: every writer of
+/// the same baseline agrees on that directory whatever its `--work-dir`, target
+/// directory or `TMPDIR`, and nothing is created in the user's source tree. (A lock file
+/// beside the baseline could never be removed again: unlinking a lock file lets a writer
+/// that already opened it and one that creates it anew both believe they hold the
+/// lock.) Baselines in one directory wait for one another, for the moment a write takes.
+///
+/// Where a directory cannot be locked (not Unix, or a filesystem that refuses it), the
+/// lock is the file `.<name>.tmt-lock` beside the baseline, which is then left there.
 struct BaselineWriteLock {
     _file: std::fs::File,
 }
 
 impl BaselineWriteLock {
-    fn acquire(path: &Path) -> Result<Self> {
-        let parent = path
-            .parent()
+    fn parent(path: &Path) -> &Path {
+        path.parent()
             .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or_else(|| Path::new("."));
+            .unwrap_or_else(|| Path::new("."))
+    }
+
+    fn beside(path: &Path) -> std::path::PathBuf {
         let file_name = path
             .file_name()
             .and_then(|n| n.to_str())
             .unwrap_or("baseline");
-        let lock_path = parent.join(format!(".{file_name}.tmt-lock"));
+        Self::parent(path).join(format!(".{file_name}.tmt-lock"))
+    }
+
+    /// The lock on the directory: `Ok(None)` if that kind of lock is not to be had here.
+    #[cfg(unix)]
+    fn on_directory(path: &Path) -> std::io::Result<Option<std::fs::File>> {
+        let Ok(directory) = std::fs::File::open(Self::parent(path)) else {
+            return Ok(None);
+        };
+        match crate::work_lock::lock_open_file(&directory) {
+            Ok(()) => Ok(Some(directory)),
+            Err(err) if crate::work_lock::contended(&err) => Err(err),
+            // tmt:ignore a filesystem that refuses to lock a directory (NFS wants a file open for writing) is not one a test has
+            Err(_) => Ok(None),
+        }
+    }
+
+    #[cfg(not(unix))]
+    fn on_directory(_: &Path) -> std::io::Result<Option<std::fs::File>> {
+        Ok(None)
+    }
+
+    /// `Ok(None)`: another writer has the lock.
+    fn try_acquire(path: &Path) -> std::io::Result<Option<Self>> {
+        let taken = match Self::on_directory(path) {
+            Ok(Some(directory)) => Ok(directory),
+            Ok(None) => crate::work_lock::acquire(&Self::beside(path)),
+            Err(err) => Err(err),
+        };
+        match taken {
+            Ok(file) => Ok(Some(Self { _file: file })),
+            Err(err) if crate::work_lock::contended(&err) => Ok(None),
+            Err(err) => Err(err),
+        }
+    }
+
+    fn acquire(path: &Path) -> Result<Self> {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         loop {
-            match crate::work_lock::acquire(&lock_path) {
-                Ok(file) => return Ok(Self { _file: file }),
-                Err(err) if crate::work_lock::contended(&err) => {
+            match Self::try_acquire(path) {
+                Ok(Some(lock)) => return Ok(lock),
+                Ok(None) => {
                     if std::time::Instant::now() >= deadline {
                         anyhow::bail!(
-                            "timed out waiting for baseline write lock {}",
-                            lock_path.display()
+                            "timed out waiting for another writer of a baseline in {} (lock on that directory)",
+                            Self::parent(path).display()
                         );
                     }
                     std::thread::sleep(std::time::Duration::from_millis(10));
                 }
                 Err(err) => {
-                    return Err(err).with_context(|| {
-                        format!("acquiring baseline lock {}", lock_path.display())
-                    });
+                    return Err(err)
+                        .with_context(|| format!("locking {} for writing", path.display()));
                 }
             }
         }
@@ -2029,6 +2076,126 @@ fn f() {
             BaselineMatch::NotFound
         );
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn fresh_dir(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("tmt-baseline-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn finding_with_id(id: &str) -> Finding {
+        let mut finding = gap(10, "x > 0", &["`x >= 0`"]);
+        let Finding::AssertionGap { at, .. } = &mut finding else {
+            unreachable!()
+        };
+        at.id = id.to_string();
+        finding
+    }
+
+    /// The baseline lives in the user's source tree: a lock file beside it would show
+    /// in `git status` and be copied into the next working copy.
+    #[cfg(unix)]
+    #[test]
+    fn writing_a_baseline_leaves_nothing_but_the_baseline_in_its_directory() {
+        let dir = fresh_dir("no-lock-file");
+        let baseline_path = dir.join("baseline.json");
+        for id in ["first", "second"] {
+            write_scoped(
+                &baseline_path,
+                "pkg",
+                "",
+                &[finding_with_id(id)],
+                None,
+                Some("pkg"),
+            )
+            .unwrap();
+        }
+        let mut names: Vec<String> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        assert_eq!(names, ["baseline.json"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_baseline_is_locked_against_a_second_writer_until_the_first_is_done() {
+        let dir = fresh_dir("exclusive");
+        let baseline_path = dir.join("baseline.json");
+        let first = BaselineWriteLock::try_acquire(&baseline_path)
+            .unwrap()
+            .expect("nobody else has the lock");
+        assert!(
+            BaselineWriteLock::try_acquire(&baseline_path)
+                .unwrap()
+                .is_none(),
+            "a second writer must wait while the first holds the lock"
+        );
+        drop(first);
+        assert!(
+            BaselineWriteLock::try_acquire(&baseline_path)
+                .unwrap()
+                .is_some()
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Writers that name the baseline through different paths still meet at one lock.
+    #[cfg(unix)]
+    #[test]
+    fn a_baseline_reached_through_a_linked_directory_has_the_same_lock() {
+        let dir = fresh_dir("linked");
+        std::fs::create_dir(dir.join("real")).unwrap();
+        std::os::unix::fs::symlink(dir.join("real"), dir.join("link")).unwrap();
+        let held = BaselineWriteLock::try_acquire(&dir.join("real/baseline.json"))
+            .unwrap()
+            .expect("nobody else has the lock");
+        assert!(
+            BaselineWriteLock::try_acquire(&dir.join("link/baseline.json"))
+                .unwrap()
+                .is_none()
+        );
+        drop(held);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Each writer reads the file, merges its package in and writes the whole file back:
+    /// without mutual exclusion one writer's entries are lost to another's.
+    #[test]
+    fn concurrent_writers_of_one_baseline_keep_each_others_entries() {
+        let dir = fresh_dir("concurrent");
+        let baseline_path = dir.join("baseline.json");
+        let packages: Vec<String> = (0..8).map(|n| format!("pkg{n}")).collect();
+        std::thread::scope(|scope| {
+            for package in &packages {
+                let baseline_path = &baseline_path;
+                scope.spawn(move || {
+                    for round in 0..5 {
+                        write_scoped(
+                            baseline_path,
+                            package,
+                            "",
+                            &[finding_with_id(&format!("{package}-{round}"))],
+                            None,
+                            None,
+                        )
+                        .unwrap();
+                    }
+                });
+            }
+        });
+        let reloaded = load(&baseline_path).unwrap();
+        for package in &packages {
+            assert_eq!(
+                reloaded.check_in_package(package, &finding_with_id(&format!("{package}-4"))),
+                BaselineMatch::Suppressed,
+                "the last entry of {package} was lost"
+            );
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
