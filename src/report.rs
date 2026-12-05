@@ -910,11 +910,20 @@ impl Report {
                     .as_ref()
                     .is_some_and(WeakenedChecks::is_incomplete)
                 || (self.analysis.source_only && self.mutants_timed_out > 0)
-                || self
-                    .skipped
-                    .iter()
-                    .any(|entry| entry.reason == SkipReason::UnparseableSource)
+                || self.skipped.iter().any(|entry| {
+                    matches!(
+                        entry.reason,
+                        SkipReason::UnparseableSource | SkipReason::ChangeNotEvaluated
+                    )
+                })
         }
+    }
+
+    /// Under `--since`, the changed files that no analysis accounts for.
+    pub fn unevaluated_changes(&self) -> impl Iterator<Item = &SkippedSite> {
+        self.skipped
+            .iter()
+            .filter(|entry| entry.reason == SkipReason::ChangeNotEvaluated)
     }
 
     pub fn record_evaluation(&mut self) {
@@ -3513,7 +3522,8 @@ pub fn render_text(report: &Report, show_unreached: bool) -> String {
     }
     let not_evaluated = report
         .mutants_not_evaluated
-        .saturating_sub(report.mutants_not_compiled);
+        .saturating_sub(report.mutants_not_compiled)
+        .saturating_sub(report.unevaluated_changes().count());
     if not_evaluated > 0 {
         if report.interrupted {
             out.push_str(&format!(
@@ -3538,6 +3548,21 @@ pub fn render_text(report: &Report, show_unreached: bool) -> String {
             "({} skipped entries with locations and reasons in --json)\n",
             report.skipped.len()
         ));
+    }
+    if report.unevaluated_changes().next().is_some() {
+        out.push_str(
+            "Changes not evaluated (the run cannot pass while they are not; --exclude-file leaves out a file that is not part of the build):\n",
+        );
+        for entry in report.unevaluated_changes() {
+            out.push_str(&format!(
+                "  {}: not evaluated",
+                sanitize_inline(&entry.at.file)
+            ));
+            if let Some(why) = &entry.diagnostic {
+                out.push_str(&format!(": {}", sanitize_inline(why)));
+            }
+            out.push('\n');
+        }
     }
     if report.survivor_breakdown.unreported() > 0 {
         let breakdown = &report.survivor_breakdown;
@@ -3908,6 +3933,19 @@ fn render_markdown_impl(report: &Report, show_unreached: bool, compact: bool) ->
     } else if report.evaluation == Some(Evaluation::NoMutantsExecuted) {
         out.push_str("> **No mutants executed**: see skipped entries or try `--source-only`.\n\n");
     }
+    if report.mutants.is_none() && report.unevaluated_changes().next().is_some() {
+        out.push_str(
+            "> **Changes not evaluated**: the run cannot pass while they are not (`--exclude-file` leaves out a file that is not part of the build).\n\n",
+        );
+        for entry in report.unevaluated_changes() {
+            out.push_str(&format!("- {}: not evaluated", md_code(&entry.at.file)));
+            if let Some(why) = &entry.diagnostic {
+                out.push_str(&format!(": {}", md_text(why)));
+            }
+            out.push('\n');
+        }
+        out.push('\n');
+    }
 
     if let Some(mutants) = &report.mutants {
         out.push_str(&format!(
@@ -4210,7 +4248,8 @@ fn render_markdown_impl(report: &Report, show_unreached: bool, compact: bool) ->
     }
     let not_evaluated = report
         .mutants_not_evaluated
-        .saturating_sub(report.mutants_not_compiled);
+        .saturating_sub(report.mutants_not_compiled)
+        .saturating_sub(report.unevaluated_changes().count());
     if not_evaluated > 0 {
         notes.push(if report.interrupted {
             format!("{not_evaluated} mutants not evaluated (interrupted before completion)")
@@ -4361,7 +4400,7 @@ mod tests {
         let header = lines.next().expect("header");
         assert_eq!(
             header,
-            "sites\tmutants_run\tskipped_entries\tskipped_sites\tunparseable_source\tmutants_not_built\tmutants_not_evaluated\tunconfirmed_timeouts\tsource_only_timeout\thas_gaps\tsource_only"
+            "sites\tmutants_run\tskipped_entries\tskipped_sites\tunparseable_source\tmutants_not_built\tmutants_not_evaluated\tunconfirmed_timeouts\tsource_only_timeout\thas_gaps\tsource_only\tchange_not_evaluated"
         );
         let dummy = || Location {
             file: "src/lib.rs".into(),
@@ -4374,15 +4413,16 @@ mod tests {
         for line in lines.filter(|line| !line.trim().is_empty()) {
             rows += 1;
             let cols: Vec<&str> = line.split('\t').collect();
-            assert_eq!(cols.len(), 11, "row: {line}");
-            let skipped = if cols[4] == "true" {
+            assert_eq!(cols.len(), 12, "row: {line}");
+            let change_not_evaluated = cols[11] == "true";
+            let mut skipped = if cols[4] == "true" {
                 vec![SkippedSite::new(
                     dummy(),
                     (1, 2),
                     SkipReason::UnparseableSource,
                     Some("parse error".into()),
                 )]
-            } else if cols[2] == "nonempty" {
+            } else if cols[2] == "nonempty" && !change_not_evaluated {
                 vec![SkippedSite::new(
                     dummy(),
                     (1, 2),
@@ -4392,6 +4432,19 @@ mod tests {
             } else {
                 vec![]
             };
+            if change_not_evaluated {
+                skipped.push(SkippedSite::new(
+                    Location {
+                        file: "src/stray`[x](y).rs".into(),
+                        line: 1,
+                        column: 1,
+                        ..Location::default()
+                    },
+                    (1, 1),
+                    SkipReason::ChangeNotEvaluated,
+                    Some("no module declaration leads to it".into()),
+                ));
+            }
             let source_only_timeout = cols[8] == "true";
             let mut report = Report {
                 sites: usize::from(cols[0] == "nonzero"),
@@ -4433,6 +4486,7 @@ mod tests {
                         || cols[6] == "nonzero"
                         || cols[7] == "nonzero"
                         || source_only_timeout
+                        || change_not_evaluated
                     {
                         Some(Evaluation::Partial)
                     } else {
@@ -4442,6 +4496,34 @@ mod tests {
                 other => panic!("unexpected mutants_run value: {other}"),
             };
             assert_eq!(report.evaluation, expected, "row: {line}");
+            // A change that was not evaluated is named, in every format meant for people.
+            for (format, rendered) in [
+                ("text", render_text(&report, false)),
+                ("markdown", render_markdown(&report, false)),
+                ("markdown-summary", render_markdown_summary(&report, false)),
+            ] {
+                let named = match format {
+                    "text" => rendered.contains("src/stray`[x](y).rs"),
+                    _ => rendered.contains("``src/stray`[x](y).rs``"),
+                };
+                assert_eq!(
+                    named, change_not_evaluated,
+                    "row: {line}: {format}\n{rendered}"
+                );
+                assert_eq!(
+                    rendered.contains("not evaluated: no module declaration leads to it"),
+                    change_not_evaluated,
+                    "row: {line}: {format}\n{rendered}"
+                );
+                // The change is the one thing counted as not evaluated here, and it is
+                // not a mutant.
+                if change_not_evaluated {
+                    assert!(
+                        !rendered.contains("mutants not evaluated"),
+                        "row: {line}: {format}\n{rendered}"
+                    );
+                }
+            }
             assert!(report.counts_reconcile(), "row: {line}");
             let text = render_text(&report, false);
             assert_eq!(

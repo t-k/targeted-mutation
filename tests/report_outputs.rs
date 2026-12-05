@@ -363,3 +363,122 @@ fn a_jsonl_failure_is_reported_on_stderr_as_well_as_in_the_record() {
     );
     let _ = fs::remove_dir_all(&dir);
 }
+
+fn git(dir: &Path, args: &[&str]) {
+    let out = std::process::Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "git {args:?}: {}", text(&out.stderr));
+}
+
+/// A tight boundary that every mutant of breaks a test.
+const TIGHT: &str = "pub fn limit(n: u32) -> bool {
+    n > 3
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn edges() {
+        assert!(super::limit(4));
+        assert!(!super::limit(3));
+    }
+}
+";
+
+#[test]
+fn a_change_that_was_not_evaluated_keeps_the_run_from_passing() {
+    let dir = scratch("unevaluated-change");
+    package(&dir, "unevaluated-change", TIGHT);
+    write(&dir.join(".gitignore"), "target/\nCargo.lock\nwork/\n");
+    // A file of the package that no module declaration leads to.
+    write(
+        &dir.join("src/stray`x.rs"),
+        "pub fn stray() -> u32 {\n    1\n}\n",
+    );
+    git(&dir, &["init", "-q"]);
+    git(&dir, &["add", "-A"]);
+    git(
+        &dir,
+        &[
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.com",
+            "commit",
+            "-q",
+            "-m",
+            "base",
+        ],
+    );
+    // Both change: the one that is analysed has every mutant killed and its change
+    // undone fails a test; the other is analysed by nothing.
+    write(
+        &dir.join("src/lib.rs"),
+        &TIGHT
+            .replace("n > 3", "n > 4")
+            .replace("limit(4)", "limit(5)")
+            .replace("limit(3)", "limit(4)"),
+    );
+    write(
+        &dir.join("src/stray`x.rs"),
+        "pub fn stray() -> u32 {\n    2\n}\n",
+    );
+
+    let base = [".", "--quiet", "--work-dir", "work", "--since", "HEAD"];
+    let run = |extra: &[&str]| {
+        let mut args = base.to_vec();
+        args.extend_from_slice(extra);
+        let out = tmt_in(&dir, &args);
+        let (stdout, stderr) = (text(&out.stdout), text(&out.stderr));
+        assert_eq!(
+            out.status.code(),
+            Some(3),
+            "{extra:?}: stdout: {stdout}\nstderr: {stderr}"
+        );
+        stdout
+    };
+
+    let single: serde_json::Value = serde_json::from_str(&run(&["--format", "json"])).unwrap();
+    assert!(
+        single["findings"].as_array().unwrap().is_empty(),
+        "{single:#}"
+    );
+    assert!(single["mutants_killed"].as_u64().unwrap() > 0, "{single:#}");
+    assert_eq!(
+        single["gate"]["reason"], "unevaluated_changes",
+        "{single:#}"
+    );
+    assert_eq!(single["gate"]["exit_code"], 3, "{single:#}");
+    assert_eq!(single["evaluation"], "partial", "{single:#}");
+
+    let stdout = run(&["--format", "text"]);
+    assert!(
+        stdout.contains("src/stray`x.rs: not evaluated"),
+        "text: {stdout}"
+    );
+    for format in ["markdown", "markdown-summary"] {
+        let stdout = run(&["--format", format]);
+        assert!(
+            stdout.contains("- ``src/stray`x.rs``: not evaluated"),
+            "{format}: {stdout}"
+        );
+    }
+
+    let workspace: serde_json::Value =
+        serde_json::from_str(&run(&["--workspace", "--format", "json"])).unwrap();
+    assert_eq!(
+        workspace["packages"][0]["gate"]["reason"], "unevaluated_changes",
+        "{workspace:#}"
+    );
+    let jsonl = run(&["--workspace", "--format", "jsonl"]);
+    let record: serde_json::Value = serde_json::from_str(jsonl.lines().next().unwrap()).unwrap();
+    assert_eq!(
+        record["report"]["gate"]["reason"], "unevaluated_changes",
+        "{record:#}"
+    );
+    let _ = fs::remove_dir_all(&dir);
+}

@@ -34,7 +34,8 @@ Exit codes:
   0  No gaps found
   1  Analysis or CLI error (invalid arguments or baseline tests failed)
   2  Test gaps, unstable predictions, or audit discrepancies found
-  3  Incomplete evaluation (unconfirmed timeouts, no mutants executed, or source-only timeout/unevaluated)
+  3  Incomplete evaluation (unconfirmed timeouts, no mutants executed, source-only timeout/unevaluated,
+     or a file changed since --since REV that was not evaluated)
 
 Config file:
   Auto-discovered from the target directory upward to the nearest workspace root
@@ -1294,6 +1295,23 @@ fn incomplete_source_run(result: &report::Report) -> bool {
             && (result.mutants_timed_out > 0 || result.mutants_not_evaluated > 0))
 }
 
+/// Under `--since`, a changed file that no analysis accounts for: the run said nothing
+/// about it, so it cannot pass, whatever became of the rest. (`--list` evaluates nothing
+/// and names such files among its skipped entries without failing.)
+fn has_unevaluated_changes(result: &report::Report) -> bool {
+    result.mutants.is_none()
+        && result
+            .skipped
+            .iter()
+            .any(|entry| entry.reason == report::SkipReason::ChangeNotEvaluated)
+}
+
+/// A run whose evaluation is missing something that keeps it from passing, even when
+/// another member of a workspace has gaps: it exits `3`.
+fn incomplete_run(result: &report::Report) -> bool {
+    incomplete_source_run(result) || has_unevaluated_changes(result)
+}
+
 fn report_exit_with_reason(
     result: &report::Report,
     ignore_likely_equivalent: bool,
@@ -1302,6 +1320,8 @@ fn report_exit_with_reason(
         (targeted_mutation::interrupt::exit_code(), "interrupted")
     } else if incomplete_source_run(result) {
         (3, "incomplete_evaluation")
+    } else if has_unevaluated_changes(result) {
+        (3, "unevaluated_changes")
     } else if result.has_gaps_with_options(ignore_likely_equivalent) {
         (2, "gaps_found")
     } else if result.evaluation == Some(report::Evaluation::NoMutantsExecuted) {
@@ -1543,15 +1563,7 @@ fn stream_reports(
                 if result.mutants.is_none() {
                     result.record_gate(ignore_le, code, reason);
                 }
-                let priority = if incomplete_source_run(&result) {
-                    3
-                } else {
-                    match code {
-                        2 => 2,
-                        3 => 1,
-                        _ => 0,
-                    }
-                };
+                let rank = member_rank(&result, code);
                 let mut record = serde_json::json!({
                     "schema_version": report::SCHEMA_VERSION,
                     "package": result.package,
@@ -1560,7 +1572,7 @@ fn stream_reports(
                 if emit_todos.is_some() || json_out.is_some() {
                     collected.push(result);
                 }
-                (record, (priority, code))
+                (record, rank)
             }
             Err(err) => {
                 if targeted_mutation::interrupt::is_interrupted()
@@ -1832,9 +1844,20 @@ fn show_workspace(
             .unwrap_or(default_ignore_likely_equivalent);
         report_exit(report, ignore_le)
     };
-    ExitCode::from(if has_errors {
+    ExitCode::from(workspace_exit(has_errors, &reports, exit_for))
+}
+
+/// The exit code of a workspace run from its members' reports: a member that failed
+/// outright, then a member whose evaluation cannot pass (see [`incomplete_run`]), then
+/// gaps, then a member that ran nothing.
+fn workspace_exit(
+    has_errors: bool,
+    reports: &[report::Report],
+    exit_for: impl Fn(&report::Report) -> u8,
+) -> u8 {
+    if has_errors {
         1
-    } else if reports.iter().any(incomplete_source_run) {
+    } else if reports.iter().any(incomplete_run) {
         3
     } else if reports.iter().any(|report| exit_for(report) == 2) {
         2
@@ -1842,7 +1865,22 @@ fn show_workspace(
         3
     } else {
         0
-    })
+    }
+}
+
+/// How a member's outcome ranks in a JSONL stream, whose exit code is the code of the
+/// highest-ranked member: the same order as [`workspace_exit`].
+fn member_rank(result: &report::Report, code: u8) -> (u8, u8) {
+    let priority = if incomplete_run(result) {
+        3
+    } else {
+        match code {
+            2 => 2,
+            3 => 1,
+            _ => 0,
+        }
+    };
+    (priority, code)
 }
 
 /// The arguments as they were meant. Cargo starts `cargo tmt --json` as
@@ -2198,8 +2236,9 @@ mod tests {
         };
         for line in lines.filter(|line| !line.trim().is_empty()) {
             let cols: Vec<&str> = line.split('\t').collect();
-            assert_eq!(cols.len(), 11, "row: {line}");
-            let skipped = if cols[4] == "true" {
+            assert_eq!(cols.len(), 12, "row: {line}");
+            let change_not_evaluated = cols[11] == "true";
+            let mut skipped = if cols[4] == "true" {
                 vec![report::SkippedSite {
                     at: dummy(),
                     end_line: 1,
@@ -2207,7 +2246,7 @@ mod tests {
                     reason: report::SkipReason::UnparseableSource,
                     diagnostic: Some("parse error".into()),
                 }]
-            } else if cols[2] == "nonempty" {
+            } else if cols[2] == "nonempty" && !change_not_evaluated {
                 vec![report::SkippedSite {
                     at: dummy(),
                     end_line: 1,
@@ -2218,6 +2257,15 @@ mod tests {
             } else {
                 vec![]
             };
+            if change_not_evaluated {
+                skipped.push(report::SkippedSite {
+                    at: dummy(),
+                    end_line: 1,
+                    end_column: 1,
+                    reason: report::SkipReason::ChangeNotEvaluated,
+                    diagnostic: Some("no module declaration leads to it".into()),
+                });
+            }
             let source_only_timeout = cols[8] == "true";
             let mut rep = report::Report {
                 sites: usize::from(cols[0] == "nonzero"),
@@ -2274,15 +2322,55 @@ mod tests {
             let expected = if cols[7] == "nonzero"
                 || (cols[10] == "true" && (source_only_timeout || cols[6] == "nonzero"))
             {
-                3
+                (3, "incomplete_evaluation")
+            } else if change_not_evaluated {
+                // Whatever else the run found: a change it did not evaluate keeps it
+                // from passing.
+                (3, "unevaluated_changes")
             } else if cols[9] == "true" {
-                2
+                (2, "gaps_found")
             } else if rep.evaluation == Some(report::Evaluation::NoMutantsExecuted) {
-                3
+                (3, "no_mutants_executed")
             } else {
-                0
+                (0, "ok")
             };
-            assert_eq!(report_exit(&rep, false), expected, "row: {line}");
+            assert_eq!(
+                report_exit_with_reason(&rep, false),
+                expected,
+                "row: {line}"
+            );
+            // A workspace or JSONL run that has this report among its members ends the
+            // same way, whatever the other members did.
+            let clean = report::Report {
+                mutants_run: 1,
+                mutants_killed: 1,
+                ..report::Report::default()
+            };
+            let with_gaps = report::Report {
+                mutants_run: 1,
+                mutants_survived: 1,
+                unstable: vec![dummy()],
+                ..report::Report::default()
+            };
+            let blocks = matches!(expected.1, "incomplete_evaluation" | "unevaluated_changes");
+            for (others, alone) in [
+                (&clean, expected.0),
+                (&with_gaps, if blocks { 3 } else { 2 }),
+            ] {
+                let members = [others.clone(), rep.clone()];
+                assert_eq!(
+                    workspace_exit(false, &members, |r| report_exit(r, false)),
+                    alone,
+                    "row: {line}"
+                );
+                let streamed = members
+                    .iter()
+                    .map(|r| member_rank(r, report_exit(r, false)))
+                    .max()
+                    .unwrap()
+                    .1;
+                assert_eq!(streamed, alone, "row: {line}");
+            }
         }
     }
 
