@@ -331,7 +331,8 @@ fn mixing(
         setup,
         placement: write_call.placement.clone(),
         guidance: Some(format!(
-            "The tests pass without `{part_name}` in the value; here {} and {other} meet in one place.",
+            "The tests pass without {} in the value; here {} and {other} meet in one place.",
+            crate::report::code_span(&part_name.to_string()),
             parts[part]
         )),
         ..Scenario::default()
@@ -379,7 +380,7 @@ pub(super) fn discover(source: &str, file: &syn::File, out: &mut Vec<Candidate>)
                 return;
             }
             out.push(Candidate {
-                description: format!("`{}` (without `{without}`)", crate::report::one_line(&replacement)),
+                description: format!("{} (without {})", crate::report::code_span(&crate::report::one_line(&replacement)), crate::report::code_span(&without.to_string())),
                 edits: vec![Edit { span, replacement }],
                 scope: line.clone(),
                 signature_lines: vec![signature.span().start().line],
@@ -392,9 +393,7 @@ pub(super) fn discover(source: &str, file: &syn::File, out: &mut Vec<Candidate>)
                     })
                     .into_iter()
                     .collect(),
-                advice: Some(format!(
-                    "no test has two values in one place that differ in `{without}` alone: add one that puts two such values together and checks that they stay apart"
-                )),
+                advice: Some(format!("no test has two values in one place that differ in {} alone: add one that puts two such values together and checks that they stay apart", crate::report::code_span(&without.to_string()))),
                 file: Default::default(),
                 finding_at: None,
             });

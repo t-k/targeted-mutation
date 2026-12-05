@@ -369,8 +369,11 @@ fn round_trip_candidates(
             scope: encoder_line.min(decoder_line)..=encoder_line.max(decoder_line),
             signature_lines: vec![encoder.signature_line, decoder.signature_line],
             description: format!(
-                "reverse the byte order together in `{encode}` (`{}`) and `{decode}` (`{}`)",
-                encoder.replacement, decoder.replacement
+                "reverse the byte order together in {} ({}) and {} ({})",
+                crate::report::code_span(&encode),
+                crate::report::code_span(encoder.replacement),
+                crate::report::code_span(&decode),
+                crate::report::code_span(decoder.replacement)
             ),
             existing: false,
             advice: None,
@@ -619,7 +622,8 @@ fn batch_candidates(
                         setup: setup.to_owned(),
                         expression: format!("{store}.{query}({key:?})"),
                         guidance: Some(format!(
-                            "Add this assertion after the error check in `{test_name}`."
+                            "Add this assertion after the error check in {}.",
+                            crate::report::code_span(&test_name)
                         )),
                         placement: test.insertion.map(|offset| Placement {
                             offset,
@@ -639,7 +643,7 @@ fn batch_candidates(
                 }],
                 scope: span.start().line..=span.end().line,
                 signature_lines: vec![method.sig.span().start().line],
-                description: format!("delete `{code}`"),
+                description: format!("delete {}", crate::report::code_span(&code)),
                 existing: true,
                 advice: None,
                 file: Default::default(),
