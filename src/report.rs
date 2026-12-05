@@ -940,6 +940,8 @@ impl Report {
         self.weakened.iter().any(|before| {
             (before.file.as_str(), before.line, before.column)
                 == (at.file.as_str(), at.line, at.column)
+                && (before.code.is_empty() || at.code.is_empty() || before.code == at.code)
+                && (before.id.is_empty() || at.id.is_empty() || before.id == at.id)
         })
     }
 

@@ -955,6 +955,7 @@ fn run_package_inner(
     let mut pure_test_only_copy_files: HashSet<PathBuf> = HashSet::new();
     let mut integration_test_copy_files: HashSet<PathBuf> = HashSet::new();
     let mut earlier_test_modules: Vec<(PathBuf, Option<String>, Option<String>)> = Vec::new();
+    let mut earlier_test_modules_valid = true;
     let mut external_unit_tests_changed = false;
     let mut curr_ws_graph_has_unresolvable = false;
     let mut rev_diff_info: Option<(PathBuf, BTreeMap<String, char>)> = None;
@@ -1248,9 +1249,13 @@ fn run_package_inner(
                             }
                             restored.replace_range(from..to, old);
                         }
-                        let rev_val = ok.then_some(restored);
+                        let ok = ok && instrument::parse_source(&restored).is_ok();
                         external_unit_tests_changed = true;
-                        earlier_test_modules.push((path.clone(), Some(orig), rev_val));
+                        if ok {
+                            earlier_test_modules.push((path.clone(), Some(orig), Some(restored)));
+                        } else {
+                            earlier_test_modules_valid = false;
+                        }
                     }
                 }
             }
@@ -1311,7 +1316,8 @@ fn run_package_inner(
                     .collect();
                 let meaningful_change = match (&curr_text, &rev_text) {
                     (Some(curr), Some(_)) if !of_file.is_empty() => {
-                        !reverts::changes(curr, &of_file).is_empty()
+                        instrument::parse_source(curr).is_err()
+                            || !reverts::changes(curr, &of_file).is_empty()
                             || !reverts::test_hunks(curr, &of_file).is_empty()
                             || reverts::mixed(curr, &of_file) > 0
                     }
@@ -3187,10 +3193,8 @@ fn run_package_inner(
         }
     };
     let build_earlier_sources = || -> Option<Vec<(&SourceFile, String)>> {
-        for (_, _, rev_text) in &earlier_test_modules {
-            if let Some(src) = rev_text {
-                instrument::parse_source(src).ok()?;
-            }
+        if !earlier_test_modules_valid {
+            return None;
         }
         tests_changed
             .iter()
@@ -3430,7 +3434,13 @@ fn run_package_inner(
             Ok(())
         };
 
+    let has_workspace_build_script = metadata.packages.iter().any(|p| {
+        p.targets
+            .iter()
+            .any(|t| t.kind.iter().any(|k| k == "custom-build"))
+    });
     let can_preserve_binaries = options.audit.is_none()
+        && !has_workspace_build_script
         && session
             .binaries
             .iter()
@@ -3999,9 +4009,8 @@ fn run_package_inner(
         });
     }
 
-    // Parallel to `report.findings`: how many executed surviving mutants each finding
-    // represents (`0` for unverified predicted input gaps under `--no-verify`).
-    let mut finding_run_survivors: Vec<usize> = vec![];
+    // Parallel to `report.findings`: `(executed_surviving_mutants, is_weakened)`.
+    let mut finding_run_survivors: Vec<(usize, bool)> = vec![];
     // Killed mutant counts per `(file, line, column, finding_kind)` for `// tmt:ignore` warnings.
     let mut killed_by_loc: BTreeMap<(String, usize, usize, &'static str), usize> = BTreeMap::new();
     let mut witness_evaluated_lines: BTreeSet<(String, usize)> = BTreeSet::new();
@@ -4089,9 +4098,8 @@ fn run_package_inner(
                         *survivors = killed_descriptions;
                         *survivor_count = survivors.len() as u128;
                     }
-                    report.weakened.push(emitted.at().clone());
                     report.findings.push(emitted);
-                    finding_run_survivors.push(killed_by_old_count);
+                    finding_run_survivors.push((killed_by_old_count, true));
                 } else if !confirmed {
                     report.survivor_breakdown.unconfirmed_gap += survived_count;
                 } else if repeats {
@@ -4116,7 +4124,7 @@ fn run_package_inner(
                 }
                 Prediction::Confirmed if !repeats => {
                     report.findings.push(finding.clone());
-                    finding_run_survivors.push(survived_count);
+                    finding_run_survivors.push((survived_count, false));
                 }
                 Prediction::Confirmed => {
                     report.survivor_breakdown.redundant_constant += survived_count;
@@ -4191,11 +4199,9 @@ fn run_package_inner(
                     && (!beyond.contains(&item.site.id)
                         || earlier_verdict.get(job) == Some(&EarlierVerdict::Killed))
             });
-            if beyond.contains(&item.site.id) {
-                report.weakened.push(at.clone());
-            }
+            let is_weak = beyond.contains(&item.site.id);
             effect_jobs.push((report.findings.len(), first.expect("a survivor").1));
-            finding_run_survivors.push(survivors.len());
+            finding_run_survivors.push((survivors.len(), is_weak));
             report.findings.push(Finding::AssertionGap {
                 at,
                 survivors,
@@ -4671,7 +4677,7 @@ fn run_package_inner(
             }
         }
         for (at, survivors) in survivors {
-            finding_run_survivors.push(survivors.len());
+            finding_run_survivors.push((survivors.len(), false));
             report.findings.push(Finding::Survivor {
                 at,
                 survivors,
@@ -4895,7 +4901,7 @@ fn run_package_inner(
                         }
                     }
                     if outcome == Some(Outcome::Pass) {
-                        finding_run_survivors.push(1);
+                        finding_run_survivors.push((1, false));
                         report.findings.push(Finding::Survivor {
                             at,
                             survivors: vec![what],
@@ -5473,10 +5479,10 @@ fn run_package_inner(
             let record_unwitnessed_survivors =
                 |survivors: Vec<WitnessSurvivor<'_>>,
                  report: &mut Report,
-                 finding_run_survivors: &mut Vec<usize>| {
+                 finding_run_survivors: &mut Vec<(usize, bool)>| {
                     for survivor in survivors {
                         if survivor.existing.is_none() {
-                            finding_run_survivors.push(1);
+                            finding_run_survivors.push((1, false));
                             report.findings.push(Finding::Survivor {
                                 at: survivor.at,
                                 survivors: vec![survivor.candidate.description.clone()],
@@ -5530,7 +5536,7 @@ fn run_package_inner(
                         if report.interrupted || crate::interrupt::is_interrupted() {
                             report.interrupted = true;
                             if survivor.existing.is_none() {
-                                finding_run_survivors.push(1);
+                                finding_run_survivors.push((1, false));
                                 report.findings.push(Finding::Survivor {
                                     at: survivor.at,
                                     survivors: vec![survivor.candidate.description.clone()],
@@ -5749,7 +5755,7 @@ fn run_package_inner(
                                 }
                             }
                         } else {
-                            finding_run_survivors.push(1);
+                            finding_run_survivors.push((1, false));
                             report.findings.push(Finding::Survivor {
                                 at: survivor.at,
                                 survivors: vec![survivor.candidate.description.clone()],
@@ -5785,7 +5791,7 @@ fn run_package_inner(
     }
     report.record_evaluation();
     debug_assert_eq!(report.findings.len(), finding_run_survivors.len());
-    let mut paired_findings: Vec<(Finding, usize)> = report
+    let mut paired_findings: Vec<(Finding, (usize, bool))> = report
         .findings
         .into_iter()
         .zip(finding_run_survivors)
@@ -5807,6 +5813,13 @@ fn run_package_inner(
         })
         .collect();
     name_findings(&mut report.findings, &places);
+    report.weakened = report
+        .findings
+        .iter()
+        .zip(&finding_run_survivors)
+        .filter(|&(_, &(_, is_w))| is_w)
+        .map(|(f, _)| f.at().clone())
+        .collect();
 
     // 8. Findings the user has already dealt with.
     // Match `Report::record_evaluation`: any partial/incomplete evaluation must preserve
@@ -6324,7 +6337,7 @@ fn apply_suppressions_and_finish(
     options: &Options,
     files: &[SourceFile],
     report: &mut Report,
-    finding_run_survivors: &[usize],
+    finding_run_survivors: &[(usize, bool)],
     killed_by_loc: &BTreeMap<(String, usize, usize, &'static str), usize>,
     witness_evaluated_lines: &BTreeSet<(String, usize)>,
     checkpoint: Option<&Checkpoint>,
@@ -6415,9 +6428,10 @@ fn apply_suppressions_and_finish(
         None => None,
     };
     let before = report.findings.len();
-    let mut after_inline: Vec<(Finding, usize)> = Vec::with_capacity(before);
+    let mut after_inline: Vec<(Finding, usize, bool)> = Vec::with_capacity(before);
     let mut matched_entries: BTreeMap<(&str, usize), BTreeSet<(usize, usize)>> = BTreeMap::new();
-    for (finding, run_survivors) in report
+    let mut suppressed_weakened = 0usize;
+    for (finding, (run_survivors, is_weakened)) in report
         .findings
         .drain(..)
         .zip(finding_run_survivors.iter().copied())
@@ -6437,8 +6451,11 @@ fn apply_suppressions_and_finish(
                 }
             }
             report.survivor_breakdown.suppressed += run_survivors;
+            if is_weakened {
+                suppressed_weakened += 1;
+            }
         } else {
-            after_inline.push((finding, run_survivors));
+            after_inline.push((finding, run_survivors, is_weakened));
         }
     }
     // Warn about active `// tmt:ignore` directives that matched no findings on a line where
@@ -6447,7 +6464,7 @@ fn apply_suppressions_and_finish(
     // Skip when interrupted, sharding, or when the run left mutants unevaluated/unbuilt.
     if !report.interrupted && options.shard.is_none() && report.mutants_not_evaluated == 0 {
         let mut available_by_line: BTreeMap<(&str, usize), BTreeSet<String>> = BTreeMap::new();
-        for (finding, _) in &after_inline {
+        for (finding, _, _) in &after_inline {
             let at = finding.at();
             available_by_line
                 .entry((at.file.as_str(), at.line))
@@ -6561,7 +6578,7 @@ fn apply_suppressions_and_finish(
     if !report.interrupted
         && let Some(path) = &options.write_baseline
     {
-        let unignored: Vec<Finding> = after_inline.iter().map(|(f, _)| f.clone()).collect();
+        let unignored: Vec<Finding> = after_inline.iter().map(|(f, _, _)| f.clone()).collect();
         let single_pkg = write_ctx
             .single_package_run
             .then_some(report.package.as_str());
@@ -6583,13 +6600,17 @@ fn apply_suppressions_and_finish(
             ));
         }
     }
-    for (finding, run_survivors) in after_inline {
+    let mut active_weakened = 0usize;
+    for (finding, run_survivors, is_weakened) in after_inline {
         match known
             .as_ref()
             .map(|known| known.check_in_package(&report.package, &finding))
         {
             Some(crate::baseline::BaselineMatch::Suppressed) => {
                 report.survivor_breakdown.suppressed += run_survivors;
+                if is_weakened {
+                    suppressed_weakened += 1;
+                }
             }
             Some(crate::baseline::BaselineMatch::Mismatched { reason }) => {
                 eprintln!(
@@ -6598,24 +6619,24 @@ fn apply_suppressions_and_finish(
                     crate::report::sanitize_inline(&reason),
                 );
                 report.survivor_breakdown.reported += run_survivors;
+                if is_weakened {
+                    active_weakened += 1;
+                }
                 report.findings.push(finding);
             }
             Some(crate::baseline::BaselineMatch::NotFound) | None => {
                 report.survivor_breakdown.reported += run_survivors;
+                if is_weakened {
+                    active_weakened += 1;
+                }
                 report.findings.push(finding);
             }
         }
     }
     report.suppressed = before - report.findings.len();
-    let active_weakened = report
-        .findings
-        .iter()
-        .filter(|f| report.is_weakened(f.at()))
-        .count();
-    let total_weakened = report.weakened.len();
     if let Some(wc) = report.weakened_checks.as_mut() {
         wc.weakened = active_weakened;
-        wc.suppressed = total_weakened.saturating_sub(active_weakened);
+        wc.suppressed = suppressed_weakened;
     }
     if crate::interrupt::is_interrupted() {
         report.interrupted = true;

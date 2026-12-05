@@ -2910,3 +2910,199 @@ autotests = false
         "{j_t:#}"
     );
 }
+
+#[test]
+fn round4_colocated_scoped_vs_weakened_format_include_str_expr_include_and_build_rs() {
+    // 1. Co-located scoped comparison (`x << 1 >=\n 12`) and unchanged `beyond` shift (`x << 1`)
+    // starting at the exact same `(line, column)`: must report 1 scoped finding + 1 weakened
+    // finding without confusing them or failing `counts_reconcile()`!
+    let dir_coloc = temp_crate(
+        "weakened-colocated-loc",
+        r#"pub fn shifted_gate(x: i32) -> bool {
+    x << 1 >=
+        10
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn check() {
+        assert!(shifted_gate(6));
+        assert!(!shifted_gate(4));
+    }
+}
+"#,
+    );
+    let base_coloc = git(&dir_coloc, &["rev-parse", "HEAD"]);
+    // Change ONLY line 3 (`10` -> `12`) and weaken test (`6, 4` -> `100, 0`):
+    // `x << 1` on line 2 is `beyond` (weakened!), while `x << 1 >= 12` spans line 3 (`scoped`!).
+    fs::write(
+        dir_coloc.join("src/lib.rs"),
+        r#"pub fn shifted_gate(x: i32) -> bool {
+    x << 1 >=
+        12
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn check() {
+        assert!(shifted_gate(100));
+        assert!(!shifted_gate(0));
+    }
+}
+"#,
+    )
+    .unwrap();
+    let r_coloc = tmt(
+        &dir_coloc,
+        &["--since", &base_coloc, "--json", "--quiet", "--no-effects"],
+    );
+    assert_eq!(
+        r_coloc.code, 2,
+        "stderr: {}\nstdout: {}",
+        r_coloc.stderr, r_coloc.stdout
+    );
+    let j_coloc: Value = serde_json::from_str(&r_coloc.stdout).unwrap();
+    assert_json_reconciles(&j_coloc);
+    assert_eq!(j_coloc["weakened_checks"]["weakened"], 1, "{j_coloc:#}");
+    assert_eq!(
+        j_coloc["weakened"].as_array().unwrap().len(),
+        1,
+        "{j_coloc:#}"
+    );
+    assert_eq!(j_coloc["weakened"][0]["code"], "x << 1", "{j_coloc:#}");
+
+    // 2. `format!("{}", include_str!("helpers.rs"))` (nested inside an outer macro!) +
+    // block-expression `include!("expr_checks.rs")` + `build.rs` generating an `OUT_DIR` fixture
+    // derived from current `src/lib.rs`!
+    let dir_b = temp_crate(
+        "weakened-nested-macro-and-buildrs",
+        r#"#[cfg(test)]
+mod helpers;
+
+pub fn formatted_banner() -> String {
+    format!("banner={}", include_str!("helpers.rs").trim())
+}
+
+pub fn first_gate(x: i32) -> bool {
+    x >= 10
+}
+
+pub fn second_gate(y: i32) -> bool {
+    let mut v = y + 1;
+    v += 0;
+    v > 0
+}
+
+// GEN_EPOCH=V1
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn t() {
+        let out_epoch = std::fs::read_to_string(concat!(env!("OUT_DIR"), "/epoch.txt")).unwrap();
+        assert_eq!(out_epoch.trim(), "V1");
+        include!("expr_checks.rs");
+    }
+}
+"#,
+    );
+    fs::write(
+        dir_b.join("build.rs"),
+        r#"fn main() {
+    println!("cargo:rerun-if-changed=src/lib.rs");
+    let lib = std::fs::read_to_string("src/lib.rs").unwrap();
+    let epoch = if lib.contains("GEN_EPOCH=V2") { "V2" } else { "V1" };
+    let out = std::env::var("OUT_DIR").unwrap();
+    std::fs::write(format!("{out}/epoch.txt"), epoch).unwrap();
+}
+"#,
+    )
+    .unwrap();
+    fs::write(dir_b.join("src/helpers.rs"), "// HELPER_V1\n").unwrap();
+    fs::write(
+        dir_b.join("src/expr_checks.rs"),
+        "{\n    assert!(first_gate(10));\n    assert!(!first_gate(9));\n    assert!(second_gate(0));\n    assert!(!second_gate(-1));\n}\n",
+    )
+    .unwrap();
+    git(&dir_b, &["add", "-A"]);
+    git(&dir_b, &["commit", "-q", "-m", "base"]);
+    let base_b = git(&dir_b, &["rev-parse", "HEAD"]);
+
+    // 2a: Edit ONLY block-expression `src/expr_checks.rs` (weakening both gates) AND update
+    // `GEN_EPOCH=V2` + `out_epoch == "V2"` in `src/lib.rs`? Wait: first test `expr_checks.rs` ALONE
+    // (keeping `GEN_EPOCH=V1` so `<REV>` tests pass!) to prove expression `include!` triggers audit!
+    fs::write(
+        dir_b.join("src/expr_checks.rs"),
+        "{\n    assert!(first_gate(20));\n    assert!(!first_gate(5));\n    assert!(second_gate(100));\n}\n",
+    )
+    .unwrap();
+    let r_expr = tmt(
+        &dir_b,
+        &[
+            "--since",
+            &base_b,
+            "-j",
+            "1",
+            "--json",
+            "--quiet",
+            "--no-effects",
+        ],
+    );
+    assert_eq!(
+        r_expr.code, 2,
+        "stderr: {}\nstdout: {}",
+        r_expr.stderr, r_expr.stdout
+    );
+    let j_expr: Value = serde_json::from_str(&r_expr.stdout).unwrap();
+    assert_json_reconciles(&j_expr);
+    let items_expr: Vec<&str> = j_expr["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| f["item"].as_str().unwrap())
+        .collect();
+    assert!(
+        items_expr.contains(&"first_gate") && items_expr.contains(&"second_gate"),
+        "expected both weakened functions via expression include! and build.rs, got {items_expr:?}:\n{j_expr:#}"
+    );
+
+    // 2b: Test `format!("{}", include_str!("helpers.rs"))`: `<REV>` test asserts `HELPER_V1`,
+    // then `helpers.rs` changes to `HELPER_V2` — must NOT rewind `helpers.rs` during `<REV>` build
+    // and must classify as `incompatible_previous_tests` (exit 0)!
+    git(&dir_b, &["checkout", "--", "."]);
+    fs::write(
+        dir_b.join("src/expr_checks.rs"),
+        "{\n    assert!(formatted_banner().contains(\"HELPER_V1\"));\n    assert!(first_gate(10));\n    assert!(!first_gate(9));\n}\n",
+    )
+    .unwrap();
+    git(&dir_b, &["add", "-A"]);
+    git(&dir_b, &["commit", "-q", "-m", "assert HELPER_V1"]);
+    let base_b2 = git(&dir_b, &["rev-parse", "HEAD"]);
+    fs::write(dir_b.join("src/helpers.rs"), "// HELPER_V2\n").unwrap();
+    fs::write(
+        dir_b.join("src/expr_checks.rs"),
+        "{\n    assert!(formatted_banner().contains(\"HELPER_V2\"));\n    assert!(first_gate(20));\n    assert!(!first_gate(5));\n}\n",
+    )
+    .unwrap();
+    let r_fmt = tmt(
+        &dir_b,
+        &["--since", &base_b2, "--json", "--quiet", "--no-effects"],
+    );
+    assert_eq!(
+        r_fmt.code, 0,
+        "stderr: {}\nstdout: {}",
+        r_fmt.stderr, r_fmt.stdout
+    );
+    let j_fmt: Value = serde_json::from_str(&r_fmt.stdout).unwrap();
+    assert_eq!(
+        j_fmt["weakened_checks"]["skipped_reason"], "incompatible_previous_tests",
+        "{j_fmt:#}"
+    );
+}

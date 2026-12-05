@@ -35,24 +35,90 @@ pub(crate) struct ExternalScan {
     pub(crate) has_unresolvable_non_test_include: bool,
 }
 
+fn eval_include_tokens(
+    tokens: proc_macro2::TokenStream,
+    file_dir: &Path,
+    manifest_dir: Option<&Path>,
+) -> Option<PathBuf> {
+    let expr: syn::Expr = syn::parse::Parser::parse2(
+        |input: syn::parse::ParseStream<'_>| -> syn::Result<syn::Expr> {
+            let e: syn::Expr = input.parse()?;
+            let _ = input.parse::<Token![,]>();
+            if !input.is_empty() {
+                return Err(input.error("trailing tokens in include argument"));
+            }
+            Ok(e)
+        },
+        tokens,
+    )
+    .ok()?;
+    eval_path_expr(&expr, file_dir, manifest_dir)
+}
+
 fn eval_include_arg(
     mac: &syn::Macro,
     file_dir: &Path,
     manifest_dir: Option<&Path>,
 ) -> Option<PathBuf> {
-    let expr: syn::Expr = mac
-        .parse_body_with(
-            |input: syn::parse::ParseStream<'_>| -> syn::Result<syn::Expr> {
-                let e: syn::Expr = input.parse()?;
-                let _ = input.parse::<Token![,]>();
-                if !input.is_empty() {
-                    return Err(input.error("trailing tokens in include argument"));
+    eval_include_tokens(mac.tokens.clone(), file_dir, manifest_dir)
+}
+
+fn scan_nested_includes_in_tokens(
+    tokens: proc_macro2::TokenStream,
+    file_dir: &Path,
+    manifest_dir: Option<&Path>,
+    active: bool,
+    non_test_active: bool,
+    out: &mut Vec<Module>,
+    has_unresolvable_non_test_include: &mut bool,
+) {
+    use proc_macro2::TokenTree;
+    let trees: Vec<TokenTree> = tokens.into_iter().collect();
+    let mut i = 0;
+    while i < trees.len() {
+        if i + 2 < trees.len()
+            && let TokenTree::Ident(ident) = &trees[i]
+            && let TokenTree::Punct(bang) = &trees[i + 1]
+            && bang.as_char() == '!'
+            && let TokenTree::Group(group) = &trees[i + 2]
+        {
+            let name = ident.to_string();
+            let preceded_by_colon = i >= 2
+                && matches!(&trees[i - 1], TokenTree::Punct(p) if p.as_char() == ':')
+                && matches!(&trees[i - 2], TokenTree::Punct(p) if p.as_char() == ':');
+            if !preceded_by_colon
+                && matches!(name.as_str(), "include" | "include_str" | "include_bytes")
+            {
+                let is_mod = name == "include";
+                if let Some(file) = eval_include_tokens(group.stream(), file_dir, manifest_dir) {
+                    let directory = file.parent().unwrap_or(file_dir).to_path_buf();
+                    out.push(Module {
+                        paths: vec![file],
+                        directory,
+                        production: is_mod && active,
+                        non_test: non_test_active,
+                        is_module: is_mod,
+                    });
+                } else if non_test_active {
+                    *has_unresolvable_non_test_include = true;
                 }
-                Ok(e)
-            },
-        )
-        .ok()?;
-    eval_path_expr(&expr, file_dir, manifest_dir)
+                i += 3;
+                continue;
+            }
+        }
+        if let TokenTree::Group(group) = &trees[i] {
+            scan_nested_includes_in_tokens(
+                group.stream(),
+                file_dir,
+                manifest_dir,
+                active,
+                non_test_active,
+                out,
+                has_unresolvable_non_test_include,
+            );
+        }
+        i += 1;
+    }
 }
 
 fn eval_path_expr(
@@ -265,6 +331,16 @@ pub(crate) fn external_with_manifest(
                 } else if self.non_test_active {
                     self.has_unresolvable_non_test_include = true;
                 }
+            } else if !node.path.is_ident("macro_rules") {
+                scan_nested_includes_in_tokens(
+                    node.tokens.clone(),
+                    self.file_dir,
+                    self.manifest_dir,
+                    self.active,
+                    self.non_test_active,
+                    &mut self.result,
+                    &mut self.has_unresolvable_non_test_include,
+                );
             }
         }
     }
