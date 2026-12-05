@@ -34,6 +34,8 @@ fn tmt(dir: &Path, args: &[&str]) -> (i32, String, String) {
 fn tracked_src_node_modules_module_is_copied_and_mutated() {
     let dir = temp_dir("tracked-node-modules");
     fs::create_dir_all(dir.join("src/node_modules")).unwrap();
+    fs::create_dir_all(dir.join("web/node_modules")).unwrap();
+    fs::write(dir.join("web/package.json"), "{}\n").unwrap();
     fs::write(
         dir.join("Cargo.toml"),
         "[package]\nname = \"nm-mod\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[workspace]\n",
@@ -41,7 +43,12 @@ fn tracked_src_node_modules_module_is_copied_and_mutated() {
     .unwrap();
     fs::write(
         dir.join("src/lib.rs"),
-        "pub mod node_modules {\n    pub mod rules;\n}\n",
+        "pub mod node_modules {\n    pub mod rules;\n}\n#[path = \"../web/node_modules/web_rules.rs\"]\npub mod web_rules;\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.join("web/node_modules/web_rules.rs"),
+        "pub fn flag(x: i32) -> bool { x > 5 }\n",
     )
     .unwrap();
     fs::write(

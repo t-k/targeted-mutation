@@ -4261,6 +4261,7 @@ fn repair_cache_fingerprint_hashes_nested_target_and_node_modules_in_external_de
     fs::create_dir_all(ext.join("src/target")).unwrap();
     fs::create_dir_all(ext.join("src/node_modules")).unwrap();
     fs::create_dir_all(ext.join("target")).unwrap();
+    fs::create_dir_all(ext.join("cached-target")).unwrap();
     fs::create_dir_all(ext.join("web/node_modules")).unwrap();
     fs::write(ext.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
     fs::write(ext.join("web/package.json"), "{}\n").unwrap();
@@ -4270,9 +4271,23 @@ fn repair_cache_fingerprint_hashes_nested_target_and_node_modules_in_external_de
         "pub fn m() -> i32 { 1 }\n",
     )
     .unwrap();
-    fs::write(ext.join("target/build.log"), "initial\n").unwrap();
+    // Cargo build output carries CACHEDIR.TAG; a plain `target/lib.rs` source dir does not.
+    fs::write(ext.join("target/lib.rs"), "pub fn t() -> i32 { 1 }\n").unwrap();
+    fs::write(
+        ext.join("cached-target/CACHEDIR.TAG"),
+        "Signature: 8a477f597d28d172789f06886806bc55\n",
+    )
+    .unwrap();
+    fs::write(ext.join("cached-target/build.log"), "initial\n").unwrap();
     fs::write(ext.join("web/node_modules/pkg.js"), "v1\n").unwrap();
     fs::write(ext.join("z_after.rs"), "pub fn z() -> i32 { 1 }\n").unwrap();
+    #[cfg(unix)]
+    {
+        let linked = root.join("linked-target");
+        fs::create_dir_all(&linked).unwrap();
+        fs::write(linked.join("sym.rs"), "pub fn s() -> i32 { 1 }\n").unwrap();
+        std::os::unix::fs::symlink(&linked, ext.join("src/sym_target")).unwrap();
+    }
 
     let state = WorkCopy::open_with_copy_root(&root.join("work"), &stage, &copy);
     let ext_deps = BTreeSet::from([ext.clone()]);
@@ -4298,15 +4313,20 @@ fn repair_cache_fingerprint_hashes_nested_target_and_node_modules_in_external_de
 
     let fp0 = fp();
 
-    // Editing ext/target/build.log or ext/web/node_modules/pkg.js should NOT change fingerprint.
-    fs::write(ext.join("target/build.log"), "changed\n").unwrap();
+    // Editing cached build output (CACHEDIR.TAG) or JS node_modules should NOT change fingerprint.
+    fs::write(ext.join("cached-target/build.log"), "changed\n").unwrap();
     fs::write(ext.join("web/node_modules/pkg.js"), "v2\n").unwrap();
     assert_eq!(fp0, fp());
+
+    // Editing ext/target/lib.rs (no CACHEDIR.TAG) MUST change fingerprint.
+    fs::write(ext.join("target/lib.rs"), "pub fn t() -> i32 { 2 }\n").unwrap();
+    let fp_root_target = fp();
+    assert_ne!(fp0, fp_root_target);
 
     // Editing ext/src/target/api.rs MUST change fingerprint.
     fs::write(ext.join("src/target/api.rs"), "pub fn v() -> i32 { 2 }\n").unwrap();
     let fp1 = fp();
-    assert_ne!(fp0, fp1);
+    assert_ne!(fp_root_target, fp1);
 
     // Editing ext/src/node_modules/mod.rs MUST change fingerprint.
     fs::write(
@@ -4321,6 +4341,18 @@ fn repair_cache_fingerprint_hashes_nested_target_and_node_modules_in_external_de
     fs::write(ext.join("z_after.rs"), "pub fn z() -> i32 { 2 }\n").unwrap();
     let fp3 = fp();
     assert_ne!(fp2, fp3);
+
+    // Editing a file behind a symlinked directory inside an external dep MUST change fingerprint.
+    #[cfg(unix)]
+    {
+        fs::write(
+            root.join("linked-target/sym.rs"),
+            "pub fn s() -> i32 { 2 }\n",
+        )
+        .unwrap();
+        let fp4 = fp();
+        assert_ne!(fp3, fp4);
+    }
 
     let _ = fs::remove_dir_all(&root);
 }
@@ -4363,27 +4395,31 @@ fn try_reap_child_cleans_descendant_in_group_before_reaping() {
         .trim()
         .parse()
         .unwrap();
+    // Check `ps -o state=` rather than `kill -0` so unreaped zombies in containers
+    // without an eager PID 1 reaper are not misclassified as still running.
+    let is_running = |pid: u32| -> bool {
+        let Ok(out) = Command::new("ps")
+            .args(["-o", "state=", "-p", &pid.to_string()])
+            .output()
+        else {
+            return false;
+        };
+        if !out.status.success() {
+            return false;
+        }
+        let state = String::from_utf8_lossy(&out.stdout);
+        let trimmed = state.trim();
+        !trimmed.is_empty() && !trimmed.starts_with('Z')
+    };
     let kill_deadline = Instant::now() + Duration::from_secs(2);
     while Instant::now() < kill_deadline {
-        let alive = Command::new("kill")
-            .args(["-0", &desc_pid.to_string()])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .is_ok_and(|s| s.success());
-        if !alive {
+        if !is_running(desc_pid) {
             break;
         }
         std::thread::sleep(Duration::from_millis(20));
     }
-    let still_alive = Command::new("kill")
-        .args(["-0", &desc_pid.to_string()])
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .is_ok_and(|s| s.success());
     assert!(
-        !still_alive,
+        !is_running(desc_pid),
         "descendant {desc_pid} survived try_reap_child"
     );
 

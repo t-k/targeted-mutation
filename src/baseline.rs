@@ -272,6 +272,8 @@ pub struct PartialScope<'a> {
     pub exclude_files: &'a [String],
     /// Package directory used to treat existing literal `--exclude-file` paths literally.
     pub exclude_base_dir: Option<&'a Path>,
+    /// Workspace root bounding `..` literal `--exclude-file` paths (e.g. `../shared/rule?.rs`).
+    pub exclude_allowed_root: Option<&'a Path>,
     /// True for sharded runs or empty scopes where no existing entries should be pruned.
     pub preserve_all_existing: bool,
 }
@@ -600,6 +602,7 @@ fn entry_in_evaluated_scope(
         partial.exclude_files,
         &entry.file,
         partial.exclude_base_dir,
+        partial.exclude_allowed_root,
     ) {
         return false;
     }
@@ -1870,6 +1873,7 @@ fn f() {
                         scope: Some(&line_scope),
                         exclude_files: &[],
                         exclude_base_dir: None,
+                        exclude_allowed_root: None,
                         preserve_all_existing: preserve_all,
                     })
                 } else if preserve_all {
@@ -1877,6 +1881,7 @@ fn f() {
                         scope: None,
                         exclude_files: &[],
                         exclude_base_dir: None,
+                        exclude_allowed_root: None,
                         preserve_all_existing: true,
                     })
                 } else {
@@ -1932,6 +1937,7 @@ fn f() {
             scope: None,
             exclude_files: &[],
             exclude_base_dir: None,
+            exclude_allowed_root: None,
             preserve_all_existing: true,
         };
         write_scoped(
@@ -2004,6 +2010,7 @@ fn f() {
             scope: None,
             exclude_files: &excludes,
             exclude_base_dir: Some(&dir),
+            exclude_allowed_root: Some(&dir),
             preserve_all_existing: false,
         };
         let summary =

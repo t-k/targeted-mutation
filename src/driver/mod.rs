@@ -1348,7 +1348,12 @@ fn run_package_inner(
             continue; // left by an earlier run; gone or rewritten before the build
         };
         let display = relative_source(&path, &package_dir).display().to_string();
-        if scope::matches_any_exclude(&options.exclude_files, &display, Some(&package_dir)) {
+        if scope::matches_any_exclude(
+            &options.exclude_files,
+            &display,
+            Some(&package_dir),
+            Some(&copy),
+        ) {
             excluded_any = true;
             continue;
         }
@@ -1858,6 +1863,7 @@ fn run_package_inner(
                 scope: scope.as_ref(),
                 exclude_files: &options.exclude_files,
                 exclude_base_dir: Some(&package_dir),
+                exclude_allowed_root: Some(&copy),
                 preserve_all_existing: true,
             };
             let single_pkg = batch.is_none().then_some(package.name.as_str());
@@ -5952,6 +5958,7 @@ fn run_package_inner(
             scope: scope.as_ref(),
             exclude_files: &options.exclude_files,
             exclude_base_dir: Some(&session.package_dir),
+            exclude_allowed_root: Some(&copy),
             preserve_all_existing,
         });
     let write_ctx = BaselineWriteContext {
@@ -6065,7 +6072,7 @@ pub(super) fn is_js_package_node_modules(path: &Path, root: &Path) -> bool {
         && path
             .parent()
             .is_some_and(|parent| parent == root || parent.join("package.json").is_file())
-        && fs::symlink_metadata(path).is_ok_and(|meta| meta.is_dir())
+        && fs::metadata(path).is_ok_and(|meta| meta.is_dir())
 }
 
 fn prepare_work_copy(
@@ -6167,7 +6174,16 @@ fn prepare_work_copy(
             // Only what git would not ignore: build output, caches, local notes and secrets
             // that are kept out of the repository stay out of the copy too.
             Some(files) => {
-                let copied = copy_git_visible(&workspace, &copy, files, &workspace, &skip, &state)?;
+                // Git visibility already respects `.gitignore` (including ignored `node_modules/`),
+                // so tracked sources under `node_modules/` or `web/node_modules/` are preserved.
+                let copied = copy_git_visible(
+                    &workspace,
+                    &copy,
+                    files,
+                    &workspace,
+                    &fixture_forbidden,
+                    &state,
+                )?;
                 note(&format!(
                     "copied {copied} files (ignored files are left out)"
                 ));

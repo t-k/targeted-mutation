@@ -472,10 +472,13 @@ pub fn matches_glob(pattern: &str, path: &str) -> bool {
 /// Matches `path` against `pattern`, treating `pattern` as a literal path when
 /// that exact relative path exists under `base_dir` (so Unix filenames containing
 /// glob metacharacters such as `?` or `*` do not accidentally exclude sibling files).
+/// Relative patterns containing `..` (such as workspace-shared `../shared/rule?.rs`)
+/// are resolved literally only when their canonical path remains inside `allowed_root`.
 pub fn matches_exclude_pattern(
     pattern: &str,
     path: &str,
     base_dir: Option<&std::path::Path>,
+    allowed_root: Option<&std::path::Path>,
 ) -> bool {
     let pat_norm = normalize_glob_path(pattern);
     if pat_norm.is_empty() {
@@ -483,24 +486,37 @@ pub fn matches_exclude_pattern(
     }
     if let Some(dir) = base_dir
         && !std::path::Path::new(&pat_norm).is_absolute()
-        && !pat_norm.split('/').any(|seg| seg == "..")
-        && std::fs::symlink_metadata(dir.join(&pat_norm)).is_ok()
     {
-        return normalize_glob_path(path) == pat_norm;
+        let has_parent_ref = pat_norm.split('/').any(|seg| seg == "..");
+        let literal_exists = if !has_parent_ref {
+            std::fs::symlink_metadata(dir.join(&pat_norm)).is_ok()
+        } else if let Some(root) = allowed_root {
+            std::fs::canonicalize(dir.join(&pat_norm))
+                .ok()
+                .zip(std::fs::canonicalize(root).ok())
+                .is_some_and(|(target, root)| target.starts_with(&root))
+        } else {
+            false
+        };
+        if literal_exists {
+            return normalize_glob_path(path) == pat_norm;
+        }
     }
     matches_glob(pattern, path)
 }
 
 /// Returns `true` if `path` matches any exclusion pattern in `patterns`,
-/// treating patterns that name an existing literal path under `base_dir` as literal matches.
+/// treating patterns that name an existing literal path under `base_dir`
+/// (bounded by `allowed_root` when `..` is present) as literal matches.
 pub fn matches_any_exclude(
     patterns: &[String],
     path: &str,
     base_dir: Option<&std::path::Path>,
+    allowed_root: Option<&std::path::Path>,
 ) -> bool {
     patterns
         .iter()
-        .any(|pattern| matches_exclude_pattern(pattern, path, base_dir))
+        .any(|pattern| matches_exclude_pattern(pattern, path, base_dir, allowed_root))
 }
 
 /// Returns `true` if `path` matches any glob pattern in `patterns`.
@@ -1162,32 +1178,64 @@ diff --git a/src/a.rs b/src/a.rs
 
         let patterns = vec!["src/rule?.rs".to_string()];
         // Literal `src/rule?.rs` exists, so only it is excluded; `src/rule1.rs` stays eligible.
-        assert!(matches_any_exclude(&patterns, "src/rule?.rs", Some(&dir)));
+        assert!(matches_any_exclude(
+            &patterns,
+            "src/rule?.rs",
+            Some(&dir),
+            Some(&dir)
+        ));
         assert!(matches_any_exclude(
             &["./src/rule?.rs".to_string()],
             "src/rule?.rs",
+            Some(&dir),
             Some(&dir)
         ));
-        assert!(!matches_any_exclude(&patterns, "src/rule1.rs", Some(&dir)));
+        assert!(!matches_any_exclude(
+            &patterns,
+            "src/rule1.rs",
+            Some(&dir),
+            Some(&dir)
+        ));
 
         // Non-existent glob pattern still matches as a glob.
         let glob_only = vec!["src/other?.rs".to_string()];
-        assert!(matches_any_exclude(&glob_only, "src/other1.rs", Some(&dir)));
+        assert!(matches_any_exclude(
+            &glob_only,
+            "src/other1.rs",
+            Some(&dir),
+            Some(&dir)
+        ));
 
         // Multi-pattern slice: matching any one pattern excludes the path.
         assert!(matches_any_exclude(
             &["src/unrelated.rs".to_string(), "src/rule?.rs".to_string()],
             "src/rule?.rs",
+            Some(&dir),
             Some(&dir)
         ));
 
-        // Traversal patterns never trigger literal filesystem checks (even when the
-        // target outside `base_dir` exists on disk).
+        // Workspace-internal `..` paths (e.g. shared workspace sources) resolve literally
+        // when inside `allowed_root`, leaving sibling `rule1.rs` eligible.
         let sub = dir.join("sub");
         std::fs::create_dir_all(&sub).unwrap();
         assert!(matches_any_exclude(
             &["../src/rule?.rs".to_string()],
+            "../src/rule?.rs",
+            Some(&sub),
+            Some(&dir)
+        ));
+        assert!(!matches_any_exclude(
+            &["../src/rule?.rs".to_string()],
             "../src/rule1.rs",
+            Some(&sub),
+            Some(&dir)
+        ));
+
+        // Traversal patterns escaping `allowed_root` never trigger literal filesystem checks.
+        assert!(matches_any_exclude(
+            &["../src/rule?.rs".to_string()],
+            "../src/rule1.rs",
+            Some(&sub),
             Some(&sub)
         ));
 

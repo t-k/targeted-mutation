@@ -342,6 +342,47 @@ fn should_fallback_from_waitid_pidfd(errno: Option<i32>) -> bool {
 /// On Linux with a pinned `pidfd`, uses `waitid(P_PIDFD, ...)` to prevent PID-reuse races.
 /// Otherwise synchronizes with `STARTING` + `ACTIVE_CHILDREN` + `start_token` before `waitpid`.
 #[cfg(unix)]
+/// Non-blocking `waitid(idtype, id, &mut info, options)` shared across the crate so
+/// there is a single `extern "C"` declaration (avoiding `clashing_extern_declarations`).
+/// Returns `Ok(true)` when the kernel reports an exited child (`si_signo != 0`),
+/// `Ok(false)` when `WNOHANG` saw no waitable child.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub(crate) fn waitid_exited(
+    idtype: std::ffi::c_uint,
+    id: std::ffi::c_uint,
+    options: std::ffi::c_int,
+) -> io::Result<bool> {
+    #[repr(C)]
+    struct SigInfo {
+        si_signo: std::ffi::c_int,
+        si_errno: std::ffi::c_int,
+        si_code: std::ffi::c_int,
+        // 8-byte aligned, 256 bytes total (> sizeof(siginfo_t) on both macOS and Linux).
+        _pad: [u64; 30],
+    }
+    unsafe extern "C" {
+        fn waitid(
+            idtype: std::ffi::c_uint,
+            id: std::ffi::c_uint,
+            infop: *mut SigInfo,
+            options: std::ffi::c_int,
+        ) -> std::ffi::c_int;
+    }
+    let mut info = SigInfo {
+        si_signo: 0,
+        si_errno: 0,
+        si_code: 0,
+        _pad: [0; 30],
+    };
+    // SAFETY: `info` is a valid, aligned, zero-initialized buffer larger than `siginfo_t`.
+    let rc = unsafe { waitid(idtype, id, &mut info, options) };
+    if rc == 0 {
+        Ok(info.si_signo != 0)
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
 fn reap_target(target: &StoppedTarget) -> bool {
     #[cfg(target_os = "linux")]
     if let Some(pidfd) = &target.pidfd {
@@ -349,50 +390,24 @@ fn reap_target(target: &StoppedTarget) -> bool {
         const P_PIDFD: std::ffi::c_uint = 3;
         const WNOHANG: std::ffi::c_int = 1;
         const WEXITED: std::ffi::c_int = 4;
-        #[repr(C)]
-        struct SigInfo {
-            si_signo: std::ffi::c_int,
-            si_errno: std::ffi::c_int,
-            si_code: std::ffi::c_int,
-            _pad: [u64; 15],
+        match waitid_exited(
+            P_PIDFD,
+            pidfd.as_raw_fd() as std::ffi::c_uint,
+            WEXITED | WNOHANG,
+        ) {
+            Ok(reaped) => return reaped,
+            Err(err) => {
+                let errno = err.raw_os_error();
+                if errno == Some(4 /* EINTR */) {
+                    return false;
+                }
+                if !should_fallback_from_waitid_pidfd(errno) {
+                    // `ECHILD`: either reaped by another parent or not yet reparented to `me`.
+                    return parent_of(target.pid).is_none();
+                }
+                // Linux 5.3 (`EINVAL`): fall through to the synchronized `start_token` + `waitpid` path.
+            }
         }
-        unsafe extern "C" {
-            fn waitid(
-                idtype: std::ffi::c_uint,
-                id: std::ffi::c_uint,
-                infop: *mut SigInfo,
-                options: std::ffi::c_int,
-            ) -> std::ffi::c_int;
-        }
-        let mut info = SigInfo {
-            si_signo: 0,
-            si_errno: 0,
-            si_code: 0,
-            _pad: [0; 15],
-        };
-        // SAFETY: `waitid(P_PIDFD, fd, &mut info, WEXITED | WNOHANG)` targets only the
-        // process pinned by `pidfd` and never blocks.
-        let rc = unsafe {
-            waitid(
-                P_PIDFD,
-                pidfd.as_raw_fd() as std::ffi::c_uint,
-                &mut info,
-                WEXITED | WNOHANG,
-            )
-        };
-        if rc == 0 {
-            // `si_signo != 0` means the process was reaped; `0` means still alive.
-            return info.si_signo != 0;
-        }
-        let errno = io::Error::last_os_error().raw_os_error();
-        if errno == Some(4 /* EINTR */) {
-            return false;
-        }
-        if !should_fallback_from_waitid_pidfd(errno) {
-            // `ECHILD`: either reaped by another parent or not yet reparented to `me`.
-            return parent_of(target.pid).is_none();
-        }
-        // Linux 5.3 (`EINVAL`): fall through to the synchronized `start_token` + `waitpid` path.
     }
 
     unsafe extern "C" {

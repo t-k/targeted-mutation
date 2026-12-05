@@ -1536,40 +1536,12 @@ fn peek_child_exited(pid: u32) -> std::io::Result<bool> {
     #[cfg(target_os = "linux")]
     const WNOWAIT: std::ffi::c_int = 0x0100_0000;
 
-    #[repr(C, align(8))]
-    struct SigInfoBuf([std::ffi::c_int; 64]);
-
-    unsafe extern "C" {
-        fn waitid(
-            idtype: std::ffi::c_uint,
-            id: std::ffi::c_uint,
-            infop: *mut std::ffi::c_void,
-            options: std::ffi::c_int,
-        ) -> std::ffi::c_int;
-    }
-
-    let mut info = SigInfoBuf([0; 64]);
     loop {
-        // SAFETY: `info` is a valid, 8-byte-aligned, zero-initialized 256-byte buffer
-        // larger than `siginfo_t` on both macOS and Linux. POSIX guarantees `si_signo`
-        // at offset 0 is 0 when WNOHANG sees no exited child and non-zero (SIGCHLD)
-        // when the child has exited.
-        let rc = unsafe {
-            waitid(
-                P_PID,
-                pid,
-                (&raw mut info).cast::<std::ffi::c_void>(),
-                WEXITED | WNOHANG | WNOWAIT,
-            )
-        };
-        if rc == 0 {
-            return Ok(info.0[0] != 0);
+        match crate::leftovers::waitid_exited(P_PID, pid, WEXITED | WNOHANG | WNOWAIT) {
+            Ok(exited) => return Ok(exited),
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err),
         }
-        let err = std::io::Error::last_os_error();
-        if err.kind() == std::io::ErrorKind::Interrupted {
-            continue;
-        }
-        return Err(err);
     }
 }
 
@@ -1596,7 +1568,14 @@ pub(super) fn try_reap_child(
     {
         #[cfg(unix)]
         if cleanup_group {
-            let owned = owned_test_processes(group);
+            let mut owned = owned_test_processes(group);
+            for process in test_processes() {
+                if process.group == group
+                    && !owned.iter().any(|existing| existing.pid == process.pid)
+                {
+                    owned.push(process);
+                }
+            }
             if let Some(status) = child.try_wait()? {
                 for surviving in surviving_groups(&owned, &test_processes()) {
                     kill_test_group(surviving);
