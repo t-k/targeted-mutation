@@ -1418,6 +1418,11 @@ fn float_literal(text: &str) -> Option<f64> {
     }
 }
 
+/// Whether a float literal is written as an `f32` (`1.0f32`, `1.0_f32`).
+fn is_f32_literal(text: &str) -> bool {
+    text.trim().replace('_', "").ends_with("f32")
+}
+
 /// Floats in reports: the shortest text that reads back as the same value, so nothing is
 /// rounded away.
 fn show_float(v: f64) -> String {
@@ -1919,17 +1924,35 @@ pub fn input_gap_finding(
         return None;
     };
     let (lhs_text, rhs_text) = (one_line(lhs), one_line(rhs));
-    // A float shift too small to move the literal is not a different program. The
-    // literal moves the way `describe` writes it.
-    let moves = |d: f64| match (float_literal(&lhs_text), float_literal(&rhs_text)) {
-        (None, Some(k)) => k + d != k,
-        (Some(k), None) => k - d != k,
-        _ => true,
+    // What tells a float shift apart: next to a literal, a value of the other operand
+    // (the literal moves the way `describe` writes it, and a shift too small to move it,
+    // in its type, is not a different program); else a difference of the two. `None`
+    // for a shift that is no mutant passing the tests.
+    let float_literal_side = match (float_literal(&lhs_text), float_literal(&rhs_text)) {
+        (None, Some(k)) => Some((k, true, is_f32_literal(&rhs_text))),
+        (Some(k), None) => Some((k, false, is_f32_literal(&lhs_text))),
+        _ => None,
+    };
+    let witness = |s: f64| -> Option<f64> {
+        let InputGap::EqualNeverObserved {
+            float_gap: Some(range),
+            never_equal,
+            ..
+        } = gap
+        else {
+            return Some(s);
+        };
+        match float_literal_side {
+            Some((k, is_rhs, single)) => {
+                crate::plan::literal_shift_witness(*op, s, *range, *never_equal, k, is_rhs, single)
+            }
+            None => crate::plan::float_shift_witness(*op, s, *range, *never_equal),
+        }
     };
     let survivors: Vec<String> = gap
         .survivors()
         .into_iter()
-        .filter(|m| !matches!(m, Mutation::ShiftF(d) if !moves(*d)))
+        .filter(|m| !matches!(m, Mutation::ShiftF(s) if witness(*s).is_none()))
         .map(|m| describe(site, m))
         .collect();
     let mut observed = observed_values(&lhs_text, &rhs_text, *literal, obs);
@@ -1972,31 +1995,40 @@ pub fn input_gap_finding(
                 });
             }
             if *never_equal {
-                // Equal operands cannot occur here: ask for the differences, other than
-                // zero, that tell each float shift apart (half the shift, or the shift
-                // itself where half rounds away).
+                // Equal operands cannot occur here: ask for the values, other than equal
+                // ones, that tell each float shift apart.
                 let add: Vec<String> = gap
                     .survivors()
                     .into_iter()
                     .filter_map(|m| match m {
-                        Mutation::ShiftF(s) if moves(s) => float_gap.and_then(|range| {
-                            crate::plan::float_shift_witness(*op, s, range, true)
-                        }),
+                        Mutation::ShiftF(s) => witness(s),
                         _ => None,
                     })
-                    .map(|d| {
-                        let input = match (float_literal(&lhs_text), float_literal(&rhs_text)) {
-                            (None, Some(k)) => {
-                                format!("{} = {}", code_span(&lhs_text), show_float(k + d))
+                    .map(|w| {
+                        // `w` is the operand value next to a literal, else the difference.
+                        let (input, d) = match float_literal_side {
+                            Some((k, true, single)) => {
+                                let k = if single { f64::from(k as f32) } else { k };
+                                (
+                                    format!("{} = {}", code_span(&lhs_text), show_float(w)),
+                                    w - k,
+                                )
                             }
-                            (Some(k), None) => {
-                                format!("{} = {}", code_span(&rhs_text), show_float(k - d))
+                            Some((k, false, single)) => {
+                                let k = if single { f64::from(k as f32) } else { k };
+                                (
+                                    format!("{} = {}", code_span(&rhs_text), show_float(w)),
+                                    k - w,
+                                )
                             }
-                            _ => format!(
-                                "{} - {} = {}",
-                                code_span(&lhs_text),
-                                code_span(&rhs_text),
-                                show_float(d)
+                            None => (
+                                format!(
+                                    "{} - {} = {}",
+                                    code_span(&lhs_text),
+                                    code_span(&rhs_text),
+                                    show_float(w)
+                                ),
+                                w,
                             ),
                         };
                         let original = op.eval_d(if d > 0.0 { 1 } else { -1 });
@@ -5528,6 +5560,86 @@ fn g(s: &str) -> Option<&str> {
             let d: f64 = value.parse().expect(asked);
             assert!(d != 0.0 && -tiny < d && d < tiny, "{asked}");
         }
+    }
+
+    /// Next to a literal the value asked for is an operand value: half a shift that
+    /// moves the literal by one step rounds back onto the literal, which the guard rules
+    /// out; the shift itself is then asked for. A shift that rounds the literal onto
+    /// itself, in the type of the literal, is no mutant.
+    #[test]
+    fn a_float_gap_next_to_a_literal_asks_for_operand_values_that_can_be() {
+        let up = |v: f64| f64::from_bits(v.to_bits() + 1);
+        let down = |v: f64| f64::from_bits(v.to_bits() - 1);
+        // `x > 1.0`, tested at the float below 1.0 and two steps above it.
+        let (lo, hi) = (down(1.0) - 1.0, up(up(1.0)) - 1.0);
+        let mut obs = Obs::of_f(lo);
+        obs.merge(&Obs::of_f(hi));
+        let gap = InputGap::EqualNeverObserved {
+            flipped: CmpOp::Ge,
+            float_gap: Some((lo, hi)),
+            never_equal: true,
+        };
+        let site = site_of("fn f(x: f64) -> bool { x > 1.0 }");
+        let Some(Finding::InputGap {
+            survivors,
+            survivor_count,
+            add_tests,
+            ..
+        }) = input_gap_finding("f.rs", &site, &gap, &obs, true)
+        else {
+            panic!("a shift by one step is a mutant")
+        };
+        assert_eq!(survivors, ["`x > 1.0000000000000002`"]);
+        assert_eq!(survivor_count, 1);
+        assert_eq!(
+            add_tests,
+            ["`x` = 1.0000000000000002 (the original gives true)"]
+        );
+        // The same with the literal on the left.
+        let site = site_of("fn f(x: f64) -> bool { 1.0 < x }");
+        let gap_lhs = InputGap::EqualNeverObserved {
+            flipped: CmpOp::Le,
+            float_gap: Some((-hi, -lo)),
+            never_equal: true,
+        };
+        let mut obs_lhs = Obs::of_f(-hi);
+        obs_lhs.merge(&Obs::of_f(-lo));
+        let Some(Finding::InputGap { add_tests, .. }) =
+            input_gap_finding("f.rs", &site, &gap_lhs, &obs_lhs, true)
+        else {
+            panic!("a shift by one step is a mutant")
+        };
+        assert_eq!(
+            add_tests,
+            ["`x` = 1.0000000000000002 (the original gives true)"]
+        );
+        // An `f32` literal, tested at both of its neighbours: no `f32` lies between them
+        // but the literal, so no moved literal is a mutant.
+        let (lo, hi) = (
+            f64::from(f32::from_bits(1.0f32.to_bits() - 1)) - 1.0,
+            f64::from(f32::from_bits(1.0f32.to_bits() + 1)) - 1.0,
+        );
+        let mut obs = Obs::of_f(lo);
+        obs.merge(&Obs::of_f(hi));
+        let gap = InputGap::EqualNeverObserved {
+            flipped: CmpOp::Ge,
+            float_gap: Some((lo, hi)),
+            never_equal: true,
+        };
+        let site = site_of("fn f(x: f32) -> bool { x > 1.0_f32 }");
+        assert_eq!(input_gap_finding("f.rs", &site, &gap, &obs, true), None);
+        // Outside a guard the operator with the other treatment of "equal" is left.
+        let open = InputGap::EqualNeverObserved {
+            flipped: CmpOp::Ge,
+            float_gap: Some((lo, hi)),
+            never_equal: false,
+        };
+        let Some(Finding::InputGap { survivors, .. }) =
+            input_gap_finding("f.rs", &site, &open, &obs, true)
+        else {
+            panic!()
+        };
+        assert_eq!(survivors, ["`x >= 1.0_f32`"]);
     }
 
     #[test]
