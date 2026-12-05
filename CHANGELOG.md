@@ -5,6 +5,75 @@ All notable changes to `targeted-mutation` (`cargo tmt`) are documented in this 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.26.0] - 2026-12-06
+
+### Changed
+
+- **`--since REV` must name one commit (or tree)**:
+  - Ranges (`A..B`, `A...B`), exclusions (`^A`), blobs and option-like values are refused with exit `1` instead of being passed to `git diff` with a different meaning. Pass `$(git merge-base origin/main HEAD)` rather than a range.
+- **Changed files that cannot be attributed are reported under `--since`**:
+  - A changed `*.rs` file of the selected package that no followed module declaration or include leads to (and that no test, example or build target owns) is listed in `skipped` with reason `change_not_evaluated`, counted in `mutants_not_evaluated`, and makes the run `partial` (or `no_mutants_executed`, exit `3`). Use `--exclude-file` for files that are deliberately outside the build, such as compile-fail fixtures under `tests/ui/`.
+- **Git variables inherited from a hook or wrapper are ignored when reading the repository**:
+  - `GIT_DIR`, `GIT_WORK_TREE`, `GIT_INDEX_FILE`, the `GIT_*_PATHSPECS` modes, `GIT_DIFF_OPTS` and `GIT_EXTERNAL_DIFF` no longer redirect or reinterpret `cargo tmt`'s own git calls; the repository is the one the workspace directory is in. Configuration injected through `GIT_CONFIG_*` still applies.
+- **Config discovery stops at the project boundary**:
+  - Auto-discovery walks up to the nearest workspace root or `.git` directory as before, but when neither exists above the target directory it now reads only the target directory instead of continuing to the filesystem root. A stray `tmt.toml` in a shared parent such as `/tmp` is no longer picked up; pass `--config <FILE>` to use a file outside the project.
+- **Unmatched `[package.<name>]` sections are rejected**:
+  - A section naming no package of the workspace used to be ignored, so `[package.my_crate]` for `my-crate` silently ran with defaults. It is now an error naming the section, the likely intended name and the workspace's packages. A config above the workspace root or passed with `--config` from elsewhere only warns about sections for unrelated packages.
+- **`--emit-todos` and `--json-out` destinations are checked before the run**:
+  - An existing `--emit-todos` path, a missing or unwritable directory, or a `--json-out` path that is a directory or symlink now exits `1` immediately instead of after the whole campaign. `--emit-todos` to an existing file fails even when the run would have had no findings. Passing the same file to both flags is an error.
+- **Markdown reports escape project text**:
+  - Outside code spans, `--format markdown` and `--format markdown-summary` backslash-escape Markdown punctuation (for example `\[re-run: tests pass\]`, `tests::my\_test`), and a line containing a URL or `@name` outside a code span is shown whole as code. Rendered output looks the same; scripts matching the raw Markdown may need updating.
+- **Mutant builds are bounded**:
+  - With `--rebuild` or `--source-only`, a mutant build is stopped after ten times the longest build of the crate seen so far (at least two minutes) and counted as timed out. A mutated loop in a procedural macro could make the compiler, and the campaign, run forever.
+- **Code of a global allocator is mutated by building**:
+  - Bodies of `unsafe impl GlobalAlloc` get no runtime probes; their mutants are built from source with `--rebuild`, like other sites that cannot be probed.
+- **The library target is not a supported API**:
+  - The `targeted-mutation` library exists for the `cargo-tmt` binary and its tests; its modules are hidden from the documentation and exempt from SemVer. The supported interfaces are the command line, `tmt.toml` and the JSON/JSONL/SARIF output.
+- **Supported platforms are stated**:
+  - Linux and macOS are supported and tested in CI. Windows is not supported: the code compiles there, but process-tree handling, leftover sweeping and `cargo nextest` runs are Unix only.
+
+### Fixed
+
+- **Source mutants judged by an earlier build**:
+  - With `--rebuild` or `--source-only`, cargo decides by modification times whether to recompile and succeeds either way. On a file system that keeps whole seconds (HFS+) or after the clock was set back, a written mutant could be left uncompiled and judged by the previous mutant's binary, and with `--checkpoint` the wrong verdict was stored. Every write is now made newer than every build seen so far, cargo's report of reused units is checked after each build, and a mutant that is still not rebuilt after one retry is reported as not evaluated.
+- **Modules declared inside a macro invocation are analysed**:
+  - `mod name;` in `cfg_if! { .. }` or any macro that passes items through is now followed, so such files are mutated and their changes are seen by `--since`.
+- **`--since` compares with the commit `REV` named when the run started**:
+  - `REV` is resolved once and the diff is taken once; a commit or branch move during the run no longer causes missed or invented `UNTESTED CHANGE` findings. A file edited while the run was starting is reported as not evaluated instead of having stale hunks undone in it.
+- **`--since` no longer drops changes because of git settings**:
+  - `diff.renames=copies` (a copied file is new in all its lines), `diff.submodule`, `diff.ignoreSubmodules`, `GIT_LITERAL_PATHSPECS`/`GIT_GLOB_PATHSPECS` and `GIT_DIFF_OPTS` no longer change the analysed lines.
+- **Changes inside git submodules are seen by `--since`**:
+  - They are read in the submodule against the commit the outer repository records at `REV`; when that commit is not available the submodule is reported as not evaluated.
+- **`--since=--output=FILE` can no longer make git write a file**, and a failure to read a file at `REV` is an error instead of "the file did not exist".
+- **Panic on very wide input gaps**:
+  - A comparison of two 64-bit values tested far from its boundary can let through more than `u64::MAX` mutants, and `--json-out`, `--format jsonl`, `--workspace --format json` and `--format sarif` exited `101` with no report. `survivor_count` is now always a JSON number that stops at `18446744073709551615`; when the total is larger, the exact value is given as the decimal string `survivor_count_exact` (`survivorCount` / `survivorCountExact` in SARIF). `cargo tmt explain` shows the exact total.
+- **Markup injection in Markdown reports**:
+  - A backtick in a string literal could end the code span around a survivor description and let `</details>`, links or `<img>` from the analysed source into `$GITHUB_STEP_SUMMARY`. Source text can no longer leave its code span or become markup in either Markdown mode, including in table cells.
+- **Report lost when `--json-out` failed**:
+  - If the file could not be written at the end, the run exited `1` before printing the stdout report. The report is now printed first and the error follows on stderr.
+- **Silent `--format jsonl` failures**:
+  - A failing run wrote its error only into the stdout record; it is now also printed on stderr.
+- **A closed terminal left tests running**:
+  - `SIGHUP` and `SIGQUIT` ended `cargo tmt` without stopping its tests, which run in process groups of their own, kept running without a timeout and held the work directory's lock. Both now stop the run like `SIGTERM` (an ignore inherited from `nohup` is kept). On Linux, the direct children are also stopped when `cargo tmt` is killed outright.
+- **Unrelated processes stopped by the leftover sweep**:
+  - The sweep stopped any process of the same user that had the run's mark file open, such as a file watcher or indexer. Only holders of the run's locked open description are stopped now.
+- **Deadlock with an instrumented global allocator**:
+  - A probe reached from the crate's `#[global_allocator]` re-entered the runtime while it was allocating and hung the test run. A probe entered while the runtime is already working on the same thread now takes the original path and records nothing.
+- **`iN::MIN.abs()` under non-default profiles**:
+  - Whether `MIN.abs()` differs from its mutant was decided by `debug_assertions` as a proxy for overflow checks; with `overflow-checks = true` and `debug-assertions = false` a killable mutant could be planned as surviving. It is now counted as differing in every profile.
+- **`!=` guards on types whose equality and order disagree**:
+  - A boundary gap inside `if a != b { .. a < b .. }` was dropped as unreachable for any operand type. It is now dropped only for primitive operands, where `!=` and the order agree.
+- **`--write-baseline` left a lock file in the source tree**:
+  - `.<name>.tmt-lock` was created beside the baseline and never removed. On Unix the baseline's directory is locked instead, and no file is left.
+- **The published crate's tests did not compile**:
+  - The unit tests read tables under `tests/data`, which the package left out. They are now packaged, and `cargo test --lib` passes on the crate as published.
+- **`cargo tmt explain --help`** no longer states the default format twice.
+
+### Documentation
+
+- The README option reference now lists `--lib`, `--bins`, `--test`, `--test-filter`, `--json-out`, `--stage-external` and `explain --format`, and the examples show the `reached by:` and `id:` lines. `CHANGELOG.md` has the missing sections for 0.25.0 to 0.25.2.
+- `domain_equivalent` in the planner is proved in Lean but not used by the planner; the 0.13.0 entry listed it among applied optimizations.
+
 ## [0.25.2] - 2026-12-06
 
 ### Fixed
@@ -571,6 +640,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Initial public release of targeted mutation testing (`cargo tmt`) with runtime probes, interval-based input-gap planning, assertion-gap effect tracing, `--rebuild` witnesses, baselines, SARIF output, and formal Lean/PICT/TLA+ verification artifacts.
 
+[0.26.0]: https://github.com/t-k/targeted-mutation/compare/v0.25.2...v0.26.0
 [0.25.2]: https://github.com/t-k/targeted-mutation/compare/v0.25.1...v0.25.2
 [0.25.1]: https://github.com/t-k/targeted-mutation/compare/v0.25.0...v0.25.1
 [0.25.0]: https://github.com/t-k/targeted-mutation/compare/v0.24.0...v0.25.0

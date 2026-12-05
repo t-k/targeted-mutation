@@ -580,7 +580,7 @@ The idea of generating mutants using test observations is known as *test-aware m
 
 - **Worker thread pools (`tokio`, `rayon`) & spawned threads:** Observations on threads whose names do not match libtest test names — including shared worker pools such as `tokio` and `rayon`, spawned threads, and all doc tests — cannot be attributed to one test and fall back to running the mutant against the whole test binary. Use `--isolate-tests` when per-test attribution or process isolation is needed.
 - **Thread name collisions:** A user-spawned thread named identically to another test in the same binary is attributed to that test (`--audit` detects this).
-- **Unnamed / long-lived threads:** Unnamed threads and the main thread flush immediately (slower in loops). Named threads that are still running when the process exits may omit their last 20 ms of observations (re-run verification surfaces any resulting misprediction as `UNSTABLE`).
+- **Unnamed / long-lived threads:** Unnamed threads and the main thread flush immediately (slower in loops). Named threads that are still running when the process exits may omit nearer values seen in their last 20 ms; which sites ran and their outcomes are always recorded, so such a loss can only make a gap look wider, never hide one (re-run verification surfaces any resulting misprediction as `UNSTABLE`).
 - **Environment clearing & `fork`:** Subprocesses clearing environment variables (`Command::env_clear()`) bypass probes (use `--source-only`). Code running in a forked child before `exec` (`pre_exec`) is not traced (to avoid deadlocking on inherited runtime locks), though active mutants still apply there.
 
 ### Evaluation semantics & probes
@@ -591,7 +591,9 @@ The idea of generating mutants using test observations is known as *test-aware m
 
 ### Process cleanup & timeouts
 
-- **Leftover processes:** Each test run inherits a locked file; processes still holding it after the run ends are stopped (requiring `/proc` on Linux or `lsof` elsewhere). Set `TMT_LEAVE_PROCESSES=1` to opt out. Daemons that close inherited FDs (e.g. Python `subprocess` defaults) are not tracked.
+- **Leftover processes:** Each test run opens and locks a file that whatever it starts inherits; processes still holding that locked file after the run ends are stopped (requiring `/proc` on Linux or `lsof` elsewhere). A process that merely opened the file by its name, such as a file watcher, is never stopped; where the system does not report who holds the lock, nobody is stopped and the run notes that somebody was left. Set `TMT_LEAVE_PROCESSES=1` to opt out. Daemons that close inherited FDs (e.g. Python `subprocess` defaults) are not tracked.
+- **Signals and the end of `cargo tmt`:** `SIGINT`, `SIGTERM`, `SIGHUP` (a closed terminal or a dropped SSH session) and `SIGQUIT` stop the run cooperatively: running tests are stopped and reaped before `cargo tmt` exits (a signal that was ignored when `cargo tmt` started, as under `nohup`, stays ignored). If `cargo tmt` itself is killed with `SIGKILL` or by the OOM killer, Linux also stops its direct children; on macOS a test that was running may keep running and must be stopped by hand.
+- **Builds of source mutants:** With `--rebuild` or `--source-only`, a mutant is judged only by a binary that cargo rebuilt from it; if cargo reuses an earlier build (a file system that keeps whole seconds, a clock set back), the file is made newer and the build retried once, and otherwise the mutant is reported as not evaluated. A mutant build is stopped after ten times the longest build of the crate seen so far (at least two minutes) and counted as timed out.
 - **Parallel timeouts:** With `--jobs N`, each test binary shares cores (at least 2 test threads) and parallel timeouts are rechecked serially by default (`--timeout-recheck serial`). Heavy external machine load can still cause slow mutants to time out (counted as killed in probe mode, or exit `3` in `--source-only`).
 
 ---
