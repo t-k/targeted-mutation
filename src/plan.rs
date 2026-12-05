@@ -952,9 +952,16 @@ pub fn never_equal(gap: InputGap, op: CmpOp, obs: &Obs) -> Option<InputGap> {
     }
     match gap {
         InputGap::EqualNeverObserved {
-            flipped,
-            float_gap: None,
-        } if op.truth_mask() ^ flipped.truth_mask() == EQUAL => None,
+            flipped, float_gap, ..
+        } if op.truth_mask() ^ flipped.truth_mask() == EQUAL => {
+            // The flipped operator is no mutant here; the float shifts between the
+            // differences the tests gave are, and they alone are named.
+            float_gap.map(|range| InputGap::EqualNeverObserved {
+                flipped,
+                float_gap: Some(range),
+                never_equal: true,
+            })
+        }
         gap @ InputGap::Boundary { .. } => boundary_among(gap, op, obs, Among::NotZero, 0, true),
         other => Some(other),
     }
@@ -3060,8 +3067,33 @@ mod tests {
                     ),
                     "{ctx}: {gap:?}"
                 );
-                let answer = never_equal(gap.clone(), op, &obs);
-                assert_eq!(answer, Some(gap.clone()), "{ctx}");
+                let answer = never_equal(gap.clone(), op, &obs).expect(&ctx);
+                // The same differences are left, marked: the operator with the other
+                // treatment of "equal" is no mutant there and is not named.
+                let InputGap::EqualNeverObserved {
+                    flipped, float_gap, ..
+                } = gap.clone()
+                else {
+                    unreachable!()
+                };
+                assert_eq!(
+                    answer,
+                    InputGap::EqualNeverObserved {
+                        flipped,
+                        float_gap,
+                        never_equal: true
+                    },
+                    "{ctx}"
+                );
+                assert!(
+                    !answer.survivors().contains(&Mutation::Op(flipped)),
+                    "{ctx}: {:?}",
+                    answer.survivors()
+                );
+                assert!(
+                    matches!(answer.representative(), Some(Mutation::ShiftF(_))),
+                    "{ctx}"
+                );
                 // Each float shift named passes the tests and is told apart by a
                 // difference other than zero that no test gave.
                 let shifts: Vec<f64> = gap
