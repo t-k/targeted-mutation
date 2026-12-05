@@ -359,12 +359,41 @@ theorem interval_equiv_from_samples (p q : Int → Bool) (lo hi : Int)
 
 /-! ## Operands that are never equal (`never_equal` in `src/plan.rs`)
 
-Inside `if a != b { .. }`, for operands of a primitive type, the difference is never
-zero: the set `R` of "Values the expression cannot be" above is `D ≠ 0`. The operator
-with the other treatment of "equal" then answers like the original (`>` and `>=` are the
-thresholds 1 and 0 of the up family, `<` and `<=` the thresholds -1 and 0 of the down
-family), and it is the only threshold that does: one moved further is told apart by the
-difference -1 or 1. -/
+Inside `if a != b { .. }`, for operands of a primitive type, the operands are never
+equal. `never_equal` drops two things, and each is covered here:
+
+* of a boundary gap, which only integer observations make, the shifted thresholds that
+  no difference other than zero tells apart. For integers the set `R` of "Values the
+  expression cannot be" above is `D ≠ 0`. The operator with the other treatment of
+  "equal" then answers like the original (`>` and `>=` are the thresholds 1 and 0 of the
+  up family, `<` and `<=` the thresholds -1 and 0 of the down family), and it is the only
+  threshold that does: one moved further is told apart by the difference -1 or 1.
+  This rests on "a difference other than zero is at least one", and is about integers
+  only;
+* a gap without values that names only that operator (`bool`, `char`, 128-bit integers,
+  and floats where no gap between the differences is known): over the relations, that
+  operator and the original answer alike for every relation but "equal", the one without
+  an order (NaN) included (`gt_ge_same_unless_equal`, `lt_le_same_unless_equal`).
+
+A gap of floats that names a float shift is not dropped: between two float differences
+there are others, and a threshold moved by a float inside the gap is told apart by one
+of them (the differences -2 and 2 leave a shift by 1, which 0.5 finds out). Nothing here
+says otherwise, and the code keeps such a gap whole. -/
+
+/-- The relation "equal" is `1` (`lt = 0`, `eq = 1`, `gt = 2`, unordered `= 3`). -/
+theorem gt_ge_same_unless_equal (r : Fin 4) (h : r ≠ 1) :
+    CmpOp.gt.evalRel r = CmpOp.ge.evalRel r := by
+  revert h; revert r; decide
+
+theorem lt_le_same_unless_equal (r : Fin 4) (h : r ≠ 1) :
+    CmpOp.lt.evalRel r = CmpOp.le.evalRel r := by
+  revert h; revert r; decide
+
+/-- And they are told apart by "equal" alone, so the operator is a mutant wherever the
+operands can be equal. -/
+theorem flipped_differs_at_equal :
+    CmpOp.gt.evalRel 1 ≠ CmpOp.ge.evalRel 1 ∧ CmpOp.lt.evalRel 1 ≠ CmpOp.le.evalRel 1 := by
+  decide
 
 theorem gt_ge_same_when_nonzero (D : Int) (h : D ≠ 0) :
     evalCmpInt .gt D = evalCmpInt .ge D := by

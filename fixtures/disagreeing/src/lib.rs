@@ -30,6 +30,19 @@ pub fn supersedes(theirs: Release, ours: Release) -> bool {
     false
 }
 
+/// The same type under the name of a float: it is still not a number.
+pub mod aliased {
+    #[allow(non_camel_case_types)]
+    type f64 = super::Release;
+
+    pub fn supersedes(theirs: f64, ours: f64) -> bool {
+        if theirs != ours {
+            return theirs > ours;
+        }
+        false
+    }
+}
+
 /// The same shape on numbers, where `!=` does rule out the equal case.
 pub fn outbids(bid: u32, standing: u32) -> bool {
     if bid != standing {
@@ -67,6 +80,9 @@ mod tests {
         assert!(supersedes(release(2, 0), release(1, 0)));
         assert!(!supersedes(release(1, 0), release(2, 0)));
         assert!(!supersedes(release(1, 0), release(1, 0)));
+        assert!(aliased::supersedes(release(2, 0), release(1, 0)));
+        assert!(!aliased::supersedes(release(1, 0), release(2, 0)));
+        assert!(!aliased::supersedes(release(1, 0), release(1, 0)));
     }
 
     #[test]

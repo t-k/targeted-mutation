@@ -1,0 +1,11 @@
+Name	Shadow	Operands
+f64	type_alias	both
+u32	type_alias	both
+f64	use_rename	both
+i64	use_rename	both
+f32	fn_generic	both
+u32	none	both
+f64	none	both
+f64	none	literal
+bool	none	both
+f32	struct	literal

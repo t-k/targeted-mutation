@@ -1,7 +1,8 @@
 //! A library whose tests run on a global allocator that counts. The allocator calls
 //! code of the library for every allocation, those of the injected runtime included.
+//! The allocator's trait is imported under another name: it is known by that one too.
 
-use std::alloc::{GlobalAlloc, Layout, System};
+use std::alloc::{GlobalAlloc as Allocate, Layout, System};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 static LARGE: AtomicUsize = AtomicUsize::new(0);
@@ -14,7 +15,7 @@ pub fn is_large(size: usize) -> bool {
     size >= 4096
 }
 
-unsafe impl GlobalAlloc for Counting {
+unsafe impl Allocate for Counting {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         if is_large(layout.size()) {
             LARGE.fetch_add(1, Ordering::Relaxed);

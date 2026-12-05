@@ -143,22 +143,26 @@ fn a_guard_of_unequal_operands_hides_no_gap_of_a_type_whose_order_disagrees() {
     // `Release`: `!=` looks at the label, the order does not. Two releases of one number
     // pass the guard, and there `>` and `>=` part. No test has such a pair, so the
     // mutant passes them all: that is reported.
+    // The same type under the name of a float (`type f64 = Release;`) is no float: its
+    // gap is reported too.
     let of_releases = findings_at(&found, "theirs > ours");
-    assert_eq!(of_releases.len(), 1, "{found:#}");
-    assert_eq!(of_releases[0]["kind"], "input_gap", "{found:#}");
-    assert_eq!(
-        of_releases[0]["survivors"],
-        serde_json::json!(["`theirs >= ours`"]),
-        "{found:#}"
-    );
-    assert_eq!(of_releases[0]["verified"], true, "{found:#}");
+    assert_eq!(of_releases.len(), 2, "{found:#}");
+    for finding in &of_releases {
+        assert_eq!(finding["kind"], "input_gap", "{found:#}");
+        assert_eq!(
+            finding["survivors"],
+            serde_json::json!(["`theirs >= ours`"]),
+            "{found:#}"
+        );
+        assert_eq!(finding["verified"], true, "{found:#}");
+    }
     // Numbers: the guard does rule out the equal case. Nothing is asked for, and
     // nothing passed the tests.
     assert!(
         findings_at(&found, "bid > standing").is_empty(),
         "{found:#}"
     );
-    assert_eq!(found["findings"].as_array().unwrap().len(), 1, "{found:#}");
+    assert_eq!(found["findings"].as_array().unwrap().len(), 2, "{found:#}");
 
     // The test that was missing closes the gap.
     let lib = dir.join("src/lib.rs");
@@ -167,7 +171,7 @@ fn a_guard_of_unequal_operands_hides_no_gap_of_a_type_whose_order_disagrees() {
     assert!(text.contains(marker));
     let text = text.replace(
         marker,
-        "    #[test]\n    fn another_label_of_the_same_number_does_not_supersede() {\n        assert!(!supersedes(release(1, 1), release(1, 0)));\n    }\n\n",
+        "    #[test]\n    fn another_label_of_the_same_number_does_not_supersede() {\n        assert!(!supersedes(release(1, 1), release(1, 0)));\n        assert!(!aliased::supersedes(release(1, 1), release(1, 0)));\n    }\n\n",
     );
     fs::write(&lib, text).unwrap();
     let (code, closed) = report(&dir, &[]);

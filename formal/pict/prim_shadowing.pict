@@ -1,0 +1,18 @@
+# A comparison inside `if a != b { .. }` whose operands are declared with the name of a
+# primitive type (src/instrument/discover.rs, `collect_shadowed_prim_types`). The guard
+# counts only for primitive operands; a file can give a primitive's name to a type of its
+# own, and then the operands are of that type.
+#   Name: the primitive name the operands are declared with.
+#   Shadow: how the file gives that name to something else, if it does.
+#     none          it does not
+#     type_alias    `type NAME = Release;`
+#     use_rename    `use crate::model::Release as NAME;`
+#     use_name      `use crate::model::NAME;` (a type of that name in a module)
+#     struct / enum / union / trait   an item of that name
+#     fn_generic    `fn check<NAME: PartialOrd>(..)`
+#     impl_generic  `impl<NAME: PartialOrd> Holder<NAME> { fn check(..) }`
+#   Operands: both declared with the name, or one of them a literal.
+# Replayed by `instrument::tests::a_primitive_name_that_the_file_gives_to_another_type_is_not_primitive`.
+Name:     u32, i64, usize, f32, f64, bool, char
+Shadow:   none, type_alias, use_rename, use_name, struct, enum, union, trait, fn_generic, impl_generic
+Operands: both, literal
