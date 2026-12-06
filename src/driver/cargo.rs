@@ -622,10 +622,14 @@ impl SourceDisk for OnDisk<'_> {
     }
 
     fn set_modified(&self, path: &Path, time: std::time::SystemTime) -> std::io::Result<()> {
-        fs::OpenOptions::new()
-            .write(true)
-            .open(path)?
-            .set_modified(time)
+        // The owner of a file may give it any time without the right to write it
+        // (futimens), so a read-only file is opened for reading. Windows asks for the
+        // right to write attributes.
+        #[cfg(unix)]
+        let file = fs::File::open(path)?;
+        #[cfg(not(unix))]
+        let file = fs::OpenOptions::new().write(true).open(path)?;
+        file.set_modified(time)
     }
 
     fn compiled(&self, unit: &BuiltUnit, file: &Path) -> bool {

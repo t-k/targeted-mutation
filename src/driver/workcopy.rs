@@ -166,6 +166,9 @@ impl WorkCopy {
         if fs::read_to_string(path).is_ok_and(|existing| existing == content) {
             return Ok(()); // keep the modification time: nothing to rebuild
         }
+        if fs::symlink_metadata(path).is_ok() {
+            owner_writable(path)?;
+        }
         fs::write(path, content).with_context(|| format!("writing {}", path.display()))?;
         // Newer than every build so far, also where timestamps are coarse.
         super::cargo::written_after_builds(path);
@@ -333,7 +336,7 @@ pub(super) fn sync_file(src: &Path, dst: &Path, state: &WorkCopy) -> Result<()> 
         state.visited.borrow_mut().insert(dst.to_path_buf());
         if fs::symlink_metadata(dst).is_ok_and(|m| m.is_file()) {
             // Written by an earlier run: this one decides what becomes of it.
-            return Ok(());
+            return owner_writable(dst);
         }
     }
     // Times say nothing certain: a file put back from an archive is older than the copy
@@ -341,7 +344,8 @@ pub(super) fn sync_file(src: &Path, dst: &Path, state: &WorkCopy) -> Result<()> 
     // A link is not a copy, whatever it points to.
     let up_to_date = fs::symlink_metadata(dst).is_ok_and(|to| to.is_file()) && same_bytes(src, dst);
     if up_to_date {
-        return Ok(());
+        // A copy an earlier version of this tool left as read-only as the user's file.
+        return owner_writable(dst);
     }
     if let Ok(existing) = fs::symlink_metadata(dst) {
         if existing.is_dir() {
@@ -389,12 +393,47 @@ pub(super) fn real_dir(dir: &Path, state: &WorkCopy) -> Result<()> {
 /// Copies a file and gives the copy the current time. Some systems copy the modification
 /// time along, and a file that changed in the working copy but looks older than the last
 /// build would not be rebuilt.
+///
+/// The copy is the run's to write (instrumented text, a mutant) even where the user's
+/// file is read-only (a Perforce workspace, a tree made read-only, a vendored snapshot):
+/// its owner may write it whatever the user's file allows.
 pub(super) fn copy_as_new(src: &Path, dst: &Path) -> Result<()> {
     fs::copy(src, dst).with_context(|| format!("copying {}", src.display()))?;
-    // Opened for reading: the copy of a read-only file is read-only too.
+    owner_writable(dst)?;
     fs::File::open(dst)
         .and_then(|file| file.set_modified(std::time::SystemTime::now()))
         .with_context(|| format!("touching {}", dst.display()))
+}
+
+/// Lets the owner of the file `path` of the working copy write it, keeping the rest of
+/// its permissions (an executable stays executable). Never through a link: the copy
+/// holds none, and `fs::set_permissions` would follow one.
+pub(super) fn owner_writable(path: &Path) -> Result<()> {
+    let metadata =
+        fs::symlink_metadata(path).with_context(|| format!("inspecting {}", path.display()))?;
+    if !metadata.is_file() {
+        return Ok(());
+    }
+    let mut permissions = metadata.permissions();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = permissions.mode();
+        if mode & 0o200 != 0 {
+            return Ok(());
+        }
+        permissions.set_mode(mode | 0o200);
+    }
+    #[cfg(not(unix))]
+    {
+        if !permissions.readonly() {
+            return Ok(());
+        }
+        #[allow(clippy::permissions_set_readonly_false)]
+        permissions.set_readonly(false);
+    }
+    fs::set_permissions(path, permissions)
+        .with_context(|| format!("making {} writable", path.display()))
 }
 
 /// Removes from the working copy whatever the current run did not put there.
