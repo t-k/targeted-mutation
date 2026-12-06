@@ -3,9 +3,10 @@
 # parses without a malformed line is compared with the baseline: anything else would turn
 # into "no longer runs" for every site the baseline saw.
 # Read: what reading the trace file came to.
-# Content: what the file held (of no account when it could not be read).
+# Content: what the file held (of no account when it could not be read). A last line
+#   without its newline was cut short, even where what is left of it parses.
 # Outcome: how the traced run of the mutant ended.
 
 Read: ok, not_found, unreadable
-Content: valid, empty, truncated_last_line, malformed_middle
+Content: valid, empty, truncated_last_line, unterminated_last_line, malformed_middle
 Outcome: pass, fail

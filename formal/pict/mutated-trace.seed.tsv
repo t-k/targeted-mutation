@@ -3,3 +3,4 @@ ok	valid	pass
 ok	empty	pass
 ok	truncated_last_line	pass
 not_found	valid	pass
+ok	unterminated_last_line	pass

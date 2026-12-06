@@ -216,8 +216,9 @@ pub(super) struct SiteWork<'a> {
 
 /// The trace of a surviving mutant's traced run, if it can be compared with the baseline:
 /// the run passed (otherwise it is not the run seen before), and its trace was read and
-/// parses whole. A trace that is missing, cannot be read, is empty or has a malformed
-/// line (cut short by a write that did not finish) has lost observations, and comparing
+/// parses whole. A trace that is missing, cannot be read, is empty, has a malformed line
+/// or a last line without its newline (cut short by a write that did not finish) has
+/// lost observations, and comparing
 /// it would report every site the baseline saw as no longer run. The baseline's own
 /// trace is held to the same standard (`malformed_lines` fails it).
 pub(super) fn mutated_effects(outcome: Outcome, read: std::io::Result<String>) -> Option<Trace> {
@@ -227,7 +228,11 @@ pub(super) fn mutated_effects(outcome: Outcome, read: std::io::Result<String>) -
     // An empty trace is also what a run leaves that reached nothing but the mutated
     // site (whose probe does not record): not comparing it can only leave a change
     // unreported, where comparing a lost one would report changes that did not happen.
-    let text = read.ok().filter(|text| !text.trim().is_empty())?;
+    // Every record ends with a newline: a last line without one was cut short, even
+    // where what is left of it parses (`12` cut to `1`).
+    let text = read
+        .ok()
+        .filter(|text| text.ends_with('\n') && !text.trim().is_empty())?;
     let trace = Trace::parse(&text);
     (trace.malformed_lines == 0).then_some(trace)
 }
