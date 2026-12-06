@@ -14,7 +14,8 @@ use super::body_values::{
     body_values_with_errors, does_nothing_else, may_bypass_result_probe, tokens_of,
 };
 use super::cfg::{
-    infer_bit_value_type, is_prim_type_name, is_skipped, is_test_only, parse_local_bit_type,
+    infer_bit_value_type, is_assign_op, is_prim_type_name, is_skipped, is_test_only,
+    parse_local_bit_type,
 };
 use super::model::{
     ArithOp, ArmGuard, BitCountOp, Discovery, EndianOp, LiteralSide, LocalBitType, NO_ID,
@@ -1092,10 +1093,14 @@ fn arith_op(op: &syn::BinOp) -> Option<(ArithOp, bool)> {
 /// a dereference of one.
 ///
 /// For numbers `place op= value` evaluates `value` first, for other types `place` first.
-/// The probe always takes the place first, which is the same thing only when evaluating
-/// the place cannot be observed. Indexing can panic and calls can do anything, so
-/// `v[i] += 1` and `f().x += 1` are not instrumented as operators (they can still be
-/// deleted as statements).
+/// The probe evaluates the value first (see `render`), which is the same thing for other
+/// types only when evaluating the place cannot be observed. Indexing can panic and calls
+/// can do anything, so `v[i] += 1` and `f().x += 1` are not instrumented as operators
+/// (they can still be deleted as statements). A dereference is taken to be plain: a
+/// `DerefMut` with an effect is not assumed.
+///
+/// Soundness: this is what makes the compound-assignment probe evaluate what the
+/// original evaluates, in an order no test can tell apart.
 fn is_plain_place(expr: &syn::Expr) -> bool {
     if has_conditional_or_skip_attr(expr) {
         return false;
@@ -1185,23 +1190,6 @@ const EXPR_MACROS: [&str; 18] = [
     "format_args",
     "matches",
 ];
-
-fn is_assign_op(op: &syn::BinOp) -> bool {
-    use syn::BinOp::*;
-    matches!(
-        op,
-        AddAssign(_)
-            | SubAssign(_)
-            | MulAssign(_)
-            | DivAssign(_)
-            | RemAssign(_)
-            | BitXorAssign(_)
-            | BitAndAssign(_)
-            | BitOrAssign(_)
-            | ShlAssign(_)
-            | ShrAssign(_)
-    )
-}
 
 fn char_ord(c: char) -> i128 {
     let u = c as u32;
@@ -1505,6 +1493,13 @@ fn is_plain_mut_place(expr: &syn::Expr) -> bool {
     }
 }
 
+/// A capacity hint's argument (`Vec::with_capacity(n * 2)`, `v.reserve(extra)`) made of
+/// literals, places and arithmetic and a list of read-only methods, with no assignment.
+///
+/// Soundness: a hint with such an argument is not mutated and its statement is not
+/// deleted, as the mutant could only change how much is allocated. A dereference is
+/// allowed (a `Deref` with an effect is not assumed); a wrong answer only leaves out a
+/// mutant, it never claims one survives.
 fn is_pure_capacity_expr(expr: &syn::Expr) -> bool {
     const PURE_CAP_METHODS: &[&str] = &[
         "len",
@@ -3325,6 +3320,9 @@ fn literal_array_receiver(mut expr: &syn::Expr) -> Option<&syn::ExprArray> {
 
 /// A clamp bound that cannot have side effects or panic (literals, negated literals, and
 /// plain paths/fields/derefs/references).
+///
+/// Soundness: the clamp probe names each bound more than once, so a bound must give the
+/// same value each time and do nothing else; no index (it can panic) and no call.
 fn is_infallible_bound(expr: &syn::Expr) -> bool {
     if has_conditional_or_skip_attr(expr) {
         return false;
@@ -3564,6 +3562,13 @@ fn type_name(ty: &syn::Type) -> Option<String> {
     }
 }
 
+/// An operand of `if a != b { return .. }` made of paths, fields, literals, shared
+/// references and negations: no call, no index, no dereference.
+///
+/// Soundness: a comparison of the same operands under the guard is taken to never see
+/// them equal (`guarded_ne`), which leaves out mutants. That is only true if the operands
+/// cannot change or give another value in between: what a user's `Deref` or `Index`
+/// returns could, so neither is allowed here.
 fn is_pure_guard_operand(expr: &syn::Expr) -> bool {
     match strip_parens_ref(expr) {
         syn::Expr::Path(p) => p.qself.is_none() && p.attrs.is_empty(),
@@ -3581,23 +3586,13 @@ fn is_pure_guard_operand(expr: &syn::Expr) -> bool {
     }
 }
 
+/// The body of a `!=` guard (`is_pure_guard_operand`): operators, casts and negations of
+/// guard operands, with no assignment, so nothing the guard compared is written before
+/// the comparison under it.
 fn is_pure_guard_body(expr: &syn::Expr) -> bool {
     match strip_parens_ref(expr) {
         syn::Expr::Binary(b) => {
-            !matches!(
-                b.op,
-                syn::BinOp::AddAssign(_)
-                    | syn::BinOp::SubAssign(_)
-                    | syn::BinOp::MulAssign(_)
-                    | syn::BinOp::DivAssign(_)
-                    | syn::BinOp::RemAssign(_)
-                    | syn::BinOp::BitXorAssign(_)
-                    | syn::BinOp::BitAndAssign(_)
-                    | syn::BinOp::BitOrAssign(_)
-                    | syn::BinOp::ShlAssign(_)
-                    | syn::BinOp::ShrAssign(_)
-            ) && is_pure_guard_body(&b.left)
-                && is_pure_guard_body(&b.right)
+            !is_assign_op(&b.op) && is_pure_guard_body(&b.left) && is_pure_guard_body(&b.right)
         }
         syn::Expr::Unary(u) => is_pure_guard_body(&u.expr),
         syn::Expr::Cast(c) => is_pure_guard_body(&c.expr),
@@ -3682,6 +3677,10 @@ fn is_simple_place(expr: &syn::Expr) -> bool {
 /// A range bound expression with no calls, method calls, assignments, or mutable borrows,
 /// so evaluating the bounds before indexing cannot reorder observable side effects with
 /// a custom `Deref` on the indexed container.
+///
+/// Soundness: the indexed-range probe evaluates the bounds before the container. No
+/// dereference is allowed in a bound for the same reason: a user's `Deref` in the bound
+/// would run at another time than in the original.
 fn is_pure_range_bound(expr: &syn::Expr) -> bool {
     if has_conditional_or_skip_attr(expr) {
         return false;
@@ -3700,19 +3699,7 @@ fn is_pure_range_bound(expr: &syn::Expr) -> bool {
         }
         syn::Expr::Binary(e) => {
             e.attrs.is_empty()
-                && !matches!(
-                    e.op,
-                    syn::BinOp::AddAssign(_)
-                        | syn::BinOp::SubAssign(_)
-                        | syn::BinOp::MulAssign(_)
-                        | syn::BinOp::DivAssign(_)
-                        | syn::BinOp::RemAssign(_)
-                        | syn::BinOp::BitXorAssign(_)
-                        | syn::BinOp::BitAndAssign(_)
-                        | syn::BinOp::BitOrAssign(_)
-                        | syn::BinOp::ShlAssign(_)
-                        | syn::BinOp::ShrAssign(_)
-                )
+                && !is_assign_op(&e.op)
                 && is_pure_range_bound(&e.left)
                 && is_pure_range_bound(&e.right)
         }
@@ -3787,4 +3774,30 @@ impl Finder<'_> {
             text: self.source[range_start..range_end].to_string(),
         });
     }
+}
+
+/// Whether `arith_op` takes the operator for an assignment (`Some(true)`), for checking it
+/// against `is_assign_op`.
+#[cfg(test)]
+pub(super) fn arith_op_assigns(op: &syn::BinOp) -> Option<bool> {
+    arith_op(op).map(|(_, assign)| assign)
+}
+
+/// A predicate on expressions.
+#[cfg(test)]
+pub(super) type ExprPredicate = fn(&syn::Expr) -> bool;
+
+/// The purity predicates of this module, by name, for tests that hold them all to a rule.
+#[cfg(test)]
+pub(super) fn purity_predicates() -> Vec<(&'static str, ExprPredicate)> {
+    vec![
+        ("is_plain_place", is_plain_place),
+        ("is_pure_capacity_expr", is_pure_capacity_expr),
+        ("is_infallible_bound", is_infallible_bound),
+        ("is_pure_guard_operand", is_pure_guard_operand),
+        ("is_pure_guard_body", is_pure_guard_body),
+        ("is_pure_range_bound", is_pure_range_bound),
+        ("is_simple_place", is_simple_place),
+        ("does_nothing_else", does_nothing_else),
+    ]
 }

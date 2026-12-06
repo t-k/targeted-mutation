@@ -4897,3 +4897,36 @@ fn code_that_runs_when_called_is_probed_even_inside_a_constant() {
         assert!(!probed.contains(&text), "`{text}` is built: {probed:?}");
     }
 }
+
+#[test]
+fn every_purity_predicate_rejects_a_compound_assignment() {
+    use super::cfg::is_assign_op;
+    let ops = ["+=", "-=", "*=", "/=", "%=", "^=", "&=", "|=", "<<=", ">>="];
+    for op in ops {
+        let parsed: syn::BinOp = syn::parse_str(op).unwrap();
+        assert!(is_assign_op(&parsed), "{op}");
+        // `arith_op` says the same of which operators assign.
+        assert_eq!(
+            super::discover::arith_op_assigns(&parsed),
+            Some(true),
+            "{op}"
+        );
+        let text = format!("x {op} 1");
+        assert!(!is_pure_logic_operand(&text), "{text}");
+        let expr: syn::Expr = syn::parse_str(&text).unwrap();
+        for (name, pure) in super::discover::purity_predicates() {
+            assert!(!pure(&expr), "{name} accepts `{text}`");
+        }
+    }
+    for op in [
+        "+", "-", "*", "/", "%", "^", "&", "|", "<<", ">>", "==", "<", "&&",
+    ] {
+        let parsed: syn::BinOp = syn::parse_str(op).unwrap();
+        assert!(!is_assign_op(&parsed), "{op}");
+        assert_ne!(
+            super::discover::arith_op_assigns(&parsed),
+            Some(true),
+            "{op}"
+        );
+    }
+}
