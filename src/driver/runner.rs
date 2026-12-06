@@ -2075,6 +2075,67 @@ pub(super) fn run_pool<T: Send>(
     Ok(partial.into_iter().flatten().collect())
 }
 
+/// Calls `work(i)` for the `i < count` on up to `workers` threads until `stop` is set,
+/// and returns what each call came to (formal/tla/JobPool.tla). A job that fails, by an
+/// error or by a panic, sets `stop`: from then on no worker begins another job, and a
+/// panic comes back as the error of its job instead of only after every other job ran.
+/// The results come in no particular order.
+pub(super) fn pool_until<T: Send>(
+    count: usize,
+    workers: usize,
+    stop: &std::sync::atomic::AtomicBool,
+    work: impl Fn(usize) -> Result<T> + Sync,
+) -> Vec<(usize, Result<T>)> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    if count == 0 {
+        return vec![];
+    }
+    let next = AtomicUsize::new(0);
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..workers.clamp(1, count))
+            .map(|_| {
+                scope.spawn(|| {
+                    let mut mine = vec![];
+                    while !stop.load(Ordering::Acquire) && !crate::interrupt::is_interrupted() {
+                        let index = next.fetch_add(1, Ordering::Relaxed);
+                        if index >= count {
+                            break;
+                        }
+                        let result =
+                            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| work(index)))
+                                .unwrap_or_else(|payload| Err(panicked(payload.as_ref())));
+                        if result.is_err() {
+                            stop.store(true, Ordering::Release);
+                        }
+                        mine.push((index, result));
+                    }
+                    mine
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .flat_map(|handle| {
+                handle
+                    .join()
+                    .unwrap_or_else(|payload| std::panic::resume_unwind(payload))
+            })
+            .collect()
+    })
+}
+
+/// The error that a panic of a job comes to, with its message when it has one.
+fn panicked(payload: &(dyn std::any::Any + Send)) -> anyhow::Error {
+    let message = payload
+        .downcast_ref::<&str>()
+        .copied()
+        .or_else(|| payload.downcast_ref::<String>().map(String::as_str));
+    match message {
+        Some(message) => anyhow::anyhow!("a worker panicked: {message}"),
+        None => anyhow::anyhow!("a worker panicked"),
+    }
+}
+
 /// Calls `work(i)` on up to `workers` threads, returning completed items in index order.
 /// When interrupted by `SIGINT` / `SIGTERM`, stops scheduling new items and returns `Ok`
 /// with `Some(T)` for completed items and `None` for interrupted or unstarted items.
@@ -2087,36 +2148,10 @@ pub(super) fn run_pool_partial<T: Send>(
     if count == 0 {
         return Ok(vec![]);
     }
-    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-    let next = AtomicUsize::new(0);
-    let stop = AtomicBool::new(false);
-    let done: Vec<Vec<(usize, Result<T>)>> = std::thread::scope(|scope| {
-        let handles: Vec<_> = (0..workers.clamp(1, count))
-            .map(|_| {
-                scope.spawn(|| {
-                    let mut mine = vec![];
-                    while !stop.load(Ordering::Acquire) && !crate::interrupt::is_interrupted() {
-                        let index = next.fetch_add(1, Ordering::Relaxed);
-                        if index >= count {
-                            break;
-                        }
-                        let result = work(index);
-                        if result.is_err() {
-                            stop.store(true, Ordering::Release);
-                        }
-                        mine.push((index, result));
-                    }
-                    mine
-                })
-            })
-            .collect();
-        handles
-            .into_iter()
-            .map(|handle| handle.join().expect("worker panicked"))
-            .collect()
-    });
+    let stop = std::sync::atomic::AtomicBool::new(false);
+    let done = pool_until(count, workers, &stop, work);
     let mut ordered: Vec<Option<Result<T>>> = (0..count).map(|_| None).collect();
-    for (index, result) in done.into_iter().flatten() {
+    for (index, result) in done {
         ordered[index] = Some(result);
     }
     let mut out = Vec::with_capacity(count);

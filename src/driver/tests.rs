@@ -869,6 +869,56 @@ fn pool_runs_every_job_once_and_keeps_the_order() {
 }
 
 #[test]
+fn a_panicking_job_stops_the_pool_and_fails_it() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    for workers in [1, 2, 4] {
+        let started = AtomicUsize::new(0);
+        let count = 200;
+        let result = run_pool(count, workers, |i| {
+            started.fetch_add(1, Ordering::SeqCst);
+            if i == 0 {
+                panic!("job {i} broke");
+            }
+            std::thread::sleep(Duration::from_millis(5));
+            Ok(i)
+        });
+        let message = format!("{:#}", result.unwrap_err());
+        assert!(message.contains("job 0 broke"), "{message}");
+        // The others finish the jobs they had begun and at most the one each of them
+        // was about to claim when the panic happened; they begin no others.
+        let started = started.load(Ordering::SeqCst);
+        assert!(
+            started <= 2 * workers,
+            "workers={workers}: {started} jobs began"
+        );
+    }
+}
+
+#[test]
+fn a_job_that_stops_the_pool_lets_no_new_job_begin() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    let stop = AtomicBool::new(false);
+    let started = AtomicUsize::new(0);
+    let done = runner::pool_until(100, 3, &stop, |i| {
+        started.fetch_add(1, Ordering::SeqCst);
+        if i == 1 {
+            stop.store(true, Ordering::Release);
+        }
+        std::thread::sleep(Duration::from_millis(5));
+        Ok(i)
+    });
+    assert!(
+        done.iter()
+            .all(|(index, result)| result.as_ref().is_ok_and(|v| v == index))
+    );
+    assert!(
+        started.load(Ordering::SeqCst) <= 2 * 3,
+        "{}",
+        started.load(Ordering::SeqCst)
+    );
+}
+
+#[test]
 fn operand_ranges_ignore_wrapping_parentheses() {
     assert_eq!(core_range(10, "a > 0"), (10, 15));
     assert_eq!(core_range(10, "(a > 0)"), (11, 16));

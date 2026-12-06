@@ -1159,9 +1159,8 @@ impl Session {
         }
 
         let sharing = workers.clamp(1, todo.len().max(1));
+        // Set by a survivor where the caller stops, and by a job that fails.
         let stop_flag = std::sync::atomic::AtomicBool::new(false);
-        let next = std::sync::atomic::AtomicUsize::new(0);
-        let error_stop = std::sync::atomic::AtomicBool::new(false);
         let should_stop_on = |index: usize, r: &JobResult| {
             !r.unable
                 && !r.unconfirmed_timeout
@@ -1171,75 +1170,48 @@ impl Session {
 
         type ResumableOutcome = (usize, Result<(JobResult, bool)>);
         let partial = progress::track(self.progress, label, todo.len(), |progress| {
-            let done: Vec<Vec<ResumableOutcome>> = std::thread::scope(|scope| {
-                let handles: Vec<_> = (0..workers.clamp(1, todo.len()))
-                    .map(|_| {
-                        scope.spawn(|| {
-                            let mut mine = Vec::new();
-                            while !error_stop.load(std::sync::atomic::Ordering::Acquire)
-                                && !stop_flag.load(std::sync::atomic::Ordering::Acquire)
-                                && !crate::interrupt::is_interrupted()
-                            {
-                                let pos = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                                if pos >= todo.len() {
-                                    break;
-                                }
-                                let index = todo[pos];
-                                let res = (|| -> Result<(JobResult, bool)> {
-                                    if let Some(cached) = checkpoint
-                                        .map(|phase| phase.get::<JobResult>(index))
-                                        .transpose()?
-                                        .flatten()
-                                        .filter(|r| !r.unable)
-                                    {
-                                        if !cached.unconfirmed_timeout
-                                            && let Some(phase) = checkpoint
-                                        {
-                                            phase.mark_reused();
-                                        }
-                                        progress.complete_cached(cached.progress_outcome());
-                                        if should_stop_on(index, &cached) {
-                                            stop_flag
-                                                .store(true, std::sync::atomic::Ordering::Release);
-                                        }
-                                        return Ok((cached, false));
-                                    }
-                                    let mut result = self.run_job(&jobs[index], sharing)?;
-                                    if sharing > 1 && result.timed_out {
-                                        result.first_pass_timeout = true;
-                                        result.unconfirmed_timeout = true;
-                                    }
-                                    let pending =
-                                        result.unconfirmed_timeout && self.serial_timeout_rechecks;
-                                    if !pending {
-                                        if !result.unable
-                                            && let Some(phase) = checkpoint
-                                        {
-                                            phase.record(index, &result)?;
-                                        }
-                                        progress.complete(result.progress_outcome());
-                                        if should_stop_on(index, &result) {
-                                            stop_flag
-                                                .store(true, std::sync::atomic::Ordering::Release);
-                                        }
-                                    }
-                                    Ok((result, pending))
-                                })();
-                                if res.is_err() {
-                                    error_stop.store(true, std::sync::atomic::Ordering::Release);
-                                }
-                                mine.push((index, res));
-                            }
-                            mine
-                        })
-                    })
-                    .collect();
-                handles
-                    .into_iter()
-                    .map(|h| h.join().expect("worker panicked"))
-                    .collect()
+            let done = super::runner::pool_until(todo.len(), workers, &stop_flag, |pos| {
+                let index = todo[pos];
+                if let Some(cached) = checkpoint
+                    .map(|phase| phase.get::<JobResult>(index))
+                    .transpose()?
+                    .flatten()
+                    .filter(|r| !r.unable)
+                {
+                    if !cached.unconfirmed_timeout
+                        && let Some(phase) = checkpoint
+                    {
+                        phase.mark_reused();
+                    }
+                    progress.complete_cached(cached.progress_outcome());
+                    if should_stop_on(index, &cached) {
+                        stop_flag.store(true, std::sync::atomic::Ordering::Release);
+                    }
+                    return Ok((cached, false));
+                }
+                let mut result = self.run_job(&jobs[index], sharing)?;
+                if sharing > 1 && result.timed_out {
+                    result.first_pass_timeout = true;
+                    result.unconfirmed_timeout = true;
+                }
+                let pending = result.unconfirmed_timeout && self.serial_timeout_rechecks;
+                if !pending {
+                    if !result.unable
+                        && let Some(phase) = checkpoint
+                    {
+                        phase.record(index, &result)?;
+                    }
+                    progress.complete(result.progress_outcome());
+                    if should_stop_on(index, &result) {
+                        stop_flag.store(true, std::sync::atomic::Ordering::Release);
+                    }
+                }
+                Ok((result, pending))
             });
-            let mut ordered: Vec<ResumableOutcome> = done.into_iter().flatten().collect();
+            let mut ordered: Vec<ResumableOutcome> = done
+                .into_iter()
+                .map(|(pos, outcome)| (todo[pos], outcome))
+                .collect();
             ordered.sort_by_key(|(idx, _)| *idx);
             let mut completed = Vec::new();
             for (index, item) in ordered {
