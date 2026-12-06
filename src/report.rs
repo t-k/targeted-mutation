@@ -3815,13 +3815,11 @@ pub fn render_text(report: &Report, show_unreached: bool) -> String {
         }
         for differs in &audit.source_disagreements {
             out.push_str(&format!(
-                "  {}:{}:{}  {}: {} as a probe, {} built\n",
+                "  {}:{}:{}  {}\n",
                 sanitize_inline(&differs.at.file),
                 differs.at.line,
                 differs.at.column,
-                sanitize_inline(&differs.mutant),
-                sanitize_inline(&differs.as_probe),
-                sanitize_inline(&differs.built)
+                sanitize_inline(&source_disagreement_phrase(differs))
             ));
         }
         if audit.trace_rerun_incomplete {
@@ -3896,38 +3894,8 @@ pub fn render_text(report: &Report, show_unreached: bool) -> String {
             out.push('\n');
         }
     }
-    if report.survivor_breakdown.unreported() > 0 {
-        let breakdown = &report.survivor_breakdown;
-        let mut parts = vec![];
-        if breakdown.redundant_constant > 0 {
-            parts.push(format!(
-                "{} redundant constant",
-                breakdown.redundant_constant
-            ));
-        }
-        if breakdown.preexisting_unchanged > 0 {
-            parts.push(format!(
-                "{} preexisting in unchanged code",
-                breakdown.preexisting_unchanged
-            ));
-        }
-        if breakdown.unchanged_not_compared > 0 {
-            parts.push(format!(
-                "{} in unchanged code (earlier tests could not be evaluated)",
-                breakdown.unchanged_not_compared
-            ));
-        }
-        if breakdown.unconfirmed_gap > 0 {
-            parts.push(format!(
-                "{} from unconfirmed gaps",
-                breakdown.unconfirmed_gap
-            ));
-        }
-        out.push_str(&format!(
-            "({} surviving mutants not reported as findings: {})\n",
-            breakdown.unreported(),
-            parts.join(", ")
-        ));
+    if let Some(note) = unreported_survivors_note(&report.survivor_breakdown) {
+        out.push_str(&format!("({note})\n"));
     }
     if report.suppressed > 0
         && let Some(baseline) = &report.baseline
@@ -3992,6 +3960,43 @@ pub fn render_text(report: &Report, show_unreached: bool) -> String {
         out.push_str("(--show-unreached lists the code no test executes)\n");
     }
     sanitize_terminal(&out)
+}
+
+/// What a source rebuild audit found at one place, in the words every format uses.
+fn source_disagreement_phrase(differs: &SourceDisagreement) -> String {
+    format!(
+        "{}: {} as a probe, {} built",
+        differs.mutant, differs.as_probe, differs.built
+    )
+}
+
+/// The surviving mutants that are neither findings nor suppressed, by why, in the
+/// words every format uses; `None` when there are none.
+fn unreported_survivors_note(breakdown: &SurvivorBreakdown) -> Option<String> {
+    if breakdown.unreported() == 0 {
+        return None;
+    }
+    let parts: Vec<String> = [
+        (breakdown.redundant_constant, "redundant constant"),
+        (
+            breakdown.preexisting_unchanged,
+            "preexisting in unchanged code",
+        ),
+        (
+            breakdown.unchanged_not_compared,
+            "in unchanged code (earlier tests could not be evaluated)",
+        ),
+        (breakdown.unconfirmed_gap, "from unconfirmed gaps"),
+    ]
+    .into_iter()
+    .filter(|&(count, _)| count > 0)
+    .map(|(count, why)| format!("{count} {why}"))
+    .collect();
+    Some(format!(
+        "{} surviving mutants not reported as findings: {}",
+        breakdown.unreported(),
+        parts.join(", ")
+    ))
 }
 
 fn scoped_breakdown(report: &Report, wc: &WeakenedChecks) -> (usize, usize, usize, usize) {
@@ -4400,7 +4405,15 @@ fn render_markdown_impl(report: &Report, show_unreached: bool, compact: bool) ->
         ));
     }
     if report.suppressed > 0 {
-        out.push_str(&format!("- **Suppressed**: {}\n", report.suppressed));
+        let baseline = report
+            .baseline
+            .as_ref()
+            .map(|path| format!(" (baseline {})", md_code(&path.display().to_string())))
+            .unwrap_or_default();
+        out.push_str(&format!(
+            "- **Suppressed**: {}{baseline}\n",
+            report.suppressed
+        ));
     }
     if report.checkpoint_reused > 0 {
         out.push_str(&format!(
@@ -4556,6 +4569,10 @@ fn render_markdown_impl(report: &Report, show_unreached: bool, compact: bool) ->
             out.push_str(&format!(", {} could not be judged", audit.not_audited));
         }
         out.push('\n');
+        for at in &audit.disagreements {
+            let loc = format!("{}:{}:{}", at.file, at.line, at.column);
+            out.push_str(&format!("  - {} — {}\n", md_code(&loc), md_code(&at.code)));
+        }
         if audit.rebuilt > 0 {
             out.push_str(&format!(
                 "- Source rebuild audit: {} chosen, {} compared, {} disagreement(s), {} not compared\n",
@@ -4563,6 +4580,17 @@ fn render_markdown_impl(report: &Report, show_unreached: bool, compact: bool) ->
                 audit.compared,
                 audit.source_disagreements.len(),
                 audit.not_compared
+            ));
+        }
+        for differs in &audit.source_disagreements {
+            let loc = format!(
+                "{}:{}:{}",
+                differs.at.file, differs.at.line, differs.at.column
+            );
+            out.push_str(&format!(
+                "  - {} — {}\n",
+                md_code(&loc),
+                md_text(&source_disagreement_phrase(differs))
             ));
         }
         if audit.trace_rerun_incomplete {
@@ -4614,6 +4642,9 @@ fn render_markdown_impl(report: &Report, show_unreached: bool, compact: bool) ->
     }
     if !report.skipped.is_empty() {
         notes.push(format!("{} skipped entries", report.skipped.len()));
+    }
+    if let Some(note) = unreported_survivors_note(&report.survivor_breakdown) {
+        notes.push(md_text(&note));
     }
     if !report.unassessed_test_changes.is_empty() {
         notes.push(format!(
@@ -7320,6 +7351,70 @@ fn g(s: &str) -> Option<&str> {
             results[0]["locations"][0]["physicalLocation"]["artifactLocation"]["uri"],
             "src/lib.rs"
         );
+    }
+
+    #[test]
+    fn markdown_lists_the_audit_disagreements_and_unreported_survivors_text_does() {
+        let at = |line: usize, code: &str| Location {
+            file: "src/lib.rs".into(),
+            line,
+            column: 9,
+            code: code.into(),
+            ..Location::default()
+        };
+        let report = Report {
+            package: "demo".into(),
+            mutants_run: 9,
+            mutants_killed: 4,
+            mutants_survived: 5,
+            survivor_breakdown: SurvivorBreakdown {
+                redundant_constant: 2,
+                preexisting_unchanged: 1,
+                unchanged_not_compared: 1,
+                unconfirmed_gap: 1,
+                ..SurvivorBreakdown::default()
+            },
+            suppressed: 1,
+            baseline: Some(PathBuf::from("tmt-baseline.json")),
+            audit: Some(Audit {
+                survivors: 4,
+                sampled: 2,
+                disagreements: vec![at(12, "x > 0")],
+                rebuilt: 1,
+                compared: 1,
+                source_disagreements: vec![SourceDisagreement {
+                    at: at(30, "a + b"),
+                    mutant: "`a - b`".into(),
+                    as_probe: "passes".into(),
+                    built: "fails".into(),
+                }],
+                ..Audit::default()
+            }),
+            ..Report::default()
+        };
+        let text = render_text(&report, false);
+        let unreported = "5 surviving mutants not reported as findings: 2 redundant constant, 1 preexisting in unchanged code, 1 in unchanged code (earlier tests could not be evaluated), 1 from unconfirmed gaps";
+        assert!(text.contains(&format!("({unreported})\n")), "{text}");
+        assert!(text.contains("  src/lib.rs:12:9  x > 0\n"), "{text}");
+        assert!(
+            text.contains("  src/lib.rs:30:9  `a - b`: passes as a probe, fails built\n"),
+            "{text}"
+        );
+        for md in [
+            render_markdown(&report, false),
+            render_markdown_summary(&report, false),
+        ] {
+            assert!(md.contains(&format!("- {unreported}\n")), "{md}");
+            assert!(md.contains("  - `src/lib.rs:12:9` — `x > 0`\n"), "{md}");
+            assert!(
+                md.contains("  - `src/lib.rs:30:9` — `a - b`: passes as a probe, fails built\n"),
+                "{md}"
+            );
+            assert!(
+                md.contains("- **Suppressed**: 1 (baseline `tmt-baseline.json`)\n"),
+                "{md}"
+            );
+        }
     }
 
     #[test]
