@@ -685,3 +685,34 @@ fn a_report_or_stubs_that_would_overwrite_a_baseline_are_refused_before_the_run(
     }
     let _ = fs::remove_dir_all(&dir);
 }
+
+/// A run that fails writes no todo stubs and says why, on every output path: "no
+/// findings" would claim a result the run does not have.
+#[test]
+fn a_failed_run_skips_the_todo_stubs_and_says_why_on_every_output_path() {
+    for args in [
+        &[][..],
+        &["--format", "json"][..],
+        &["--format", "jsonl"][..],
+        &["--workspace"][..],
+        &["--workspace", "--format", "jsonl"][..],
+    ] {
+        // No manifest: the run fails before it has a report.
+        let dir = scratch("failed-todos");
+        let mut all = vec![".", "--quiet", "--emit-todos", "todo.rs"];
+        all.extend_from_slice(args);
+        let out = tmt_in(&dir, &all);
+        let stderr = text(&out.stderr);
+        assert_eq!(out.status.code(), Some(1), "{args:?}: stderr: {stderr}");
+        assert!(
+            stderr.contains("tmt: the run failed; skipped writing todo.rs"),
+            "{args:?}: stderr: {stderr}"
+        );
+        assert!(
+            !stderr.contains("no findings"),
+            "{args:?}: stderr: {stderr}"
+        );
+        assert!(!dir.join("todo.rs").exists(), "{args:?}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

@@ -961,6 +961,106 @@ fn exit_interrupted(checkpoint: bool) -> ExitCode {
     ExitCode::from(targeted_mutation::interrupt::exit_code())
 }
 
+/// What became of a run once its report has been written, or could not be: the facts
+/// every output path (single package, workspace, JSONL) hands to [`finish_run`], so
+/// that the exit code, the resume hint and `--emit-todos` do not depend on the path.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Ending {
+    /// A signal stopped the run.
+    interrupted: bool,
+    /// The run, or a member of it, failed.
+    failed: bool,
+    /// The report could not be written to stdout or to `--json-out`.
+    write_failed: bool,
+    /// The exit code the reports give when none of the above applies.
+    code: u8,
+    /// A checkpoint was in use: the base settings', or any member's.
+    checkpoint: bool,
+}
+
+/// What becomes of `--emit-todos`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Todos {
+    NotRequested,
+    Write,
+    /// Not written, and said so: a stub file of part of the findings would also make
+    /// the same command refuse to start next time (the file is never overwritten).
+    SkipInterrupted,
+    SkipFailed,
+}
+
+/// How the process ends.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Exit {
+    /// The code of the signal (129, 130, 131 or 143), with the resume hint if a
+    /// checkpoint was in use.
+    Interrupted {
+        resume_hint: bool,
+    },
+    Code(u8),
+}
+
+/// The order of the README: interrupted > 1 (error, a report that could not be
+/// written included) > the code of the reports.
+fn decide(ending: Ending, emit_todos: bool) -> (Exit, Todos) {
+    let broken = ending.failed || ending.write_failed;
+    let exit = if ending.interrupted {
+        Exit::Interrupted {
+            resume_hint: ending.checkpoint,
+        }
+    } else if broken {
+        Exit::Code(1)
+    } else {
+        Exit::Code(ending.code)
+    };
+    let todos = if !emit_todos {
+        Todos::NotRequested
+    } else if ending.interrupted {
+        Todos::SkipInterrupted
+    } else if broken {
+        Todos::SkipFailed
+    } else {
+        Todos::Write
+    };
+    (exit, todos)
+}
+
+/// Ends the run: writes `--emit-todos` if it is to be written, says why if it is not,
+/// and gives the exit code.
+fn finish_run(
+    ending: Ending,
+    emit_todos: Option<&std::path::Path>,
+    reports: &[report::Report],
+) -> ExitCode {
+    let (exit, todos) = decide(ending, emit_todos.is_some());
+    let skipped = |why: &str| {
+        if let Some(path) = emit_todos {
+            eprintln!(
+                "tmt: {why}; skipped writing {}",
+                report::sanitize_inline(&path.display().to_string())
+            );
+        }
+    };
+    match todos {
+        Todos::NotRequested => {}
+        Todos::SkipInterrupted => skipped("the run was interrupted"),
+        Todos::SkipFailed => skipped("the run failed"),
+        Todos::Write => {
+            if let Err(err) = emit_todos_if_requested(emit_todos, reports) {
+                eprintln!(
+                    "tmt: error: {}",
+                    report::sanitize_terminal(&format!("{err:#}"))
+                );
+                return ExitCode::FAILURE;
+            }
+        }
+    }
+    match exit {
+        Exit::Interrupted { resume_hint } => exit_interrupted(resume_hint),
+        Exit::Code(code) => ExitCode::from(code),
+    }
+}
+
 fn emit_todos_if_requested(
     path: Option<&std::path::Path>,
     reports: &[report::Report],
@@ -1166,6 +1266,7 @@ fn main() -> ExitCode {
             cli.json_out.as_deref(),
             default_ignore_likely_equivalent,
             &member_ignore_likely_eq,
+            &checkpoint_used,
             per_package,
         );
     }
@@ -1176,46 +1277,69 @@ fn main() -> ExitCode {
                 if targeted_mutation::interrupt::is_interrupted()
                     || targeted_mutation::interrupt::is_interrupted_err(&err) =>
             {
-                let _ = show_workspace(
+                let shown = show_workspace(
                     vec![],
                     output_format,
                     show_unreached,
                     true,
-                    None,
                     cli.json_out.as_deref(),
                     default_ignore_likely_equivalent,
                     &member_ignore_likely_eq.borrow(),
                 );
-                return exit_interrupted(checkpoint_used.get());
+                return finish_run(
+                    Ending {
+                        interrupted: true,
+                        failed: false,
+                        write_failed: shown.write_failed,
+                        code: shown.code,
+                        checkpoint: checkpoint_used.get(),
+                    },
+                    cli.emit_todos.as_deref(),
+                    &[],
+                );
             }
             Err(err) => {
                 eprintln!(
                     "tmt: error: {}",
                     report::sanitize_terminal(&format!("{err:#}"))
                 );
-                return ExitCode::FAILURE;
+                return finish_run(
+                    Ending {
+                        interrupted: false,
+                        failed: true,
+                        write_failed: false,
+                        code: 1,
+                        checkpoint: checkpoint_used.get(),
+                    },
+                    cli.emit_todos.as_deref(),
+                    &[],
+                );
             }
         };
         let interrupted = targeted_mutation::interrupt::is_interrupted()
             || members
                 .iter()
                 .any(|(_, res)| res.as_ref().is_ok_and(|r| r.interrupted));
-        let code = show_workspace(
+        let shown = show_workspace(
             members,
             output_format,
             show_unreached,
             interrupted,
-            (!interrupted)
-                .then_some(cli.emit_todos.as_deref())
-                .flatten(),
             cli.json_out.as_deref(),
             default_ignore_likely_equivalent,
             &member_ignore_likely_eq.borrow(),
         );
-        if interrupted {
-            return exit_interrupted(checkpoint_used.get());
-        }
-        return code;
+        return finish_run(
+            Ending {
+                interrupted,
+                failed: shown.failed,
+                write_failed: shown.write_failed,
+                code: shown.code,
+                checkpoint: checkpoint_used.get(),
+            },
+            cli.emit_todos.as_deref(),
+            &shown.reports,
+        );
     }
     match driver::run(&options) {
         Ok(mut result) => {
@@ -1244,30 +1368,34 @@ fn main() -> ExitCode {
                     report::sanitize_terminal(&format!("{err:#}"))
                 );
             }
-            if shown.is_err() || json_written.is_err() {
-                return ExitCode::FAILURE;
-            }
-            if result.interrupted || targeted_mutation::interrupt::is_interrupted() {
-                exit_interrupted(options.checkpoint)
-            } else {
-                if let Err(err) = emit_todos_if_requested(
-                    cli.emit_todos.as_deref(),
-                    std::slice::from_ref(&result),
-                ) {
-                    eprintln!(
-                        "tmt: error: {}",
-                        report::sanitize_terminal(&format!("{err:#}"))
-                    );
-                    return ExitCode::FAILURE;
-                }
-                ExitCode::from(exit_code)
-            }
+            finish_run(
+                Ending {
+                    interrupted: result.interrupted
+                        || targeted_mutation::interrupt::is_interrupted(),
+                    failed: false,
+                    write_failed: shown.is_err() || json_written.is_err(),
+                    code: exit_code,
+                    checkpoint: checkpoint_used.get(),
+                },
+                cli.emit_todos.as_deref(),
+                std::slice::from_ref(&result),
+            )
         }
         Err(err)
             if targeted_mutation::interrupt::is_interrupted()
                 || targeted_mutation::interrupt::is_interrupted_err(&err) =>
         {
-            exit_interrupted(options.checkpoint)
+            finish_run(
+                Ending {
+                    interrupted: true,
+                    failed: false,
+                    write_failed: false,
+                    code: 1,
+                    checkpoint: checkpoint_used.get(),
+                },
+                cli.emit_todos.as_deref(),
+                &[],
+            )
         }
         Err(err) => {
             if let Some(baseline_err) = err.downcast_ref::<driver::BaselineError>() {
@@ -1303,7 +1431,17 @@ fn main() -> ExitCode {
                 "tmt: error: {}",
                 report::sanitize_terminal(&format!("{err:#}"))
             );
-            ExitCode::FAILURE
+            finish_run(
+                Ending {
+                    interrupted: false,
+                    failed: true,
+                    write_failed: false,
+                    code: 1,
+                    checkpoint: checkpoint_used.get(),
+                },
+                cli.emit_todos.as_deref(),
+                &[],
+            )
         }
     }
 }
@@ -1746,11 +1884,13 @@ fn stream_reports(
     json_out: Option<&std::path::Path>,
     default_ignore_likely_equivalent: bool,
     member_ignore_likely_eq: &std::cell::RefCell<std::collections::BTreeMap<String, bool>>,
+    checkpoint_used: &std::cell::Cell<bool>,
     options_for_package: impl FnMut(&str, &driver::Options) -> Result<driver::Options>,
 ) -> ExitCode {
     use std::io::Write as _;
     let mut stdout = std::io::stdout().lock();
     let mut status = (0, 0);
+    let mut member_failed = false;
     let mut collected = Vec::new();
     let mut collected_errors = Vec::new();
     let mut any_interrupted = false;
@@ -1786,6 +1926,7 @@ fn stream_reports(
                 {
                     return Err(targeted_mutation::interrupt::Interrupted.into());
                 }
+                member_failed = true;
                 // The record on stdout is for the program that reads it; with stdout
                 // redirected, a person looking at the job log has only stderr.
                 let message = report::sanitize_terminal(&format!("{err:#}"));
@@ -1838,9 +1979,10 @@ fn stream_reports(
             .as_ref()
             .err()
             .is_some_and(targeted_mutation::interrupt::is_interrupted_err);
-    let write_json = |is_interrupted: bool| -> std::result::Result<(), ExitCode> {
+    // Whether `--json-out` was written (or not asked for).
+    let write_json = |is_interrupted: bool| -> bool {
         let Some(json_path) = json_out else {
-            return Ok(());
+            return true;
         };
         let value = if workspace {
             workspace_json(&collected, &collected_errors, is_interrupted)
@@ -1863,35 +2005,36 @@ fn stream_reports(
                 "tmt: error: {}",
                 report::sanitize_terminal(&format!("{err:#}"))
             );
-            return Err(ExitCode::FAILURE);
+            return false;
         }
-        Ok(())
+        true
     };
-    if interrupted {
-        let _ = write_json(true);
-        return exit_interrupted(options.checkpoint);
-    }
-    if let Err(err) = result {
-        if !collected.is_empty() || !collected_errors.is_empty() {
-            let _ = write_json(false);
-        }
+    let json_written = if interrupted {
+        write_json(true)
+    } else if result.is_err() && collected.is_empty() && collected_errors.is_empty() {
+        true
+    } else {
+        write_json(false)
+    };
+    if let Err(err) = &result
+        && !interrupted
+    {
         eprintln!(
             "tmt: error: {}",
             report::sanitize_terminal(&format!("{err:#}"))
         );
-        return ExitCode::FAILURE;
     }
-    if let Err(code) = write_json(false) {
-        return code;
-    }
-    if let Err(err) = emit_todos_if_requested(emit_todos, &collected) {
-        eprintln!(
-            "tmt: error: {}",
-            report::sanitize_terminal(&format!("{err:#}"))
-        );
-        return ExitCode::FAILURE;
-    }
-    ExitCode::from(status.1)
+    finish_run(
+        Ending {
+            interrupted,
+            failed: member_failed || result.is_err(),
+            write_failed: !json_written,
+            code: status.1,
+            checkpoint: checkpoint_used.get(),
+        },
+        emit_todos,
+        &collected,
+    )
 }
 
 fn workspace_json(
@@ -1916,11 +2059,10 @@ fn show_workspace(
     format: OutputFormat,
     show_unreached: bool,
     interrupted: bool,
-    emit_todos: Option<&std::path::Path>,
     json_out: Option<&std::path::Path>,
     default_ignore_likely_equivalent: bool,
     member_ignore_likely_eq: &std::collections::BTreeMap<String, bool>,
-) -> ExitCode {
+) -> WorkspaceShown {
     use std::io::Write as _;
 
     let mut reports = vec![];
@@ -2033,16 +2175,6 @@ fn show_workspace(
             report::sanitize_terminal(&format!("{err:#}"))
         );
     }
-    if write_res.is_err() || json_written.is_err() {
-        return ExitCode::FAILURE;
-    }
-    if !interrupted && let Err(err) = emit_todos_if_requested(emit_todos, &reports) {
-        eprintln!(
-            "tmt: error: {}",
-            report::sanitize_terminal(&format!("{err:#}"))
-        );
-        return ExitCode::FAILURE;
-    }
     let exit_for = |report: &report::Report| {
         let ignore_le = member_ignore_likely_eq
             .get(&report.package)
@@ -2050,7 +2182,22 @@ fn show_workspace(
             .unwrap_or(default_ignore_likely_equivalent);
         report_exit(report, ignore_le)
     };
-    ExitCode::from(workspace_exit(has_errors, &reports, exit_for))
+    let code = workspace_exit(has_errors, &reports, exit_for);
+    WorkspaceShown {
+        write_failed: write_res.is_err() || json_written.is_err(),
+        failed: has_errors,
+        code,
+        reports,
+    }
+}
+
+/// What [`show_workspace`] did, for [`finish_run`].
+struct WorkspaceShown {
+    reports: Vec<report::Report>,
+    /// A member failed.
+    failed: bool,
+    write_failed: bool,
+    code: u8,
 }
 
 /// The exit code of a workspace run from its members' reports: a member that failed
@@ -2818,6 +2965,66 @@ mod tests {
             }
         }
         assert_eq!(rows, 51);
+    }
+
+    /// formal/pict/cli-finish.pict, with its seed rows: whatever the output path, the
+    /// exit code follows the README's order (interrupted > 1 > the reports' code), the
+    /// resume hint follows the checkpoint that was in use, and `--emit-todos` is
+    /// written only by a run that completed.
+    #[test]
+    fn cli_finish_pict_table() {
+        let table = include_str!("../tests/data/cli-finish.pict.tsv");
+        let mut lines = table.lines();
+        assert_eq!(
+            lines.next(),
+            Some("path\tinterrupted\twrite_failure\trun_failure\temit_todos\tcheckpoint\tgate")
+        );
+        let mut rows = 0;
+        for line in lines.filter(|line| !line.trim().is_empty()) {
+            rows += 1;
+            let cols: Vec<&str> = line.split('\t').collect();
+            let [
+                path,
+                interrupted,
+                write_failure,
+                run_failure,
+                emit_todos,
+                checkpoint,
+                gate,
+            ] = cols[..]
+            else {
+                panic!("row: {line}");
+            };
+            assert!(["single", "workspace", "jsonl"].contains(&path), "{line}");
+            let interrupted = interrupted == "yes";
+            let ending = Ending {
+                interrupted,
+                failed: run_failure != "none",
+                write_failed: write_failure != "none",
+                code: gate.parse().unwrap(),
+                checkpoint: checkpoint != "off",
+            };
+            let emit_todos = emit_todos == "set";
+            let (exit, todos) = decide(ending, emit_todos);
+            let broken = run_failure != "none" || write_failure != "none";
+            let expected_exit = if interrupted {
+                Exit::Interrupted {
+                    resume_hint: checkpoint != "off",
+                }
+            } else if broken {
+                Exit::Code(1)
+            } else {
+                Exit::Code(ending.code)
+            };
+            let expected_todos = match (emit_todos, interrupted, broken) {
+                (false, _, _) => Todos::NotRequested,
+                (true, true, _) => Todos::SkipInterrupted,
+                (true, false, true) => Todos::SkipFailed,
+                (true, false, false) => Todos::Write,
+            };
+            assert_eq!((exit, todos), (expected_exit, expected_todos), "{line}");
+        }
+        assert!(rows >= 27, "only {rows} rows");
     }
 
     /// formal/pict/output-overlap.pict, with its seed rows: two files a run uses at its
