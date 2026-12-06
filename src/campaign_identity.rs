@@ -255,6 +255,7 @@ impl Identity {
         let text = fs::read_to_string(path).ok()?;
         let (context, metadata) = text
             .lines()
+            .rev()
             .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
             .filter(|record| record["event"] == "campaign_started")
             .map(|record| {
@@ -263,7 +264,7 @@ impl Identity {
                     record["metadata"].clone(),
                 )
             })
-            .last()?;
+            .next()?;
         if context.as_deref() == Some(self.digest.as_str()) {
             return None;
         }

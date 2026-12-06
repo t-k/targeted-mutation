@@ -690,7 +690,7 @@ mod tests {
         // `src/a/b.rs`: the scope of one is not the scope of the other.
         let scope = Scope::parse_lines(&specs(&["src/a\\b.rs:3"])).unwrap();
         assert_eq!(scope.touches("src/a/b.rs", 3, 3), cfg!(windows));
-        assert_eq!(scope.covers_whole_file("src/a/b.rs"), false);
+        assert!(!scope.covers_whole_file("src/a/b.rs"));
         assert!(scope.touches("src/a\\b.rs", 3, 3));
         let mut added = Scope::default();
         added.add_whole_file("src/a\\b.rs");
