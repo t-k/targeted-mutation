@@ -2570,3 +2570,73 @@ fn a_mutant_whose_build_met_a_service_down_for_a_moment_is_evaluated() {
     );
     assert_ne!(run.status.code(), Some(3), "{report:#}\n{stderr}");
 }
+
+/// When the build that puts the tests as they are back fails (here cargo itself fails
+/// once the tests as they were have been built), the run does not end in an error that
+/// loses what was found: it reports what it has, counts the failed build, leaves the
+/// rest not evaluated and exits 3, without claiming to be interrupted.
+#[cfg(unix)]
+#[test]
+fn a_failed_build_putting_the_tests_back_still_gives_a_partial_report() {
+    let path = package("tests-put-back-failed-build");
+    write(
+        &path,
+        ".gitignore",
+        "target/\nCargo.lock\nwork/\nshim/\nseen\n",
+    );
+    let lib = |asserts: &str| {
+        format!(
+            "pub fn limit(n: u32) -> bool {{\n    n > 3\n}}\n\n#[cfg(test)]\nmod tests {{\n    #[test]\n    fn edge() {{\n        assert!(super::limit(4));\n{asserts}    }}\n}}\n"
+        )
+    };
+    write(
+        &path,
+        "src/lib.rs",
+        &lib("        assert!(!super::limit(3));\n"),
+    );
+    git_in(&path, &["init", "-q"]);
+    git_in(&path, &["add", "-A"]);
+    git_in(&path, &["commit", "-q", "-m", "base"]);
+    // The test is weakened since.
+    write(&path, "src/lib.rs", &lib(""));
+    // Once the tests as they were have been built, cargo fails.
+    let seen = path.join("seen");
+    let search = cargo_shim(
+        &path,
+        &format!(
+            "if grep -q 'limit(3)' src/lib.rs 2>/dev/null; then touch {seen:?}; elif [ -f {seen:?} ]; then echo 'error: failed to get a lock' >&2; exit 101; fi"
+        ),
+    );
+    let work = path.join("work");
+    let run = command(
+        &path,
+        &[
+            "--since",
+            "HEAD",
+            "--json",
+            "--work-dir",
+            work.to_str().unwrap(),
+        ],
+    )
+    .env("PATH", search)
+    .env("TMT_TEST_REAL_CARGO", env!("CARGO"))
+    .output()
+    .unwrap();
+    let stderr = String::from_utf8_lossy(&run.stderr);
+    assert!(
+        seen.exists(),
+        "the tests as they were were not built\n{stderr}"
+    );
+    assert!(
+        stderr.contains("not rebuilt once its tests were put back"),
+        "{stderr}"
+    );
+    let report: Value =
+        serde_json::from_slice(&run.stdout).unwrap_or_else(|err| panic!("{err}\n{stderr}"));
+    assert!(
+        report["failed_builds"].as_u64().unwrap_or(0) >= 1,
+        "{report:#}\n{stderr}"
+    );
+    assert_ne!(report["interrupted"], true, "{report:#}\n{stderr}");
+    assert_eq!(run.status.code(), Some(3), "{report:#}\n{stderr}");
+}

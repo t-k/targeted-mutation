@@ -3748,21 +3748,37 @@ fn run_package_inner(
         session.note(&note);
         Ok(Err(reason))
     };
+    // The build that put the tests as they are back failed: what follows runs no tests
+    // (the binaries are of the tests as they were, or gone) and is left not evaluated, as
+    // after an interruption, which `report.interrupted` stands for until the end of the
+    // run; the run is not reported interrupted (formal/tla/WeakenedPrecheck.tla).
+    let tests_not_put_back = std::cell::Cell::new(false);
     let restore_current_after_earlier = |earlier: &[(&SourceFile, String)],
                                          report_interrupted: &mut bool|
      -> Result<()> {
         write_current_sources(earlier)?;
         if !crate::interrupt::is_interrupted() {
             // The binaries of the tests as they are: what the next mutant runs.
+            let not_put_back = |why: &str, report_interrupted: &mut bool| {
+                failed_builds.set(failed_builds.get() + 1);
+                session.note(&format!(
+                    "the crate was not rebuilt once its tests were put back as they are; the rest of the run is not evaluated: {why}"
+                ));
+                tests_not_put_back.set(true);
+                *report_interrupted = true;
+                for bin in &session.binaries {
+                    if let Some(exe) = bin.runner.executable() {
+                        let _ = fs::remove_file(exe);
+                    }
+                }
+            };
             match build_changed(false) {
                 Ok((SourceBuild::Built, _)) => {}
-                Ok((SourceBuild::Failed(why), _)) => {
-                    bail!(
-                        "the crate was not rebuilt once its tests were put back as they are: {why}"
-                    );
-                }
+                Ok((SourceBuild::Failed(why), _)) => not_put_back(&why, report_interrupted),
+                // The code and tests as they are built before: what refuses them now is
+                // not the code.
                 Ok((SourceBuild::Refused, _)) => {
-                    bail!("the crate does not build once its tests are put back as they are");
+                    not_put_back("the compiler refused the code as it is", report_interrupted);
                 }
                 Err(err)
                     if crate::interrupt::is_interrupted()
@@ -6258,6 +6274,9 @@ fn run_package_inner(
         Err(err) => return Err(err),
     }
 
+    if tests_not_put_back.get() && !crate::interrupt::is_interrupted() {
+        report.interrupted = false;
+    }
     if crate::interrupt::is_interrupted() {
         report.interrupted = true;
     }

@@ -5,6 +5,15 @@ EXTENDS Naturals, FiniteSets
 \* binary preservation, interruption handling, build-count upper bound, and
 \* survivor accounting across all combinations of production diffs, flag settings,
 \* beyond candidate counts, and old-test baseline outcomes.
+\*
+\* The build that puts the tests as they are back may fail (it ran out of time, cargo
+\* reused the binary of the tests as they were twice, cargo itself failed). The run then
+\* reports what it found, counts the failed build, and leaves every later phase not
+\* evaluated, as after an interruption, without being an interrupted run (exit 3).
+\* `BailOnFailedRestore = TRUE` is 0.26.0 before the fix: the whole package's result
+\* was lost (`ReportAlwaysProduced` fails).
+
+CONSTANT BailOnFailedRestore
 
 VARIABLES
     hasProdChanges,     \* BOOLEAN: any production/manifest/deleted/renamed change from git top
@@ -25,15 +34,19 @@ VARIABLES
     beyondComparedSurv, \* 0..beyondCount: beyond survivors that also survived old tests
     beyondSkipped,      \* 0..beyondCount: unstarted beyond jobs skipped after failed precheck
     beyondNotEval,      \* 0..beyondCount: unstarted beyond jobs left unevaluated by interrupt
-    skipReason          \* "none" | "disabled" | "incompatible" | "prev_failed" | "prev_timeout"
+    skipReason,         \* "none" | "disabled" | "incompatible" | "prev_failed" | "prev_timeout"
+    restoreFailed,      \* BOOLEAN: the build putting the current tests back failed
+    later               \* "pending" | "run" | "not_evaluated" | "error": the phases after this one
 
 vars == <<
     hasProdChanges, weakenedEnabled, beyondCount, oldTestsOutcome,
     phase, builds, currentBinSync, savedExe, interrupted, scopedGap,
     beyondEvaluated, beyondKilled, beyondSurvived,
     beyondComparedKill, beyondComparedSurv, beyondSkipped, beyondNotEval,
-    skipReason
+    skipReason, restoreFailed, later
 >>
+
+extra == <<restoreFailed, later>>
 
 Init ==
     /\ hasProdChanges \in {FALSE, TRUE}
@@ -54,6 +67,8 @@ Init ==
     /\ beyondSkipped = 0
     /\ beyondNotEval = 0
     /\ skipReason = "none"
+    /\ restoreFailed = FALSE
+    /\ later = "pending"
 
 params == <<hasProdChanges, weakenedEnabled, beyondCount, oldTestsOutcome>>
 
@@ -63,17 +78,17 @@ RunScoped ==
     /\ IF ~weakenedEnabled THEN
            /\ phase' = "done"
            /\ skipReason' = IF beyondCount > 0 THEN "disabled" ELSE "none"
-           /\ UNCHANGED <<params, builds, currentBinSync, savedExe, interrupted, scopedGap,
+           /\ UNCHANGED <<extra, params, builds, currentBinSync, savedExe, interrupted, scopedGap,
                           beyondEvaluated, beyondKilled, beyondSurvived,
                           beyondComparedKill, beyondComparedSurv, beyondSkipped, beyondNotEval>>
        ELSE IF beyondCount = 0 THEN
            /\ phase' = "done"
-           /\ UNCHANGED <<params, builds, currentBinSync, savedExe, interrupted, scopedGap,
+           /\ UNCHANGED <<extra, params, builds, currentBinSync, savedExe, interrupted, scopedGap,
                           beyondEvaluated, beyondKilled, beyondSurvived,
                           beyondComparedKill, beyondComparedSurv, beyondSkipped, beyondNotEval, skipReason>>
        ELSE
            /\ phase' = "scoped_done"
-           /\ UNCHANGED <<params, builds, currentBinSync, savedExe, interrupted, scopedGap,
+           /\ UNCHANGED <<extra, params, builds, currentBinSync, savedExe, interrupted, scopedGap,
                           beyondEvaluated, beyondKilled, beyondSurvived,
                           beyondComparedKill, beyondComparedSurv, beyondSkipped, beyondNotEval, skipReason>>
 
@@ -82,7 +97,7 @@ InterruptBeforeBeyond ==
     /\ interrupted' = TRUE
     /\ beyondNotEval' = beyondCount - beyondEvaluated
     /\ phase' = "done"
-    /\ UNCHANGED <<params, builds, currentBinSync, savedExe, scopedGap,
+    /\ UNCHANGED <<extra, params, builds, currentBinSync, savedExe, scopedGap,
                    beyondEvaluated, beyondKilled, beyondSurvived,
                    beyondComparedKill, beyondComparedSurv, beyondSkipped, skipReason>>
 
@@ -94,7 +109,7 @@ StepBeyondBeforePrecheck_Kill ==
     /\ beyondEvaluated' = beyondEvaluated + 1
     /\ beyondKilled' = beyondKilled + 1
     /\ phase' = IF beyondEvaluated + 1 = beyondCount THEN "done" ELSE "scoped_done"
-    /\ UNCHANGED <<params, builds, currentBinSync, savedExe, interrupted, scopedGap,
+    /\ UNCHANGED <<extra, params, builds, currentBinSync, savedExe, interrupted, scopedGap,
                    beyondSurvived, beyondComparedKill, beyondComparedSurv,
                    beyondSkipped, beyondNotEval, skipReason>>
 
@@ -105,7 +120,7 @@ StepBeyondBeforePrecheck_Survive ==
     /\ beyondEvaluated' = beyondEvaluated + 1
     /\ beyondSurvived' = beyondSurvived + 1
     /\ phase' = "prechecking"
-    /\ UNCHANGED <<params, builds, currentBinSync, savedExe, interrupted, scopedGap,
+    /\ UNCHANGED <<extra, params, builds, currentBinSync, savedExe, interrupted, scopedGap,
                    beyondKilled, beyondComparedKill, beyondComparedSurv,
                    beyondSkipped, beyondNotEval, skipReason>>
 
@@ -131,7 +146,7 @@ RunPrecheck ==
            /\ phase' = "restoring"
            /\ skipReason' = "prev_timeout"
            /\ beyondSkipped' = beyondCount - beyondEvaluated
-    /\ UNCHANGED <<params, interrupted, scopedGap, beyondEvaluated, beyondKilled, beyondSurvived,
+    /\ UNCHANGED <<extra, params, interrupted, scopedGap, beyondEvaluated, beyondKilled, beyondSurvived,
                    beyondComparedKill, beyondComparedSurv, beyondNotEval>>
 
 InterruptBeforePrecheck ==
@@ -139,7 +154,7 @@ InterruptBeforePrecheck ==
     /\ interrupted' = TRUE
     /\ beyondNotEval' = beyondCount - beyondEvaluated
     /\ phase' = "done"
-    /\ UNCHANGED <<params, builds, currentBinSync, savedExe, scopedGap,
+    /\ UNCHANGED <<extra, params, builds, currentBinSync, savedExe, scopedGap,
                    beyondEvaluated, beyondKilled, beyondSurvived,
                    beyondComparedKill, beyondComparedSurv, beyondSkipped, skipReason>>
 
@@ -150,7 +165,7 @@ StepBeyondRest_Kill ==
     /\ beyondEvaluated' = beyondEvaluated + 1
     /\ beyondKilled' = beyondKilled + 1
     /\ phase' = IF beyondEvaluated + 1 = beyondCount THEN "comparing" ELSE "beyond_rest"
-    /\ UNCHANGED <<params, builds, currentBinSync, savedExe, interrupted, scopedGap,
+    /\ UNCHANGED <<extra, params, builds, currentBinSync, savedExe, interrupted, scopedGap,
                    beyondSurvived, beyondComparedKill, beyondComparedSurv,
                    beyondSkipped, beyondNotEval, skipReason>>
 
@@ -160,7 +175,7 @@ StepBeyondRest_Survive ==
     /\ beyondEvaluated' = beyondEvaluated + 1
     /\ beyondSurvived' = beyondSurvived + 1
     /\ phase' = IF beyondEvaluated + 1 = beyondCount THEN "comparing" ELSE "beyond_rest"
-    /\ UNCHANGED <<params, builds, currentBinSync, savedExe, interrupted, scopedGap,
+    /\ UNCHANGED <<extra, params, builds, currentBinSync, savedExe, interrupted, scopedGap,
                    beyondKilled, beyondComparedKill, beyondComparedSurv,
                    beyondSkipped, beyondNotEval, skipReason>>
 
@@ -169,7 +184,7 @@ InterruptDuringBeyondRest ==
     /\ interrupted' = TRUE
     /\ beyondNotEval' = beyondCount - beyondEvaluated
     /\ phase' = "done"
-    /\ UNCHANGED <<params, builds, currentBinSync, savedExe, scopedGap,
+    /\ UNCHANGED <<extra, params, builds, currentBinSync, savedExe, scopedGap,
                    beyondEvaluated, beyondKilled, beyondSurvived,
                    beyondComparedKill, beyondComparedSurv, beyondSkipped, skipReason>>
 
@@ -180,7 +195,7 @@ StepCompare_KilledByOld ==
     /\ beyondComparedKill' = beyondComparedKill + 1
     /\ phase' = IF beyondComparedKill + 1 + beyondComparedSurv = beyondSurvived
                 THEN "restoring" ELSE "comparing"
-    /\ UNCHANGED <<params, builds, currentBinSync, savedExe, interrupted, scopedGap,
+    /\ UNCHANGED <<extra, params, builds, currentBinSync, savedExe, interrupted, scopedGap,
                    beyondEvaluated, beyondKilled, beyondSurvived,
                    beyondComparedSurv, beyondSkipped, beyondNotEval, skipReason>>
 
@@ -190,7 +205,7 @@ StepCompare_SurvivedOld ==
     /\ beyondComparedSurv' = beyondComparedSurv + 1
     /\ phase' = IF beyondComparedKill + beyondComparedSurv + 1 = beyondSurvived
                 THEN "restoring" ELSE "comparing"
-    /\ UNCHANGED <<params, builds, currentBinSync, savedExe, interrupted, scopedGap,
+    /\ UNCHANGED <<extra, params, builds, currentBinSync, savedExe, interrupted, scopedGap,
                    beyondEvaluated, beyondKilled, beyondSurvived,
                    beyondComparedKill, beyondSkipped, beyondNotEval, skipReason>>
 
@@ -198,7 +213,7 @@ InterruptDuringCompare ==
     /\ phase = "comparing"
     /\ interrupted' = TRUE
     /\ phase' = "done"
-    /\ UNCHANGED <<params, builds, currentBinSync, savedExe, scopedGap,
+    /\ UNCHANGED <<extra, params, builds, currentBinSync, savedExe, scopedGap,
                    beyondEvaluated, beyondKilled, beyondSurvived,
                    beyondComparedKill, beyondComparedSurv, beyondSkipped, beyondNotEval, skipReason>>
 
@@ -208,20 +223,45 @@ RestoreCurrentBuild ==
     /\ builds' = builds + 1
     /\ currentBinSync' = TRUE
     /\ phase' = "done"
+    /\ UNCHANGED <<extra, params, savedExe, interrupted, scopedGap,
+                   beyondEvaluated, beyondKilled, beyondSurvived,
+                   beyondComparedKill, beyondComparedSurv, beyondSkipped, beyondNotEval, skipReason>>
+
+\* The restore build fails: the binaries are of the tests as they were, or removed.
+RestoreCurrentBuildFailed ==
+    /\ phase = "restoring"
+    /\ builds' = builds + 1
+    /\ currentBinSync' = FALSE
+    /\ restoreFailed' = TRUE
+    /\ phase' = "done"
+    /\ later' = IF BailOnFailedRestore THEN "error" ELSE later
     /\ UNCHANGED <<params, savedExe, interrupted, scopedGap,
                    beyondEvaluated, beyondKilled, beyondSurvived,
                    beyondComparedKill, beyondComparedSurv, beyondSkipped, beyondNotEval, skipReason>>
+
+\* What comes after: the audit, the effects, the source mutants and the witnesses run
+\* tests on the current binaries, unless the run was interrupted or the tests could not
+\* be put back; then they are left not evaluated.
+LaterPhases ==
+    /\ phase = "done"
+    /\ later = "pending"
+    /\ later' = IF interrupted \/ restoreFailed THEN "not_evaluated" ELSE "run"
+    /\ UNCHANGED <<params, phase, builds, currentBinSync, savedExe, interrupted, scopedGap,
+                   beyondEvaluated, beyondKilled, beyondSurvived,
+                   beyondComparedKill, beyondComparedSurv, beyondSkipped, beyondNotEval,
+                   skipReason, restoreFailed>>
 
 InterruptDuringRestore ==
     /\ phase = "restoring"
     /\ interrupted' = TRUE
     /\ phase' = "done"
-    /\ UNCHANGED <<params, builds, currentBinSync, savedExe, scopedGap,
+    /\ UNCHANGED <<extra, params, builds, currentBinSync, savedExe, scopedGap,
                    beyondEvaluated, beyondKilled, beyondSurvived,
                    beyondComparedKill, beyondComparedSurv, beyondSkipped, beyondNotEval, skipReason>>
 
 Stutter ==
     /\ phase = "done"
+    /\ later # "pending"
     /\ UNCHANGED vars
 
 Next ==
@@ -238,6 +278,8 @@ Next ==
     \/ StepCompare_SurvivedOld
     \/ InterruptDuringCompare
     \/ RestoreCurrentBuild
+    \/ RestoreCurrentBuildFailed
+    \/ LaterPhases
     \/ InterruptDuringRestore
     \/ Stutter
 
@@ -247,6 +289,7 @@ ReportedBeyondWeakened == beyondComparedKill
 
 ExitCode ==
     IF interrupted THEN 130
+    ELSE IF restoreFailed THEN 3
     ELSE IF skipReason \in {"prev_failed", "prev_timeout"} THEN 3
     ELSE IF scopedGap \/ ReportedBeyondWeakened > 0 THEN 2
     ELSE 0
@@ -284,7 +327,17 @@ PureTestFailureSoundness ==
 
 \* Non-interrupted completion always leaves currentBinSync = TRUE for downstream phases (effects/rebuild/witness).
 CurrentBinaryRestoredInvariant ==
-    (phase = "done" /\ ~interrupted) => currentBinSync
+    (phase = "done" /\ ~interrupted /\ ~restoreFailed) => currentBinSync
+
+\* Nothing after this phase runs tests on binaries that are not of the current tests.
+LaterPhasesRunOnCurrentBinaries ==
+    later = "run" => currentBinSync
+
+\* A failed restore build loses nothing found so far: the run reports, incomplete.
+ReportAlwaysProduced ==
+    /\ later # "error"
+    /\ (restoreFailed /\ later # "pending") =>
+           (later = "not_evaluated" /\ (interrupted \/ ExitCode = 3))
 
 \* When canary survivor (#1) hits failed/incompatible precheck, remaining beyond jobs are skipped.
 IncompatibleSavesWorkInvariant ==
