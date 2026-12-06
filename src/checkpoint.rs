@@ -49,6 +49,8 @@ enum Event {
 #[derive(Default)]
 struct State {
     campaign: Option<String>,
+    /// What the campaign started last was started with.
+    metadata: Value,
     epoch: usize,
     active: BTreeSet<String>,
     complete: bool,
@@ -116,8 +118,9 @@ impl State {
     fn apply(&mut self, event: Event) -> Result<()> {
         match event {
             Event::Format { .. } => bail!("duplicate checkpoint format record"),
-            Event::CampaignStarted { context, .. } => {
+            Event::CampaignStarted { context, metadata } => {
                 self.campaign = Some(context);
+                self.metadata = metadata;
                 self.epoch += 1;
                 self.active.clear();
                 self.complete = false;
@@ -205,6 +208,59 @@ impl State {
     }
 }
 
+impl State {
+    /// The records that replay to what a later run can use of this state: the phases of
+    /// the campaign started last, the ones it has not begun (yet) under a start of their
+    /// own before it. Phases of other campaigns are left out: a run resumes only phases
+    /// of the campaign it starts, and a phase begun in another campaign replaced them.
+    /// `None` before any campaign started.
+    fn compacted(&self) -> Option<Vec<Event>> {
+        let campaign = self.campaign.as_ref()?;
+        let started = || Event::CampaignStarted {
+            context: campaign.clone(),
+            metadata: self.metadata.clone(),
+        };
+        let (active, earlier): (Vec<_>, Vec<_>) = self
+            .phases
+            .iter()
+            .filter(|(_, phase)| &phase.campaign == campaign)
+            .partition(|(name, _)| self.active.contains(*name));
+        let mut events = vec![];
+        for (start, phases) in [(!earlier.is_empty(), earlier), (true, active)] {
+            if !start {
+                continue;
+            }
+            events.push(started());
+            for (name, phase) in phases {
+                events.push(Event::PhaseStarted {
+                    phase: name.clone(),
+                    context: phase.context.clone(),
+                    candidates: phase.keys.clone(),
+                });
+                for (candidate, outcome) in phase.outcomes.iter().enumerate() {
+                    if let Some(outcome) = outcome {
+                        events.push(Event::Outcome {
+                            phase: name.clone(),
+                            candidate,
+                            key: phase.keys[candidate].clone(),
+                            outcome: outcome.clone(),
+                        });
+                    }
+                }
+                if phase.complete {
+                    events.push(Event::PhaseCompleted {
+                        phase: name.clone(),
+                    });
+                }
+            }
+        }
+        if self.complete {
+            events.push(Event::CampaignCompleted);
+        }
+        Some(events)
+    }
+}
+
 struct Log {
     state: State,
     file: File,
@@ -242,8 +298,12 @@ pub(crate) struct Phase<'a> {
 }
 
 impl Checkpoint {
+    /// Opens the log at `path`, creating it if need be, and compacts it to what a later
+    /// run can use ([`State::compacted`]), so that it does not grow with every campaign.
     pub(crate) fn open(path: &Path) -> Result<Self> {
         let load = || -> Result<Self> {
+            // What a compaction cut short left: never the log itself.
+            let _ = fs::remove_file(staged_path(path));
             match fs::symlink_metadata(path) {
                 Ok(metadata) => check_file(&metadata)?,
                 // tmt:ignore whatever else keeps the path from being inspected keeps it from being opened below
@@ -261,6 +321,14 @@ impl Checkpoint {
             // tmt:ignore as above: differs from the first check only if the path is replaced while it is opened
             check_file(&fs::symlink_metadata(path)?)?;
             let state = recover(&file)?;
+            let (file, state) = match compact(path, &state, file.metadata()?.len())? {
+                Some(compacted) => {
+                    check_file(&compacted.metadata()?)?;
+                    let state = recover(&compacted)?;
+                    (compacted, state)
+                }
+                None => (file, state),
+            };
             Ok(Self {
                 log: Mutex::new(Log {
                     state,
@@ -414,6 +482,58 @@ impl Phase<'_> {
         })?;
         Ok(true)
     }
+}
+
+/// Where the compacted log is written before it replaces the log.
+fn staged_path(path: &Path) -> std::path::PathBuf {
+    let mut name = path.file_name().unwrap_or_default().to_os_string();
+    name.push(".compacting");
+    path.with_file_name(name)
+}
+
+/// Replaces the log at `path`, `length` bytes long and recovered into `state`, by the
+/// records [`State::compacted`] gives where they are shorter, and opens the new log:
+/// `None` where the log is left as it is. The compacted log is on disk under another
+/// name before it replaces the log by a rename, so a crash leaves one or the other whole.
+/// Compacting is best effort: where the new log cannot be written, the old one is kept.
+/// Once it has replaced the old one, the old handle writes to no log: failing to open the
+/// new one is an error.
+fn compact(path: &Path, state: &State, length: u64) -> Result<Option<File>> {
+    let Some(events) = state.compacted() else {
+        return Ok(None);
+    };
+    let mut records = HEADER.to_vec();
+    for event in events {
+        records.extend(serde_json::to_vec(&event)?);
+        records.push(b'\n');
+    }
+    if records.len() as u64 >= length {
+        return Ok(None);
+    }
+    let staged = staged_path(path);
+    let written = (|| -> std::io::Result<()> {
+        let mut file = File::options().write(true).create_new(true).open(&staged)?;
+        file.write_all(&records)?;
+        // tmt:ignore durability across a power loss, which a test cannot observe
+        file.sync_all()?;
+        fs::rename(&staged, path)
+    })();
+    // tmt:ignore a disk that refuses the compacted log, which a test cannot provoke
+    if written.is_err() {
+        let _ = fs::remove_file(&staged);
+        return Ok(None);
+    }
+    let directory = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    crate::baseline::sync_directory(directory);
+    let file = File::options()
+        .read(true)
+        .write(true)
+        .open(path)
+        .context("reopening the compacted checkpoint")?;
+    Ok(Some(file))
 }
 
 fn check_file(metadata: &fs::Metadata) -> Result<()> {
@@ -898,5 +1018,207 @@ mod tests {
         phase.record(1, &2u8).unwrap();
         assert!(phase.finish_if_complete().unwrap());
         assert!(log.finish_if_complete().unwrap());
+    }
+
+    /// What a later run can see of a recovered log: the campaign started last, whether it
+    /// completed, its active phases, and the phases recorded for it.
+    #[allow(clippy::type_complexity)]
+    fn seen(
+        state: &State,
+    ) -> (
+        Option<String>,
+        bool,
+        BTreeSet<String>,
+        BTreeMap<String, (String, Vec<String>, Vec<Option<Value>>, bool)>,
+    ) {
+        let phases = state
+            .phases
+            .iter()
+            .filter(|(_, phase)| Some(&phase.campaign) == state.campaign.as_ref())
+            .map(|(name, phase)| {
+                (
+                    name.clone(),
+                    (
+                        phase.context.clone(),
+                        phase.keys.clone(),
+                        phase.outcomes.clone(),
+                        phase.complete,
+                    ),
+                )
+            })
+            .collect();
+        (
+            state.campaign.clone(),
+            state.complete,
+            state.active.clone(),
+            phases,
+        )
+    }
+
+    fn replay(bytes: &[u8]) -> State {
+        let dir = Scratch::new();
+        let copy = dir.0.join("copy.jsonl");
+        fs::write(&copy, bytes).unwrap();
+        recover(&File::options().read(true).write(true).open(&copy).unwrap()).unwrap()
+    }
+
+    /// One run: the campaign it starts, the phases it begins with how many of their
+    /// three candidates it records, and whether it completes the campaign if it can.
+    type Run = (&'static str, &'static [(&'static str, usize)], bool);
+
+    fn play(path: &Path, runs: &[Run]) {
+        for &(campaign, phases, finish) in runs {
+            let log = Checkpoint::open(path).unwrap();
+            log.start(campaign, json!({"campaign": campaign})).unwrap();
+            for &(name, recorded) in phases {
+                let phase = log.begin(name, "ctx", keys(&["a", "b", "c"])).unwrap();
+                for index in 0..recorded {
+                    if phase.get::<usize>(index).unwrap().is_none() {
+                        phase.record(index, &index).unwrap();
+                    }
+                }
+                phase.finish_if_complete().unwrap();
+            }
+            if finish {
+                log.finish_if_complete().unwrap();
+            }
+        }
+    }
+
+    /// Histories of every kind the log can have: phases of earlier campaigns, a campaign
+    /// started twice, phases completed and not, a completed campaign.
+    const HISTORIES: &[(&str, &[Run])] = &[
+        (
+            "one campaign",
+            &[("one", &[("probe", 3), ("source", 1)], false)],
+        ),
+        (
+            "an earlier campaign",
+            &[
+                ("one", &[("probe", 3), ("source", 2), ("witness", 1)], true),
+                ("two", &[("probe", 1)], false),
+            ],
+        ),
+        (
+            "the same campaign twice",
+            &[
+                ("one", &[("probe", 3), ("source", 1)], false),
+                ("one", &[("probe", 3)], false),
+            ],
+        ),
+        (
+            "back to an earlier campaign",
+            &[
+                ("one", &[("probe", 2), ("source", 2)], false),
+                ("two", &[("probe", 3)], true),
+                ("one", &[("source", 3)], true),
+            ],
+        ),
+        (
+            "a completed campaign",
+            &[("one", &[("probe", 3), ("source", 3)], true)],
+        ),
+    ];
+
+    /// Opening a log keeps what a later run can use, the records of the campaign started
+    /// last, and nothing of the campaigns before it.
+    #[test]
+    fn opening_a_checkpoint_compacts_it_to_the_campaign_started_last() {
+        for torn in [false, true] {
+            let dir = Scratch::new();
+            for &(name, history) in HISTORIES {
+                let path = dir.path();
+                let _ = fs::remove_file(&path);
+                play(&path, history);
+                if torn {
+                    fs::OpenOptions::new()
+                        .append(true)
+                        .open(&path)
+                        .unwrap()
+                        .write_all(br#"{"event":"outc"#)
+                        .unwrap();
+                }
+                let before = fs::read(&path).unwrap();
+                let expected = seen(&replay(&before));
+                let log = Checkpoint::open(&path).unwrap();
+                assert_eq!(seen(&log.log.lock().unwrap().state), expected, "{name}");
+                drop(log);
+                let after = fs::read(&path).unwrap();
+                assert!(after.len() <= before.len(), "{name}");
+                assert_eq!(seen(&replay(&after)), expected, "{name}");
+                // Nothing of another campaign is left.
+                let current = expected.0.clone().unwrap();
+                for event in events(&path) {
+                    if event["event"] == "campaign_started" {
+                        assert_eq!(event["context"], current.as_str(), "{name}");
+                        assert_eq!(event["metadata"], json!({"campaign": current}), "{name}");
+                    }
+                }
+                // A log that is compact already is left alone, not written anew.
+                #[cfg(unix)]
+                let inode = |path: &Path| {
+                    use std::os::unix::fs::MetadataExt as _;
+                    fs::metadata(path).unwrap().ino()
+                };
+                #[cfg(unix)]
+                let before_reopen = inode(&path);
+                Checkpoint::open(&path).unwrap();
+                assert_eq!(fs::read(&path).unwrap(), after, "{name}");
+                #[cfg(unix)]
+                assert_eq!(inode(&path), before_reopen, "{name}");
+                let left: Vec<_> = fs::read_dir(&dir.0)
+                    .unwrap()
+                    .map(|entry| entry.unwrap().file_name())
+                    .filter(|file| file != "checkpoint.jsonl")
+                    .collect();
+                assert!(left.is_empty(), "{name}: {left:?}");
+            }
+        }
+    }
+
+    /// Runs that change the campaign each time do not make the log grow.
+    #[test]
+    fn a_checkpoint_does_not_grow_with_the_campaigns_it_has_seen() {
+        let dir = Scratch::new();
+        let path = dir.path();
+        let mut sizes = vec![];
+        for round in 0..8 {
+            let log = Checkpoint::open(&path).unwrap();
+            sizes.push(fs::metadata(&path).unwrap().len());
+            let campaign = format!("campaign-{round}");
+            log.start(&campaign, Value::Null).unwrap();
+            let phase = log.begin("probe", "ctx", keys(&["a", "b"])).unwrap();
+            phase.record(0, &round).unwrap();
+            phase.record(1, &round).unwrap();
+            phase.finish().unwrap();
+            log.finish().unwrap();
+        }
+        assert!(sizes[2..].iter().all(|size| *size == sizes[2]), "{sizes:?}");
+    }
+
+    /// A crash while the compacted log is staged leaves the log as it was; the staged
+    /// file left behind is removed by the next open, which compacts again.
+    #[test]
+    fn a_compaction_cut_short_leaves_the_log_and_its_leftover_is_removed() {
+        let dir = Scratch::new();
+        let path = dir.path();
+        {
+            let log = Checkpoint::open(&path).unwrap();
+            log.start("one", Value::Null).unwrap();
+            let phase = log.begin("probe", "ctx", keys(&["a"])).unwrap();
+            phase.record(0, &1).unwrap();
+            log.start("two", Value::Null).unwrap();
+            let phase = log.begin("probe", "ctx", keys(&["a", "b"])).unwrap();
+            phase.record(1, &2).unwrap();
+        }
+        let staged = dir.0.join("checkpoint.jsonl.compacting");
+        fs::write(&staged, br#"{"event":"format","ver"#).unwrap();
+        let log = Checkpoint::open(&path).unwrap();
+        assert!(!staged.exists());
+        log.start("two", Value::Null).unwrap();
+        let phase = log.begin("probe", "ctx", keys(&["a", "b"])).unwrap();
+        assert_eq!(phase.reused(), 1);
+        assert_eq!(phase.get::<u8>(1).unwrap(), Some(2));
+        assert!(!fs::read_to_string(&path).unwrap().contains("\"one\""));
     }
 }

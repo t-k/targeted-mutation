@@ -1,16 +1,25 @@
 -------------------------- MODULE CampaignCheckpoint --------------------------
 EXTENDS FiniteSets, Sequences
 
-CONSTANTS Phases, Jobs, Contexts, Absent
+CONSTANTS Phases, Jobs, Campaigns, Inventories, Absent
 
-(* A context represents the campaign, phase, and ordered candidate identities.
+(* A context represents the campaign and the phase's ordered candidate identities.
    The persistent history holds only the most recent inventory per phase.
-   The tail models one serialized write that can tear before it commits. *)
+   The tail models one serialized write that can tear before it commits.
+   `last` is the campaign the log started last. Opening the log compacts it: the
+   records of the phases of the last campaign are written to a staged file, which
+   replaces the log by a rename; a crash before the rename leaves the log as it was
+   and the staged file is discarded. *)
 VARIABLES identities, committed, tail, running, active, done,
-          before, reused, exact, complete
+          before, reused, exact, complete, last, staged
 
 vars == <<identities, committed, tail, running, active, done,
-          before, reused, exact, complete>>
+          before, reused, exact, complete, last, staged>>
+
+Contexts == Campaigns \X Inventories
+NoStage == [none |-> TRUE]
+\* The phases recorded for the campaign that started last.
+Current(p) == identities[p] # Absent /\ last # Absent /\ identities[p][1] = last
 
 Empty == [p \in Phases |-> {}]
 NoTail == <<>>
@@ -26,10 +35,14 @@ Init ==
     /\ reused = Empty
     /\ exact = {}
     /\ complete = FALSE
+    /\ last = Absent
+    /\ staged = NoStage
 
-Start ==
+Start(c) ==
     /\ ~running
     /\ tail = NoTail
+    /\ staged = NoStage
+    /\ last' = c
     /\ running' = TRUE
     /\ active' = {}
     /\ done' = {}
@@ -37,11 +50,12 @@ Start ==
     /\ reused' = Empty
     /\ exact' = {}
     /\ complete' = FALSE
-    /\ UNCHANGED <<identities, committed, tail>>
+    /\ UNCHANGED <<identities, committed, tail, staged>>
 
 Begin(p, ctx) ==
     /\ running
     /\ tail = NoTail
+    /\ ctx[1] = last
     /\ p \notin active
     /\ active' = active \cup {p}
     /\ before' = [before EXCEPT ![p] = committed[p]]
@@ -52,7 +66,7 @@ Begin(p, ctx) ==
           ELSE /\ committed' = [committed EXCEPT ![p] = {}]
                /\ UNCHANGED <<exact, reused>>
     /\ identities' = [identities EXCEPT ![p] = ctx]
-    /\ UNCHANGED <<tail, running, done, complete>>
+    /\ UNCHANGED <<tail, running, done, complete, last, staged>>
 
 Write(p, j) ==
     /\ running
@@ -61,7 +75,7 @@ Write(p, j) ==
     /\ j \notin committed[p]
     /\ tail' = <<p, j>>
     /\ UNCHANGED <<identities, committed, running, active, done,
-                  before, reused, exact, complete>>
+                  before, reused, exact, complete, last, staged>>
 
 Commit ==
     /\ running
@@ -71,7 +85,7 @@ Commit ==
        IN committed' = [committed EXCEPT ![p] = @ \cup {j}]
     /\ tail' = NoTail
     /\ UNCHANGED <<identities, running, active, done,
-                  before, reused, exact, complete>>
+                  before, reused, exact, complete, last, staged>>
 
 Crash ==
     /\ running
@@ -81,14 +95,40 @@ Crash ==
     /\ before' = Empty
     /\ reused' = Empty
     /\ exact' = {}
-    /\ UNCHANGED <<identities, committed, tail, complete>>
+    /\ UNCHANGED <<identities, committed, tail, complete, last, staged>>
 
 Recover ==
     /\ ~running
     /\ tail # NoTail
     /\ tail' = NoTail
     /\ UNCHANGED <<identities, committed, running, active, done,
-                  before, reused, exact, complete>>
+                  before, reused, exact, complete, last, staged>>
+
+\* Opening the log: the records of the last campaign's phases are staged.
+CompactStage ==
+    /\ ~running
+    /\ tail = NoTail
+    /\ staged = NoStage
+    /\ last # Absent
+    /\ staged' = [ids |-> [p \in Phases |-> IF Current(p) THEN identities[p] ELSE Absent],
+                  jobs |-> [p \in Phases |-> IF Current(p) THEN committed[p] ELSE {}]]
+    /\ UNCHANGED <<identities, committed, tail, running, active, done,
+                  before, reused, exact, complete, last>>
+
+\* The staged file replaces the log (rename).
+CompactCommit ==
+    /\ staged # NoStage
+    /\ identities' = staged.ids
+    /\ committed' = staged.jobs
+    /\ staged' = NoStage
+    /\ UNCHANGED <<tail, running, active, done, before, reused, exact, complete, last>>
+
+\* A crash before the rename: the log is as it was, the staged file is discarded.
+CompactCrash ==
+    /\ staged # NoStage
+    /\ staged' = NoStage
+    /\ UNCHANGED <<identities, committed, tail, running, active, done,
+                  before, reused, exact, complete, last>>
 
 FinishPhase(p) ==
     /\ running
@@ -97,7 +137,7 @@ FinishPhase(p) ==
     /\ committed[p] = Jobs
     /\ done' = done \cup {p}
     /\ UNCHANGED <<identities, committed, tail, running, active,
-                  before, reused, exact, complete>>
+                  before, reused, exact, complete, last, staged>>
 
 FinishCampaign ==
     /\ running
@@ -105,7 +145,8 @@ FinishCampaign ==
     /\ active = done
     /\ running' = FALSE
     /\ complete' = TRUE
-    /\ UNCHANGED <<identities, committed, tail, active, done, before, reused, exact>>
+    /\ UNCHANGED <<identities, committed, tail, active, done, before, reused, exact,
+                  last, staged>>
 
 \* A run can finish without marking the campaign complete when some phase left
 \* unevaluated (`Unable`) candidates unrecorded so a later run retries them.
@@ -120,15 +161,18 @@ LeavePartial ==
     /\ reused' = Empty
     /\ exact' = {}
     /\ complete' = FALSE
-    /\ UNCHANGED <<identities, committed, tail>>
+    /\ UNCHANGED <<identities, committed, tail, last, staged>>
 
 Next ==
-    \/ Start
+    \/ \E c \in Campaigns : Start(c)
     \/ \E p \in Phases, ctx \in Contexts : Begin(p, ctx)
     \/ \E p \in Phases, j \in Jobs : Write(p, j)
     \/ Commit
     \/ Crash
     \/ Recover
+    \/ CompactStage
+    \/ CompactCommit
+    \/ CompactCrash
     \/ \E p \in Phases : FinishPhase(p)
     \/ FinishCampaign
     \/ LeavePartial
@@ -146,6 +190,7 @@ TypeOK ==
     /\ reused \in [Phases -> SUBSET Jobs]
     /\ exact \subseteq active
     /\ complete \in BOOLEAN
+    /\ last \in Campaigns \cup {Absent}
 
 ResumeOnlyExact ==
     \A p \in active :
@@ -158,5 +203,22 @@ TailIsPending ==
 CompletionSound ==
     /\ \A p \in done : committed[p] = Jobs
     /\ complete => ~running /\ active = done /\ tail = NoTail
+
+\* Compaction happens on open, before the run starts, and stages exactly the last
+\* campaign's records.
+StagedOnlyWhenIdle == staged # NoStage => ~running /\ tail = NoTail
+
+StagedKeepsCurrent ==
+    staged # NoStage =>
+        \A p \in Phases :
+            /\ Current(p) => staged.ids[p] = identities[p] /\ staged.jobs[p] = committed[p]
+            /\ ~Current(p) => staged.ids[p] = Absent /\ staged.jobs[p] = {}
+
+\* No step of compaction, whether it is committed or crashes, loses or changes a
+\* recorded outcome of the last campaign's phases.
+CompactionKeepsCurrent ==
+    [][staged # NoStage =>
+        \A p \in Phases :
+            Current(p) => identities'[p] = identities[p] /\ committed'[p] = committed[p]]_vars
 
 =============================================================================

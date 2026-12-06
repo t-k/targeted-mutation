@@ -1004,7 +1004,7 @@ fn write_scoped_unless(
 
 /// Makes a rename in `directory` durable. Best effort: the new file is in place already,
 /// and a filesystem that cannot sync a directory is no reason to fail the run.
-fn sync_directory(directory: &Path) {
+pub(crate) fn sync_directory(directory: &Path) {
     #[cfg(unix)]
     // tmt:ignore durability across a power loss, which a test cannot observe
     if let Ok(directory) = std::fs::File::open(directory) {
