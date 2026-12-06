@@ -2506,16 +2506,7 @@ fn a_read_only_workspace_is_instrumented_and_mutated_in_the_copy() {
 fn git_index_reads_a_repository_that_injected_configuration_declares_safe() {
     let path = package("git-index-injected-config");
     let git = |args: &[&str]| {
-        let mut command = Command::new("git");
-        for name in [
-            "GIT_DIR",
-            "GIT_WORK_TREE",
-            "GIT_INDEX_FILE",
-            "GIT_CONFIG_COUNT",
-        ] {
-            command.env_remove(name);
-        }
-        let output = command.current_dir(&path).args(args).output().unwrap();
+        let output = common::git_command(&path).args(args).output().unwrap();
         assert!(output.status.success(), "git {args:?}");
     };
     git(&["init", "-q"]);
