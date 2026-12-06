@@ -1,18 +1,20 @@
 //! Finds `a * b / c` on integer parameters: dividing first rounds earlier, which only
 //! inputs that are not multiples of `c` can tell.
 
-use std::collections::BTreeMap;
-
 use syn::spanned::Spanned;
 use syn::visit::Visit;
-use syn::{BinOp, Expr, FnArg, Item, ItemFn, Pat, Type};
+use syn::{BinOp, Expr, FnArg, Item, Pat, Type};
 
 use super::{Candidate, Edit, Scenario};
 
 /// The largest value of an integer type that a literal of it can be on every target.
 fn largest(ty: &Type) -> Option<u128> {
     let Type::Path(path) = ty else { return None };
-    let bits = match path.path.get_ident()?.to_string().as_str() {
+    largest_named(path.path.get_ident()?)
+}
+
+fn largest_named(ty: &syn::Ident) -> Option<u128> {
+    let bits = match ty.to_string().as_str() {
         "u8" => 8,
         "u16" | "usize" => 16,
         "u32" => 32,
@@ -32,39 +34,46 @@ fn largest(ty: &Type) -> Option<u128> {
     })
 }
 
+/// A factor of the product: the parameter it is, and the largest value of the type it has
+/// there (the parameter's own, or the one it is cast or converted to), where that type is
+/// a known integer type.
+#[derive(Clone, Copy)]
+struct Factor {
+    parameter: usize,
+    largest: Option<u128>,
+}
+
 /// The parameter an operand is: its name alone, in parentheses, cast (`x as u64`) or
 /// converted (`u64::from(x)`).
-fn parameter(expr: &Expr, names: &[&syn::Ident]) -> Option<usize> {
+fn factor(expr: &Expr, params: &[(&syn::Ident, u128)]) -> Option<Factor> {
     match expr {
         Expr::Path(_) => {
             let name = super::path_ident(expr)?;
-            names.iter().position(|known| *known == name)
+            let parameter = params.iter().position(|(known, _)| *known == name)?;
+            Some(Factor {
+                parameter,
+                largest: Some(params[parameter].1),
+            })
         }
-        Expr::Paren(inner) => parameter(&inner.expr, names),
-        Expr::Group(inner) => parameter(&inner.expr, names),
-        Expr::Cast(cast) => parameter(&cast.expr, names),
+        Expr::Paren(inner) => factor(&inner.expr, params),
+        Expr::Group(inner) => factor(&inner.expr, params),
+        Expr::Cast(cast) => Some(Factor {
+            largest: largest(&cast.ty),
+            ..factor(&cast.expr, params)?
+        }),
         Expr::Call(call) if call.args.len() == 1 => {
             let Expr::Path(function) = call.func.as_ref() else {
                 return None;
             };
             let segments = &function.path.segments;
-            (segments.len() == 2 && segments[1].ident == "from")
-                .then(|| parameter(&call.args[0], names))
-                .flatten()
+            if segments.len() != 2 || segments[1].ident != "from" {
+                return None;
+            }
+            Some(Factor {
+                largest: largest_named(&segments[0].ident),
+                ..factor(&call.args[0], params)?
+            })
         }
-        _ => None,
-    }
-}
-
-/// An integer literal as a number, whatever its suffix.
-fn literal(expr: &Expr) -> Option<u128> {
-    match expr {
-        Expr::Lit(literal) => match &literal.lit {
-            syn::Lit::Int(integer) => integer.base10_parse().ok(),
-            _ => None,
-        },
-        Expr::Paren(inner) => self::literal(&inner.expr),
-        Expr::Group(inner) => self::literal(&inner.expr),
         _ => None,
     }
 }
@@ -77,10 +86,13 @@ struct Scaled<'a> {
     first: usize,
     second: usize,
     divisor: u128,
+    /// The largest value the product can have without overflowing: that of the type its
+    /// factors have. `None` where that type is not a known integer type.
+    largest_product: Option<u128>,
 }
 
 struct Finder<'a, 'n> {
-    names: &'n [&'a syn::Ident],
+    params: &'n [(&'a syn::Ident, u128)],
     found: Vec<Scaled<'a>>,
 }
 
@@ -92,17 +104,21 @@ impl<'a> Visit<'a> for Finder<'a, '_> {
         }
         if let (BinOp::Div(_), Expr::Binary(product)) = (&node.op, left)
             && matches!(product.op, BinOp::Mul(_))
-            && let Some(divisor) = literal(&node.right).filter(|divisor| *divisor >= 2)
-            && let Some(first) = parameter(&product.left, self.names)
-            && let Some(second) = parameter(&product.right, self.names)
-            && first != second
+            && let Some(divisor) =
+                super::common::unsigned_literal(&node.right).filter(|divisor| *divisor >= 2)
+            && let Some(first) = factor(&product.left, self.params)
+            && let Some(second) = factor(&product.right, self.params)
+            && first.parameter != second.parameter
         {
             self.found.push(Scaled {
                 division: node,
                 product,
-                first,
-                second,
+                first: first.parameter,
+                second: second.parameter,
                 divisor,
+                // Both factors have the product's type: the smaller bound holds even if
+                // one of them was read as a wider type than it is.
+                largest_product: first.largest.zip(second.largest).map(|(a, b)| a.min(b)),
             });
         }
         syn::visit::visit_expr_binary(self, node);
@@ -110,51 +126,6 @@ impl<'a> Visit<'a> for Finder<'a, '_> {
     // A closure or an inner function has names of its own.
     fn visit_expr_closure(&mut self, _: &'a syn::ExprClosure) {}
     fn visit_item(&mut self, _: &'a Item) {}
-}
-
-/// The calls of functions with nothing but integer literals, in the tests of the file.
-#[derive(Default)]
-struct Calls {
-    in_test: bool,
-    of: BTreeMap<String, Vec<Vec<u128>>>,
-}
-
-impl<'ast> Visit<'ast> for Calls {
-    fn visit_item_fn(&mut self, function: &'ast ItemFn) {
-        let outer = self.in_test;
-        self.in_test |= function
-            .attrs
-            .iter()
-            .any(|attr| attr.path().is_ident("test"));
-        if self.in_test {
-            self.visit_block(&function.block);
-        }
-        self.in_test = outer;
-    }
-
-    fn visit_expr_call(&mut self, call: &'ast syn::ExprCall) {
-        if let Expr::Path(function) = call.func.as_ref()
-            && let Some(name) = function.path.segments.last()
-            && let Some(args) = call.args.iter().map(literal).collect::<Option<Vec<_>>>()
-        {
-            self.of
-                .entry(name.ident.to_string())
-                .or_default()
-                .push(args);
-        }
-        syn::visit::visit_expr_call(self, call);
-    }
-
-    fn visit_macro(&mut self, mac: &'ast syn::Macro) {
-        let asserts = ["assert", "assert_eq", "assert_ne", "debug_assert_eq"];
-        if asserts.iter().any(|name| mac.path.is_ident(name))
-            && let Some(args) = super::common::parse_macro_exprs(mac)
-        {
-            for arg in &args {
-                self.visit_expr(arg);
-            }
-        }
-    }
 }
 
 /// The remainder that makes dividing first give less, and the value of the first factor
@@ -185,16 +156,7 @@ pub(super) fn discover(source: &str, file: &syn::File, out: &mut Vec<Candidate>)
     for item in &file.items {
         let Item::Fn(function) = item else { continue };
         let signature = &function.sig;
-        if function.attrs.iter().any(|attr| {
-            !["doc", "inline", "must_use"]
-                .iter()
-                .any(|name| attr.path().is_ident(name))
-        }) || !signature.generics.params.is_empty()
-            || signature.asyncness.is_some()
-            || signature.unsafety.is_some()
-            || signature.constness.is_some()
-            || signature.abi.is_some()
-        {
+        if !super::common::is_plain_fn(function, super::common::Allow::NOTHING) {
             continue;
         }
         // Every parameter is an integer under a plain name: then a call with literals
@@ -215,9 +177,8 @@ pub(super) fn discover(source: &str, file: &syn::File, out: &mut Vec<Candidate>)
         else {
             continue;
         };
-        let names: Vec<&syn::Ident> = params.iter().map(|(name, _)| *name).collect();
         let mut finder = Finder {
-            names: &names,
+            params: &params,
             found: vec![],
         };
         finder.visit_block(&function.block);
@@ -234,28 +195,30 @@ pub(super) fn discover(source: &str, file: &syn::File, out: &mut Vec<Candidate>)
                 continue;
             }
             let name = signature.ident.to_string();
-            let seeds = calls
-                .get_or_insert_with(|| {
-                    let mut calls = Calls::default();
-                    calls.visit_file(file);
-                    calls
-                })
-                .of
+            // The calls of the tests that give every parameter an integer literal.
+            let seeds: Vec<Vec<u128>> = calls
+                .get_or_insert_with(|| super::common::test_calls(file))
                 .get(&name)
                 .map(Vec::as_slice)
                 .unwrap_or_default()
                 .iter()
                 .filter(|args| args.len() == params.len())
-                .collect::<Vec<_>>();
-            let factor = names[scaled.first];
+                .filter_map(|args| args.iter().map(super::common::unsigned_literal).collect())
+                .collect();
+            let factor = params[scaled.first].0;
             // A call of the tests with one argument changed: first one whose value is a
             // multiple, where the change is the smallest that shows.
-            let mut ordered = seeds.clone();
+            let mut ordered: Vec<&Vec<u128>> = seeds.iter().collect();
             ordered.sort_by_key(|args| args[scaled.first] % scaled.divisor != 0);
             let scenario = ordered.into_iter().find_map(|args| {
                 let value =
                     telling_input(args[scaled.first], args[scaled.second], scaled.divisor)?;
                 if value > params[scaled.first].1 {
+                    return None;
+                }
+                // The input has to run on the code as it is: a product past its type
+                // panics there (or wraps), and shows nothing of the rounding.
+                if value.checked_mul(args[scaled.second])? > scaled.largest_product? {
                     return None;
                 }
                 let mut args = args.clone();
@@ -400,52 +363,139 @@ mod tests {
         assert!(candidates(method).is_empty());
     }
 
+    /// The suggestion for `fn fee(cents: T, bps: T, flat: T) -> T { cents * bps / 50 + flat }`
+    /// with these tests.
+    fn suggested(ty: &str, tests: &str) -> Option<(String, String)> {
+        let source = format!(
+            "fn fee(cents: {ty}, bps: {ty}, flat: {ty}) -> {ty} {{ cents * bps / 50 + flat }}\n\
+             #[test] fn t() {{ {tests} }}"
+        );
+        let mut all = candidates(&source);
+        assert_eq!(all.len(), 1, "{tests}");
+        all.remove(0)
+            .scenarios
+            .pop()
+            .map(|scenario| (scenario.expression, scenario.guidance.unwrap()))
+    }
+
+    const GUIDANCE: &str =
+        "The tests pass with the division by 50 done first; this `cents` is not a multiple of it.";
+
+    /// `fee(a, b, c)` as suggested, checked to run on the original: `a * b` fits `u16`.
+    fn fee_u16(a: u16, b: u16, c: u16) -> Option<(String, String)> {
+        assert!(
+            a.checked_mul(b).is_some(),
+            "{a} * {b} overflows the original"
+        );
+        Some((format!("fee({a}, {b}, {c})"), GUIDANCE.to_string()))
+    }
+
     #[test]
     fn the_call_to_change_is_one_of_the_tests() {
-        let with = |tests: &str| {
-            let source = format!(
-                "fn fee(cents: u8, bps: u8, flat: u8) -> u8 {{ cents * bps / 50 + flat }}\n\
-                 #[test] fn t() {{ {tests} }}"
-            );
-            let mut all = candidates(&source);
-            assert_eq!(all.len(), 1, "{tests}");
-            all.remove(0)
-                .scenarios
-                .pop()
-                .map(|scenario| (scenario.expression, scenario.guidance.unwrap()))
-        };
-        let multiples = "The tests pass with the division by 50 done first; this `cents` is not a multiple of it.";
-        let none_shows = multiples;
+        let with = |tests: &str| suggested("u16", tests);
         // The other arguments stay as the test has them.
-        assert_eq!(
-            with("assert_eq!(fee(100, 5, 7), 17);"),
-            Some(("fee(110, 5, 7)".to_string(), multiples.to_string()))
-        );
+        assert_eq!(with("assert_eq!(fee(100, 5, 7), 17);"), fee_u16(110, 5, 7));
         // A factor of 1 or 0 shows nothing, a call that is no literal cannot be changed,
         // and neither can one of another shape.
         assert_eq!(with("assert_eq!(fee(100, 1, 0), 2); fee(50, 0, 0);"), None);
         assert_eq!(with("let c = 100; assert_eq!(fee(c, 5, 7), 17);"), None);
         assert_eq!(with("assert_eq!(other(100, 5, 7), 17); fee(1, 2);"), None);
         assert_eq!(with(""), None);
-        // A value the type cannot hold is not suggested: 250 + 2 is fine, 250 + 25 is not.
-        assert_eq!(
-            with("fee(250, 25, 0);"),
-            Some(("fee(252, 25, 0)".to_string(), multiples.to_string()))
-        );
-        assert_eq!(with("fee(250, 2, 0);"), None);
         // A call whose value is a multiple is preferred; with none, any call serves.
-        assert_eq!(
-            with("fee(51, 2, 0); fee(100, 10, 0);"),
-            Some(("fee(105, 10, 0)".to_string(), none_shows.to_string()))
-        );
-        assert_eq!(
-            with("fee(51, 2, 0);"),
-            Some(("fee(75, 2, 0)".to_string(), none_shows.to_string()))
-        );
+        assert_eq!(with("fee(51, 2, 0); fee(100, 10, 0);"), fee_u16(105, 10, 0));
+        assert_eq!(with("fee(51, 2, 0);"), fee_u16(75, 2, 0));
         // Calls outside the tests are not the tests' inputs.
         let source = "fn fee(cents: u8, bps: u8) -> u8 { cents * bps / 50 }\n\
                       fn user() -> u8 { fee(100, 5) }";
         assert!(candidates(source)[0].scenarios.is_empty());
+    }
+
+    /// The suggested input runs on the original: neither it nor the product overflows.
+    #[test]
+    fn the_suggested_input_does_not_overflow_the_original() {
+        // A value the type cannot hold is not suggested: 250 + 25 is past `u8`.
+        assert_eq!(suggested("u8", "fee(250, 2, 0);"), None);
+        // 2602 * 25 = 65 050 fits `u16`; 2652 * 25 = 66 300 does not, and the next call serves.
+        assert_eq!(suggested("u16", "fee(2600, 25, 0);"), fee_u16(2602, 25, 0));
+        assert_eq!(suggested("u16", "fee(2650, 25, 0);"), None);
+        assert_eq!(
+            suggested("u16", "fee(2650, 25, 0); fee(100, 5, 0);"),
+            fee_u16(110, 5, 0)
+        );
+        // The product is of the type the factors are converted to.
+        let widened = |body: &str, tests: &str| {
+            let source = format!(
+                "fn fee(cents: u16, bps: u16) -> u64 {{ {body} }}\n#[test] fn t() {{ {tests} }}"
+            );
+            candidates(&source)
+                .pop()
+                .unwrap()
+                .scenarios
+                .pop()
+                .map(|scenario| scenario.expression)
+        };
+        for body in [
+            "cents as u64 * bps as u64 / 50",
+            "u64::from(cents) * u64::from(bps) / 50",
+            "(cents as u64) * u64::from(bps) / 50",
+        ] {
+            assert_eq!(
+                widened(body, "fee(2650, 25);").as_deref(),
+                Some("fee(2652, 25)"),
+                "{body}"
+            );
+        }
+        assert_eq!(
+            widened("(cents as u32 * bps as u32 / 50) as u64", "fee(2650, 25);").as_deref(),
+            Some("fee(2652, 25)")
+        );
+        assert_eq!(
+            widened("(cents as u16 * bps as u16 / 50) as u64", "fee(2650, 25);"),
+            None
+        );
+        // A type the product cannot be told of: nothing is suggested.
+        assert_eq!(
+            widened("cents as Amount * bps as Amount / 50", "fee(2650, 25);"),
+            None
+        );
+    }
+
+    /// The tests' inputs are the calls in the tests: by the function's name or through
+    /// `super::` / `crate::`, in any assertion macro, and not in other code.
+    #[test]
+    fn the_seeds_are_calls_in_the_tests() {
+        let seeded = |code: &str| {
+            let source =
+                format!("fn fee(cents: u16, bps: u16) -> u16 {{ cents * bps / 50 }}\n{code}");
+            candidates(&source)
+                .pop()
+                .unwrap()
+                .scenarios
+                .pop()
+                .map(|scenario| scenario.expression)
+        };
+        for in_test in [
+            "#[test] fn t() { fee(100, 5); }",
+            "#[test] fn t() { assert!(fee(100, 5) > 0); }",
+            "#[test] fn t() { debug_assert!(fee(100, 5) > 0); }",
+            "#[test] fn t() { debug_assert_ne!(fee(100, 5), 0); }",
+            "#[test] fn t() { assert_eq!(fee((100), 5), 10); }",
+            "mod tests { #[test] fn t() { super::fee(100, 5); } }",
+            "#[test] fn t() { crate::fee(100, 5); }",
+        ] {
+            assert_eq!(seeded(in_test).as_deref(), Some("fee(110, 5)"), "{in_test}");
+        }
+        for outside in [
+            "struct S; impl S { fn m(&self) -> u16 { fee(100, 5) } }",
+            "const C: u16 = fee(100, 5);",
+            "static S: u16 = fee(100, 5);",
+            "fn user() -> u16 { fee(100, 5) }",
+            "#[cfg(test)] mod tests { fn helper() -> u16 { fee(100, 5) } }",
+            "#[test] fn t() { other::fee(100, 5); }",
+            "#[test] fn t() { Prices::fee(100, 5); }",
+        ] {
+            assert_eq!(seeded(outside), None, "{outside}");
+        }
     }
 
     #[test]

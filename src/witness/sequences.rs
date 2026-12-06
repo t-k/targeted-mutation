@@ -127,8 +127,7 @@ fn single_arg<T>(nodes: &syn::punctuated::Punctuated<T, syn::Token![,]>) -> Opti
 }
 
 fn assert_eq_args(mac: &syn::Macro) -> Option<syn::punctuated::Punctuated<Expr, syn::Token![,]>> {
-    mac.path
-        .is_ident("assert_eq")
+    super::common::is_equality_assertion(mac)
         .then(|| super::common::parse_macro_exprs(mac))
         .flatten()
 }
@@ -184,13 +183,7 @@ fn byte_array(ty: &Type) -> Option<usize> {
     if primitive(&array.elem)?.ne("u8") {
         return None;
     }
-    let Expr::Lit(len) = &array.len else {
-        return None;
-    };
-    let syn::Lit::Int(len) = &len.lit else {
-        return None;
-    };
-    len.base10_parse().ok()
+    usize::try_from(super::common::unsigned_literal(&array.len)?).ok()
 }
 
 fn codec(function: &ItemFn) -> Option<(bool, Codec)> {
@@ -200,11 +193,7 @@ fn codec(function: &ItemFn) -> Option<(bool, Codec)> {
         return None;
     }
     let signature = &function.sig;
-    if !signature.generics.params.is_empty()
-        || signature.asyncness.is_some()
-        || signature.unsafety.is_some()
-        || signature.abi.is_some()
-    {
+    if !super::common::plain_signature(signature, super::common::Allow::CONST) {
         return None;
     }
     let FnArg::Typed(input) = single_arg(&signature.inputs)? else {
@@ -261,15 +250,7 @@ fn codec(function: &ItemFn) -> Option<(bool, Codec)> {
 }
 
 fn called_function(call: &ExprCall) -> Option<&syn::Ident> {
-    let path = path(&call.func)?;
-    let first = &path.segments.first()?.ident;
-    match path.segments.len() {
-        1 => path.get_ident(),
-        2 if matches!(first.to_string().as_str(), "crate" | "super") => {
-            Some(&path.segments.last()?.ident)
-        }
-        _ => None,
-    }
+    super::common::called_function(call)
 }
 
 #[derive(Default)]

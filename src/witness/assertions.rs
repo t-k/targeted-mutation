@@ -215,7 +215,7 @@ fn collect_pat_idents(pat: &syn::Pat, names: &mut BTreeSet<String>) {
 /// A function a test can call by its name alone and whose result can be looked at.
 fn callable(function: &ItemFn) -> bool {
     let signature = &function.sig;
-    super::common::is_plain_fn(function, false)
+    super::common::is_plain_fn(function, super::common::Allow::NOTHING)
         && matches!(&signature.output, ReturnType::Type(_, ty) if !unit_or_never(ty))
 }
 
@@ -346,16 +346,7 @@ impl<'a> Calls<'a> {
 }
 
 fn assertion(mac: &syn::Macro) -> bool {
-    [
-        "assert",
-        "assert_eq",
-        "assert_ne",
-        "debug_assert",
-        "debug_assert_eq",
-        "debug_assert_ne",
-    ]
-    .iter()
-    .any(|name| mac.path.is_ident(name))
+    super::common::is_assertion_macro(mac)
 }
 
 impl<'ast> Visit<'ast> for Calls<'_> {
@@ -379,8 +370,8 @@ impl<'ast> Visit<'ast> for Calls<'_> {
         let Some(args) = super::common::parse_macro_exprs(mac) else {
             return;
         };
-        let compares = mac.path.is_ident("assert_eq") || mac.path.is_ident("debug_assert_eq");
-        let differs = mac.path.is_ident("assert_ne") || mac.path.is_ident("debug_assert_ne");
+        let compares = super::common::is_equality_assertion(mac);
+        let differs = super::common::is_inequality_assertion(mac);
         for (index, arg) in args.iter().enumerate() {
             // The message of an assertion is no call of the test.
             let asserted = index < if compares || differs { 2 } else { 1 };
