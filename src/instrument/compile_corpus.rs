@@ -29,6 +29,7 @@ fn fnv(bytes: &[u8]) -> u64 {
 const CORPUS: &str = r#"
 pub struct Lexer {
     pos: usize,
+    stride: usize,
     buf: Vec<u8>,
 }
 
@@ -40,6 +41,31 @@ impl Lexer {
         self.pos += self.peek_len();
         self.pos
     }
+    pub fn skip(&mut self) -> usize {
+        self.pos += self.stride;
+        self.pos *= self.pos;
+        self.pos
+    }
+    fn bump(&mut self) -> usize {
+        self.stride += 1;
+        self.stride
+    }
+    pub fn leap(&mut self) -> usize {
+        self.pos += self.bump();
+        self.pos
+    }
+}
+
+pub fn greet(mut out: String, name: &String) -> String {
+    out += name.as_str();
+    out += &name[..1];
+    out
+}
+
+pub fn wrap(mut n: std::num::Wrapping<u8>) -> std::num::Wrapping<u8> {
+    n += n;
+    n += std::num::Wrapping(200);
+    n
 }
 
 pub fn xorshift(mut x: u64) -> u64 {
@@ -149,8 +175,12 @@ fn main_checks() -> String {
     format!(
         r#"
 fn main() {{
-    let mut lexer = Lexer {{ pos: 0, buf: vec![1, 2, 3] }};
+    let mut lexer = Lexer {{ pos: 0, stride: 3, buf: vec![1, 2, 3] }};
     assert_eq!(lexer.advance(), {lexer_result});
+    assert_eq!(lexer.skip(), 25);
+    assert_eq!(lexer.leap(), 29);
+    assert_eq!(greet("hi ".to_string(), &"ann".to_string()), "hi anna");
+    assert_eq!(wrap(std::num::Wrapping(100)), std::num::Wrapping(144));
     assert_eq!(xorshift(7), {xorshift7}u64);
     assert_eq!(xorshift(0x1234_5678_9abc), {xorshift_big}u64);
     assert_eq!(fnv(b"tmt"), {fnv_tmt}u64);
@@ -238,6 +268,12 @@ fn common_code_is_instrumented_without_a_repair_round_in_both_editions() {
         "x ^= x >> 33",
         "x ^= x << 13",
         "self.pos += self.peek_len()",
+        "self.pos += self.stride",
+        "self.pos *= self.pos",
+        "self.pos += self.bump()",
+        "out += name.as_str()",
+        "out += &name[..1]",
+        "n += n",
         "hash ^= *byte as u64",
         "limit() > 3",
         "n > 3",
