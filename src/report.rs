@@ -2840,11 +2840,55 @@ fn sarif_uri_for(prefix: &str, file: &str, backslash_is_separator: bool) -> Opti
     Some(segments.join("/"))
 }
 
+/// The fingerprints of a finding's SARIF result: its [`finding_id`] (`tmtFindingId/v2`,
+/// the name baselines know it by) and what tells it apart from the other findings of
+/// the run (`tmtFindingId/v3`).
+struct SarifFingerprints<'a> {
+    id: &'a str,
+    variant: String,
+}
+
+/// The `tmtFindingId/v3` of each finding, `None` for one without an id.
+///
+/// One site can have several findings of one kind (the two bounds of a `clamp`, the
+/// two other roundings, each element of a set of literals), and those share their
+/// [`finding_id`]. The v3 fingerprint adds the surviving mutants, sorted and written as
+/// a JSON array, so it names the variant and stays the same from run to run. Findings
+/// that are alike in that too get `#1`, `#2`, ... after the first, in report order. A
+/// key without a suffix ends in `]` and one with a suffix in a digit, and a suffix is
+/// counted per key, so no two findings of a run have the same v3 fingerprint.
+fn sarif_variant_fingerprints(findings: &[Finding]) -> Vec<Option<String>> {
+    let mut seen: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    findings
+        .iter()
+        .map(|finding| {
+            let id = &finding.at().id;
+            if id.is_empty() {
+                return None;
+            }
+            let mut survivors: Vec<&str> = finding.survivors().iter().map(String::as_str).collect();
+            survivors.sort_unstable();
+            let key = format!(
+                "{id}|{}",
+                serde_json::to_string(&survivors).expect("strings serialise")
+            );
+            let count = seen.entry(key.clone()).or_insert(0);
+            let fingerprint = if *count == 0 {
+                key
+            } else {
+                format!("{key}#{count}")
+            };
+            *count += 1;
+            Some(fingerprint)
+        })
+        .collect()
+}
+
 fn sarif_result(
     rule_id: &str,
     level: &str,
     text: String,
-    fingerprint: Option<&str>,
+    fingerprints: Option<SarifFingerprints<'_>>,
     prefix: &str,
     at: &Location,
     properties: Option<serde_json::Value>,
@@ -2854,9 +2898,12 @@ fn sarif_result(
         "level": level,
         "message": { "text": text },
     });
-    if let Some(id) = fingerprint.filter(|id| !id.is_empty()) {
+    if let Some(fingerprints) = fingerprints.filter(|f| !f.id.is_empty()) {
         // What the service tells a finding of one run from that of another by.
-        result["partialFingerprints"] = serde_json::json!({ "tmtFindingId/v2": id });
+        result["partialFingerprints"] = serde_json::json!({
+            "tmtFindingId/v2": fingerprints.id,
+            "tmtFindingId/v3": fingerprints.variant,
+        });
     }
     if let Some(uri) = sarif_uri(prefix, &at.file) {
         let mut region = serde_json::Map::new();
@@ -2997,10 +3044,12 @@ fn sarif_document(runs: Vec<serde_json::Value>) -> serde_json::Value {
 
 fn sarif_run(report: &Report) -> serde_json::Value {
     let prefix = report.analysis.package_path.as_str();
+    let variants = sarif_variant_fingerprints(&report.findings);
     let mut results: Vec<serde_json::Value> = report
         .findings
         .iter()
-        .map(|finding| {
+        .zip(variants)
+        .map(|(finding, variant)| {
             let (kind, at) = finding_parts(finding);
             let rule = match kind {
                 "INPUT GAP" => "input-gap",
@@ -3013,11 +3062,15 @@ fn sarif_run(report: &Report) -> serde_json::Value {
                 code_span(&at.code),
                 finding_body(finding, false).join("; ")
             );
+            let fingerprints = variant.map(|variant| SarifFingerprints {
+                id: &at.id,
+                variant,
+            });
             sarif_result(
                 rule,
                 "warning",
                 text,
-                Some(&at.id),
+                fingerprints,
                 prefix,
                 at,
                 Some(sarif_finding_properties(finding)),
@@ -7243,6 +7296,64 @@ fn g(s: &str) -> Option<&str> {
             results[0]["locations"][0]["physicalLocation"]["artifactLocation"]["uri"],
             "src/lib.rs"
         );
+    }
+
+    #[test]
+    fn sarif_fingerprints_tell_apart_the_variants_at_one_site() {
+        let at = Location {
+            file: "src/lib.rs".into(),
+            line: 3,
+            column: 5,
+            code: "x.clamp(lo, hi)".into(),
+            item: "f".into(),
+            id: "input_gap|src/lib.rs|f|x.clamp(lo, hi)|0".into(),
+        };
+        let gap = |survivor: &str| Finding::InputGap {
+            at: at.clone(),
+            survivors: vec![survivor.into()],
+            survivor_count: 1,
+            add_tests: vec![],
+            observed: None,
+            tests: vec![],
+            verified: false,
+            likely_equivalent: None,
+        };
+        let report = Report {
+            findings: vec![
+                gap("`x.max(lo)`"),
+                gap("`x.min(hi)`"),
+                // The same words twice still make two results.
+                gap("`x.min(hi)`"),
+            ],
+            ..Report::default()
+        };
+        let sarif: serde_json::Value = serde_json::from_str(&render_sarif(&report)).unwrap();
+        let results = sarif["runs"][0]["results"].as_array().unwrap();
+        // The id baselines use is kept as it was.
+        for result in results {
+            assert_eq!(
+                result["partialFingerprints"]["tmtFindingId/v2"],
+                at.id.as_str()
+            );
+        }
+        let v3: Vec<&str> = results
+            .iter()
+            .map(|r| {
+                r["partialFingerprints"]["tmtFindingId/v3"]
+                    .as_str()
+                    .unwrap()
+            })
+            .collect();
+        assert_eq!(
+            v3,
+            [
+                "input_gap|src/lib.rs|f|x.clamp(lo, hi)|0|[\"`x.max(lo)`\"]",
+                "input_gap|src/lib.rs|f|x.clamp(lo, hi)|0|[\"`x.min(hi)`\"]",
+                "input_gap|src/lib.rs|f|x.clamp(lo, hi)|0|[\"`x.min(hi)`\"]#1",
+            ]
+        );
+        // The same report gives the same fingerprints.
+        assert_eq!(render_sarif(&report), render_sarif(&report));
     }
 
     #[test]
