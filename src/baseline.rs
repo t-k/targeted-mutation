@@ -218,30 +218,6 @@ impl Baseline {
             BaselineMatch::Suppressed
         )
     }
-
-    pub fn knows(&self, finding: &Finding) -> bool {
-        let at = finding.at();
-        match self {
-            Baseline::Fingerprints(prints) => prints.contains(&fingerprint(finding)),
-            Baseline::Ids {
-                scoped, unscoped, ..
-            } => {
-                if at.id.is_empty() {
-                    return false;
-                }
-                if let Some(guards) = unscoped.get(&at.id)
-                    && matches!(check_guards(guards, finding), BaselineMatch::Suppressed)
-                {
-                    return true;
-                }
-                scoped.values().any(|ids| {
-                    ids.get(&at.id).is_some_and(|guards| {
-                        matches!(check_guards(guards, finding), BaselineMatch::Suppressed)
-                    })
-                })
-            }
-        }
-    }
 }
 
 /// The version of the file [`write`] writes.
@@ -1557,14 +1533,17 @@ mod tests {
         let other = named("assertion_gap|src/lib.rs|g|a > b|0", &["`a >= b`"]);
         let written = render(std::slice::from_ref(&one));
         let baseline = parse(&written).unwrap();
-        assert!(baseline.knows(&one));
+        assert!(baseline.knows_in_package("", &one));
         // The same code in another function is another finding.
-        assert!(!baseline.knows(&other));
+        assert!(!baseline.knows_in_package("", &other));
         // A newly surviving mutant at the same site must not be hidden by the baseline.
-        assert!(!baseline.knows(&named(
-            "assertion_gap|src/lib.rs|f|a > b|0",
-            &["`a >= b`", "the negation"]
-        )));
+        assert!(!baseline.knows_in_package(
+            "",
+            &named(
+                "assertion_gap|src/lib.rs|f|a > b|0",
+                &["`a >= b`", "the negation"]
+            )
+        ));
         assert!(matches!(
             baseline.check_in_package(
                 "",
@@ -1578,22 +1557,43 @@ mod tests {
         // A v2 baseline (ID strings only, no recorded survivors) remains site-scoped for migration.
         let v2 =
             parse(r#"{"version": 2, "findings": ["assertion_gap|src/lib.rs|f|a > b|0"]}"#).unwrap();
-        assert!(v2.knows(&named(
-            "assertion_gap|src/lib.rs|f|a > b|0",
-            &["`a >= b`", "the negation"]
-        )));
+        assert!(v2.knows_in_package(
+            "",
+            &named(
+                "assertion_gap|src/lib.rs|f|a > b|0",
+                &["`a >= b`", "the negation"]
+            )
+        ));
+        // An entry recorded for one package suppresses only in that package; an entry
+        // without a package suppresses in every package.
+        let scoped = parse(
+            r#"{"version": 3, "findings": [
+                {"id": "assertion_gap|src/lib.rs|f|a > b|0", "package": "pkg_b"},
+                {"id": "assertion_gap|src/lib.rs|g|a > b|0"}
+            ]}"#,
+        )
+        .unwrap();
+        assert!(scoped.knows_in_package("pkg_b", &one));
+        assert_eq!(
+            scoped.check_in_package("pkg_a", &one),
+            BaselineMatch::NotFound
+        );
+        assert_eq!(scoped.check_in_package("", &one), BaselineMatch::NotFound);
+        for package in ["", "pkg_a", "pkg_b"] {
+            assert!(scoped.knows_in_package(package, &other), "{package}");
+        }
         // A finding without a name is not known by having none.
         assert!(
             !parse(&render(&[gap(1, "x", &[])]))
                 .unwrap()
-                .knows(&gap(2, "y", &[]))
+                .knows_in_package("", &gap(2, "y", &[]))
         );
         // A file of an earlier version lists fingerprints, and still works as it did.
         let old = serde_json::to_string(&[fingerprint(&one)]).unwrap();
         let baseline = parse(&old).unwrap();
         assert!(matches!(baseline, Baseline::Fingerprints(_)));
-        assert!(baseline.knows(&one) && baseline.knows(&other));
-        assert!(!baseline.knows(&named("x", &["`a >= b`", "the negation"])));
+        assert!(baseline.knows_in_package("", &one) && baseline.knows_in_package("", &other));
+        assert!(!baseline.knows_in_package("", &named("x", &["`a >= b`", "the negation"])));
         // Anything else is refused, with a later version said to be one.
         let later = parse(r#"{"version": 4, "findings": []}"#).unwrap_err();
         assert!(later.to_string().contains("version 4"), "{later}");
@@ -1701,7 +1701,7 @@ mod tests {
             unscoped.keys().cloned().collect::<BTreeSet<_>>(),
             ["id-0-é\n", "id-1-é\n"].map(str::to_string).into()
         );
-        assert!(findings.iter().all(|f| loaded.knows(f)));
+        assert!(findings.iter().all(|f| loaded.knows_in_package("", f)));
 
         // Malformed existing baseline is never silently overwritten.
         let broken = r#"{"version": 3, "findings": [{"id": "id-0", "reasons": "typo"}]}"#;

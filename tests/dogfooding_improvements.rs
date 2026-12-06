@@ -154,7 +154,7 @@ fn pict_suppression_and_exclusion_matrix() {
                     serde_json::json!({"version": 2, "findings": [id]}).to_string(),
                 )
                 .unwrap();
-                baseline::load(&tmp).unwrap().knows(&finding)
+                baseline::load(&tmp).unwrap().knows_in_package("", &finding)
             }
             "object_with_reason" => {
                 fs::write(
@@ -166,7 +166,7 @@ fn pict_suppression_and_exclusion_matrix() {
                     .to_string(),
                 )
                 .unwrap();
-                baseline::load(&tmp).unwrap().knows(&finding)
+                baseline::load(&tmp).unwrap().knows_in_package("", &finding)
             }
             "object_empty_reason" => {
                 fs::write(
@@ -178,7 +178,7 @@ fn pict_suppression_and_exclusion_matrix() {
                     .to_string(),
                 )
                 .unwrap();
-                baseline::load(&tmp).unwrap().knows(&finding)
+                baseline::load(&tmp).unwrap().knows_in_package("", &finding)
             }
             "unmatched" => {
                 fs::write(
@@ -190,7 +190,7 @@ fn pict_suppression_and_exclusion_matrix() {
                     .to_string(),
                 )
                 .unwrap();
-                baseline::load(&tmp).unwrap().knows(&finding)
+                baseline::load(&tmp).unwrap().knows_in_package("", &finding)
             }
             other => panic!("unexpected BaselineEntry: {other}"),
         };
