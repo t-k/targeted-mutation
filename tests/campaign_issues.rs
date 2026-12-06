@@ -2494,3 +2494,55 @@ fn a_read_only_workspace_is_instrumented_and_mutated_in_the_copy() {
     );
     read_only(0o644);
 }
+
+/// A container whose user does not own the mounted repository gives git its
+/// `safe.directory` by `GIT_CONFIG_COUNT`; git's own test switch makes every repository
+/// look owned by someone else, as it does there.
+#[test]
+fn git_index_reads_a_repository_that_injected_configuration_declares_safe() {
+    let path = package("git-index-injected-config");
+    let git = |args: &[&str]| {
+        let mut command = Command::new("git");
+        for name in [
+            "GIT_DIR",
+            "GIT_WORK_TREE",
+            "GIT_INDEX_FILE",
+            "GIT_CONFIG_COUNT",
+        ] {
+            command.env_remove(name);
+        }
+        let output = command.current_dir(&path).args(args).output().unwrap();
+        assert!(output.status.success(), "git {args:?}");
+    };
+    git(&["init", "-q"]);
+    git(&["add", "-A"]);
+    let run = |safe: bool| {
+        let mut command = command(
+            &path,
+            &[
+                "--source-only",
+                "--lines",
+                "src/lib.rs:1",
+                "--git-index",
+                "--quiet",
+                "--json",
+            ],
+        );
+        command.env("GIT_TEST_ASSUME_DIFFERENT_OWNER", "1");
+        if safe {
+            command
+                .env("GIT_CONFIG_COUNT", "1")
+                .env("GIT_CONFIG_KEY_0", "safe.directory")
+                .env("GIT_CONFIG_VALUE_0", "*");
+        } else {
+            command.env_remove("GIT_CONFIG_COUNT");
+        }
+        command.output().unwrap()
+    };
+    // Without the declaration git refuses the repository, which shows that the switch
+    // works with this git.
+    let refused = run(false);
+    assert_ne!(refused.status.code(), Some(0));
+    let report = json(&run(true), 0);
+    assert_eq!(report["mutants_killed"], 2);
+}

@@ -7,31 +7,25 @@ use std::process::{Command, Output, Stdio};
 
 use anyhow::{Context, Result, bail};
 
-/// Clear environment variables that can redirect Git away from the working directory.
+/// Clears what would point Git, run by a command in the working copy (a build, a test, a
+/// wrapper), away from the copy: the repository redirections, and the configuration that
+/// `git rev-parse --local-env-vars` lists as belonging to one repository (the file of
+/// `GIT_CONFIG` and the injected `GIT_CONFIG_COUNT` / `GIT_CONFIG_PARAMETERS`). This is
+/// the one place, with `user_repository`, that says which variables each kind of command
+/// is run without.
 pub(crate) fn remove_git_overrides(command: &mut Command) {
-    // Repository-local variables from `git rev-parse --local-env-vars`, plus the
-    // namespace used by some server-side hooks.
-    for key in [
-        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
-        "GIT_CONFIG",
-        "GIT_CONFIG_PARAMETERS",
-        "GIT_CONFIG_COUNT",
-        "GIT_OBJECT_DIRECTORY",
-        "GIT_DIR",
-        "GIT_WORK_TREE",
-        "GIT_IMPLICIT_WORK_TREE",
-        "GIT_GRAFT_FILE",
-        "GIT_INDEX_FILE",
-        "GIT_NO_REPLACE_OBJECTS",
-        "GIT_REPLACE_REF_BASE",
-        "GIT_PREFIX",
-        "GIT_SHALLOW_FILE",
-        "GIT_COMMON_DIR",
-        "GIT_NAMESPACE",
-    ] {
+    for key in REPOSITORY_REDIRECTS
+        .iter()
+        .chain(&["GIT_CONFIG"])
+        .chain(&INJECTED_CONFIG)
+    {
         command.env_remove(key);
     }
 }
+
+/// Configuration given in the environment, which applies to whatever repository Git
+/// is run in.
+const INJECTED_CONFIG: [&str; 2] = ["GIT_CONFIG_COUNT", "GIT_CONFIG_PARAMETERS"];
 
 /// Environment variables that point Git at another repository, index, work tree or
 /// object store than the one a directory belongs to.
@@ -98,13 +92,6 @@ pub(crate) const PINNED_DIFF: [&str; 7] = [
     "--no-relative",
 ];
 
-fn git(dir: &Path) -> Command {
-    let mut command = Command::new("git");
-    command.current_dir(dir);
-    remove_git_overrides(&mut command);
-    command
-}
-
 fn output(result: Output, operation: &str) -> Result<Vec<u8>> {
     if !result.status.success() {
         bail!(
@@ -116,6 +103,10 @@ fn output(result: Output, operation: &str) -> Result<Vec<u8>> {
 }
 
 /// Copy the workspace-relative stage entries without linking to the source repository.
+///
+/// Every command is `user_repository`'s: the injected configuration stays, both for the
+/// user's repository (a container may need its `safe.directory` to read it at all) and for
+/// the new one, which is configured like any repository of the user's.
 pub(crate) fn snapshot(workspace: &Path, copy: &Path) -> Result<()> {
     if !fs::symlink_metadata(copy)?.is_dir() {
         bail!(
@@ -131,7 +122,7 @@ pub(crate) fn snapshot(workspace: &Path, copy: &Path) -> Result<()> {
     }
 
     let format = output(
-        git(workspace)
+        user_repository(workspace)
             .args(["rev-parse", "--show-object-format"])
             .output()
             .context("reading the source Git object format")?,
@@ -139,14 +130,14 @@ pub(crate) fn snapshot(workspace: &Path, copy: &Path) -> Result<()> {
     )?;
     let format = std::str::from_utf8(&format)?.trim();
     let entries = output(
-        git(workspace)
+        user_repository(workspace)
             .args(["ls-files", "--cached", "--stage", "-z"])
             .output()
             .context("reading the source Git index")?,
         "ls-files --cached --stage",
     )?;
     output(
-        git(copy)
+        user_repository(copy)
             .args(["init", "--quiet", "--template="])
             .arg(format!("--object-format={format}"))
             .output()
@@ -154,7 +145,7 @@ pub(crate) fn snapshot(workspace: &Path, copy: &Path) -> Result<()> {
         "init",
     )?;
 
-    let mut child = git(copy)
+    let mut child = user_repository(copy)
         .args(["update-index", "-z", "--index-info"])
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
@@ -212,22 +203,37 @@ mod tests {
 
     #[test]
     fn every_copy_command_excludes_ambient_repository_overrides() {
-        let command = super::git(Path::new("."));
+        let mut command = Command::new("cargo");
+        remove_git_overrides(&mut command);
         let overrides = command
             .get_envs()
             .collect::<std::collections::BTreeMap<_, _>>();
-        for name in [
-            "GIT_DIR",
-            "GIT_INDEX_FILE",
-            "GIT_WORK_TREE",
+        let removed: Vec<_> = overrides
+            .iter()
+            .filter(|(_, value)| value.is_none())
+            .map(|(name, _)| name.to_str().unwrap())
+            .collect();
+        // What `git rev-parse --local-env-vars` lists, and the namespace of server hooks.
+        let mut expected = vec![
             "GIT_ALTERNATE_OBJECT_DIRECTORIES",
-        ] {
-            assert_eq!(
-                overrides.get(std::ffi::OsStr::new(name)),
-                Some(&None),
-                "{name}"
-            );
-        }
+            "GIT_COMMON_DIR",
+            "GIT_CONFIG",
+            "GIT_CONFIG_COUNT",
+            "GIT_CONFIG_PARAMETERS",
+            "GIT_DIR",
+            "GIT_GRAFT_FILE",
+            "GIT_IMPLICIT_WORK_TREE",
+            "GIT_INDEX_FILE",
+            "GIT_NAMESPACE",
+            "GIT_NO_REPLACE_OBJECTS",
+            "GIT_OBJECT_DIRECTORY",
+            "GIT_PREFIX",
+            "GIT_REPLACE_REF_BASE",
+            "GIT_SHALLOW_FILE",
+            "GIT_WORK_TREE",
+        ];
+        expected.sort_unstable();
+        assert_eq!(removed, expected);
     }
 
     #[test]
