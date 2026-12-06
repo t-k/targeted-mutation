@@ -1,0 +1,12 @@
+# Two of the files a run reads or writes at its end, how their paths relate, and
+# where a baseline comes from. A pair that names one file is refused before the run
+# starts, except a baseline that is also the --write-baseline file (the update
+# workflow) and two baselines (members that share one). Replayed by
+# `output_overlap_pict_table` in src/main.rs.
+first: json_out, emit_todos, write_baseline, baseline
+second: json_out, emit_todos, write_baseline, baseline
+relation: same_spelling, through_dot_dot, through_symlinked_dir, different_file
+baseline_source: cli, config_top, config_package
+
+IF [first] = [second] THEN [first] = "baseline";
+IF [first] = "baseline" AND [second] = "baseline" THEN [baseline_source] <> "cli";

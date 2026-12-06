@@ -1130,6 +1130,18 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    if let Err(err) = check_run_files(
+        &cli,
+        &options,
+        is_workspace.then_some(loaded.as_ref()).flatten(),
+        &cli_settings,
+    ) {
+        eprintln!(
+            "tmt: error: {}",
+            report::sanitize_terminal(&format!("{err:#}"))
+        );
+        return ExitCode::FAILURE;
+    }
     let checkpoint_used = std::cell::Cell::new(options.checkpoint);
     let member_ignore_likely_eq =
         std::cell::RefCell::new(std::collections::BTreeMap::<String, bool>::new());
@@ -1395,6 +1407,117 @@ fn check_destinations(
     }
     if let Some(path) = json_out {
         check_destination("--json-out", path, cwd, true)?;
+    }
+    Ok(())
+}
+
+/// The files this run reads and writes at its end, as they are in effect (a baseline
+/// from `tmt.toml` included, and in a workspace each member's), checked for two that
+/// are one file: see [`check_overlapping_files`].
+fn check_run_files(
+    cli: &Cli,
+    options: &driver::Options,
+    workspace_config: Option<&config::LoadedConfig>,
+    cli_settings: &config::Settings,
+) -> Result<()> {
+    let mut files = vec![];
+    let mut named = |role, label: String, path: Option<&std::path::Path>| {
+        if let Some(path) = path {
+            files.push((role, label, path.to_path_buf()));
+        }
+    };
+    named(
+        FileRole::JsonOut,
+        "--json-out".into(),
+        cli.json_out.as_deref(),
+    );
+    named(
+        FileRole::EmitTodos,
+        "--emit-todos".into(),
+        cli.emit_todos.as_deref(),
+    );
+    named(
+        FileRole::WriteBaseline,
+        "--write-baseline".into(),
+        cli.write_baseline.as_deref(),
+    );
+    let configured = if cli.baseline.is_some() {
+        "--baseline".to_owned()
+    } else {
+        "the `baseline` of the config file".to_owned()
+    };
+    named(FileRole::Baseline, configured, options.baseline.as_deref());
+    if let Some(loaded) = workspace_config
+        && cli.baseline.is_none()
+        && !cli.list
+    {
+        for name in loaded.file.package.keys() {
+            // A section that does not resolve stops the run later, with its own error.
+            if let Ok(member) = resolve_settings(Some(loaded), Some(name), cli_settings) {
+                named(
+                    FileRole::Baseline,
+                    format!("the `baseline` of `[package.{name}]`"),
+                    member.baseline.as_deref(),
+                );
+            }
+        }
+    }
+    let files: Vec<NamedFile<'_>> = files
+        .iter()
+        .map(|(role, label, path)| NamedFile {
+            role: *role,
+            label: report::sanitize_inline(label),
+            path,
+        })
+        .collect();
+    check_overlapping_files(&files, std::path::Path::new(""))
+}
+
+/// What a file named on the command line or in `tmt.toml` is for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FileRole {
+    JsonOut,
+    EmitTodos,
+    WriteBaseline,
+    Baseline,
+}
+
+/// A file a run reads or writes, with the flag or setting that names it (for messages).
+struct NamedFile<'a> {
+    role: FileRole,
+    label: String,
+    path: &'a std::path::Path,
+}
+
+/// Refuses two of `files` that are one file, before the run starts: the report written
+/// over the baseline, or the todo stubs over the report, would be found only at the
+/// end, and the baseline would be lost. A baseline may be the `--write-baseline` file
+/// (that is how a baseline is updated), and members may share one baseline.
+fn check_overlapping_files(files: &[NamedFile<'_>], cwd: &std::path::Path) -> Result<()> {
+    let may_share = |a: FileRole, b: FileRole| {
+        matches!(
+            (a, b),
+            (
+                FileRole::Baseline,
+                FileRole::Baseline | FileRole::WriteBaseline
+            ) | (FileRole::WriteBaseline, FileRole::Baseline)
+        )
+    };
+    let identities: Vec<_> = files
+        .iter()
+        .map(|file| destination_identity(file.path, cwd))
+        .collect();
+    for (i, first) in files.iter().enumerate() {
+        for (j, second) in files.iter().enumerate().skip(i + 1) {
+            if identities[i] == identities[j] && !may_share(first.role, second.role) {
+                bail!(
+                    "{} and {} name the same file {}",
+                    first.label,
+                    second.label,
+                    report::code_span(&first.path.display().to_string())
+                );
+            }
+        }
     }
     Ok(())
 }
@@ -2695,6 +2818,147 @@ mod tests {
             }
         }
         assert_eq!(rows, 51);
+    }
+
+    /// formal/pict/output-overlap.pict, with its seed rows: two files a run uses at its
+    /// end, by role, how their paths relate and where a baseline comes from.
+    #[test]
+    fn output_overlap_pict_table() {
+        use std::fs;
+        let table = include_str!("../tests/data/output-overlap.pict.tsv");
+        let mut lines = table.lines();
+        assert_eq!(
+            lines.next(),
+            Some("first\tsecond\trelation\tbaseline_source")
+        );
+        let base = std::env::temp_dir().join(format!("tmt-overlap-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let role = |name: &str| match name {
+            "json_out" => FileRole::JsonOut,
+            "emit_todos" => FileRole::EmitTodos,
+            "write_baseline" => FileRole::WriteBaseline,
+            "baseline" => FileRole::Baseline,
+            other => panic!("role {other}"),
+        };
+        let mut rows = 0;
+        for (idx, line) in lines.filter(|line| !line.trim().is_empty()).enumerate() {
+            rows += 1;
+            let cols: Vec<&str> = line.split('\t').collect();
+            let [first, second, relation, source] = cols[..] else {
+                panic!("row: {line}");
+            };
+            let cwd = base.join(format!("row-{idx}"));
+            fs::create_dir_all(cwd.join("shared")).unwrap();
+            let first_path = PathBuf::from("shared/out.file");
+            let second_path = match relation {
+                "same_spelling" => first_path.clone(),
+                "through_dot_dot" => PathBuf::from("shared/../shared/out.file"),
+                "through_symlinked_dir" => {
+                    #[cfg(unix)]
+                    std::os::unix::fs::symlink("shared", cwd.join("link")).unwrap();
+                    #[cfg(not(unix))]
+                    continue;
+                    #[allow(unreachable_code)]
+                    PathBuf::from("link/out.file")
+                }
+                "different_file" => PathBuf::from("shared/other.file"),
+                other => panic!("relation {other}"),
+            };
+            // A baseline from tmt.toml arrives absolute (resolved against the file's
+            // directory); one from the command line as given. Of two baselines, the
+            // first is the top-level one and the second a member's.
+            let both_baselines = first == "baseline" && second == "baseline";
+            let spell = |role_name: &str, path: PathBuf, is_second: bool| -> (String, PathBuf) {
+                if role_name != "baseline" {
+                    return (format!("--{}", role_name.replace('_', "-")), path);
+                }
+                let source = if both_baselines {
+                    if is_second {
+                        "config_package"
+                    } else {
+                        "config_top"
+                    }
+                } else {
+                    source
+                };
+                match source {
+                    "cli" => ("--baseline".to_owned(), path),
+                    "config_top" => ("`baseline` in tmt.toml".to_owned(), cwd.join(path)),
+                    "config_package" => (
+                        "`baseline` of `[package.member]` in tmt.toml".to_owned(),
+                        cwd.join(path),
+                    ),
+                    other => panic!("source {other}"),
+                }
+            };
+            let (first_label, first_full) = spell(first, first_path, false);
+            let (second_label, second_full) = spell(second, second_path, true);
+            let files = [
+                NamedFile {
+                    role: role(first),
+                    label: first_label.clone(),
+                    path: &first_full,
+                },
+                NamedFile {
+                    role: role(second),
+                    label: second_label.clone(),
+                    path: &second_full,
+                },
+            ];
+            let one_file = relation != "different_file";
+            let pair = [role(first), role(second)];
+            let allowed = pair.contains(&FileRole::Baseline)
+                && pair
+                    .iter()
+                    .all(|r| matches!(r, FileRole::Baseline | FileRole::WriteBaseline));
+            let verdict = check_overlapping_files(&files, &cwd);
+            if one_file && !allowed {
+                let message = format!("{:#}", verdict.expect_err(line));
+                assert!(
+                    message.contains(&first_label) && message.contains(&second_label),
+                    "row {idx} ({line}): {message}"
+                );
+            } else {
+                assert!(verdict.is_ok(), "row {idx} ({line}): {verdict:?}");
+            }
+        }
+        assert!(rows >= 8, "only {rows} rows");
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    /// The order does not matter, and a file that is in the list three times is
+    /// refused for the pair that cannot share it.
+    #[test]
+    fn overlapping_files_are_found_among_more_than_two() {
+        let cwd = std::env::temp_dir();
+        let base = std::path::Path::new("tmt-overlap-many.json");
+        let other = std::path::Path::new("tmt-overlap-other.json");
+        let named = |role, label: &str, path| NamedFile {
+            role,
+            label: label.to_owned(),
+            path,
+        };
+        assert!(
+            check_overlapping_files(
+                &[
+                    named(FileRole::Baseline, "--baseline", base),
+                    named(FileRole::WriteBaseline, "--write-baseline", base),
+                    named(FileRole::JsonOut, "--json-out", other),
+                ],
+                &cwd
+            )
+            .is_ok()
+        );
+        let refused = check_overlapping_files(
+            &[
+                named(FileRole::Baseline, "--baseline", base),
+                named(FileRole::WriteBaseline, "--write-baseline", base),
+                named(FileRole::JsonOut, "--json-out", base),
+            ],
+            &cwd,
+        )
+        .unwrap_err();
+        assert!(format!("{refused:#}").contains("--json-out"), "{refused:#}");
     }
 
     #[test]

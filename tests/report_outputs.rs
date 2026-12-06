@@ -625,3 +625,63 @@ fn a_fifo_in_place_of_the_config_file_is_refused_without_blocking() {
     }
     let _ = fs::remove_dir_all(&dir);
 }
+
+/// The report, the todo stubs and the baselines are different files: a report written
+/// over the baseline would cost the next run its suppressions. Refused before the
+/// campaign starts, wherever the baseline is named; a baseline that is also the
+/// `--write-baseline` file is how it is updated, and is not refused.
+#[test]
+fn a_report_or_stubs_that_would_overwrite_a_baseline_are_refused_before_the_run() {
+    let dir = scratch("overlapping-files");
+    package(&dir, "fits", WIDE_GAP);
+    let cases: [(&str, &[&str], &str); 5] = [
+        (
+            "",
+            &["--json-out", "base.json", "--write-baseline", "./base.json"],
+            "--json-out and --write-baseline name the same file `base.json`",
+        ),
+        (
+            "",
+            &["--emit-todos", "todo.rs", "--write-baseline", "todo.rs"],
+            "--emit-todos and --write-baseline name the same file `todo.rs`",
+        ),
+        (
+            "",
+            &["--json-out", "base.json", "--baseline", "base.json"],
+            "--json-out and --baseline name the same file",
+        ),
+        (
+            "baseline = \"base.json\"\n",
+            &["--json-out", "sub/../base.json"],
+            "--json-out and the `baseline` of the config file name the same file",
+        ),
+        (
+            "[package.fits]\nbaseline = \"base.json\"\n",
+            &["--workspace", "--json-out", "base.json"],
+            "--json-out and the `baseline` of `[package.fits]` name the same file",
+        ),
+    ];
+    fs::create_dir_all(dir.join("sub")).unwrap();
+    for (config, args, message) in cases {
+        let _ = fs::remove_file(dir.join("tmt.toml"));
+        if !config.is_empty() {
+            write(&dir.join("tmt.toml"), config);
+        }
+        write(&dir.join("base.json"), "{\"kept\": true}\n");
+        let mut all = vec![".", "--quiet", "--work-dir", "work"];
+        all.extend_from_slice(args);
+        let out = tmt_in(&dir, &all);
+        let stderr = text(&out.stderr);
+        assert_eq!(out.status.code(), Some(1), "{args:?}: stderr: {stderr}");
+        assert!(stderr.contains(message), "{args:?}: stderr: {stderr}");
+        assert!(out.stdout.is_empty(), "{args:?}: {}", text(&out.stdout));
+        assert!(!dir.join("work").exists(), "{args:?}: the run had started");
+        assert_eq!(
+            fs::read_to_string(dir.join("base.json")).unwrap(),
+            "{\"kept\": true}\n",
+            "{args:?}"
+        );
+        assert!(!dir.join("todo.rs").exists(), "{args:?}");
+    }
+    let _ = fs::remove_dir_all(&dir);
+}
