@@ -2483,7 +2483,7 @@ fn a_read_only_workspace_is_instrumented_and_mutated_in_the_copy() {
     for mode in [&[][..], &["--source-only"][..]] {
         let run = command(&path, &["--lines", "src/lib.rs:1", "--quiet", "--json"])
             .args(mode)
-            .output()
+            .output_within_limit()
             .unwrap();
         let report = json(&run, 0);
         assert_eq!(report["mutants_killed"], 2, "{mode:?}");
@@ -2532,7 +2532,7 @@ fn git_index_reads_a_repository_that_injected_configuration_declares_safe() {
         } else {
             command.env_remove("GIT_CONFIG_COUNT");
         }
-        command.output().unwrap()
+        command.output_within_limit().unwrap()
     };
     // Without the declaration git refuses the repository, which shows that the switch
     // works with this git.
@@ -2558,7 +2558,7 @@ fn a_checkpoint_not_reused_names_the_variables_that_changed() {
         for (name, value) in env {
             command.env(name, value);
         }
-        command.output().unwrap()
+        command.output_within_limit().unwrap()
     };
     let reused = |run: &Output| json(run, 0)["checkpoint_reused"].as_u64().unwrap_or(0);
     let first = run(&[("SHLVL", "1"), ("TMT_TRACE", "/nowhere")]);
@@ -2622,7 +2622,7 @@ fn a_backslash_in_a_unix_file_name_does_not_select_another_file() {
             "--json",
         ],
     )
-    .output()
+    .output_within_limit()
     .unwrap();
     let report = json(&run, 0);
     let text = report.to_string();
@@ -2675,7 +2675,7 @@ fn a_proc_macro_that_cannot_reach_its_service_does_not_make_mutants_unviable() {
         "pub fn port() -> u16 {\n    service::port!()\n}\n\npub fn double(n: u32) -> u32 {\n    n * 2\n}\n\n#[test]\nfn two_doubled_is_four() {\n    assert_eq!(double(2), 4);\n    assert_eq!(port(), 5432);\n    std::fs::write(DOWN, \"\").unwrap();\n}\n",
     );
     let run = command(&path, &["--source-only", "--json"])
-        .output()
+        .output_within_limit()
         .unwrap();
     let _ = fs::remove_file(&down);
     let stderr = String::from_utf8_lossy(&run.stderr);
@@ -2712,7 +2712,7 @@ fn a_mutant_whose_build_met_a_service_down_for_a_moment_is_evaluated() {
     let once = PathBuf::from(format!("{}.once", down.display()));
     fs::write(&once, "").unwrap();
     let run = command(&path, &["--source-only", "--json"])
-        .output()
+        .output_within_limit()
         .unwrap();
     let _ = fs::remove_file(&down);
     let _ = fs::remove_file(&once);
@@ -2785,7 +2785,7 @@ fn a_failed_build_putting_the_tests_back_still_gives_a_partial_report() {
     )
     .env("PATH", search)
     .env("TMT_TEST_REAL_CARGO", env!("CARGO"))
-    .output()
+    .output_within_limit()
     .unwrap();
     let stderr = String::from_utf8_lossy(&run.stderr);
     assert!(
@@ -2821,7 +2821,7 @@ fn a_site_evaluated_again_from_the_source_is_counted_once() {
         "pub fn limit(n: u32) -> bool {\n    n > 3\n}\n\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn far_from_the_edge() {\n        if std::env::var(\"TMT_MUTANT\").is_ok_and(|mutant| mutant.ends_with(\":neg\")) {\n            if let Some(mark) = std::env::var_os(\"TMT_UNABLE\") {\n                let _ = std::fs::remove_file(mark);\n            }\n        }\n        assert!(super::limit(10));\n        assert!(!super::limit(0));\n    }\n}\n",
     );
     let run = command(&path, &["--rebuild", "-j", "1", "--json"])
-        .output()
+        .output_within_limit()
         .unwrap();
     let stderr = String::from_utf8_lossy(&run.stderr);
     let report: Value =

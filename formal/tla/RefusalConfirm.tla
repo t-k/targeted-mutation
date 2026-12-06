@@ -25,7 +25,9 @@
 (*    that ends between the two builds does (`Sound`, `MaxFlaps = 2`).        *)
 (*  - with both, an outage that comes, goes and comes again exactly between   *)
 (*    the three builds still does (`Sound` fails with `MaxFlaps = 3`): the    *)
-(*    residual risk, which `Bounded` keeps to one mutant per such flicker.    *)
+(*    residual risk, which `Bounded` keeps to one mutant for the first three *)
+(*    changes and one for every two after them (the next mutant may start in *)
+(*    the outage the last one ended in).                                      *)
 (*  - `CacheChange = TRUE` (remembering errors confirmed to be the change's): *)
 (*    after one such flicker every later outage makes mutants unviable       *)
 (*    (`Bounded` fails with `MaxFlaps = 3`).                                  *)
@@ -137,8 +139,10 @@ Misjudged == {m \in Mutants : verdict[m] = "refused" /\ m \notin Genuine}
 Sound == Misjudged = {}
 
 \* An outage needs to come, go and come again within one mutant's confirmation (three
-\* changes of the environment) to make that one mutant unviable.
-Bounded == 3 * Cardinality(Misjudged) <= flaps
+\* changes of the environment) to make that one mutant unviable. The next mutant may
+\* start in the outage the last one ended in: two more changes (go, come again) for
+\* each one after the first.
+Bounded == Misjudged = {} \/ 2 * Cardinality(Misjudged) + 1 <= flaps
 
 \* An error the environment gave is not taken for a refusal later.
 EnvironmentNeverRefuses == env \cap change = {}

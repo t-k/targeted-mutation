@@ -4848,8 +4848,10 @@ fn assignments_that_initialise_a_deferred_let_are_not_deleted() {
     );
 }
 
-/// A variable that was read has its value, whichever branch gave it: an assignment after
-/// that (or one that reads the variable itself) is one like any other, and can be deleted.
+/// A variable that was read where the code always runs, or assigned on every path, has
+/// its value: an assignment after that (or one that reads the variable itself) is one
+/// like any other, and can be deleted. A read or an assignment that only some paths reach
+/// shows nothing.
 #[test]
 fn an_assignment_to_a_deferred_let_that_was_read_can_be_deleted() {
     let src = r#"
@@ -4886,7 +4888,32 @@ fn an_assignment_to_a_deferred_let_that_was_read_can_be_deleted() {
             {
                 inner = 3;
             }
-            value + other + unread + inner
+            let mut once;
+            if fast {
+                once = 1;
+                *out = once;
+            }
+            once = 2;
+            let mut either;
+            if fast || { either = 1; either > 0 } {
+                either = 2;
+            }
+            either = 3;
+            let mut looped;
+            for step in 0..x {
+                looped = step;
+                *out = looped;
+            }
+            looped = 4;
+            let mut matched;
+            match x {
+                0 => matched = 1,
+                _ => {
+                    matched = 2;
+                }
+            }
+            matched = 5;
+            value + other + unread + inner + once + either + looped + matched
         }
     "#;
     let found = discover(src, 0).unwrap();
@@ -4902,8 +4929,16 @@ fn an_assignment_to_a_deferred_let_that_was_read_can_be_deleted() {
             "value = x + value;",
             "*out = other;",
             "other = 7;",
+            // Both branches gave `unread` its value.
+            "unread = 9;",
             "*out += inner;",
+            // Every arm gave `matched` its value.
+            "matched = 5;",
             "inner = 3;",
+            // In its branch, `once` has its value; after the `if` it may have none, and
+            // neither have `either` (assigned on the right of `||`) and `looped`.
+            "*out = once;",
+            "*out = looped;",
         ],
         "{deleted:#?}"
     );

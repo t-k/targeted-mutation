@@ -827,6 +827,14 @@ fn write_scoped_unless(
         .cloned()
         .collect();
 
+    // The IDs the package has entries of its own for: there those decide, and an entry
+    // without a package under the same ID accepts nothing for the package.
+    let own_ids: BTreeSet<String> = existing_entries
+        .iter()
+        .filter(|e| !package.is_empty() && e.package == package)
+        .map(|e| e.id.clone())
+        .collect();
+
     // Entries kept as they were, every one of them: entries that share a package and an
     // ID are distinct guards (accepting different survivors) with their own reasons.
     let mut kept: BTreeMap<(String, String), Vec<BaselineEntry>> = BTreeMap::new();
@@ -873,7 +881,9 @@ fn write_scoped_unless(
             .partition(|prev| {
                 same_site(prev, finding) || BaselineGuard::from_entry(prev).verify(finding).is_ok()
             });
-        if !others.is_empty() {
+        // The file's reason for the ID may be that other place's.
+        let other_places = !others.is_empty();
+        if other_places {
             kept.insert(key.clone(), others);
         }
         if can_migrate_unscoped {
@@ -882,11 +892,14 @@ fn write_scoped_unless(
                 // In a partial run, an entry for the same place that accepts other
                 // survivors (not evaluated this time) is the finding's as well: left
                 // behind, the package's new entry would decide alone and those survivors
-                // would no longer be accepted.
+                // would no longer be accepted. Not where the package had an entry of its
+                // own: the one without a package accepted nothing for it then, and must
+                // not start to.
+                let carries = partial.is_some() && !own_ids.contains(&at.id);
                 let (matching, others): (Vec<_>, Vec<_>) =
                     std::mem::take(entries).into_iter().partition(|e| {
                         BaselineGuard::from_entry(e).verify(finding).is_ok()
-                            || (partial.is_some() && same_site(e, finding))
+                            || (carries && same_site(e, finding))
                     });
                 *entries = others;
                 if entries.is_empty() {
@@ -907,7 +920,10 @@ fn write_scoped_unless(
             (entry.id == at.id
                 && !entry.reason.is_empty()
                 && (BaselineGuard::from_entry(entry).verify(finding).is_ok()
-                    || (can_migrate_unscoped && partial.is_some() && same_site(entry, finding))))
+                    || (can_migrate_unscoped
+                        && partial.is_some()
+                        && !own_ids.contains(&at.id)
+                        && same_site(entry, finding))))
             .then(|| entry.reason.clone())
         });
         // The reason of the entry for this place where one was kept; the file's reason
@@ -916,7 +932,7 @@ fn write_scoped_unless(
             .iter()
             .find(|prev| prev.package == pkg && !prev.reason.is_empty())
             .map(|prev| prev.reason.clone())
-            .or_else(|| reasons.get(&key).cloned())
+            .or_else(|| reasons.get(&key).filter(|_| !other_places).cloned())
             .or(matching_unscoped_reason)
             .unwrap_or_default();
         // On partial updates, preserve previously accepted survivors for the same finding
@@ -940,6 +956,19 @@ fn write_scoped_unless(
                 }
                 survivors = merged;
             }
+        }
+        // Two findings at one place have one ID (both bounds of a `clamp`): one entry
+        // accepts the survivors of both, or the later would replace the earlier.
+        if let Some(earlier) = written_entries.get_mut(&key) {
+            for survivor in survivors {
+                if !earlier.survivors.contains(&survivor) {
+                    earlier.survivors.push(survivor);
+                }
+            }
+            if earlier.reason.is_empty() {
+                earlier.reason = reason;
+            }
+            continue;
         }
         written_entries.insert(
             key,
@@ -2737,6 +2766,89 @@ fn f() {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// Where the package has an entry of its own, an entry without a package for the same
+    /// place accepted nothing for it: a partial run that finds another survivor does not
+    /// take that entry's survivors into the package's.
+    #[test]
+    fn a_partial_run_does_not_accept_what_an_entry_without_a_package_was_hiding() {
+        let dir = fresh_dir("migrate-partial-shadowed");
+        let path = dir.join("baseline.json");
+        std::fs::write(
+            &path,
+            r#"{"version": 3, "findings": [
+                {"id": "e", "package": "pkg_a", "kind": "assertion_gap", "file": "src/lib.rs", "code": "x > 0", "survivors": ["`x > 2`"]},
+                {"id": "e", "kind": "assertion_gap", "file": "src/lib.rs", "code": "x > 0", "survivors": ["`x > 1`"]}
+            ]}"#,
+        )
+        .unwrap();
+        let partial = PartialScope {
+            scope: None,
+            exclude_files: &[],
+            exclude_base_dir: None,
+            exclude_allowed_root: None,
+            preserve_all_existing: true,
+        };
+        let target = WriteTarget {
+            single_package: Some("pkg_a"),
+            sole_member: true,
+        };
+        write_scoped_for(
+            &path,
+            "pkg_a",
+            "",
+            &[finding_with_id("e")],
+            Some(&partial),
+            target,
+        )
+        .unwrap();
+        let baseline = parse(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        let with = |survivor: &str| {
+            let mut finding = finding_with_id("e");
+            let Finding::AssertionGap { survivors, .. } = &mut finding else {
+                unreachable!()
+            };
+            *survivors = vec![survivor.into()];
+            finding
+        };
+        assert!(baseline.knows_in_package("pkg_a", &with("`x > 2`")));
+        assert!(baseline.knows_in_package("pkg_a", &with("`x >= 0`")));
+        assert!(!baseline.knows_in_package("pkg_a", &with("`x > 1`")));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Two findings at one place share an ID: the baseline written from them knows both.
+    #[test]
+    fn two_findings_at_one_place_are_both_known_to_the_baseline_written() {
+        let dir = fresh_dir("two-findings-one-id");
+        let path = dir.join("baseline.json");
+        let with = |survivor: &str| {
+            let mut finding = finding_with_id("e");
+            let Finding::AssertionGap { survivors, .. } = &mut finding else {
+                unreachable!()
+            };
+            *survivors = vec![survivor.into()];
+            finding
+        };
+        let target = WriteTarget {
+            single_package: Some("pkg_a"),
+            sole_member: true,
+        };
+        write_scoped_for(
+            &path,
+            "pkg_a",
+            "",
+            &[with("drop the lower bound"), with("drop the upper bound")],
+            None,
+            target,
+        )
+        .unwrap();
+        let baseline = parse(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert!(baseline.knows_in_package("pkg_a", &with("drop the lower bound")));
+        assert!(baseline.knows_in_package("pkg_a", &with("drop the upper bound")));
+        assert!(!baseline.knows_in_package("pkg_a", &with("another")));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// A finding found again replaces the package's entry for its place only: another
     /// entry under the same ID for another place (a distinct guard, outside what a
     /// partial run evaluated) stays, with its reason.
@@ -2747,7 +2859,7 @@ fn f() {
         std::fs::write(
             &path,
             r#"{"version": 3, "findings": [
-                {"id": "e", "package": "pkg_a", "kind": "assertion_gap", "file": "src/lib.rs", "code": "x > 0", "survivors": ["`x >= 0`"], "reason": "here"},
+                {"id": "e", "package": "pkg_a", "kind": "assertion_gap", "file": "src/lib.rs", "code": "x > 0", "survivors": ["`x >= 0`"]},
                 {"id": "e", "package": "pkg_a", "kind": "assertion_gap", "file": "src/other.rs", "code": "y > 0", "survivors": ["`y >= 0`"], "reason": "elsewhere"}
             ]}"#,
         )
@@ -2781,7 +2893,7 @@ fn f() {
             .map(|entry| {
                 (
                     entry["file"].as_str().unwrap().to_string(),
-                    entry["reason"].as_str().unwrap().to_string(),
+                    entry["reason"].as_str().unwrap_or_default().to_string(),
                 )
             })
             .collect();
@@ -2789,7 +2901,8 @@ fn f() {
         assert_eq!(
             kept,
             [
-                ("src/lib.rs".to_string(), "here".to_string()),
+                // No reason of its own: not the other place's either.
+                ("src/lib.rs".to_string(), String::new()),
                 ("src/other.rs".to_string(), "elsewhere".to_string()),
             ],
             "{raw:#}"

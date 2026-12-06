@@ -2927,6 +2927,11 @@ fn run_package_inner(
                     }
                 };
                 bin.trace = Trace::parse(&text);
+                // Every record ends with a newline: a last line without one was cut
+                // short, even where what is left of it parses (as for a mutant's trace).
+                if !text.is_empty() && !text.ends_with('\n') {
+                    bin.trace.malformed_lines += 1;
+                }
                 if bin.trace.malformed_lines > 0 {
                     return Err(make_baseline_failure(
                         baseline_stage,
@@ -4675,15 +4680,35 @@ fn run_package_inner(
         // Tried again as the source says them: what did not compile as a probe, and
         // what a probe could not be (a range that ends at the top of its type).
         // Not with `--rebuild` once they were counted as not evaluated (an interrupted run).
+        // An interrupted run with `--rebuild` tries nothing again: the mutants of a site
+        // whose probe did not compile (it has no jobs, so nothing counted them) are not
+        // evaluated either.
+        if options.rebuild && !retry_from_source {
+            report.mutants_not_evaluated += file
+                .sites
+                .iter()
+                .filter(|site| {
+                    !beyond.contains(&site.id)
+                        && disabled.contains(&site.id)
+                        && !not_evaluated.contains(&site.id)
+                        && !matches!(site.kind, SiteKind::Body { .. })
+                })
+                .map(|site| source_mutants(file, site, true).len())
+                .sum::<usize>();
+        }
         let retried = file.sites.iter().filter(|site| {
             (retry_from_source || !options.rebuild)
                 && !beyond.contains(&site.id)
                 && ((disabled.contains(&site.id) && !matches!(site.kind, SiteKind::Body { .. }))
                     || not_evaluated.contains(&site.id))
         });
-        for site in file.rebuild_sites.iter().chain(retried) {
+        // A site without probes is built whole. Its id is not one of the probed sites'
+        // (those were numbered again once it was set apart), so it is never looked up
+        // among what is tried again.
+        let whole = file.rebuild_sites.iter().map(|site| (site, false));
+        for (site, probed) in whole.chain(retried.map(|site| (site, true))) {
             // A site with probes: only what stands for those not evaluated.
-            let mutants = match retried_mutants.get(&site.id) {
+            let mutants = match retried_mutants.get(&site.id).filter(|_| probed) {
                 Some(kept) => kept.clone(),
                 None => source_mutants(file, site, true),
             };

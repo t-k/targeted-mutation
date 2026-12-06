@@ -1655,7 +1655,39 @@ fn check_run_files(
             path,
         })
         .collect();
-    check_overlapping_files(&files, std::path::Path::new(""))
+    check_overlapping_files(&files, std::path::Path::new(""))?;
+    if let Some(work) = options.work_dir.as_deref() {
+        check_not_checkpoint_files(&files, work, std::path::Path::new(""))?;
+    }
+    Ok(())
+}
+
+/// Refuses a report, stubs or a new baseline written over the checkpoint that the run
+/// keeps in its work directory (`checkpoint.jsonl` and its key, in the directory itself
+/// or a member's below it): the report is written last and would cut the log short.
+fn check_not_checkpoint_files(
+    files: &[NamedFile<'_>],
+    work: &std::path::Path,
+    cwd: &std::path::Path,
+) -> Result<()> {
+    let Ok(work) = std::fs::canonicalize(cwd.join(work)) else {
+        return Ok(()); // no work directory yet: nothing in it to write over
+    };
+    for file in files.iter().filter(|file| file.role != FileRole::Baseline) {
+        let destination = destination_identity(file.path, cwd);
+        let reserved = destination.file_name().is_some_and(|name| {
+            let name = name.to_string_lossy().to_lowercase();
+            name == "checkpoint.jsonl" || name == "checkpoint.key"
+        });
+        if reserved && destination.starts_with(&work) {
+            bail!(
+                "{} names {}, where the work directory keeps its checkpoint",
+                file.label,
+                report::code_span(&file.path.display().to_string())
+            );
+        }
+    }
+    Ok(())
 }
 
 /// What a file named on the command line or in `tmt.toml` is for.
@@ -1698,8 +1730,9 @@ fn check_overlapping_files(files: &[NamedFile<'_>], cwd: &std::path::Path) -> Re
         .collect();
     for (i, first) in files.iter().enumerate() {
         for (j, second) in files.iter().enumerate().skip(i + 1) {
-            let same =
-                identities[i] == identities[j] || inodes[i].is_some() && inodes[i] == inodes[j];
+            let same = identities[i] == identities[j]
+                || inodes[i].is_some() && inodes[i] == inodes[j]
+                || differ_in_case_only(&identities[i], &identities[j]);
             if same && !may_share(first.role, second.role) {
                 bail!(
                     "{} and {} name the same file {}",
@@ -1711,6 +1744,51 @@ fn check_overlapping_files(files: &[NamedFile<'_>], cwd: &std::path::Path) -> Re
         }
     }
     Ok(())
+}
+
+/// Whether two destinations (as [`destination_identity`] gives them) are one file because
+/// their names differ in letter case only and their directory ignores case (the macOS
+/// default): neither need exist yet, so the files' identities cannot tell. Where the
+/// directory does not say whether it ignores case, they are taken for one file.
+fn differ_in_case_only(first: &std::path::Path, second: &std::path::Path) -> bool {
+    let (Some(dir), Some(a), Some(b)) = (first.parent(), first.file_name(), second.file_name())
+    else {
+        return false;
+    };
+    if second.parent() != Some(dir) || a == b {
+        return false;
+    }
+    let (a, b) = (a.to_string_lossy(), b.to_string_lossy());
+    a.to_lowercase() == b.to_lowercase() && directory_ignores_case(dir).unwrap_or(true)
+}
+
+/// Whether names in `dir` are found whatever their letter case: asked of the nearest
+/// directory at or above it whose own name has a letter, by looking it up under the name
+/// with every letter's case changed. `None` where no such directory is found or the
+/// system does not tell files apart by identity.
+fn directory_ignores_case(dir: &std::path::Path) -> Option<bool> {
+    for at in dir.ancestors() {
+        let (Some(parent), Some(name)) = (at.parent(), at.file_name()) else {
+            continue;
+        };
+        let name = name.to_string_lossy();
+        let swapped: String = name
+            .chars()
+            .flat_map(|c| {
+                if c.is_lowercase() {
+                    c.to_uppercase().collect::<Vec<_>>()
+                } else {
+                    c.to_lowercase().collect::<Vec<_>>()
+                }
+            })
+            .collect();
+        if swapped == name {
+            continue;
+        }
+        let this = existing_file_identity(at)?;
+        return Some(existing_file_identity(&parent.join(swapped)) == Some(this));
+    }
+    None
 }
 
 /// The file an existing path is, whatever it is called: two hard links to one file, or
@@ -3138,6 +3216,113 @@ mod tests {
             .is_ok()
         );
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Two files that do not exist yet and whose names differ in letter case only are one
+    /// file where the directory ignores case, and two where it does not: the report would
+    /// otherwise be written over the baseline the run has just made.
+    #[test]
+    fn names_that_differ_in_case_only_are_one_file_where_the_directory_ignores_case() {
+        use std::fs;
+        let cwd = std::env::temp_dir().join(format!("tmt-overlap-case-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&cwd);
+        fs::create_dir_all(cwd.join("Shared")).unwrap();
+        // What the volume does, found out with a file.
+        fs::write(cwd.join("Shared/Probe"), "").unwrap();
+        let ignores = cwd.join("Shared/probe").exists();
+        fs::remove_file(cwd.join("Shared/Probe")).unwrap();
+        assert_eq!(
+            directory_ignores_case(&fs::canonicalize(cwd.join("Shared")).unwrap()),
+            Some(ignores)
+        );
+        let pair = |first: &str, second: &str| {
+            check_overlapping_files(
+                &[
+                    NamedFile {
+                        role: FileRole::WriteBaseline,
+                        label: "--write-baseline".into(),
+                        path: std::path::Path::new(first),
+                    },
+                    NamedFile {
+                        role: FileRole::JsonOut,
+                        label: "--json-out".into(),
+                        path: std::path::Path::new(second),
+                    },
+                ],
+                &cwd,
+            )
+        };
+        assert_eq!(
+            pair("Shared/Baseline.json", "Shared/baseline.json").is_err(),
+            ignores
+        );
+        assert!(pair("Shared/baseline.json", "Shared/report.json").is_ok());
+        assert!(pair("Shared/baseline.json", "Shared/baseline.json").is_err());
+        let _ = fs::remove_dir_all(&cwd);
+    }
+
+    /// A report, stubs or a new baseline named as the checkpoint of the work directory
+    /// (or of a member's directory below it) is refused; other files there are not.
+    #[test]
+    fn an_output_over_the_checkpoint_of_the_work_directory_is_refused() {
+        use std::fs;
+        let cwd = std::env::temp_dir().join(format!("tmt-overlap-work-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&cwd);
+        fs::create_dir_all(cwd.join("work/member")).unwrap();
+        fs::create_dir_all(cwd.join("elsewhere")).unwrap();
+        let check = |role: FileRole, path: &str| {
+            check_not_checkpoint_files(
+                &[NamedFile {
+                    role,
+                    label: "--json-out".into(),
+                    path: std::path::Path::new(path),
+                }],
+                std::path::Path::new("work"),
+                &cwd,
+            )
+        };
+        for refused in [
+            "work/checkpoint.jsonl",
+            "work/checkpoint.key",
+            "work/member/checkpoint.jsonl",
+            "elsewhere/../work/checkpoint.jsonl",
+        ] {
+            let message = format!("{:#}", check(FileRole::JsonOut, refused).unwrap_err());
+            assert!(message.contains("keeps its checkpoint"), "{message}");
+            assert!(
+                check(FileRole::WriteBaseline, refused).is_err(),
+                "{refused}"
+            );
+            // A baseline that is only read is no destination.
+            assert!(check(FileRole::Baseline, refused).is_ok(), "{refused}");
+        }
+        for allowed in [
+            "work/report.json",
+            "elsewhere/checkpoint.jsonl",
+            "checkpoint.jsonl",
+        ] {
+            assert!(check(FileRole::JsonOut, allowed).is_ok(), "{allowed}");
+        }
+        let _ = fs::remove_dir_all(&cwd);
+    }
+
+    /// The names with every letter's case changed are told apart only by a directory
+    /// that keeps case; no directory with a letter in its name says nothing.
+    #[test]
+    fn a_path_without_a_letter_does_not_say_whether_case_is_ignored() {
+        assert_eq!(directory_ignores_case(std::path::Path::new("/")), None);
+        assert!(differ_in_case_only(
+            std::path::Path::new("/A"),
+            std::path::Path::new("/a")
+        ));
+        assert!(!differ_in_case_only(
+            std::path::Path::new("/a"),
+            std::path::Path::new("/a")
+        ));
+        assert!(!differ_in_case_only(
+            std::path::Path::new("/a"),
+            std::path::Path::new("/b")
+        ));
     }
 
     /// formal/pict/output-overlap.pict, with its seed rows: two files a run uses at its

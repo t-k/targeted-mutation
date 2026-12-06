@@ -566,7 +566,7 @@ fn in_workspace(file: &str, root: Option<&Path>) -> bool {
 
 /// What a finished build of changed source came to. The compiler refused the code if
 /// one of its errors is at the workspace's code (`root` is the workspace root of the
-/// work copy) and is not a failure of the machine ([`is_infrastructure`]). Such an
+/// work copy) and none of its errors is a failure of the machine ([`is_infrastructure`]). Such an
 /// error may show in another file than the one changed (a consumer of a constant the
 /// change broke), and may have no code (a borrow-checker or format-string error). An
 /// error with no span, or only spans outside the workspace, says nothing against the
@@ -576,7 +576,12 @@ pub(super) fn source_build(output: &std::process::Output, root: Option<&Path>) -
         return SourceBuild::Built;
     }
     let parsed = parse_build_output(&String::from_utf8_lossy(&output.stdout), &[]);
-    if parsed.errors.iter().any(|error| refuses(error, root)) {
+    // A failure of the machine among the errors leaves the others unexplained: a macro
+    // that could not reach what it needs reports that, and the code that wanted what the
+    // macro did not generate is then refused with an ordinary error code.
+    if !parsed.errors.iter().any(is_infrastructure)
+        && parsed.errors.iter().any(|error| refuses(error, root))
+    {
         return SourceBuild::Refused;
     }
     let said = String::from_utf8_lossy(&output.stderr);

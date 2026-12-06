@@ -6182,6 +6182,44 @@ fn a_refusal_with_one_error_without_a_code_is_still_confirmed() {
     assert_eq!(uncoded_refusal(&build_output(0, String::new()), None), None);
 }
 
+/// A macro that could not reach what it needs says so (an error of the system), and the
+/// code that wanted what it did not generate is refused with an ordinary code: the
+/// build failed for the machine, and the mutant is not one the compiler refused.
+#[test]
+fn a_failure_of_the_machine_among_the_errors_is_no_refusal() {
+    let error = |code: Option<&str>, message: &str| {
+        serde_json::json!({
+            "reason": "compiler-message",
+            "message": {
+                "level": "error",
+                "code": code.map(|code| serde_json::json!({"code": code, "explanation": null})),
+                "message": message,
+                "rendered": format!("error: {message}"),
+                "spans": [{"file_name": "src/lib.rs", "byte_start": 4, "line_start": 1, "is_primary": true, "expansion": null}],
+                "children": [],
+            }
+        })
+        .to_string()
+    };
+    let outage = error(None, "Connection refused (os error 111)");
+    let follows = error(
+        Some("E0277"),
+        "the trait bound `Row: FromRow` is not satisfied",
+    );
+    assert_ne!(
+        source_build(&build_output(101, format!("{outage}\n{follows}")), None),
+        SourceBuild::Refused
+    );
+    assert_eq!(
+        uncoded_refusal(&build_output(101, format!("{outage}\n{follows}")), None),
+        None
+    );
+    assert_eq!(
+        source_build(&build_output(101, follows), None),
+        SourceBuild::Refused
+    );
+}
+
 #[cfg(unix)]
 #[test]
 fn a_refusal_without_a_code_counts_only_when_the_code_without_the_change_builds() {

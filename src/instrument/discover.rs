@@ -977,12 +977,16 @@ fn assigned_names(left: &syn::Expr) -> Vec<String> {
     out
 }
 
-/// Whether a statement reads the local variable `name`: mentions it other than as what a
-/// plain assignment writes. The compiler only accepts a read of a variable that has its
-/// value on every path, so past such a statement a variable declared without a value has
-/// one. Macros are not looked into (one may write the variable), nor are nested items or
-/// a block that declares the name again.
-fn stmt_reads(stmt: &syn::Stmt, name: &str) -> bool {
+/// Whether the local variable `name` has its value for sure once `stmt` has run, even if
+/// it had none before: the statement reads it where it always runs (the compiler only
+/// accepts a read of a variable that has its value on every path), or gives it a value
+/// on every path.
+///
+/// Only what the statement always evaluates counts: not a branch of an `if` or `match`,
+/// the body of a loop, a closure or an `async` block, or the right of `&&`/`||`. Macros
+/// are not looked into (one may write the variable), nor are nested items or a block that
+/// declares the name again.
+fn stmt_settles(stmt: &syn::Stmt, name: &str) -> bool {
     struct Reads<'n> {
         name: &'n str,
         found: bool,
@@ -999,6 +1003,12 @@ fn stmt_reads(stmt: &syn::Stmt, name: &str) -> bool {
             }
             self.visit_expr(&node.right);
         }
+        fn visit_expr(&mut self, node: &'ast syn::Expr) {
+            // Under `cfg`, the expression may not be built.
+            if expr_attrs(node).is_empty() {
+                visit::visit_expr(self, node);
+            }
+        }
         fn visit_block(&mut self, node: &'ast syn::Block) {
             let declares = node.stmts.iter().any(|stmt| {
                 let syn::Stmt::Local(local) = stmt else {
@@ -1012,20 +1022,93 @@ fn stmt_reads(stmt: &syn::Stmt, name: &str) -> bool {
                 visit::visit_block(self, node);
             }
         }
+        fn visit_local(&mut self, node: &'ast syn::Local) {
+            // The `else` of a `let .. else` runs only when the pattern does not match.
+            if node.attrs.is_empty()
+                && let Some(init) = &node.init
+            {
+                self.visit_expr(&init.expr);
+            }
+        }
+        fn visit_expr_if(&mut self, node: &'ast syn::ExprIf) {
+            self.visit_expr(&node.cond);
+        }
+        fn visit_expr_match(&mut self, node: &'ast syn::ExprMatch) {
+            self.visit_expr(&node.expr);
+        }
+        fn visit_expr_for_loop(&mut self, node: &'ast syn::ExprForLoop) {
+            self.visit_expr(&node.expr);
+        }
+        fn visit_expr_binary(&mut self, node: &'ast syn::ExprBinary) {
+            self.visit_expr(&node.left);
+            if !matches!(node.op, syn::BinOp::And(_) | syn::BinOp::Or(_)) {
+                self.visit_expr(&node.right);
+            }
+        }
+        fn visit_expr_while(&mut self, _: &'ast syn::ExprWhile) {}
+        fn visit_expr_loop(&mut self, _: &'ast syn::ExprLoop) {}
+        fn visit_expr_closure(&mut self, _: &'ast syn::ExprClosure) {}
+        fn visit_expr_async(&mut self, _: &'ast syn::ExprAsync) {}
+        fn visit_expr_try_block(&mut self, _: &'ast syn::ExprTryBlock) {}
         fn visit_macro(&mut self, _: &'ast syn::Macro) {}
         fn visit_item(&mut self, _: &'ast syn::Item) {}
     }
-    let mut reads = Reads { name, found: false };
-    match stmt {
-        syn::Stmt::Local(local) => {
-            if let Some(init) = &local.init {
-                reads.visit_expr(&init.expr);
-                if let Some((_, diverge)) = &init.diverge {
-                    reads.visit_expr(diverge);
+    /// Whether every path through `expr` assigns the variable: an assignment written
+    /// straight in it, or an `if .. else` or `match` whose every branch has one.
+    fn assigns(expr: &syn::Expr, name: &str) -> bool {
+        if !expr_attrs(expr).is_empty() {
+            return false;
+        }
+        match expr {
+            syn::Expr::Assign(assign) => {
+                !is_conditional_assignment(assign)
+                    && assigned_names(&assign.left).iter().any(|n| n == name)
+            }
+            syn::Expr::Block(block) if block.label.is_none() => block_assigns(&block.block, name),
+            syn::Expr::If(node) => {
+                block_assigns(&node.then_branch, name)
+                    && node
+                        .else_branch
+                        .as_ref()
+                        .is_some_and(|(_, otherwise)| assigns(otherwise, name))
+            }
+            syn::Expr::Match(node) => {
+                !node.arms.is_empty()
+                    && node
+                        .arms
+                        .iter()
+                        .all(|arm| arm.attrs.is_empty() && assigns(&arm.body, name))
+            }
+            _ => false,
+        }
+    }
+    fn block_assigns(block: &syn::Block, name: &str) -> bool {
+        // A block that declares the name again assigns its own variable.
+        let mut assigned = false;
+        for stmt in &block.stmts {
+            match stmt {
+                syn::Stmt::Local(local) => {
+                    let mut names = Vec::new();
+                    collect_pat_idents(&local.pat, &mut names);
+                    if names.iter().any(|n| n == name) {
+                        return false;
+                    }
                 }
+                syn::Stmt::Expr(expr, _) => assigned |= assigns(expr, name),
+                syn::Stmt::Macro(_) | syn::Stmt::Item(_) => {}
             }
         }
-        syn::Stmt::Expr(expr, _) => reads.visit_expr(expr),
+        assigned
+    }
+    let mut reads = Reads { name, found: false };
+    match stmt {
+        syn::Stmt::Local(local) => reads.visit_local(local),
+        syn::Stmt::Expr(expr, _) => {
+            if assigns(expr, name) && !matches!(expr, syn::Expr::Assign(_)) {
+                return true;
+            }
+            reads.visit_expr(expr);
+        }
         syn::Stmt::Macro(_) | syn::Stmt::Item(_) => {}
     }
     reads.found
@@ -2168,12 +2251,13 @@ impl<'ast> Visit<'ast> for Finder<'_> {
         };
         if !marked {
             visit::visit_stmt(self, node);
-            // Past a statement that reads a variable, it has a value.
+            // Past a statement that reads a variable where it always runs, or assigns it
+            // on every path, the variable has a value.
             let read: Vec<String> = self
                 .deferred_scopes
                 .iter()
                 .flatten()
-                .filter(|(name, uninitialized)| **uninitialized && stmt_reads(node, name))
+                .filter(|(name, uninitialized)| **uninitialized && stmt_settles(node, name))
                 .map(|(name, _)| name.clone())
                 .collect();
             for name in read {
@@ -2247,7 +2331,7 @@ impl<'ast> Visit<'ast> for Finder<'_> {
                             .unwrap_or_else(|| self.may_be_uninitialized(name))
                             && !node.stmts[since..=index]
                                 .iter()
-                                .any(|earlier| stmt_reads(earlier, name))
+                                .any(|earlier| stmt_settles(earlier, name))
                     });
                     // An assignment under `cfg` may be left out of the build.
                     if !is_conditional_assignment(assign) {

@@ -173,9 +173,8 @@ impl WorkCopy {
     pub(super) fn write(&self, path: &Path, content: &str) -> Result<()> {
         // Nor through another name of the same file: a hard link to the user's file
         // (left by a tool that restores a cache with links) would carry the write there.
-        if fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink() || linked(&m)) {
-            fs::remove_file(path)?;
-        }
+        // Where the file really is comes first: nothing is removed, either, from a
+        // directory that turned into a link out of the working copy.
         let parent = path.parent().and_then(|p| p.canonicalize().ok());
         let inside = match (parent, self.root.canonicalize()) {
             (Some(parent), Ok(root)) => parent.starts_with(root),
@@ -186,6 +185,9 @@ impl WorkCopy {
                 "refusing to write outside the working copy: {}",
                 path.display()
             );
+        }
+        if fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink() || linked(&m)) {
+            fs::remove_file(path)?;
         }
         self.record(path)?;
         if fs::read_to_string(path).is_ok_and(|existing| existing == content) {

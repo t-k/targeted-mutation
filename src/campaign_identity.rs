@@ -90,9 +90,11 @@ pub(crate) struct Identity {
 /// The digests of what an identity is made of.
 ///
 /// Of the environment, each variable has a digest of 16 bits keyed with a random key
-/// that is kept beside the checkpoint, not in it (`key_of`): a checkpoint passed on alone
-/// (a CI artifact) tells nothing of the values, not even of a short secret such as a PIN,
-/// whose values could otherwise be tried one by one. 16 bits tell that a variable
+/// that is kept beside the checkpoint, not in it (`key_of`): from these digests, a
+/// checkpoint passed on alone (a CI artifact) tells nothing of a value, not even of a
+/// short secret such as a PIN, whose values could otherwise be tried one by one. The
+/// digest of the whole environment has no key: it gives a value away only to someone who
+/// knows every other variable of the run exactly and can try the missing one. 16 bits tell that a variable
 /// changed; one change in 65536 goes unnamed and is reported as a change of the
 /// environment.
 #[derive(serde::Serialize, serde::Deserialize, PartialEq, Debug, Default)]
@@ -533,8 +535,11 @@ mod tests {
         assert_eq!(digest.len(), 4);
         // Without the key, trying every PIN against the checkpoint finds nothing: the
         // digest is not the unkeyed one of the value.
-        let unkeyed = variables(&pin.env, &[0; KEY_LEN]);
-        assert_ne!(unkeyed["FIXTURE_PIN"], digest);
+        // (Two keys give the same 16 bits once in 65 536 times: what is checked is that
+        // the digest is the one under the stored key.)
+        let stored: [u8; KEY_LEN] = fs::read(key_path(&checkpoint)).unwrap().try_into().unwrap();
+        assert_ne!(stored, [0; KEY_LEN]);
+        assert_eq!(variables(&pin.env, &stored)["FIXTURE_PIN"], digest);
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
