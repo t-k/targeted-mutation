@@ -2464,3 +2464,33 @@ fn a_mutant_refused_in_a_file_included_by_absolute_path_is_unviable() {
         "{report:#}\n{stderr}"
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn a_read_only_workspace_is_instrumented_and_mutated_in_the_copy() {
+    use std::os::unix::fs::PermissionsExt;
+    let path = package("read-only-sources");
+    let read_only = |mode: u32| {
+        for file in ["Cargo.toml", "src/lib.rs"] {
+            fs::set_permissions(path.join(file), fs::Permissions::from_mode(mode)).unwrap();
+        }
+    };
+    read_only(0o444);
+    for mode in [&[][..], &["--source-only"][..]] {
+        let run = command(&path, &["--lines", "src/lib.rs:1", "--quiet", "--json"])
+            .args(mode)
+            .output()
+            .unwrap();
+        let report = json(&run, 0);
+        assert_eq!(report["mutants_killed"], 2, "{mode:?}");
+    }
+    assert_eq!(
+        fs::metadata(path.join("src/lib.rs"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o444
+    );
+    read_only(0o644);
+}
