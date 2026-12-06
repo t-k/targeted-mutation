@@ -12,7 +12,7 @@ use std::process::Stdio;
 #[cfg(unix)]
 use std::time::{Duration, Instant};
 
-use common::fixture_command;
+use common::{OutputWithinLimit, fixture_command};
 use serde_json::Value;
 use targeted_mutation::report::{self, Evaluation, Report};
 
@@ -309,7 +309,7 @@ fn test_second() {{
     let _worker_pid = wait_for_pid_file(&marker, Duration::from_secs(90));
     assert_eq!(send_signal(child.id(), 15), 0);
 
-    let output = child.wait_with_output().unwrap();
+    let output = common::wait_within_limit(child).unwrap();
     let code = output.status.code().unwrap();
     let stdout = String::from_utf8(output.stdout).unwrap();
     let stderr = String::from_utf8(output.stderr).unwrap();
@@ -366,7 +366,7 @@ fn test_second() {{
             "--work-dir",
             work.to_str().unwrap(),
         ])
-        .output()
+        .output_within_limit()
         .unwrap();
     let resume_code = resume_out.status.code().unwrap();
     let resume_stdout = String::from_utf8(resume_out.stdout).unwrap();
@@ -473,7 +473,7 @@ fn slow_test() {{
     let _worker_pid = wait_for_pid_file(&marker, Duration::from_secs(90));
     assert_eq!(send_signal(child.id(), 15), 0);
 
-    let output = child.wait_with_output().unwrap();
+    let output = common::wait_within_limit(child).unwrap();
     let code = output.status.code().unwrap();
     let stdout = String::from_utf8(output.stdout).unwrap();
     let stderr = String::from_utf8(output.stderr).unwrap();

@@ -9,7 +9,7 @@ mod common;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use common::fixture_command;
+use common::{OutputWithinLimit, fixture_command};
 use serde_json::Value;
 
 const PROPTEST_ENV: &str = "PROPTEST_DISABLE_FAILURE_PERSISTENCE";
@@ -71,7 +71,7 @@ mod tests {
         .env_remove(PROPTEST_ENV)
         .env_remove("TMT_KEEP_PROPTEST_PERSISTENCE")
         .args(["--format", "json"])
-        .output()
+        .output_within_limit()
         .unwrap();
     assert!(
         output.status.success(),
@@ -142,7 +142,7 @@ mod tests {
             .arg(&work)
             .env_remove(PROPTEST_ENV)
             .args(["--format", "json"])
-            .output()
+            .output_within_limit()
             .unwrap();
         assert!(
             output.status.success(),
@@ -190,7 +190,7 @@ mod tests {
         .arg(&work)
         .env(PROPTEST_ENV, "custom-from-user")
         .args(["--format", "json"])
-        .output()
+        .output_within_limit()
         .unwrap();
     assert!(
         output.status.success(),
@@ -255,7 +255,7 @@ mod tests {
         .env_remove(PROPTEST_ENV)
         .env_remove("TMT_KEEP_PROPTEST_PERSISTENCE")
         .args(["--format", "json"])
-        .output()
+        .output_within_limit()
         .unwrap();
     assert!(
         output.status.success(),
@@ -303,7 +303,7 @@ mod tests {
         .env_remove(PROPTEST_ENV)
         .env("TMT_KEEP_PROPTEST_PERSISTENCE", "1")
         .args(["--format", "json"])
-        .output()
+        .output_within_limit()
         .unwrap();
     assert!(
         output.status.success(),
@@ -370,7 +370,7 @@ fn main() {
         .env_remove(PROPTEST_ENV)
         .env_remove("TMT_KEEP_PROPTEST_PERSISTENCE")
         .args(["--format", "json"])
-        .output()
+        .output_within_limit()
         .unwrap();
     assert!(
         output.status.success(),

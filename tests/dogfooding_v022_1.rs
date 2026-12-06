@@ -7,7 +7,7 @@ mod common;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use common::fixture_command;
+use common::{OutputWithinLimit, fixture_command};
 use targeted_mutation::report::{
     self, Analysis, Candidate, CandidateEdit, Evaluation, Location, Report, Shard, SkipReason,
     SkippedSite,
@@ -17,7 +17,7 @@ fn tmt(dir: &Path, args: &[&str]) -> (i32, String, String) {
     let output = fixture_command(env!("CARGO_BIN_EXE_cargo-tmt"))
         .arg(dir)
         .args(args)
-        .output()
+        .output_within_limit()
         .unwrap();
     (
         output.status.code().unwrap(),
@@ -302,7 +302,7 @@ fn manifest_file_argument_points_to_parent_directory() {
     let bare_output = fixture_command(env!("CARGO_BIN_EXE_cargo-tmt"))
         .current_dir(&dir)
         .args(["Cargo.toml", "--no-config", "--list"])
-        .output()
+        .output_within_limit()
         .unwrap();
     assert_eq!(bare_output.status.code(), Some(1));
     let bare_err = String::from_utf8(bare_output.stderr).unwrap();
@@ -605,7 +605,7 @@ fn cli_list_stdout_write_failure_returns_exit_1() {
             .arg(&dir)
             .args(extra)
             .stdout(Stdio::from(dev_full))
-            .output()
+            .output_within_limit()
             .unwrap();
         assert_eq!(
             output.status.code(),

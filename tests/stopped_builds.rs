@@ -8,9 +8,9 @@ mod common;
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::Output;
 
-use common::fixture_command;
+use common::{OutputWithinLimit, fixture_command};
 use serde_json::Value;
 
 fn write(path: &Path, relative: &str, content: &str) {
@@ -65,12 +65,9 @@ fn stale_cargo(path: &Path) -> std::ffi::OsString {
 }
 
 fn git(path: &Path, args: &[&str]) {
-    let run = Command::new("git")
-        .arg("-C")
-        .arg(path)
-        .args(["-c", "user.name=Test", "-c", "user.email=test@example.com"])
+    let run = common::git_command(path)
         .args(args)
-        .output()
+        .output_within_limit()
         .unwrap();
     assert!(
         run.status.success(),
@@ -87,7 +84,7 @@ fn run(path: &Path, args: &[&str]) -> (Output, Value, String) {
         .args(["--json", "--work-dir", work.to_str().unwrap()])
         .env("PATH", stale_cargo(path))
         .env("TMT_TEST_REAL_CARGO", env!("CARGO"))
-        .output()
+        .output_within_limit()
         .unwrap();
     let stderr = String::from_utf8_lossy(&run.stderr).into_owned();
     let report: Value =
@@ -168,7 +165,7 @@ fn a_mutant_the_compiler_refuses_does_not_keep_a_run_from_passing() {
     let run = fixture_command(env!("CARGO_BIN_EXE_cargo-tmt"))
         .arg(&path)
         .args(["--rebuild", "--json", "--work-dir", work.to_str().unwrap()])
-        .output()
+        .output_within_limit()
         .unwrap();
     let stderr = String::from_utf8_lossy(&run.stderr);
     let report: Value =

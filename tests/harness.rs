@@ -122,9 +122,7 @@ fn outer_environment(
         "GIT_DIR" | "GIT_COMMON_DIR" => env.push((redirect.to_string(), path(&git_dir))),
         "GIT_WORK_TREE" => env.push((redirect.to_string(), path(outer))),
         "GIT_INDEX_FILE" => env.push((redirect.to_string(), path(&git_dir.join("index")))),
-        "GIT_OBJECT_DIRECTORY" => {
-            env.push((redirect.to_string(), path(&git_dir.join("objects"))))
-        }
+        "GIT_OBJECT_DIRECTORY" => env.push((redirect.to_string(), path(&git_dir.join("objects")))),
         other => panic!("no redirect {other}"),
     }
     let settings = [
@@ -170,7 +168,12 @@ fn outer_environment(
 fn probe(dir: &Path, operation: &str, plain: bool, env: &[(String, String)]) -> (bool, String) {
     let mut command = Command::new(std::env::current_exe().unwrap());
     command
-        .args(["--exact", "git_isolation_probe", "--test-threads=1", "--nocapture"])
+        .args([
+            "--exact",
+            "git_isolation_probe",
+            "--test-threads=1",
+            "--nocapture",
+        ])
         .env_remove("GIT_CONFIG_NOSYSTEM")
         .env("TMT_HARNESS_GIT_PROBE", operation)
         .env("TMT_HARNESS_GIT_PROBE_REPO", dir.join("inner"));
@@ -340,11 +343,19 @@ fn formal_tree(name: &str, models: &[&str]) -> PathBuf {
     .unwrap();
     fs::write(repo.join("formal/tla/M.tla"), "---- MODULE M ----\n====\n").unwrap();
     fs::write(repo.join("formal/tla/M.cfg"), "INVARIANT Inv\n").unwrap();
-    fs::write(repo.join("formal/lean/P.lean"), "theorem t : True := trivial\n").unwrap();
+    fs::write(
+        repo.join("formal/lean/P.lean"),
+        "theorem t : True := trivial\n",
+    )
+    .unwrap();
     let mut readme = String::new();
     for model in models {
         fs::write(repo.join(format!("formal/pict/{model}.pict")), "A: 1, 2\n").unwrap();
-        fs::write(repo.join(format!("tests/data/{model}.pict.tsv")), "A\n1\n2\n").unwrap();
+        fs::write(
+            repo.join(format!("tests/data/{model}.pict.tsv")),
+            "A\n1\n2\n",
+        )
+        .unwrap();
         readme.push_str(&format!("| `{model}.pict` | 2-way | x |\n"));
     }
     fs::write(repo.join("formal/README.md"), readme).unwrap();
@@ -398,7 +409,10 @@ fn check_sh_reports_a_failing_pict_model_and_checks_the_rest() {
     let said = format!("{stdout}\n{stderr}");
     assert_eq!(code, Some(1), "{said}");
     assert!(stderr.contains("PICT broken.pict: FAILED"), "{said}");
-    assert!(stderr.contains("Input Error: cannot parse broken.pict"), "{said}");
+    assert!(
+        stderr.contains("Input Error: cannot parse broken.pict"),
+        "{said}"
+    );
     assert!(stdout.contains("PICT alpha.pict: ok"), "{said}");
     assert!(stdout.contains("PICT omega.pict: ok"), "{said}");
     assert!(stderr.contains("formal checks failed"), "{said}");
@@ -412,7 +426,10 @@ fn check_sh_passes_when_every_model_does() {
     let dir = formal_tree("check-good", &["alpha", "omega"]);
     let (code, stdout, stderr) = check_formal(&dir);
     assert_eq!(code, Some(0), "{stdout}\n{stderr}");
-    assert!(stdout.contains("formal checks passed"), "{stdout}\n{stderr}");
+    assert!(
+        stdout.contains("formal checks passed"),
+        "{stdout}\n{stderr}"
+    );
     let _ = fs::remove_dir_all(&dir);
 }
 
@@ -447,4 +464,36 @@ fn the_tests_the_ci_workflow_names_exist() {
         named += 1;
     }
     assert!(named > 0, "no step of ci.yml names a test with --exact");
+}
+
+/// Every git command a test runs goes through `common::git_command`. Git started by the
+/// code of a fixture (inside a string) and the control run of this file are not the tests'
+/// own.
+#[test]
+fn the_tests_run_git_only_through_git_command() {
+    let tests = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests");
+    let mut offenders = Vec::new();
+    for entry in fs::read_dir(&tests).unwrap() {
+        let path = entry.unwrap().path();
+        let name = path.file_name().unwrap().to_str().unwrap().to_string();
+        if !name.ends_with(".rs") || name == "harness.rs" {
+            continue;
+        }
+        let source = fs::read_to_string(&path).unwrap();
+        let mut in_raw_string = false;
+        for (n, line) in source.lines().enumerate() {
+            // A fixture's source is a raw string: `r#"` opens it and `"#` closes it.
+            let opens = line.matches("r#\"").count();
+            let closes = line.matches("\"#").count();
+            if !in_raw_string && line.contains("Command::new(\"git\")") {
+                offenders.push(format!("{name}:{}: {}", n + 1, line.trim()));
+            }
+            if opens > closes {
+                in_raw_string = true;
+            } else if closes > opens {
+                in_raw_string = false;
+            }
+        }
+    }
+    assert!(offenders.is_empty(), "{}", offenders.join("\n"));
 }

@@ -4,7 +4,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
-use common::fixture_command;
+use common::{OutputWithinLimit, fixture_command};
 use serde_json::Value;
 
 fn package(name: &str) -> PathBuf {
@@ -66,7 +66,7 @@ fn checkpoint_reuses_only_the_same_campaign_context() {
         "--quiet",
         "--json",
     ];
-    let run = || command(&path, &args).output().unwrap();
+    let run = || command(&path, &args).output_within_limit().unwrap();
     let first = json(&run(), 0);
     let checkpoint_path = first["analysis"]["checkpoint"].as_str().unwrap();
     let events = || {
@@ -154,10 +154,10 @@ fn child_reads_asset() {
         "--quiet",
         "--json",
     ];
-    let missing = command(&path, &args).output().unwrap();
+    let missing = command(&path, &args).output_within_limit().unwrap();
     assert_eq!(missing.status.code(), Some(1));
     args.extend(["--copy-output-fixture", "assets=debug/runtime"]);
-    let report = json(&command(&path, &args).output().unwrap(), 0);
+    let report = json(&command(&path, &args).output_within_limit().unwrap(), 0);
     assert_eq!(report["mutants_killed"], 2);
     assert_eq!(
         report["analysis"]["output_fixtures"][0]["to"],
@@ -173,10 +173,10 @@ fn explicit_fixture_exclusion_only_omits_a_confined_entry() {
     fs::create_dir_all(path.join("vendor/.bin")).unwrap();
     std::os::unix::fs::symlink("../missing", path.join("vendor/.bin/glob")).unwrap();
     let mut args = vec!["--list", "--quiet", "--json", "--copy-fixture", "vendor"];
-    let strict = command(&path, &args).output().unwrap();
+    let strict = command(&path, &args).output_within_limit().unwrap();
     assert_eq!(strict.status.code(), Some(1));
     args.extend(["--copy-fixture-exclude", "vendor/.bin/glob"]);
-    let report = json(&command(&path, &args).output().unwrap(), 0);
+    let report = json(&command(&path, &args).output_within_limit().unwrap(), 0);
     assert_eq!(
         report["analysis"]["copy_fixture_excludes"][0],
         "vendor/.bin/glob"
@@ -188,7 +188,7 @@ fn explicit_fixture_exclusion_only_omits_a_confined_entry() {
     assert!(!path.join("target/tmt/src/vendor/.bin/glob").exists());
     fs::remove_file(path.join("vendor/.bin/glob")).unwrap();
     std::os::unix::fs::symlink("../../../missing", path.join("vendor/.bin/glob")).unwrap();
-    let outside = command(&path, &args).output().unwrap();
+    let outside = command(&path, &args).output_within_limit().unwrap();
     assert_eq!(outside.status.code(), Some(1));
     assert!(String::from_utf8_lossy(&outside.stderr).contains("outside the workspace"));
 }
@@ -236,7 +236,7 @@ wait "$!"
         ];
         let run = command(&path, &args)
             .env("FIXTURE_SCRATCH", &scratch)
-            .output()
+            .output_within_limit()
             .unwrap();
         let report = json(&run, 3);
         assert_eq!(report["mutants_timed_out"], 1);
@@ -285,7 +285,7 @@ exec "$@"
     ];
     let run = command(&path, &args)
         .env("FIXTURE_SCRATCH", &scratch)
-        .output()
+        .output_within_limit()
         .unwrap();
     let report = json(&run, 0);
     let tests = report["analysis"]["test_selection"]["tests"]
@@ -343,7 +343,7 @@ fn checks_boundary() {
 
     // Without --stage-external, build.rs fails or include_str! fails without a pointless repair rebuild.
     let missing = command(&pkg, &["--lines", "src/lib.rs:4-6", "--json"])
-        .output()
+        .output_within_limit()
         .unwrap();
     assert_eq!(missing.status.code(), Some(1));
     let missing_err = String::from_utf8_lossy(&missing.stderr);
@@ -363,7 +363,7 @@ fn checks_boundary() {
             "--json",
         ],
     )
-    .output()
+    .output_within_limit()
     .unwrap();
     assert_eq!(only_include_missing.status.code(), Some(1));
     let include_err = String::from_utf8_lossy(&only_include_missing.stderr);
@@ -390,7 +390,7 @@ fn checks_boundary() {
             "--json",
         ],
     )
-    .output()
+    .output_within_limit()
     .unwrap();
     let report = json(&ok, 0);
     assert_eq!(
@@ -463,7 +463,7 @@ mod unrelated {
             "--json",
         ],
     )
-    .output()
+    .output_within_limit()
     .unwrap();
     let report = json(&filtered, 0);
     let selected = report["analysis"]["test_selection"]["tests"]
@@ -488,7 +488,7 @@ mod unrelated {
             "--json",
         ],
     )
-    .output()
+    .output_within_limit()
     .unwrap();
     let int_report = json(&integration, 0);
     assert_eq!(
@@ -507,7 +507,7 @@ mod unrelated {
             "--quiet",
         ],
     )
-    .output()
+    .output_within_limit()
     .unwrap();
     assert_eq!(bin_only.status.code(), Some(1));
     let bin_err = String::from_utf8_lossy(&bin_only.stderr);
@@ -528,7 +528,7 @@ mod unrelated {
             "--quiet",
         ],
     )
-    .output()
+    .output_within_limit()
     .unwrap();
     assert_eq!(prefix.status.code(), Some(1));
     let prefix_err = String::from_utf8_lossy(&prefix.stderr);
@@ -570,7 +570,7 @@ fn covers_both() {
 "#,
     );
 
-    let first = command(&path, &["--json"]).output().unwrap();
+    let first = command(&path, &["--json"]).output_within_limit().unwrap();
     let first_report = json(&first, 0);
     let first_stderr = String::from_utf8_lossy(&first.stderr);
     assert!(
@@ -583,7 +583,7 @@ fn covers_both() {
     );
 
     // Second identical run must reuse the cached exclusion and skip the repair rebuild.
-    let second = command(&path, &["--json"]).output().unwrap();
+    let second = command(&path, &["--json"]).output_within_limit().unwrap();
     let second_report = json(&second, 0);
     let second_stderr = String::from_utf8_lossy(&second.stderr);
     assert!(
@@ -623,7 +623,7 @@ fn covers_both() {
 }
 "#,
     );
-    let edited = command(&path, &["--json"]).output().unwrap();
+    let edited = command(&path, &["--json"]).output_within_limit().unwrap();
     let _ = json(&edited, 0);
     let edited_stderr = String::from_utf8_lossy(&edited.stderr);
     assert!(
@@ -641,7 +641,7 @@ fn covers_both() {
         "build.rs",
         "fn main() { println!(\"cargo:rerun-if-changed=build.rs\"); }\n",
     );
-    let build_rs_changed = command(&path, &["--json"]).output().unwrap();
+    let build_rs_changed = command(&path, &["--json"]).output_within_limit().unwrap();
     let _ = json(&build_rs_changed, 0);
     let build_rs_stderr = String::from_utf8_lossy(&build_rs_changed.stderr);
     assert!(
@@ -671,7 +671,7 @@ fn workspace_catalogue_has_one_snapshot_and_streamed_reports() {
         );
     }
     let run = command(&path, &["--workspace", "--list", "--jsonl"])
-        .output()
+        .output_within_limit()
         .unwrap();
     assert!(
         run.status.success(),
@@ -701,7 +701,7 @@ fn workspace_catalogue_has_one_snapshot_and_streamed_reports() {
         "compile_error!(\"second member failed\");\n",
     );
     let run = command(&path, &["--workspace", "--jsonl", "--quiet"])
-        .output()
+        .output_within_limit()
         .unwrap();
     assert_eq!(run.status.code(), Some(1));
     let output = String::from_utf8(run.stdout).unwrap();
@@ -739,7 +739,7 @@ fn checkpoint_cannot_reuse_a_different_test_selection_and_completes_an_empty_sco
             &path,
             &[&args[..], &["detects", "--lines", "src/lib.rs:1"]].concat(),
         )
-        .output()
+        .output_within_limit()
         .unwrap(),
         0,
     );
@@ -748,7 +748,7 @@ fn checkpoint_cannot_reuse_a_different_test_selection_and_completes_an_empty_sco
             &path,
             &[&args[..], &["accepts", "--lines", "src/lib.rs:1"]].concat(),
         )
-        .output()
+        .output_within_limit()
         .unwrap(),
         2,
     );
@@ -759,7 +759,7 @@ fn checkpoint_cannot_reuse_a_different_test_selection_and_completes_an_empty_sco
             &path,
             &[&args[..], &["accepts", "--lines", "src/lib.rs:2"]].concat(),
         )
-        .output()
+        .output_within_limit()
         .unwrap(),
         0,
     );
@@ -797,7 +797,7 @@ exit 91
     fs::create_dir_all(&scratch).unwrap();
     let output = command(&path, &["--json", "--test-wrapper", "wrap"])
         .env("FIXTURE_SCRATCH", &scratch)
-        .output()
+        .output_within_limit()
         .unwrap();
     assert_eq!(output.status.code(), Some(1));
     assert!(scratch.join("first").exists());
@@ -830,7 +830,7 @@ exec "$FIXTURE_CARGO" "$@"
     let run = command(&path, &["--quiet", "--json"])
         .env("FIXTURE_CARGO", env!("CARGO"))
         .env("PATH", path_var)
-        .output()
+        .output_within_limit()
         .unwrap();
     assert_eq!(run.status.code(), Some(1));
     assert!(run.stdout.is_empty());
@@ -903,7 +903,11 @@ exec "$@"
     );
     assert!(!child.wait().unwrap().success());
     assert!(gate.join("ready").exists());
-    let list = || command(&path, &["--quiet", "--list"]).output().unwrap();
+    let list = || {
+        command(&path, &["--quiet", "--list"])
+            .output_within_limit()
+            .unwrap()
+    };
     let blocked = list();
     assert_eq!(
         blocked.status.code(),
@@ -952,7 +956,7 @@ fn hangs_on_false() {
         "--timeout-recheck",
     ];
     let none = command(&path, &[&args[..], &["none"]].concat())
-        .output()
+        .output_within_limit()
         .unwrap();
     let unconfirmed = json(&none, 3);
     let count = unconfirmed["timeout_rechecks"]["first_pass"]
@@ -963,7 +967,7 @@ fn hangs_on_false() {
     assert_eq!(unconfirmed["mutants_killed"], 0);
 
     let serial = command(&path, &[&args[..], &["serial"]].concat())
-        .output()
+        .output_within_limit()
         .unwrap();
     assert!(
         String::from_utf8_lossy(&serial.stderr).contains("serial timeout rechecks"),
@@ -1012,7 +1016,7 @@ fn main() {
     let run = || {
         command(&path, &args)
             .env("FIXTURE_MODE_FILE", path.join("target/mode"))
-            .output()
+            .output_within_limit()
             .unwrap()
     };
     assert_eq!(json(&run(), 0)["mutants_killed"], 2);
@@ -1052,7 +1056,7 @@ fn fast_test() {
         "--timeout",
         "1",
     ];
-    let run = command(&path, &args).output().unwrap();
+    let run = command(&path, &args).output_within_limit().unwrap();
     let report = json(&run, 3);
     assert_eq!(report["analysis"]["timeout_seconds"], 1);
     assert!(report["timeout_rechecks"]["unconfirmed"].as_u64().unwrap() > 1);
@@ -1086,7 +1090,7 @@ fn fast_test() {
             "5",
         ],
     )
-    .output()
+    .output_within_limit()
     .unwrap();
     let report = json(&run, 0);
     assert_eq!(report["mutants_timed_out"], 0);
@@ -1123,7 +1127,7 @@ fn relevant_test() {
             "1",
         ],
     )
-    .output()
+    .output_within_limit()
     .unwrap();
     let report = json(&run, 0);
     assert!(report["mutants_run"].as_u64().unwrap() > 0);
@@ -1158,7 +1162,7 @@ fn slow_test() {
             "1",
         ],
     )
-    .output()
+    .output_within_limit()
     .unwrap();
     let report = json(&run, 3);
     assert_eq!(report["mutants_timed_out"], 1);
@@ -1197,7 +1201,7 @@ exec "$@"
             "1",
         ],
     )
-    .output()
+    .output_within_limit()
     .unwrap();
     let report = json(&run, 0);
     assert!(report["mutants_run"].as_u64().unwrap() > 0);
@@ -1235,7 +1239,7 @@ fn slow_test() {
             "1",
         ],
     )
-    .output()
+    .output_within_limit()
     .unwrap();
     let report = json(&run, 3);
     assert!(report["timeout_rechecks"]["unconfirmed"].as_u64().unwrap() > 1);
@@ -1300,7 +1304,7 @@ fn covers_all() {
 "#,
     );
     let run = command(&path, &["--quiet", "--json", "--no-effects"])
-        .output()
+        .output_within_limit()
         .unwrap();
     let report = json(&run, 2);
     let findings = report["findings"].as_array().unwrap();
@@ -1432,7 +1436,7 @@ fn covers_cases() {
 "#,
     );
     let run = command(&path, &["--quiet", "--json", "--no-effects"])
-        .output()
+        .output_within_limit()
         .unwrap();
     let report = json(&run, 2);
     let findings = report["findings"].as_array().unwrap();
@@ -1552,7 +1556,7 @@ fn exercises_encoders() {
 "#,
     );
     let run = command(&path, &["--quiet", "--json", "--no-effects"])
-        .output()
+        .output_within_limit()
         .unwrap();
     let report = json(&run, 2);
     let findings = report["findings"].as_array().unwrap();
@@ -1786,7 +1790,7 @@ fn exercises_all_rules() {
 "#,
     );
     let run = command(&path, &["--quiet", "--json", "--no-effects"])
-        .output()
+        .output_within_limit()
         .unwrap();
     let report = json(&run, 2);
     assert_eq!(
@@ -1987,7 +1991,7 @@ fn a_mutant_is_never_judged_by_a_binary_that_cargo_did_not_rebuild() {
     )
     .env("PATH", search)
     .env("TMT_TEST_REAL_CARGO", env!("CARGO"))
-    .output()
+    .output_within_limit()
     .unwrap();
     let stderr = String::from_utf8_lossy(&run.stderr);
     let report: Value =
@@ -2038,12 +2042,9 @@ fn cargo_shim(path: &Path, prepare: &str) -> std::ffi::OsString {
 
 #[cfg(unix)]
 fn git_in(path: &Path, args: &[&str]) {
-    let run = Command::new("git")
-        .arg("-C")
-        .arg(path)
-        .args(["-c", "user.name=Test", "-c", "user.email=test@example.com"])
+    let run = common::git_command(path)
         .args(args)
-        .output()
+        .output_within_limit()
         .unwrap();
     assert!(
         run.status.success(),
@@ -2094,7 +2095,7 @@ fn a_change_undone_is_never_judged_by_a_binary_that_cargo_did_not_rebuild() {
     )
     .env("PATH", search)
     .env("TMT_TEST_REAL_CARGO", env!("CARGO"))
-    .output()
+    .output_within_limit()
     .unwrap();
     let stderr = String::from_utf8_lossy(&run.stderr);
     let report: Value =
@@ -2115,7 +2116,13 @@ fn a_change_undone_is_never_judged_by_a_binary_that_cargo_did_not_rebuild() {
         stderr.contains("the change undone is not evaluated: cargo reused an earlier compilation"),
         "{stderr}"
     );
-    assert_ne!(run.status.code(), Some(0), "{stderr}");
+    // A change that was not evaluated keeps the run from passing, as a mutant would.
+    assert_eq!(run.status.code(), Some(3), "{report:#}\n{stderr}");
+    assert_eq!(report["gate"]["exit_code"], 3, "{report:#}\n{stderr}");
+    assert_eq!(
+        report["gate"]["reason"], "incomplete_evaluation",
+        "{report:#}\n{stderr}"
+    );
 }
 
 /// With `--also-test`, the tests of another package can compile the mutated file
@@ -2173,7 +2180,7 @@ fn a_mutant_is_never_judged_by_another_package_whose_unit_cargo_reused() {
     )
     .env("PATH", search)
     .env("TMT_TEST_REAL_CARGO", env!("CARGO"))
-    .output()
+    .output_within_limit()
     .unwrap();
     let stderr = String::from_utf8_lossy(&run.stderr);
     let report: Value =
@@ -2243,7 +2250,7 @@ fn a_test_of_a_target_left_out_of_the_build_neither_skips_nor_ends_the_check_of_
             work.to_str().unwrap(),
         ],
     )
-    .output()
+    .output_within_limit()
     .unwrap();
     let stderr = String::from_utf8_lossy(&run.stderr);
     assert!(
@@ -2304,7 +2311,7 @@ fn a_failed_build_of_the_tests_as_they_were_is_counted_as_a_failed_build() {
     )
     .env("PATH", search)
     .env("TMT_TEST_REAL_CARGO", env!("CARGO"))
-    .output()
+    .output_within_limit()
     .unwrap();
     let stderr = String::from_utf8_lossy(&run.stderr);
     assert!(
@@ -2379,7 +2386,7 @@ fn a_module_that_no_built_unit_reads_is_not_required_of_the_earlier_tests() {
             work.to_str().unwrap(),
         ],
     )
-    .output()
+    .output_within_limit()
     .unwrap();
     let stderr = String::from_utf8_lossy(&run.stderr);
     assert!(
@@ -2420,7 +2427,9 @@ fn a_mutant_refused_in_another_module_is_unviable_not_a_failed_build() {
         "src/table.rs",
         "use crate::sizes::LEN;\n\npub const ZEROS: [u8; 8] = [0u8; LEN];\n",
     );
-    let run = command(&path, &["--rebuild", "--json"]).output().unwrap();
+    let run = command(&path, &["--rebuild", "--json"])
+        .output_within_limit()
+        .unwrap();
     let stderr = String::from_utf8_lossy(&run.stderr);
     let report: Value =
         serde_json::from_slice(&run.stdout).unwrap_or_else(|err| panic!("{err}\n{stderr}"));
@@ -2450,7 +2459,9 @@ fn a_mutant_refused_in_a_file_included_by_absolute_path_is_unviable() {
         "src/rules.rs",
         "pub const HEADER: [u8; 8] = [0; 2 * 4];\n",
     );
-    let run = command(&path, &["--rebuild", "--json"]).output().unwrap();
+    let run = command(&path, &["--rebuild", "--json"])
+        .output_within_limit()
+        .unwrap();
     let stderr = String::from_utf8_lossy(&run.stderr);
     let report: Value =
         serde_json::from_slice(&run.stdout).unwrap_or_else(|err| panic!("{err}\n{stderr}"));

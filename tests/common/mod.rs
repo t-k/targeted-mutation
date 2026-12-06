@@ -132,6 +132,8 @@ pub fn wait_within_limit(child: Child) -> io::Result<Output> {
 /// process holding its stdout or stderr open past the limit fails the same way.
 pub fn wait_within(mut child: Child, limit: Duration) -> Output {
     let deadline = Instant::now() + limit;
+    // As `wait_with_output` does: a child that reads its stdin to the end gets the end.
+    drop(child.stdin.take());
     let stdout = Collector::start(child.stdout.take());
     let stderr = Collector::start(child.stderr.take());
     let status = loop {

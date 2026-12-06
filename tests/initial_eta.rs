@@ -1,5 +1,7 @@
 mod common;
 
+use common::OutputWithinLimit;
+
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -38,7 +40,7 @@ fn run_tmt(dir: &Path, args: &[&str]) -> (i32, String, String) {
         .arg("tmt")
         .arg(dir)
         .args(args)
-        .output()
+        .output_within_limit()
         .expect("run cargo-tmt");
     (
         output.status.code().unwrap_or(-1),

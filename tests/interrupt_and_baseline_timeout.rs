@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-use common::fixture_command;
+use common::{OutputWithinLimit, fixture_command};
 use serde_json::Value;
 
 fn write(path: &Path, relative: &str, content: &str) {
@@ -163,7 +163,7 @@ fn blocks_under_mutant_only() {{
 
     // While the worker is alive, mutual exclusion on the work directory must hold.
     let contended = tmt_command(&pkg, &["--no-config", "--work-dir", work_str, "--json"])
-        .output()
+        .output_within_limit()
         .unwrap();
     assert!(
         !contended.status.success(),
@@ -215,7 +215,7 @@ fn blocks_under_mutant_only() {{
 
     // A follow-on invocation must now acquire the work directory cleanly.
     let follow_on = tmt_command(&pkg, &["--no-config", "--work-dir", work_str, "--list"])
-        .output()
+        .output_within_limit()
         .unwrap();
     assert!(
         follow_on.status.success(),
@@ -281,7 +281,7 @@ fn slow_test() {
             "--json",
         ],
     )
-    .output()
+    .output_within_limit()
     .unwrap();
     assert_eq!(
         out.status.code(),
@@ -358,7 +358,9 @@ fn slow_test() {
     ];
     rerun_args.extend(exclude_args);
     let rerun_refs: Vec<&str> = rerun_args.iter().map(String::as_str).collect();
-    let rerun = tmt_command(&pkg, &rerun_refs).output().unwrap();
+    let rerun = tmt_command(&pkg, &rerun_refs)
+        .output_within_limit()
+        .unwrap();
     assert_eq!(
         rerun.status.code(),
         Some(0),
@@ -375,7 +377,7 @@ fn slow_test() {
     // Config file `baseline_timeout = 1` triggers the same failure; CLI override lifts it.
     write(&pkg, "tmt.toml", "baseline_timeout = 1\nlib = true\n");
     let cfg_fail = tmt_command(&pkg, &["--no-effects", "--work-dir", work_str, "--json"])
-        .output()
+        .output_within_limit()
         .unwrap();
     assert_eq!(cfg_fail.status.code(), Some(1));
     assert!(
@@ -395,7 +397,7 @@ fn slow_test() {
             "--json",
         ],
     )
-    .output()
+    .output_within_limit()
     .unwrap();
     assert_eq!(
         cli_override.status.code(),
@@ -420,7 +422,7 @@ fn slow_test() {
             "--json",
         ],
     )
-    .output()
+    .output_within_limit()
     .unwrap();
     assert_eq!(source_only.status.code(), Some(1));
     let source_diag: Value =
@@ -468,7 +470,7 @@ fn slow_b() {
             "--json",
         ],
     )
-    .output()
+    .output_within_limit()
     .unwrap();
     assert_eq!(out.status.code(), Some(1));
     let stdout_json: Value = serde_json::from_slice(&out.stdout).unwrap();
@@ -636,7 +638,7 @@ fn blocks_under_mutant_only() {{
         "sending {signal_name} to cargo-tmt"
     );
 
-    let output = child.wait_with_output().unwrap();
+    let output = common::wait_within_limit(child).unwrap();
     let elapsed = signal_sent.elapsed();
     assert_eq!(
         output.status.code(),
@@ -667,7 +669,7 @@ fn blocks_under_mutant_only() {{
 
     // Follow-on run must acquire the work directory lock cleanly.
     let follow_on = tmt_command(&pkg, &["--no-config", "--work-dir", work_str, "--list"])
-        .output()
+        .output_within_limit()
         .unwrap();
     assert!(
         follow_on.status.success(),

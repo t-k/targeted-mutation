@@ -12,7 +12,7 @@ mod common;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use common::fixture_command;
+use common::{OutputWithinLimit, fixture_command};
 use targeted_mutation::baseline::{self, BaselineMatch, PartialScope};
 use targeted_mutation::explain;
 use targeted_mutation::instrument::{LiteralSide, Site, SiteKind};
@@ -24,7 +24,7 @@ fn tmt(dir: &Path, args: &[&str]) -> (i32, String, String) {
     let output = fixture_command(env!("CARGO_BIN_EXE_cargo-tmt"))
         .arg(dir)
         .args(args)
-        .output()
+        .output_within_limit()
         .unwrap();
     (
         output.status.code().unwrap(),

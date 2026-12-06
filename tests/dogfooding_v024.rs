@@ -1,3 +1,6 @@
+mod common;
+
+use common::OutputWithinLimit;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -32,7 +35,7 @@ fn json_out_writes_json_with_gate_alongside_markdown_summary() {
         .arg(&work)
         .arg("--json-out")
         .arg(&json_path)
-        .output()
+        .output_within_limit()
         .unwrap();
     assert_eq!(
         out.status.code(),
@@ -65,7 +68,7 @@ fn broken_pipe_exits_one_without_panicking_for_all_formats() {
             .unwrap();
         // Close the read end immediately to trigger BrokenPipe on stdout writes.
         drop(child.stdout.take());
-        let output = child.wait_with_output().unwrap();
+        let output = common::wait_within_limit(child).unwrap();
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert_ne!(
             output.status.code(),
@@ -105,12 +108,11 @@ fn since_diff_ignores_gitattributes_minus_diff_on_rust_sources() {
         &["add", "."],
         &["commit", "-q", "--no-gpg-sign", "-m", "init"],
     ] {
-        let status = Command::new("git")
+        let out = common::git_command(&repo)
             .args(args)
-            .current_dir(&repo)
-            .status()
+            .output_within_limit()
             .unwrap();
-        assert!(status.success(), "git {args:?} failed");
+        assert!(out.status.success(), "git {args:?} failed: {out:?}");
     }
     // Change threshold 65 -> 66 in a file marked `-diff` in `.gitattributes`.
     fs::write(
@@ -124,7 +126,7 @@ fn since_diff_ignores_gitattributes_minus_diff_on_rust_sources() {
         .arg(&repo)
         .args(["--since", "HEAD", "--json", "--quiet", "--work-dir"])
         .arg(&work)
-        .output()
+        .output_within_limit()
         .unwrap();
     assert_eq!(
         out.status.code(),
@@ -157,7 +159,7 @@ fn constant_result_zero_arg_functions_have_no_false_input_gaps() {
         .arg(&pkg)
         .args(["--json", "--quiet", "--work-dir"])
         .arg(&work)
-        .output()
+        .output_within_limit()
         .unwrap();
     assert_eq!(
         out.status.code(),

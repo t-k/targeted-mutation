@@ -10,9 +10,8 @@ mod common;
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
-use common::fixture_command;
+use common::{OutputWithinLimit, fixture_command};
 use serde_json::Value;
 use targeted_mutation::{baseline, report, scope};
 
@@ -20,7 +19,7 @@ fn tmt(dir: &Path, args: &[&str]) -> (i32, String, String) {
     let output = fixture_command(env!("CARGO_BIN_EXE_cargo-tmt"))
         .arg(dir)
         .args(args)
-        .output()
+        .output_within_limit()
         .unwrap();
     (
         output.status.code().unwrap(),
@@ -505,12 +504,11 @@ fn e2e_issue_003_since_integration_test_only_change_reports_notice() {
         &["add", "."][..],
         &["commit", "-q", "-m", "initial"][..],
     ] {
-        let status = Command::new("git")
-            .current_dir(&dir)
+        let out = common::git_command(&dir)
             .args(args)
-            .status()
+            .output_within_limit()
             .unwrap();
-        assert!(status.success(), "git {args:?} failed");
+        assert!(out.status.success(), "git {args:?} failed: {out:?}");
     }
 
     // Weaken only the integration test.
