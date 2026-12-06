@@ -5,7 +5,7 @@ use std::collections::HashSet;
 use std::path::Path;
 
 use crate::instrument::{self, LiteralSide};
-use crate::scope::Scope;
+use crate::scope::{Scope, Separators};
 
 use super::*;
 
@@ -111,7 +111,7 @@ pub(super) fn resolve_line_spec_in_package(
             .with_context(|| format!("reading `{}` for `--lines {spec}`", canon.display()))?;
         let total_lines = crate::scope::line_count(&text);
         if range.0 > total_lines {
-            let display = ws_rel.to_string_lossy().replace('\\', "/");
+            let display = ws_rel.to_string_lossy().with_separators();
             bail!(
                 "`--lines {spec}` is out of range for `{display}` (file has {total_lines} {})",
                 if total_lines == 1 { "line" } else { "lines" }
@@ -119,7 +119,7 @@ pub(super) fn resolve_line_spec_in_package(
         }
     }
 
-    Ok(Some((ws_rel.to_string_lossy().replace('\\', "/"), range)))
+    Ok(Some((ws_rel.to_string_lossy().with_separators(), range)))
 }
 
 /// Validates `--lines` selectors across all selected workspace packages before building.
@@ -514,7 +514,7 @@ fn changed_names(
     while let Some(status) = fields.next() {
         let code = status.chars().next().unwrap_or('M');
         if let Some(path) = fields.next() {
-            statuses.insert(format!("{prefix}{}", path.replace('\\', "/")), code);
+            statuses.insert(format!("{prefix}{}", path.with_separators()), code);
         }
     }
     let others = git_output(top, &["ls-files", "-z", "--others", "--exclude-standard"])?;
@@ -522,7 +522,7 @@ fn changed_names(
         others
             .split('\0')
             .filter(|name| !name.is_empty())
-            .map(|name| format!("{prefix}{}", name.replace('\\', "/"))),
+            .map(|name| format!("{prefix}{}", name.with_separators())),
     );
     Ok(())
 }
@@ -706,7 +706,7 @@ impl SinceChanges {
             .join(git_rel)
             .strip_prefix(&self.workspace)
             .ok()
-            .map(|within| within.to_string_lossy().replace('\\', "/"));
+            .map(|within| within.to_string_lossy().with_separators());
         if let Some(within) = within.filter(|within| !within.is_empty()) {
             diff.push_str(&rust_diff(dir, &base, Some(&within))?);
         }
@@ -958,7 +958,7 @@ impl SinceChanges {
                     && path.extension().is_some_and(|ext| ext == "rs")
                     && let Ok(relative) = path.strip_prefix(copy)
                 {
-                    found.push(relative.to_string_lossy().replace('\\', "/"));
+                    found.push(relative.to_string_lossy().with_separators());
                 }
             }
         }
@@ -969,7 +969,7 @@ impl SinceChanges {
     fn git_rel(&self, file: &str) -> Option<String> {
         let full = self.workspace.join(file);
         let git_rel = full.strip_prefix(&self.git_top).ok()?;
-        Some(git_rel.to_string_lossy().replace('\\', "/"))
+        Some(git_rel.to_string_lossy().with_separators())
     }
 
     /// The path from the workspace root of the file `file` is, through any links on the
@@ -984,14 +984,14 @@ impl SinceChanges {
             return Some(file.to_string());
         }
         let within = real.strip_prefix(&self.workspace).ok()?;
-        Some(within.to_string_lossy().replace('\\', "/"))
+        Some(within.to_string_lossy().with_separators())
     }
 
     /// A path from `git_top` as a path from the workspace root, if it is in the workspace.
     fn in_workspace(&self, git_rel: &str) -> Option<String> {
         let within = self.git_top.join(git_rel);
         let within = within.strip_prefix(&self.workspace).ok()?;
-        Some(within.to_string_lossy().replace('\\', "/"))
+        Some(within.to_string_lossy().with_separators())
     }
 
     /// The files of the workspace that git neither tracks nor ignores, from its root.

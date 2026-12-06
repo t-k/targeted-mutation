@@ -2584,3 +2584,37 @@ fn checkpoint_survives_a_new_shell_and_names_the_variables_that_stop_its_reuse()
         "{stderr}"
     );
 }
+
+/// On Unix a backslash is a character of a file name: `src/a\b.rs` (which `#[path]`
+/// can name) is not `src/a/b.rs`, and the scope of one does not take in the other.
+#[cfg(unix)]
+#[test]
+fn a_backslash_in_a_unix_file_name_does_not_select_another_file() {
+    let path = package("backslash-file-name");
+    write(
+        &path,
+        "src/lib.rs",
+        "#[path = \"a\\\\b.rs\"]\npub mod odd;\npub mod a;\n",
+    );
+    write(
+        &path,
+        "src/a\\b.rs",
+        "pub fn odd(x: u32) -> bool {\n    x > 3\n}\n#[test]\nfn odd_edges() {\n    assert!(odd(4) && !odd(3));\n}\n",
+    );
+    write(&path, "src/a/mod.rs", "pub mod b;\n");
+    write(
+        &path,
+        "src/a/b.rs",
+        "pub fn plain(x: u32) -> bool {\n    x > 3\n}\n",
+    );
+    let run = command(
+        &path,
+        &["--source-only", "--lines", "src/a\\b.rs", "--quiet", "--json"],
+    )
+    .output()
+    .unwrap();
+    let report = json(&run, 0);
+    let text = report.to_string();
+    assert!(!text.contains("src/a/b.rs"), "{text}");
+    assert!(report["mutants_killed"].as_u64().unwrap() > 0, "{text}");
+}

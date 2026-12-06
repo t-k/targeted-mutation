@@ -32,7 +32,7 @@ pub fn parse_line_spec(spec: &str) -> Result<(String, (usize, usize))> {
     if file.is_empty() {
         bail!("not a line range: `{spec}` (expected FILE:FROM-TO)");
     }
-    Ok((with_separators(file).into_owned(), range))
+    Ok((separators(file).into_owned(), range))
 }
 
 /// Number of lines in `source` (0 for an empty file).
@@ -79,7 +79,7 @@ impl Scope {
 
     pub fn add(&mut self, file: &str, range: (usize, usize)) {
         self.files
-            .entry(with_separators(file).into_owned())
+            .entry(separators(file).into_owned())
             .or_default()
             .push(range);
     }
@@ -104,7 +104,7 @@ impl Scope {
 
     /// Whether lines `first..=last` of `file` touch the scope.
     pub fn touches(&self, file: &str, first: usize, last: usize) -> bool {
-        let ranges = self.files.get(with_separators(file).as_ref());
+        let ranges = self.files.get(separators(file).as_ref());
         ranges.is_some_and(|ranges| {
             ranges
                 .iter()
@@ -114,7 +114,7 @@ impl Scope {
 
     /// Whether the entire `file` (`1..=usize::MAX`) is covered by the scope.
     pub fn covers_whole_file(&self, file: &str) -> bool {
-        let ranges = self.files.get(with_separators(file).as_ref());
+        let ranges = self.files.get(separators(file).as_ref());
         ranges.is_some_and(|ranges| {
             ranges
                 .iter()
@@ -196,7 +196,7 @@ pub fn hunks(diff: &str) -> Vec<Hunk> {
         }
         if let Some(file) = &file {
             found.push(Hunk {
-                file: with_separators(file).into_owned(),
+                file: separators(file).into_owned(),
                 start,
                 count,
                 old,
@@ -407,9 +407,20 @@ pub fn line_of(source: &str, offset: usize) -> usize {
         + 1
 }
 
+/// A path as a scope key: `/` between its directories (`separators`).
+pub(crate) trait Separators {
+    fn with_separators(&self) -> String;
+}
+
+impl Separators for str {
+    fn with_separators(&self) -> String {
+        separators(self).into_owned()
+    }
+}
+
 /// `path` with `/` between its directories. A backslash separates directories only on
 /// Windows: elsewhere it is a character of a file name (`src/a\b.rs` beside `src/a/b.rs`).
-fn with_separators(path: &str) -> std::borrow::Cow<'_, str> {
+fn separators(path: &str) -> std::borrow::Cow<'_, str> {
     if cfg!(windows) && path.contains('\\') {
         std::borrow::Cow::Owned(path.replace('\\', "/"))
     } else {
@@ -418,9 +429,9 @@ fn with_separators(path: &str) -> std::borrow::Cow<'_, str> {
 }
 
 /// Normalizes a package-relative path or glob pattern without leading `./`.
-/// Backslashes are treated as path separators only on Windows (`with_separators`).
+/// Backslashes are treated as path separators only on Windows (`separators`).
 fn normalize_glob_path(input: &str) -> String {
-    let replaced = with_separators(input);
+    let replaced = separators(input);
     let mut s = replaced.as_ref();
     while let Some(rest) = s.strip_prefix("./") {
         s = rest;

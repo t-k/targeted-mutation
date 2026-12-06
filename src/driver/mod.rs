@@ -20,7 +20,7 @@ use crate::output_fixture::{self, Fixture};
 use crate::plan::{self, Mutation};
 use crate::propagation::Change;
 use crate::report::{self, Finding, Report};
-use crate::scope::{self};
+use crate::scope::{self, Separators};
 use crate::trace::Trace;
 use crate::work_lock::WorkLock;
 use crate::{git_index, leftovers, progress, reverts, witness};
@@ -1015,7 +1015,7 @@ fn run_package_inner(
                         .chain(&package_graph)
                         .filter_map(|path| {
                             let relative = path.strip_prefix(&copy).ok()?;
-                            Some(relative.to_string_lossy().replace('\\', "/"))
+                            Some(relative.to_string_lossy().with_separators())
                         }),
                 ),
             |file| state.copied(&copy.join(file), &workspace),
@@ -1097,7 +1097,7 @@ fn run_package_inner(
             let ws_rel = copy_path.strip_prefix(&copy).ok()?;
             let full = workspace.join(ws_rel);
             let git_rel = full.strip_prefix(&git_top).ok()?;
-            Some(git_rel.to_string_lossy().replace('\\', "/"))
+            Some(git_rel.to_string_lossy().with_separators())
         };
         let rev_original = |copy_path: &Path| -> Result<Option<String>> {
             if let Some(cached) = rev_blob_cache.borrow().get(copy_path) {
@@ -1163,7 +1163,7 @@ fn run_package_inner(
             let manifest_git_rel = owner.manifest_path.canonicalize().ok().and_then(|m| {
                 m.strip_prefix(&git_top)
                     .ok()
-                    .map(|p| p.to_string_lossy().replace('\\', "/"))
+                    .map(|p| p.to_string_lossy().with_separators())
             });
             let rev_manifest_text = match manifest_git_rel.as_deref() {
                 Some(rel) if diff_statuses.contains_key(rel) => since.text_at_revision(rel)?,
@@ -1405,7 +1405,7 @@ fn run_package_inner(
                     .into_owned();
                 // Not the text the changes were taken of (named as not evaluated): the
                 // tests as they were cannot be put together from it.
-                if since_misfits.contains(&rel_str.replace('\\', "/")) {
+                if since_misfits.contains(&rel_str.with_separators()) {
                     earlier_test_modules_valid = false;
                     continue;
                 }
@@ -1591,7 +1591,7 @@ fn run_package_inner(
             // changed ones either.)
             let misfit = !scope::fits(&file.original, &of_file);
             if misfit {
-                since_misfits.insert(relative.replace('\\', "/"));
+                since_misfits.insert(relative.with_separators());
                 of_file.clear();
             }
             let changes_count = reverts::changes(&file.original, &of_file).len();
@@ -2041,7 +2041,7 @@ fn run_package_inner(
         .strip_prefix(&copy)
         .unwrap_or(Path::new(""))
         .to_string_lossy()
-        .replace('\\', "/");
+        .with_separators();
     let all_files_excluded = excluded_any && files.is_empty();
     let is_partial_scope =
         scope.is_some() || !options.exclude_files.is_empty() || options.shard.is_some();
@@ -5132,7 +5132,7 @@ fn run_package_inner(
                     .strip_prefix(&copy)
                     .ok()?
                     .to_string_lossy()
-                    .replace('\\', "/");
+                    .with_separators();
                 let of_file: Vec<_> = hunks
                     .iter()
                     .filter(|hunk| hunk.file == relative)
@@ -5175,7 +5175,7 @@ fn run_package_inner(
                     .strip_prefix(&copy)
                     .unwrap_or(&file.path)
                     .to_string_lossy()
-                    .replace('\\', "/");
+                    .with_separators();
                 let of_file: Vec<_> = hunks
                     .iter()
                     .filter(|hunk| hunk.file == relative)
