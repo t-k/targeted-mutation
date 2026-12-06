@@ -1,13 +1,21 @@
 //! Reads the trace written by the injected runtime (`src/runtime/tmt_rt.rs`).
 //!
-//! Lines are tab separated:
+//! Lines are tab separated. `<test>` is the name the runtime gives the observing thread
+//! (see `test_name` there): `?` stands for any test of the binary. `<bits>` are decimal.
 //! - `O <site> <test> <rels> <unvalued> <max_neg|-> <min_pos|-> <unfloat> <f_max_neg|-> <f_min_pos|->`:
 //!   cumulative summary of a comparison
-//! - `R <site> <test> <bits>`: a statement site was executed
+//! - `R <site> <test> <bits>`: a statement site was executed (bit 1); bit 2 marks a range
+//!   `a..b` run with `b` at the largest value of its type
 //! - `L <site> <test> <bits>`: observations at `&&` / `||` (cumulative)
 //! - `A <site> <test> <bits>`: observations at an arithmetic operator (cumulative)
 //! - `B <site> <test> <bits>`: values a `-> bool` function returned (cumulative)
+//! - `S <site> <test> <bits>`: observations at a literal set `[a, b, ..].contains(&x)`
+//!   (cumulative): `1 << i` for `i` in `0..8` says that element `i` matched, 256 that the
+//!   site ran, 512 that the value could not be compared element by element
 //! - `T <site> <lhs_min> <lhs_max> <rhs_min> <rhs_max>`: integer type bounds of the operands
+//! - `C <site> <slot> <min|-> <max|->`: source type bounds of the operand in `slot` of a cast
+//!   or `T::from` inside `|` / `^`; `- -` when it is not a primitive integer. Different
+//!   bounds seen at the same operand read as `- -`.
 //!
 //! A process killed mid-write can leave a truncated last line; malformed lines are skipped
 //! and counted rather than trusted.
@@ -745,6 +753,25 @@ mod tests {
         {
             use std::os::unix::ffi::OsStrExt;
             assert!(mutant_setting(Some(OsStr::from_bytes(b"12:de\xff"))).is_err());
+        }
+    }
+
+    /// A thread's name stands in the trace as it is, or as `?` where it cannot be one field
+    /// of a line.
+    #[test]
+    fn a_thread_is_named_in_the_trace_by_a_name_that_fits_a_line() {
+        let named = |name: Option<&str>| {
+            let mut builder = std::thread::Builder::new();
+            if let Some(name) = name {
+                builder = builder.name(name.to_owned());
+            }
+            builder.spawn(tmt_rt::test_name).unwrap().join().unwrap()
+        };
+        if std::env::var_os("TMT_TEST").is_none() {
+            assert_eq!(named(Some("tests::a")), "tests::a");
+            for unfit in [None, Some("main"), Some("a\tb"), Some("a\nb"), Some("a\rb")] {
+                assert_eq!(named(unfit), "?", "{unfit:?}");
+            }
         }
     }
 

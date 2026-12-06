@@ -744,16 +744,19 @@ fn mutant_at(site: u32) -> Option<Mutant> {
     }
 }
 
-/// libtest names each test thread after the test. Anything else is reported as `?`,
-/// which the driver treats as "any test of this binary".
-fn test_name() -> String {
+/// The name the trace gives what a thread observes. `TMT_TEST`, set when the driver runs
+/// one test per process, comes first. Otherwise libtest names each test thread after the
+/// test, and any other named thread gives its own name. A thread without a name, the main
+/// thread, and a name that cannot stand in a trace line (with a tab or a line break) are
+/// reported as `?`, which the driver treats as "any test of this binary".
+pub fn test_name() -> String {
     if let Ok(name) = std::env::var("TMT_TEST") {
         if !name.is_empty() && !name.contains(['\t', '\n', '\r']) {
             return name;
         }
     }
     match std::thread::current().name() {
-        Some(name) if name != "main" && !name.contains('\t') && !name.contains('\n') => {
+        Some(name) if name != "main" && !name.contains(['\t', '\n', '\r']) => {
             name.to_string()
         }
         _ => "?".to_string(),
