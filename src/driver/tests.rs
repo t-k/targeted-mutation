@@ -5992,17 +5992,17 @@ fn a_read_only_source_is_instrumented_restored_and_touched_in_the_copy() {
 }
 
 #[test]
-fn a_command_in_the_copy_runs_without_what_the_campaign_identity_leaves_out() {
+fn a_command_in_the_copy_runs_without_the_users_values_of_protocol_variables() {
     let names = [
-        "SHLVL",
-        "TERM_SESSION_ID",
+        "TMT_TRACE",
         "TMT_MUTANT",
+        "SHLVL",
         "PATH",
         "TMT_LEAVE_PROCESSES",
     ];
     let mut command = Command::new("cargo");
     command.env("TMT_MUTANT", "3:x");
-    workcopy::remove_volatile(&mut command, names.map(std::ffi::OsString::from));
+    workcopy::remove_protocol(&mut command, names.map(std::ffi::OsString::from));
     let envs: BTreeMap<_, _> = command
         .get_envs()
         .map(|(name, value)| {
@@ -6012,11 +6012,11 @@ fn a_command_in_the_copy_runs_without_what_the_campaign_identity_leaves_out() {
             )
         })
         .collect();
-    assert_eq!(envs.get("SHLVL"), Some(&None));
-    assert_eq!(envs.get("TERM_SESSION_ID"), Some(&None));
+    assert_eq!(envs.get("TMT_TRACE"), Some(&None));
     // Given to the command by cargo-tmt itself: kept.
     assert_eq!(envs.get("TMT_MUTANT"), Some(&Some("3:x".into())));
-    // What results may depend on is left as the user has it.
+    // The user's variables are left as the user has them.
+    assert_eq!(envs.get("SHLVL"), None);
     assert_eq!(envs.get("PATH"), None);
     assert_eq!(envs.get("TMT_LEAVE_PROCESSES"), None);
 }

@@ -2106,7 +2106,7 @@ fn run_package_inner(
             let settings =
                 serde_json::json!({"analysis": &report.analysis, "package": &package.name});
             let identity = crate::campaign_identity::compute(&copy, &settings, [], false)?;
-            checkpoint.start(&identity.digest, identity.recorded(settings))?;
+            checkpoint.start(&identity.digest, identity.recorded(path, settings))?;
             checkpoint.finish()?;
         }
         return Ok(report);
@@ -3190,20 +3190,24 @@ fn run_package_inner(
             report::sanitize_inline(&package.name)
         );
     }
-    if let (Some(checkpoint), Some(identity)) = (&checkpoint, &identity) {
+    if let (Some(checkpoint), Some(identity), Some(path)) =
+        (&checkpoint, &identity, checkpoint_path)
+    {
         if options.progress
-            && let Some(why) =
-                checkpoint_path.and_then(|path| identity.change_since(Path::new(path)))
+            && let Some(why) = identity.change_since(path)
         {
             eprintln!("tmt: checkpoint: {why}");
         }
         checkpoint.start(
             &identity.digest,
-            identity.recorded(serde_json::json!({
-                "package": &package.name, "analysis": &report.analysis,
-                "runners": session.binaries.iter().map(|bin| &bin.name).collect::<Vec<_>>(),
-                "jobs": effective_jobs, "tool_version": env!("CARGO_PKG_VERSION")
-            })),
+            identity.recorded(
+                path,
+                serde_json::json!({
+                    "package": &package.name, "analysis": &report.analysis,
+                    "runners": session.binaries.iter().map(|bin| &bin.name).collect::<Vec<_>>(),
+                    "jobs": effective_jobs, "tool_version": env!("CARGO_PKG_VERSION")
+                }),
+            ),
         )?;
     }
     let phase = |name: &str, keys: Vec<String>| -> Result<Option<Phase<'_>>> {

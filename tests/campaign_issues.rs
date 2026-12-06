@@ -2548,7 +2548,7 @@ fn git_index_reads_a_repository_that_injected_configuration_declares_safe() {
 }
 
 #[test]
-fn checkpoint_survives_a_new_shell_and_names_the_variables_that_stop_its_reuse() {
+fn a_checkpoint_not_reused_names_the_variables_that_changed() {
     let path = package("checkpoint-environment");
     let args = [
         "--source-only",
@@ -2566,23 +2566,29 @@ fn checkpoint_survives_a_new_shell_and_names_the_variables_that_stop_its_reuse()
         command.output().unwrap()
     };
     let reused = |run: &Output| json(run, 0)["checkpoint_reused"].as_u64().unwrap_or(0);
-    let first = run(&[("SHLVL", "1"), ("TERM_SESSION_ID", "w0t0p0")]);
+    let first = run(&[("SHLVL", "1"), ("TMT_TRACE", "/nowhere")]);
     assert_eq!(reused(&first), 0);
-    // Another tab of the terminal, one shell deeper: the same campaign.
-    let again = run(&[("SHLVL", "2"), ("TERM_SESSION_ID", "w0t1p0")]);
+    // What cargo-tmt sets for its tests itself is not the campaign's.
+    let again = run(&[("SHLVL", "1"), ("TMT_TRACE", "/elsewhere")]);
     assert_eq!(reused(&again), 2);
     let stderr = String::from_utf8_lossy(&again.stderr);
-    assert!(!stderr.contains("not reusing"), "{stderr}");
-    // A variable that a test could read: not the same campaign, and it is said why.
-    let changed = run(&[("SHLVL", "2"), ("TMT_CHECK_SETTING", "on")]);
+    assert!(!stderr.contains("other inputs"), "{stderr}");
+    // A variable that a build or a test could read: not the same campaign, and the
+    // run says why, without the values.
+    let changed = run(&[("SHLVL", "2"), ("TMT_CHECK_SETTING", "secret-value")]);
     assert_eq!(reused(&changed), 0);
     let stderr = String::from_utf8_lossy(&changed.stderr);
     assert!(
         stderr.contains(
-            "tmt: checkpoint: not reusing the results of the previous run: changed since: the environment variables TMT_CHECK_SETTING"
+            "tmt: checkpoint: the last run it records was of other inputs, whose results are not reused (changed: the environment variables SHLVL, TMT_CHECK_SETTING)"
         ),
         "{stderr}"
     );
+    let checkpoint = json(&changed, 0)["analysis"]["checkpoint"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(!fs::read_to_string(&checkpoint).unwrap().contains("secret-value"));
 }
 
 /// On Unix a backslash is a character of a file name: `src/a\b.rs` (which `#[path]`

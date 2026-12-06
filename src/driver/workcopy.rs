@@ -12,18 +12,18 @@ use crate::git_index;
 use super::*;
 
 /// Prepares a command run in the working copy (a build, a listing, a test, a wrapper):
-/// git stays inside the copy, and the variables that a campaign's identity leaves out
-/// (`campaign_identity::is_volatile`) do not reach it, unless the command is given one
-/// of its own. That is what makes leaving them out sound: no result depends on them.
+/// git stays inside the copy, and cargo-tmt's own protocol variables
+/// (`campaign_identity::PROTOCOL_ENV`) reach it only where it is given them: never with
+/// the values of the user's environment, which a campaign's identity leaves out.
 pub(super) fn isolate_copy_command(command: &mut Command, work: &Path) {
     git_index::remove_git_overrides(command);
     command.env("GIT_CEILING_DIRECTORIES", work);
-    remove_volatile(command, std::env::vars_os().map(|(name, _)| name));
+    remove_protocol(command, std::env::vars_os().map(|(name, _)| name));
 }
 
-/// Removes from `command` those of the variables `present` that are volatile, except
-/// the ones the command is given values of.
-pub(super) fn remove_volatile(
+/// Removes from `command` those of the variables `present` that are cargo-tmt's protocol
+/// variables, except the ones the command is given values of.
+pub(super) fn remove_protocol(
     command: &mut Command,
     present: impl IntoIterator<Item = std::ffi::OsString>,
 ) {
@@ -33,7 +33,7 @@ pub(super) fn remove_volatile(
         .map(|(name, _)| name.to_owned())
         .collect();
     for name in present {
-        if crate::campaign_identity::is_volatile(&name) && !given.contains(&name) {
+        if crate::campaign_identity::is_protocol(&name) && !given.contains(&name) {
             command.env_remove(name);
         }
     }
