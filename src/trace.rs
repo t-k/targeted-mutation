@@ -620,6 +620,134 @@ mod tests {
         }
     }
 
+    /// The runtime's reading of a mutation, and its place in `Mutation`. A match without a
+    /// catch-all arm: a new variant does not compile until it has a reading here, and the
+    /// round trip below fails until a sample of it is listed.
+    fn runtime_reading(m: Mutation) -> (usize, tmt_rt::Mutant) {
+        use tmt_rt::Mutant as M;
+        match m {
+            Mutation::Const(c) => (0, M::Const(c)),
+            Mutation::Negate => (1, M::Negate),
+            Mutation::Op(op) => (2, M::Op(op.code())),
+            Mutation::Shift(d) => (3, M::Shift(d)),
+            Mutation::ShiftF(d) => (4, M::ShiftF(d)),
+            Mutation::Delete => (5, M::Delete),
+            Mutation::LogicSwap => (6, M::LogicSwap),
+            Mutation::LogicDropRhs => (7, M::LogicDropRhs),
+            Mutation::LogicDropLhs => (8, M::LogicDropLhs),
+            Mutation::ArithSwap => (9, M::ArithSwap),
+            Mutation::ArithSwap2 => (10, M::ArithSwap2),
+            Mutation::DropNot => (11, M::DropNot),
+            Mutation::RangeEnd => (12, M::RangeEnd),
+            Mutation::MinMax => (13, M::MinMax),
+            Mutation::OtherEnd => (14, M::OtherEnd),
+            Mutation::StrContains => (15, M::StrContains),
+            Mutation::StrReplaceMultiplicity => (16, M::StrReplaceMultiplicity),
+            Mutation::ClampDropLower => (17, M::ClampDropLower),
+            Mutation::ClampDropUpper => (18, M::ClampDropUpper),
+            Mutation::RoundAlt1 => (19, M::RoundAlt1),
+            Mutation::RoundAlt2 => (20, M::RoundAlt2),
+            Mutation::QuantifierSwap => (21, M::QuantifierSwap),
+            Mutation::SaturatingSwap => (22, M::SaturatingSwap),
+            Mutation::TrimAlt1 => (23, M::TrimAlt1),
+            Mutation::TrimAlt2 => (24, M::TrimAlt2),
+            Mutation::StrExactEq => (25, M::StrExactEq),
+            Mutation::DropAbs => (26, M::DropAbs),
+            Mutation::IterLimitDrop => (27, M::IterLimitDrop),
+            Mutation::EndianSwap => (28, M::EndianSwap),
+            Mutation::BitCountSwap => (29, M::BitCountSwap),
+            Mutation::LoopCtrlSwap => (30, M::LoopCtrlSwap),
+            Mutation::DropLiteralElem(idx) => (31, M::DropLiteralElem(idx)),
+            Mutation::PositionSwap => (32, M::PositionSwap),
+        }
+    }
+
+    /// How many variants `runtime_reading` numbers.
+    const MUTATION_VARIANTS: usize = 33;
+
+    /// Every mutation the planner can send reaches the runtime as itself: one that the
+    /// runtime could not read would run as the original code and pass as a survivor.
+    #[test]
+    fn every_mutation_survives_the_trip_to_the_runtime() {
+        let mut samples = vec![
+            Mutation::Const(true),
+            Mutation::Const(false),
+            Mutation::Negate,
+            Mutation::Delete,
+            Mutation::LogicSwap,
+            Mutation::LogicDropRhs,
+            Mutation::LogicDropLhs,
+            Mutation::ArithSwap,
+            Mutation::ArithSwap2,
+            Mutation::DropNot,
+            Mutation::RangeEnd,
+            Mutation::MinMax,
+            Mutation::OtherEnd,
+            Mutation::StrContains,
+            Mutation::StrReplaceMultiplicity,
+            Mutation::ClampDropLower,
+            Mutation::ClampDropUpper,
+            Mutation::RoundAlt1,
+            Mutation::RoundAlt2,
+            Mutation::QuantifierSwap,
+            Mutation::SaturatingSwap,
+            Mutation::TrimAlt1,
+            Mutation::TrimAlt2,
+            Mutation::StrExactEq,
+            Mutation::DropAbs,
+            Mutation::IterLimitDrop,
+            Mutation::EndianSwap,
+            Mutation::BitCountSwap,
+            Mutation::LoopCtrlSwap,
+            Mutation::PositionSwap,
+        ];
+        samples.extend(CmpOp::ALL.into_iter().map(Mutation::Op));
+        samples.extend([i128::MIN, -4, -1, 1, 4, i128::MAX].map(Mutation::Shift));
+        samples.extend(
+            [-10.25, -1.0, 1e-7, 0.5, 3.0, 1e300, f64::MIN_POSITIVE].map(Mutation::ShiftF),
+        );
+        samples.extend((0..8).map(Mutation::DropLiteralElem));
+        let mut covered = [false; MUTATION_VARIANTS];
+        for m in samples {
+            let (variant, expected) = runtime_reading(m);
+            covered[variant] = true;
+            for site in [0, 7, u32::MAX] {
+                let spec = format!("{site}:{}", m.encode());
+                assert_eq!(
+                    tmt_rt::parse_mutant(&spec),
+                    Some((site, expected)),
+                    "{spec}"
+                );
+            }
+        }
+        let missing: Vec<usize> = (0..MUTATION_VARIANTS).filter(|v| !covered[*v]).collect();
+        assert!(missing.is_empty(), "no sample of variants {missing:?}");
+    }
+
+    /// A setting of `TMT_MUTANT` that the runtime cannot read is not "no mutant": the run
+    /// would pass as the original code does and the mutant would count as a survivor.
+    #[test]
+    fn an_unreadable_mutant_setting_is_not_the_absence_of_one() {
+        use std::ffi::OsStr;
+        use tmt_rt::{Mutant, mutant_setting};
+        assert_eq!(mutant_setting(None), Ok(None));
+        assert_eq!(
+            mutant_setting(Some(OsStr::new("12:del"))),
+            Ok(Some((12, Mutant::Delete)))
+        );
+        for unreadable in ["", "12", "12:", "12:zzz", "x:del", "12:op9", "12:dle8", " 12:del"] {
+            assert!(
+                mutant_setting(Some(OsStr::new(unreadable))).is_err(),
+                "{unreadable:?}"
+            );
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            assert!(mutant_setting(Some(OsStr::from_bytes(b"12:de\xff"))).is_err());
+        }
+    }
+
     /// Float shifts: the runtime's result on the observed differences never changes for a
     /// shift the planner calls safe.
     #[test]

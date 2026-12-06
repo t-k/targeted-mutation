@@ -278,6 +278,24 @@ pub enum Mutant {
     PositionSwap,
 }
 
+/// A setting of `TMT_MUTANT` that names no mutant this runtime knows.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct Unreadable;
+
+/// The mutant that `TMT_MUTANT` switches on. A setting that cannot be read is not taken for
+/// the absence of one: the run would pass as the original code does, and the mutant would
+/// count as one the tests let through.
+pub fn mutant_setting(value: Option<&std::ffi::OsStr>) -> Result<Option<(u32, Mutant)>, Unreadable> {
+    match value {
+        None => Ok(None),
+        Some(value) => value
+            .to_str()
+            .and_then(parse_mutant)
+            .map(Some)
+            .ok_or(Unreadable),
+    }
+}
+
 pub fn parse_mutant(spec: &str) -> Option<(u32, Mutant)> {
     let (site, m) = spec.split_once(':')?;
     let site = site.parse().ok()?;
@@ -655,9 +673,13 @@ fn state() -> &'static State {
     // for them: both may allocate.
     let _inside = Inside::enter();
     STATE.get_or_init(|| {
-        let mutant = std::env::var("TMT_MUTANT")
-            .ok()
-            .and_then(|s| parse_mutant(&s));
+        let mutant = match mutant_setting(std::env::var_os("TMT_MUTANT").as_deref()) {
+            Ok(mutant) => mutant,
+            Err(Unreadable) => {
+                std::eprintln!("targeted-mutation: cannot read the mutant to run (TMT_MUTANT)");
+                cannot_evaluate()
+            }
+        };
         let tracer = std::env::var_os("TMT_TRACE").map(|path| {
             let out = match std::fs::OpenOptions::new()
                 .create(true)
