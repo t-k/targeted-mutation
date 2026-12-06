@@ -715,13 +715,21 @@ impl Drop for BuildSeen {
 /// before is older than the file from here on, so the next build compiles it. What
 /// cannot be done here is found out after the build (`ChangedSources::build`).
 pub(super) fn written_after_builds(path: &Path) {
-    if let Some(until) = builds_seen_until() {
-        let _ = advance_past(
+    if let Some(until) = builds_seen_until()
+        && let Err(err) = advance_past(
             &OnDisk {
                 copy: Path::new(""),
             },
             path,
             until,
+        )
+    {
+        // Not an error: the build after this write finds out whether it compiled the
+        // file, and gives no verdict if it did not. Said, so that a run that gives no
+        // verdicts for this reason can be told why.
+        eprintln!(
+            "tmt: warning: cannot move the modification time of {} past the last build ({err}); the next build is checked for having compiled it",
+            crate::report::sanitize_inline(&path.display().to_string())
         );
     }
 }
