@@ -2908,6 +2908,45 @@ fn sarif_variant_fingerprints(findings: &[Finding]) -> Vec<Option<String>> {
         .collect()
 }
 
+/// The `tmtFindingId/v3` of each `weakened-test` result, `None` for one without an id.
+///
+/// The driver lists one weakened location per weakened finding it reports, in report
+/// order, and the variants of one site share that location. So each location takes the
+/// v3 fingerprint of the first finding it names that no earlier location took, and the
+/// `weakened-test` results of one site are told apart as their findings are. A location
+/// no finding is left for gets its id, with `#1`, `#2`, ... after the first such one.
+fn sarif_weakened_fingerprints(
+    report: &Report,
+    variants: &[Option<String>],
+) -> Vec<Option<String>> {
+    let mut taken = vec![false; report.findings.len()];
+    let mut unmatched: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
+    report
+        .weakened
+        .iter()
+        .map(|at| {
+            if at.id.is_empty() {
+                return None;
+            }
+            let named = report.findings.iter().enumerate().position(|(i, finding)| {
+                !taken[i] && variants[i].is_some() && weakened_location_matches(at, finding.at())
+            });
+            if let Some(i) = named {
+                taken[i] = true;
+                return variants[i].clone();
+            }
+            let count = unmatched.entry(at.id.as_str()).or_insert(0);
+            let fingerprint = if *count == 0 {
+                at.id.clone()
+            } else {
+                format!("{}#{count}", at.id)
+            };
+            *count += 1;
+            Some(fingerprint)
+        })
+        .collect()
+}
+
 fn sarif_result(
     rule_id: &str,
     level: &str,
@@ -3069,6 +3108,7 @@ fn sarif_document(runs: Vec<serde_json::Value>) -> serde_json::Value {
 fn sarif_run(report: &Report) -> serde_json::Value {
     let prefix = report.analysis.package_path.as_str();
     let variants = sarif_variant_fingerprints(&report.findings);
+    let weakened_variants = sarif_weakened_fingerprints(report, &variants);
     let mut results: Vec<serde_json::Value> = report
         .findings
         .iter()
@@ -3112,7 +3152,11 @@ fn sarif_run(report: &Report) -> serde_json::Value {
             None,
         ));
     }
-    for at in &report.weakened {
+    for (at, variant) in report.weakened.iter().zip(weakened_variants) {
+        let fingerprints = variant.map(|variant| SarifFingerprints {
+            id: &at.id,
+            variant,
+        });
         results.push(sarif_result(
             "weakened-test",
             "warning",
@@ -3120,7 +3164,7 @@ fn sarif_run(report: &Report) -> serde_json::Value {
                 "{}: mutant in unchanged code now survives after test changes",
                 code_span(&at.code)
             ),
-            None,
+            fingerprints,
             prefix,
             at,
             None,
@@ -7513,6 +7557,77 @@ fn g(s: &str) -> Option<&str> {
         );
         // The same report gives the same fingerprints.
         assert_eq!(render_sarif(&report), render_sarif(&report));
+    }
+
+    #[test]
+    fn sarif_weakened_test_results_carry_the_fingerprints_of_the_findings_they_name() {
+        let at = Location {
+            file: "src/lib.rs".into(),
+            line: 3,
+            column: 5,
+            code: "x.clamp(lo, hi)".into(),
+            item: "f".into(),
+            id: "input_gap|src/lib.rs|f|x.clamp(lo, hi)|0".into(),
+        };
+        let gap = |survivor: &str| Finding::InputGap {
+            at: at.clone(),
+            survivors: vec![survivor.into()],
+            survivor_count: 1,
+            add_tests: vec![],
+            observed: None,
+            tests: vec![],
+            verified: false,
+            likely_equivalent: None,
+        };
+        // Both bounds of one `clamp` in unchanged code survive after the tests changed.
+        let report = Report {
+            findings: vec![gap("`x.max(lo)`"), gap("`x.min(hi)`")],
+            weakened: vec![at.clone(), at.clone()],
+            ..Report::default()
+        };
+        let sarif: serde_json::Value = serde_json::from_str(&render_sarif(&report)).unwrap();
+        let results = sarif["runs"][0]["results"].as_array().unwrap();
+        let v3_of = |rule: &str| -> Vec<String> {
+            results
+                .iter()
+                .filter(|r| r["ruleId"] == rule)
+                .map(|r| {
+                    assert_eq!(
+                        r["partialFingerprints"]["tmtFindingId/v2"],
+                        at.id.as_str(),
+                        "{r:#}"
+                    );
+                    r["partialFingerprints"]["tmtFindingId/v3"]
+                        .as_str()
+                        .unwrap_or_else(|| panic!("no v3 fingerprint: {r:#}"))
+                        .to_string()
+                })
+                .collect()
+        };
+        let gaps = v3_of("input-gap");
+        // Each weakened-test result is told apart from the other, by the variant it names.
+        assert_eq!(v3_of("weakened-test"), gaps);
+        assert_ne!(gaps[0], gaps[1]);
+
+        // A weakened location no finding has (a report not made by the driver) still
+        // gets a fingerprint of its own.
+        let report = Report {
+            findings: vec![],
+            weakened: vec![at.clone(), at.clone()],
+            ..Report::default()
+        };
+        let sarif: serde_json::Value = serde_json::from_str(&render_sarif(&report)).unwrap();
+        let v3: Vec<&str> = sarif["runs"][0]["results"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| {
+                r["partialFingerprints"]["tmtFindingId/v3"]
+                    .as_str()
+                    .unwrap()
+            })
+            .collect();
+        assert_eq!(v3, [at.id.clone(), format!("{}#1", at.id)]);
     }
 
     #[test]

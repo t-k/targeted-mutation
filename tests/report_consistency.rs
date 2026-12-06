@@ -1,11 +1,14 @@
 //! What every output format says about one report must agree: a suppressed finding is in
 //! none of them, the weakened list names only the weakened findings that are reported,
-//! every SARIF result of a run has its own fingerprint, and text and Markdown give the
-//! same counts and the same places.
+//! every SARIF result of a run has a fingerprint of its own within its rule, and text and
+//! Markdown give the same counts and the same places.
 //!
-//! The report is made the way the driver makes it: candidate findings, some of them
+//! The report is made here the way the driver makes it: candidate findings, some of them
 //! suppressed (by `// tmt:ignore` or the baseline; both take the finding out in the same
-//! way), and the weakened list made from the weakened findings that are left.
+//! way), and the weakened list made from the weakened findings that are left. So these
+//! properties check the renderers, given a report of that shape; that the driver builds
+//! the weakened list that way is checked end to end in `tests/e2e.rs`, once for each kind
+//! of suppression.
 
 use std::collections::{BTreeSet, HashSet};
 
@@ -258,6 +261,7 @@ fn check_outputs(candidates: &[Candidate], report: &Report) -> Result<(), String
             "sarif has {weakened_results} weakened-test results, expected {reported_weakened}"
         ));
     }
+    // A fingerprint names a result within its rule, so it is unique per rule.
     let mut fingerprints = HashSet::new();
     for result in results {
         let Some(prints) = result.get("partialFingerprints") else {
@@ -269,7 +273,8 @@ fn check_outputs(candidates: &[Candidate], report: &Report) -> Result<(), String
         if prints["tmtFindingId/v2"].as_str().is_none_or(str::is_empty) {
             return Err(format!("no v2 fingerprint: {result:#}"));
         }
-        if !fingerprints.insert(v3.to_string()) {
+        let rule = result["ruleId"].as_str().unwrap_or_default().to_string();
+        if !fingerprints.insert((rule, v3.to_string())) {
             return Err(format!("v3 fingerprint `{v3}` twice:\n{sarif_text}"));
         }
     }
@@ -277,12 +282,27 @@ fn check_outputs(candidates: &[Candidate], report: &Report) -> Result<(), String
         .findings
         .iter()
         .filter(|f| !f.at().id.is_empty())
-        .count();
+        .count()
+        + report.weakened.iter().filter(|at| !at.id.is_empty()).count();
     if fingerprints.len() != with_id {
         return Err(format!(
-            "{} fingerprints for {with_id} findings with an id",
+            "{} fingerprints for {with_id} findings and weakened results with an id",
             fingerprints.len()
         ));
+    }
+    // A weakened-test result has the fingerprint of the finding it names.
+    for result in results.iter().filter(|r| r["ruleId"] == "weakened-test") {
+        let Some(v3) = result["partialFingerprints"]["tmtFindingId/v3"].as_str() else {
+            continue;
+        };
+        let named = results.iter().any(|r| {
+            r["ruleId"] != "weakened-test" && r["partialFingerprints"]["tmtFindingId/v3"] == v3
+        });
+        if !named {
+            return Err(format!(
+                "weakened-test fingerprint `{v3}` names no finding:\n{sarif_text}"
+            ));
+        }
     }
 
     // Text and Markdown: the same places and the same counts.
