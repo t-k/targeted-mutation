@@ -601,12 +601,15 @@ fn cli_list_stdout_write_failure_returns_exit_1() {
             .write(true)
             .open("/dev/full")
             .unwrap();
-        let output = fixture_command(env!("CARGO_BIN_EXE_cargo-tmt"))
+        let child = fixture_command(env!("CARGO_BIN_EXE_cargo-tmt"))
             .arg(&dir)
             .args(extra)
+            .stdin(Stdio::null())
             .stdout(Stdio::from(dev_full))
-            .output_within_limit()
+            .stderr(Stdio::piped())
+            .spawn()
             .unwrap();
+        let output = common::wait_within_limit(child).unwrap();
         assert_eq!(
             output.status.code(),
             Some(1),

@@ -706,6 +706,8 @@ fn a_signal_while_the_baseline_waits_for_its_lock_still_gives_the_report() {
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
+    // The reads below wait for the run: past the limit it is killed and they end.
+    let _watchdog = common::Watchdog::start(child.id(), common::PROCESS_LIMIT);
     let stdout = child.stdout.take().unwrap();
     let reading = std::thread::spawn(move || {
         let mut text = String::new();

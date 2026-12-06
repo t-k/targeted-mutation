@@ -68,13 +68,17 @@ jobs:
           fi
       - name: Build and verify the package
         id: package
+        shell: bash
         run: |
           cargo +"$RELEASE_TOOLCHAIN" publish --locked --dry-run
           # Where cargo leaves the .crate depends on its version (a dry run keeps it under
           # tmp-crate/); every copy it left must be the same file.
           sha256="$(find target/package -name 'targeted-mutation-*.crate' -exec sha256sum {} + |
             cut -d' ' -f1 | sort -u)"
-          test -n "$sha256" && test "$(wc -l <<< "$sha256")" -eq 1
+          if ! [[ "$sha256" =~ ^[0-9a-f]{64}$ ]]; then
+            printf 'Expected one package, found: %s\n' "${sha256:-nothing}" >&2
+            exit 1
+          fi
           printf 'Verified the package, sha256 %s\n' "$sha256"
           echo "sha256=$sha256" >> "$GITHUB_OUTPUT"
 
@@ -100,10 +104,14 @@ jobs:
       # this job neither compiles nor tests it again, but packages the same commit with the same
       # toolchain, which gives the same bytes. Anything else is not published.
       - name: Package, and check that it is the verified package
+        shell: bash
         env:
           VERIFIED: ${{ needs.validate.outputs.crate-sha256 }}
         run: |
-          test -n "$VERIFIED"
+          if ! [[ "$VERIFIED" =~ ^[0-9a-f]{64}$ ]]; then
+            printf 'No verified package from the validation job: %s\n' "${VERIFIED:-nothing}" >&2
+            exit 1
+          fi
           cargo +"$RELEASE_TOOLCHAIN" package --locked --no-verify
           sha256="$(find target/package -name 'targeted-mutation-*.crate' -exec sha256sum {} + |
             cut -d' ' -f1 | sort -u)"
@@ -121,6 +129,7 @@ jobs:
           CARGO_REGISTRY_TOKEN: ${{ steps.crates-io-auth.outputs.token }}
       # The checksum crates.io records for the version is that of the file it received.
       - name: Check that crates.io has the verified package
+        shell: bash
         env:
           VERIFIED: ${{ needs.validate.outputs.crate-sha256 }}
           TAG: ${{ github.ref_name }}

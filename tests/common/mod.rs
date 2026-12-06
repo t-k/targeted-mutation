@@ -1,16 +1,22 @@
 // Each test target compiles this module on its own and uses only part of it.
 #![allow(dead_code)]
 
+use std::collections::BTreeMap;
 use std::ffi::OsStr;
 use std::io::{self, Read};
 use std::path::Path;
 use std::process::{Child, Command, ExitStatus, Output, Stdio};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
 /// The outer Cargo build may have custom output paths. Fixture subprocesses
 /// use their own Cargo defaults unless a test explicitly sets an override.
+///
+/// Nor does a fixture inherit what would point git at another repository (see
+/// [`GIT_ENVIRONMENT`]): `cargo tmt` clears it for its own git, but the tests of a fixture
+/// that run git would otherwise work on the repository `cargo test` was started from.
+/// A test that wants such a variable sets it on the command after this.
 pub fn fixture_command(program: impl AsRef<OsStr>) -> Command {
     let mut command = Command::new(program);
     for name in [
@@ -22,13 +28,17 @@ pub fn fixture_command(program: impl AsRef<OsStr>) -> Command {
     ] {
         command.env_remove(name);
     }
+    for name in GIT_ENVIRONMENT {
+        command.env_remove(name);
+    }
     command
 }
 
 /// Variables that a hook, a linked work tree, `git rebase --exec` or a wrapper may export
-/// and that would point a test's git at another repository, index, work tree or object
-/// store, change what its arguments mean, or inject configuration.
-pub const GIT_ENVIRONMENT: [&str; 25] = [
+/// and that would point a test's git at another repository, index, work tree, object store
+/// or template, change what its arguments mean, inject configuration, or override the
+/// identity a commit is made under.
+pub const GIT_ENVIRONMENT: [&str; 32] = [
     "GIT_DIR",
     "GIT_WORK_TREE",
     "GIT_IMPLICIT_WORK_TREE",
@@ -44,6 +54,7 @@ pub const GIT_ENVIRONMENT: [&str; 25] = [
     "GIT_PREFIX",
     "GIT_CEILING_DIRECTORIES",
     "GIT_DISCOVERY_ACROSS_FILESYSTEM",
+    "GIT_TEMPLATE_DIR",
     "GIT_LITERAL_PATHSPECS",
     "GIT_GLOB_PATHSPECS",
     "GIT_NOGLOB_PATHSPECS",
@@ -54,12 +65,18 @@ pub const GIT_ENVIRONMENT: [&str; 25] = [
     "GIT_CONFIG_PARAMETERS",
     "GIT_CONFIG_COUNT",
     "GIT_CONFIG_SYSTEM",
+    "GIT_AUTHOR_NAME",
+    "GIT_AUTHOR_EMAIL",
+    "GIT_AUTHOR_DATE",
+    "GIT_COMMITTER_NAME",
+    "GIT_COMMITTER_EMAIL",
+    "GIT_COMMITTER_DATE",
 ];
 
 /// Git run on the repository that `dir` is in and nothing else: whatever the environment
 /// of `cargo test` says, it reads neither the user's nor the system's configuration (no
-/// hooks path, no signing, no injected settings), signs no commit and no tag, and commits
-/// under a fixed identity. A test that wants a setting passes it after this.
+/// hooks path, no template, no signing, no injected settings), signs no commit and no tag,
+/// and commits under a fixed identity. A test that wants a setting passes it after this.
 pub fn git_command(dir: &Path) -> Command {
     let mut command = Command::new("git");
     for name in GIT_ENVIRONMENT {
@@ -97,11 +114,17 @@ pub const PROCESS_LIMIT: Duration = Duration::from_secs(20 * 60);
 /// killed.
 const STOP_GRACE: Duration = Duration::from_secs(10);
 
+/// How long the output of a stopped process is still read, once it and what it started
+/// are gone, for the failure message.
+const LAST_WORDS: Duration = Duration::from_secs(5);
+
 /// `Command::output`, bounded by [`PROCESS_LIMIT`].
 pub trait OutputWithinLimit {
     /// Runs the command as `output()` does (no stdin, stdout and stderr captured). If it is
     /// still running, or its output is still held open, after [`PROCESS_LIMIT`], it is
-    /// stopped and the test panics with what it wrote until then.
+    /// stopped and the test panics with what it wrote until then. Unlike `output()`, it
+    /// replaces any stdin, stdout or stderr set on the command before: to keep one, spawn
+    /// the command and wait with [`wait_within_limit`].
     fn output_within_limit(&mut self) -> io::Result<Output>;
 }
 
@@ -127,21 +150,31 @@ pub fn wait_within_limit(child: Child) -> io::Result<Output> {
 }
 
 /// `Child::wait_with_output` with a limit: past `limit` from now, the child is sent
-/// SIGTERM, then killed if it is still there after a grace period, reaped, and the test
-/// panics with the output collected so far. A child that exits in time but leaves a
-/// process holding its stdout or stderr open past the limit fails the same way.
+/// SIGTERM, then killed if it is still there after a grace period, and reaped; the
+/// processes seen running under it are killed, and the test panics with the output
+/// collected. A child that exits in time but leaves a process holding its stdout or
+/// stderr open past the limit fails the same way. Nothing is done to the processes it
+/// started when it ends in time.
 pub fn wait_within(mut child: Child, limit: Duration) -> Output {
     let deadline = Instant::now() + limit;
     // As `wait_with_output` does: a child that reads its stdin to the end gets the end.
     drop(child.stdin.take());
     let stdout = Collector::start(child.stdout.take());
     let stderr = Collector::start(child.stderr.take());
+    let mut descendants = Descendants::default();
     let status = loop {
         match child.try_wait() {
             Ok(Some(status)) => break status,
-            Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(20)),
+            Ok(None) if Instant::now() < deadline => {
+                descendants.look_now_and_then(child.id());
+                thread::sleep(Duration::from_millis(20));
+            }
             Ok(None) => {
+                descendants.look(child.id());
                 let status = stop(&mut child).map_or("not reaped".to_string(), |s| s.to_string());
+                descendants.kill_those_left();
+                let last_words = Instant::now() + LAST_WORDS;
+                let _ = (stdout.finish(last_words), stderr.finish(last_words));
                 panic!(
                     "process {} still running after {limit:?}; stopped ({status})\n--- stdout\n{}\n--- stderr\n{}",
                     child.id(),
@@ -159,12 +192,17 @@ pub fn wait_within(mut child: Child, limit: Duration) -> Output {
             stdout,
             stderr,
         },
-        _ => panic!(
-            "process {} exited ({status}) but its output was still held open {limit:?} after it started, by a process it left behind\n--- stdout\n{}\n--- stderr\n{}",
-            child.id(),
-            stdout.text(),
-            stderr.text()
-        ),
+        _ => {
+            descendants.kill_those_left();
+            let last_words = Instant::now() + LAST_WORDS;
+            let _ = (stdout.finish(last_words), stderr.finish(last_words));
+            panic!(
+                "process {} exited ({status}) but its output was still held open {limit:?} after it started, by a process it left behind\n--- stdout\n{}\n--- stderr\n{}",
+                child.id(),
+                stdout.text(),
+                stderr.text()
+            )
+        }
     }
 }
 
@@ -172,11 +210,7 @@ pub fn wait_within(mut child: Child, limit: Duration) -> Output {
 fn stop(child: &mut Child) -> Option<ExitStatus> {
     #[cfg(unix)]
     {
-        let _ = Command::new("kill")
-            .args(["-TERM", &child.id().to_string()])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
+        signal(child.id(), "-TERM");
         let given = Instant::now();
         while given.elapsed() < STOP_GRACE {
             if let Ok(Some(status)) = child.try_wait() {
@@ -187,6 +221,111 @@ fn stop(child: &mut Child) -> Option<ExitStatus> {
     }
     let _ = child.kill();
     child.wait().ok()
+}
+
+#[cfg(unix)]
+fn signal(pid: u32, which: &str) {
+    let _ = Command::new("kill")
+        .args([which, &pid.to_string()])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+}
+
+/// The processes seen running under a child while it was waited on, each by its pid and
+/// its start time, so that only the same process is ever signalled. One that started and
+/// left between two looks is not seen.
+#[derive(Default)]
+struct Descendants {
+    seen: BTreeMap<u32, String>,
+    last_look: Option<Instant>,
+}
+
+impl Descendants {
+    fn look_now_and_then(&mut self, root: u32) {
+        if self
+            .last_look
+            .is_none_or(|at| at.elapsed() >= Duration::from_millis(500))
+        {
+            self.look(root);
+        }
+    }
+
+    fn look(&mut self, root: u32) {
+        self.last_look = Some(Instant::now());
+        #[cfg(unix)]
+        {
+            let table = process_table();
+            let mut parents = vec![root];
+            while let Some(parent) = parents.pop() {
+                for (pid, (ppid, started)) in &table {
+                    if *ppid == parent && !self.seen.contains_key(pid) {
+                        self.seen.insert(*pid, started.clone());
+                        parents.push(*pid);
+                    }
+                }
+            }
+        }
+        #[cfg(not(unix))]
+        let _ = root;
+    }
+
+    fn kill_those_left(&self) {
+        #[cfg(unix)]
+        {
+            let table = process_table();
+            for (pid, started) in &self.seen {
+                if table.get(pid).is_some_and(|(_, now)| now == started) {
+                    signal(*pid, "-KILL");
+                }
+            }
+        }
+    }
+}
+
+/// Every process: pid, then parent pid and start time.
+#[cfg(unix)]
+fn process_table() -> BTreeMap<u32, (u32, String)> {
+    let Ok(out) = Command::new("ps")
+        .args(["-A", "-o", "pid=", "-o", "ppid=", "-o", "lstart="])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+    else {
+        return BTreeMap::new();
+    };
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter_map(|line| {
+            let mut words = line.split_whitespace();
+            let pid = words.next()?.parse().ok()?;
+            let ppid = words.next()?.parse().ok()?;
+            Some((pid, (ppid, words.collect::<Vec<_>>().join(" "))))
+        })
+        .collect()
+}
+
+/// Kills a process that a test reads from as it goes (and so cannot wait on with
+/// [`wait_within`]) if it is still there after `limit`: the reads then end and the test
+/// fails instead of hanging. Dropping the watchdog calls it off.
+pub struct Watchdog {
+    _call_off: mpsc::Sender<()>,
+}
+
+impl Watchdog {
+    pub fn start(pid: u32, limit: Duration) -> Watchdog {
+        let (call_off, called_off) = mpsc::channel::<()>();
+        thread::spawn(move || {
+            if let Err(mpsc::RecvTimeoutError::Timeout) = called_off.recv_timeout(limit) {
+                eprintln!("process {pid} still running after {limit:?}: killed");
+                #[cfg(unix)]
+                signal(pid, "-KILL");
+            }
+        });
+        Watchdog {
+            _call_off: call_off,
+        }
+    }
 }
 
 /// Reads a pipe to its end on a thread of its own, so that what was read can be shown

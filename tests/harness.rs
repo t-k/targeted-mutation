@@ -107,12 +107,14 @@ fn snapshot(dir: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
 
 /// The environment of one row of tests/data/git_isolation.pict.tsv, as a hook or a
 /// wrapper could leave it to `cargo test`. Signing goes through `gpg.program=false`, so
-/// that a commit or a tag that tries to sign fails.
+/// that a commit or a tag that tries to sign fails; only the operation of the row is
+/// signed, so that the control run of a tag gets as far as the tag.
 fn outer_environment(
     outer: &Path,
     config: &Path,
     redirect: &str,
     signing: &str,
+    operation: &str,
 ) -> Vec<(String, String)> {
     let git_dir = outer.join(".git");
     let path = |p: &Path| p.to_str().unwrap().to_string();
@@ -125,16 +127,22 @@ fn outer_environment(
         "GIT_OBJECT_DIRECTORY" => env.push((redirect.to_string(), path(&git_dir.join("objects")))),
         other => panic!("no redirect {other}"),
     }
-    let settings = [
-        ("commit.gpgsign", "true"),
-        ("tag.gpgsign", "true"),
-        ("gpg.program", "false"),
-    ];
-    fs::write(
-        config,
-        "[commit]\n\tgpgsign = true\n[tag]\n\tgpgsign = true\n[gpg]\n\tprogram = false\n",
-    )
-    .unwrap();
+    let signed: &[&str] = match operation {
+        "commit" => &["commit"],
+        "tag" => &["tag"],
+        _ => &["commit", "tag"],
+    };
+    let mut settings: Vec<(String, &str)> = signed
+        .iter()
+        .map(|section| (format!("{section}.gpgsign"), "true"))
+        .collect();
+    settings.push(("gpg.program".into(), "false"));
+    let mut file = String::new();
+    for (key, value) in &settings {
+        let (section, name) = key.split_once('.').unwrap();
+        file.push_str(&format!("[{section}]\n\t{name} = {value}\n"));
+    }
+    fs::write(config, &file).unwrap();
     let empty = config.with_extension("empty");
     fs::write(&empty, "").unwrap();
     // Without signing, the user's own configuration stays out too, so that the plain
@@ -144,6 +152,25 @@ fn outer_environment(
     match signing {
         "none" | "global" => {}
         "system" => env.push(("GIT_CONFIG_SYSTEM".into(), path(config))),
+        // `git init` copies the template's configuration into the new repository.
+        "template" => {
+            let template = config.with_extension("template");
+            fs::create_dir_all(&template).unwrap();
+            fs::write(template.join("config"), &file).unwrap();
+            // A template brings hooks along too: this one refuses every commit.
+            fs::create_dir_all(template.join("hooks")).unwrap();
+            fs::write(template.join("hooks/pre-commit"), "#!/bin/sh\nexit 1\n").unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(
+                    template.join("hooks/pre-commit"),
+                    fs::Permissions::from_mode(0o755),
+                )
+                .unwrap();
+            }
+            env.push(("GIT_TEMPLATE_DIR".into(), path(&template)));
+        }
         "parameters" => env.push((
             "GIT_CONFIG_PARAMETERS".into(),
             settings
@@ -164,9 +191,16 @@ fn outer_environment(
     env
 }
 
-/// Runs `git_isolation_probe` in a child test process with `env` added.
+/// Runs `git_isolation_probe` in a child test process with only `env` of git's variables:
+/// none of the environment `cargo test` was started in, so that the control run cannot
+/// reach a real repository.
 fn probe(dir: &Path, operation: &str, plain: bool, env: &[(String, String)]) -> (bool, String) {
     let mut command = Command::new(std::env::current_exe().unwrap());
+    for (name, _) in std::env::vars_os() {
+        if name.to_str().is_some_and(|name| name.starts_with("GIT_")) {
+            command.env_remove(name);
+        }
+    }
     command
         .args([
             "--exact",
@@ -174,7 +208,6 @@ fn probe(dir: &Path, operation: &str, plain: bool, env: &[(String, String)]) -> 
             "--test-threads=1",
             "--nocapture",
         ])
-        .env_remove("GIT_CONFIG_NOSYSTEM")
         .env("TMT_HARNESS_GIT_PROBE", operation)
         .env("TMT_HARNESS_GIT_PROBE_REPO", dir.join("inner"));
     if plain {
@@ -213,7 +246,13 @@ fn a_test_git_command_leaves_the_repository_outside_alone() {
             git(&outer, false, &["add", "outer.txt"]);
             git(&outer, false, &["commit", "-q", "-m", "outer"]);
             let before = snapshot(&outer);
-            let env = outer_environment(&outer, &dir.join("signing.gitconfig"), redirect, signing);
+            let env = outer_environment(
+                &outer,
+                &dir.join("signing.gitconfig"),
+                redirect,
+                signing,
+                operation,
+            );
             let (passed, said) = probe(&dir, operation, plain, &env);
             let unchanged = snapshot(&outer) == before;
             let case = format!("{redirect} {signing} {operation} plain={plain}");
@@ -302,26 +341,130 @@ mod waiting {
         assert!(started.elapsed() < Duration::from_secs(30), "{message}");
     }
 
+    /// Whether the process `pid` is gone, waiting for it a little: a process killed by
+    /// the helper is reaped by its new parent.
+    fn gone(pid: &str) -> bool {
+        let began = Instant::now();
+        while began.elapsed() < Duration::from_secs(10) {
+            let alive = Command::new("kill")
+                .args(["-0", pid])
+                .stderr(std::process::Stdio::null())
+                .status()
+                .unwrap()
+                .success();
+            if !alive {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        false
+    }
+
+    /// A process the child left behind, holding its output open, is killed with the rest.
     #[test]
     fn output_held_open_by_a_process_left_behind_fails_at_the_limit() {
         let dir = scratch("held-open");
         let pid_file = dir.join("pid");
+        // The child lives long enough to be looked at, then leaves `sleep` behind.
         let script = format!(
-            "sleep 30 & echo $! > '{}'; echo done",
+            "sleep 60 & echo $! > '{}'; echo done; sleep 2",
             pid_file.to_str().unwrap()
         );
         let started = Instant::now();
         let failed = catch_unwind(AssertUnwindSafe(|| {
-            output_within(&mut sh(&script), Duration::from_secs(1))
+            output_within(&mut sh(&script), Duration::from_secs(4))
         }));
-        if let Ok(pid) = fs::read_to_string(&pid_file) {
+        let pid = fs::read_to_string(&pid_file).unwrap();
+        let left = gone(pid.trim());
+        if !left {
             let _ = Command::new("kill").arg(pid.trim()).status();
         }
         let message = panic_text(failed);
         assert!(message.contains("output was still held open"), "{message}");
         assert!(message.contains("done"), "{message}");
-        assert!(started.elapsed() < Duration::from_secs(8), "{message}");
+        assert!(left, "process {} left running", pid.trim());
+        assert!(started.elapsed() < Duration::from_secs(15), "{message}");
     }
+
+    /// What a child still running at the limit started is killed too, and what the child
+    /// wrote as it was stopped is in the message.
+    #[test]
+    fn what_a_stopped_process_started_is_killed_too() {
+        let dir = scratch("stopped-with-children");
+        let pid_file = dir.join("pid");
+        let script = format!(
+            "trap 'echo last words >&2; exit 1' TERM; sleep 60 & echo $! > '{}'; echo started; wait",
+            pid_file.to_str().unwrap()
+        );
+        let failed = catch_unwind(AssertUnwindSafe(|| {
+            output_within(&mut sh(&script), Duration::from_secs(2))
+        }));
+        let pid = fs::read_to_string(&pid_file).unwrap();
+        let left = gone(pid.trim());
+        if !left {
+            let _ = Command::new("kill").arg(pid.trim()).status();
+        }
+        let message = panic_text(failed);
+        assert!(message.contains("still running after 2s"), "{message}");
+        assert!(message.contains("started"), "{message}");
+        assert!(message.contains("last words"), "{message}");
+        assert!(left, "process {} left running", pid.trim());
+    }
+
+    /// The watchdog kills a process still there at its limit, and does nothing once it is
+    /// dropped.
+    #[test]
+    fn a_watchdog_kills_at_its_limit_and_not_after_it_is_dropped() {
+        let mut slow = sh("exec sleep 60").spawn().unwrap();
+        let _watchdog = common::Watchdog::start(slow.id(), Duration::from_secs(1));
+        let began = Instant::now();
+        let status = slow.wait().unwrap();
+        assert!(began.elapsed() < Duration::from_secs(10));
+        assert!(!status.success());
+
+        let mut quick = sh("sleep 2").spawn().unwrap();
+        drop(common::Watchdog::start(quick.id(), Duration::from_secs(1)));
+        assert!(quick.wait().unwrap().success());
+    }
+}
+
+/// Not a test of its own: run by `a_fixture_does_not_inherit_what_points_git_elsewhere` in
+/// a child process with git's variables set.
+#[test]
+fn fixture_environment_probe() {
+    if std::env::var_os("TMT_HARNESS_FIXTURE_PROBE").is_none() {
+        return;
+    }
+    let out = common::fixture_command("env")
+        .output_within_limit()
+        .unwrap();
+    let env = text(&out.stdout);
+    for name in common::GIT_ENVIRONMENT {
+        assert!(
+            !env.lines()
+                .any(|line| line.starts_with(&format!("{name}="))),
+            "{name} reached the fixture:\n{env}"
+        );
+    }
+    assert!(env.contains("TMT_HARNESS_FIXTURE_PROBE=1"), "{env}");
+}
+
+/// A fixture's own tests may run git (one commits meanwhile, one reads the index): what
+/// `cargo test` inherited from a hook must not point them at the repository outside.
+#[cfg(unix)]
+#[test]
+fn a_fixture_does_not_inherit_what_points_git_elsewhere() {
+    let mut command = Command::new(std::env::current_exe().unwrap());
+    command
+        .args(["--exact", "fixture_environment_probe", "--nocapture"])
+        .env("TMT_HARNESS_FIXTURE_PROBE", "1");
+    for name in common::GIT_ENVIRONMENT {
+        command.env(name, "/nonexistent/outer");
+    }
+    let out = command.output_within_limit().unwrap();
+    let said = format!("{}\n{}", text(&out.stdout), text(&out.stderr));
+    assert!(out.status.success(), "{said}");
+    assert!(said.contains("test result: ok. 1 passed"), "{said}");
 }
 
 /// Lays out a copy of `formal/check.sh` with one TLA+ model, one Lean file and the PICT

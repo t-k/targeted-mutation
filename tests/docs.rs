@@ -2,9 +2,13 @@
 //! version, the README names every option the command line accepts, and the list of
 //! formal models names every model in the tree.
 
+mod common;
+
 use std::collections::BTreeSet;
 use std::path::Path;
 use std::process::Command;
+
+use common::OutputWithinLimit;
 
 fn read(relative: &str) -> String {
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join(relative);
@@ -44,7 +48,7 @@ fn long_options(help: &str) -> BTreeSet<String> {
 fn help(arguments: &[&str]) -> String {
     let output = Command::new(env!("CARGO_BIN_EXE_cargo-tmt"))
         .args(arguments)
-        .output()
+        .output_within_limit()
         .expect("cargo-tmt runs");
     assert!(output.status.success(), "{arguments:?} failed");
     String::from_utf8(output.stdout).expect("help is UTF-8")
