@@ -1442,6 +1442,21 @@ mod tests {
         assert_eq!(summary.f_min_pos, Some(f64::MIN_POSITIVE));
     }
 
+    /// The first process to read the settings is their home; a child made by `fork` after
+    /// that has another process id and does not read them (nor wait for them).
+    #[test]
+    fn a_forked_child_does_not_take_its_parents_settings_for_its_own() {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        let home = AtomicU32::new(0);
+        assert!(tmt_rt::claims_home(&home, 41));
+        assert_eq!(home.load(Ordering::Relaxed), 41);
+        // Another thread of the same process waits for the settings instead.
+        assert!(tmt_rt::claims_home(&home, 41));
+        // A child: the claim stays with the parent.
+        assert!(!tmt_rt::claims_home(&home, 42));
+        assert_eq!(home.load(Ordering::Relaxed), 41);
+    }
+
     /// A thread's table makes the pages of the sites it records and no others.
     #[test]
     fn a_paged_table_holds_what_was_put_in_and_nothing_else() {

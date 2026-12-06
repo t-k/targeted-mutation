@@ -1,0 +1,10 @@
+Table	UsedBeforeFork	NewSite
+Compare	Yes	Yes
+Bits	Yes	Yes
+Compare	No	Yes
+Cast	Yes	Yes
+Cast	No	Yes
+Cast	Yes	No
+Compare	Yes	No
+Bits	Yes	No
+Bits	No	Yes

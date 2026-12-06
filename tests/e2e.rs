@@ -5179,6 +5179,51 @@ fn code_between_fork_and_exec_is_not_traced() {
     );
 }
 
+/// What the child of a `fork` runs before its `exec` takes no lock and allocates nothing in
+/// the runtime: the allocator may be one that must not be used there. One test of the
+/// fixture per row of the table: which of the thread's tables the site is kept in, whether
+/// the thread used that table before the fork, and whether the site is new to it.
+#[cfg(unix)]
+#[test]
+fn the_child_of_a_fork_allocates_nothing_in_the_runtime() {
+    let table = include_str!("data/fork-child-probes.pict.tsv");
+    let expected: std::collections::BTreeSet<String> = table
+        .lines()
+        .skip(1)
+        .map(|row| {
+            let cells: Vec<&str> = row.split('\t').collect();
+            let [kind, used, new] = cells[..] else {
+                panic!("{row:?}")
+            };
+            format!(
+                "child_{}_{}_{}",
+                kind.to_lowercase(),
+                if used == "Yes" { "used" } else { "unused" },
+                if new == "Yes" { "new" } else { "old" }
+            )
+        })
+        .collect();
+    let dir = fixture("fork-allocator", "fork-allocator");
+    let tests = fs::read_to_string(dir.join("tests/child.rs")).unwrap();
+    let written: std::collections::BTreeSet<String> = tests
+        .lines()
+        .filter_map(|line| line.strip_prefix("fn child_"))
+        .map(|rest| format!("child_{}", rest.split('(').next().unwrap()))
+        .collect();
+    assert_eq!(written, expected);
+
+    let (code, report) = json(&dir);
+    // A child that allocated would have ended with 77 and failed its test, and with it the
+    // unmutated run.
+    assert_eq!(code, 0, "{report:#}");
+    assert!(report["mutants_run"].as_u64().unwrap() > 0, "{report:#}");
+    assert_eq!(findings(&report, "survivor").len(), 0, "{report:#}");
+    assert_eq!(
+        report["mutants_run"], report["mutants_killed"],
+        "{report:#}"
+    );
+}
+
 /// A mutant makes a test fail before it stops the helper it started in a process group
 /// of its own. The run passes a locked file on to whatever it starts, and whoever still
 /// has it after the run is stopped.

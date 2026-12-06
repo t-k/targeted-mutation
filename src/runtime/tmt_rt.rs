@@ -697,8 +697,11 @@ fn first_look(site: u32) -> bool {
     if inside() {
         return true;
     }
-    state(); // sets `MODE`
-    idle(site)
+    state(); // sets `MODE`, except in a child that has nothing to do
+    match MODE.load(Atomic::Acquire) {
+        MODE_UNKNOWN => true,
+        _ => idle(site),
+    }
 }
 
 fn mode_of(state: &State) -> u8 {
@@ -709,10 +712,41 @@ fn mode_of(state: &State) -> u8 {
     }
 }
 
+/// The process that reads the settings, set before it starts to: a child made by `fork`
+/// while they are being read must not wait for them, as the thread that reads them is not
+/// in the child.
+static HOME: AtomicU32 = AtomicU32::new(0);
+
+/// What a child made by `fork` while the settings were being read has to do: nothing.
+static FORKED: State = State {
+    mutant: None,
+    tracer: None,
+    home: 0,
+};
+
+/// Whether the process `me` is the one that reads the settings (or may be the first to):
+/// not a child made by `fork` from a process that had started to read them.
+pub fn claims_home(home: &AtomicU32, me: u32) -> bool {
+    match home.compare_exchange(0, me, Atomic::AcqRel, Atomic::Acquire) {
+        Ok(_) => true,
+        Err(claimed) => claimed == me,
+    }
+}
+
+/// The settings of the process.
+///
+/// A child made by `fork` from a process that has read them has them as they were; one
+/// made while they were being read has `FORKED`. A child of a process that had not
+/// started to read them cannot tell that it is one, and reads them as a process of its
+/// own: telling it would take code that runs at the start of every process, which only
+/// `unsafe` attributes can register and a crate may forbid.
 fn state() -> &'static State {
     static STATE: OnceLock<State> = OnceLock::new();
     if let Some(state) = STATE.get() {
         return state;
+    }
+    if !claims_home(&HOME, std::process::id()) {
+        return &FORKED;
     }
     // Inside the runtime for the thread that reads the settings and for one that waits
     // for them: both may allocate.
@@ -807,6 +841,37 @@ pub fn test_name() -> String {
 }
 
 thread_local! {
+    /// The tables of this thread (`SEEN_*`) that it has looked at: they are registered with
+    /// the thread then, and another look allocates nothing. A plain flag, as `INSIDE`.
+    static TABLES_OPEN: Cell<u8> = const { Cell::new(0) };
+}
+
+const TABLE_BITS: u8 = 1;
+const TABLE_CMP: u8 = 2;
+const TABLE_CAST: u8 = 4;
+
+fn table_open(table: u8) -> bool {
+    TABLES_OPEN
+        .try_with(|open| open.get() & table != 0)
+        .unwrap_or(false)
+}
+
+fn mark_table_open(table: u8) {
+    let _ = TABLES_OPEN.try_with(|open| open.set(open.get() | table));
+}
+
+/// Whether this thread may use the entry of `table` that `has_entry` looks for.
+///
+/// The first look at a table, and an entry that is not there yet, may allocate: that is
+/// done only in the process that records. A child made by `fork` may run code before its
+/// `exec` (a `pre_exec` hook), and there an allocator may wait for ever for a lock held by
+/// a thread the child does not have. An entry that is there costs no question about the
+/// process (a system call on some systems), so that a probe in a loop stays cheap.
+fn may_use_entry(table: u8, has_entry: impl FnOnce() -> bool) -> bool {
+    (table_open(table) && has_entry()) || tracer().is_some()
+}
+
+thread_local! {
     static TEST_ID: Cell<Option<u32>> = const { Cell::new(None) };
     // What this thread has already handed to the tracer. A test runs on a thread of
     // its own, so a probe in a loop takes the tracer's lock once and then only when it
@@ -841,6 +906,15 @@ pub fn record_cast(site: u32, slot: u32, bounds: Option<(i128, i128)>) {
 fn record_cast_busy(site: u32, slot: u32, bounds: Option<(i128, i128)>) {
     let _inside = Inside::enter();
     let key = (site, slot, bounds);
+    let known = || {
+        SEEN_CAST
+            .try_with(|seen| seen.borrow().contains(&key))
+            .unwrap_or(false)
+    };
+    if !may_use_entry(TABLE_CAST, known) {
+        return;
+    }
+    mark_table_open(TABLE_CAST);
     let fresh = SEEN_CAST
         .try_with(|seen| seen.borrow_mut().insert(key))
         .unwrap_or(true);
@@ -877,6 +951,10 @@ pub fn bits_known(kind: u8, site: u32, bits: u8) -> bool {
 fn bits_known_u16(kind: u8, site: u32, bits: u16) -> bool {
     // The first look at the table of a thread may allocate (its end is registered).
     let _inside = Inside::enter();
+    if !table_open(TABLE_BITS) && tracer().is_none() {
+        return false;
+    }
+    mark_table_open(TABLE_BITS);
     let slot = bits_slot(kind, site);
     SEEN_BITS
         .try_with(|seen| {
@@ -894,6 +972,7 @@ pub fn bits_are_news(kind: u8, site: u32, bits: u8) -> bool {
 
 fn bits_are_news_u16(kind: u8, site: u32, bits: u16) -> bool {
     let slot = bits_slot(kind, site);
+    mark_table_open(TABLE_BITS);
     SEEN_BITS
         .try_with(|seen| {
             let mut seen = seen.borrow_mut();
@@ -1013,7 +1092,19 @@ fn record_bits(kind: u8, site: u32, bits: u8) {
 /// Records up to 16 observation bits of a site (e.g. `S` literal-set sites).
 fn record_bits_u16(kind: u8, site: u32, bits: u16) {
     let _inside = Inside::enter();
-    if state().tracer.is_none() || !bits_are_news_u16(kind, site, bits) || tracer().is_none() {
+    let slot = bits_slot(kind, site);
+    let has_entry = || {
+        SEEN_BITS
+            .try_with(|seen| seen.borrow().get(slot).is_some())
+            .unwrap_or(false)
+    };
+    // Whether the table may be used is asked first: in a child made by `fork` the table
+    // is not to grow.
+    if state().tracer.is_none()
+        || !may_use_entry(TABLE_BITS, has_entry)
+        || !bits_are_news_u16(kind, site, bits)
+        || tracer().is_none()
+    {
         return;
     }
     // A thread that records has a keeper, so that its end writes every backlog.
@@ -1033,6 +1124,15 @@ fn record_bits_u16(kind: u8, site: u32, bits: u16) {
 
 fn record_cmp(site: u32, rel: u8, d: Diff, av: Val, bv: Val) {
     let _inside = Inside::enter();
+    let has_entry = || {
+        SEEN_CMP
+            .try_with(|seen| seen.borrow().get(site as usize).is_some())
+            .unwrap_or(false)
+    };
+    if !may_use_entry(TABLE_CMP, has_entry) {
+        return;
+    }
+    mark_table_open(TABLE_CMP);
     // The summary this thread has built so far says whether the observation is news.
     let seen = SEEN_CMP.try_with(|seen| {
         let mut seen = seen.borrow_mut();
