@@ -247,15 +247,13 @@ fn awkward_constructs() {
         !report.to_string().contains("value = if flag"),
         "{report:#}"
     );
-    for line in [104] {
-        assert!(
-            repaired.iter().any(|site| site["file"] == "src/lib.rs"
-                && site["line"] == line
-                && site["end_line"].as_u64().unwrap() >= line
-                && !site["diagnostic"].as_str().unwrap().is_empty()),
-            "{report:#}"
-        );
-    }
+    assert!(
+        repaired.iter().any(|site| site["file"] == "src/lib.rs"
+            && site["line"] == 104
+            && site["end_line"].as_u64().unwrap() >= 104
+            && !site["diagnostic"].as_str().unwrap().is_empty()),
+        "{report:#}"
+    );
     assert!(
         report["unviable_mutants"].as_u64().unwrap() >= 1,
         "{report:#}"
