@@ -31,11 +31,16 @@ Examples:
   cargo tmt --source-only --shard 0/4     Run one shard in CI
 
 Exit codes:
-  0  No gaps found
-  1  Analysis or CLI error (invalid arguments or baseline tests failed)
-  2  Test gaps, unstable predictions, or audit discrepancies found
-  3  Incomplete evaluation (unconfirmed timeouts, no mutants executed, source-only timeout/unevaluated,
-     or a file changed since --since REV that was not evaluated)
+  0    No gaps found
+  1    Analysis or CLI error (invalid arguments or baseline tests failed)
+  2    Test gaps, unstable predictions, or audit discrepancies found
+  3    Incomplete evaluation (unconfirmed timeouts, no mutants executed, source-only timeout/unevaluated,
+       or a file changed since --since REV that was not evaluated)
+  129  Interrupted by SIGHUP (partial report)
+  130  Interrupted by SIGINT (partial report)
+  131  Interrupted by SIGQUIT (partial report)
+  143  Interrupted by SIGTERM (partial report)
+  Precedence: interrupted > 1 > 3 (incomplete) > 2 > 3 (no mutants) > 0
 
 Config file:
   Auto-discovered from the target directory upward to the nearest workspace root
@@ -943,7 +948,8 @@ fn parse_cli(given: impl IntoIterator<Item = std::ffi::OsString>) -> Result<Cli,
 }
 
 /// Exit codes: 0 no gaps, 1 analysis/CLI error, 2 gaps found, 3 incomplete evaluation,
-/// 130 SIGINT, 143 SIGTERM.
+/// 129 SIGHUP, 130 SIGINT, 131 SIGQUIT, 143 SIGTERM. An interruption comes before
+/// everything else, a failure to write the report included.
 fn exit_interrupted(checkpoint: bool) -> ExitCode {
     eprintln!(
         "tmt: interrupted ({})",
@@ -1981,6 +1987,44 @@ mod tests {
             .into_iter()
             .map(|arg| arg.into_string().unwrap())
             .collect()
+    }
+
+    /// Every exit code of the README's table is in `--help`, with the order in which
+    /// they apply.
+    #[test]
+    fn help_lists_every_exit_code_of_the_readme() {
+        let readme = include_str!("../README.md");
+        let table = readme
+            .split("### Exit codes")
+            .nth(1)
+            .and_then(|rest| rest.split("\n\n").nth(1))
+            .expect("the README's exit code table");
+        let codes: Vec<&str> = table
+            .lines()
+            .filter_map(|line| line.strip_prefix("| **"))
+            .flat_map(|cell| cell.split("**").next().unwrap().split(" / "))
+            .map(|code| code.trim_matches('`'))
+            .collect();
+        assert!(codes.contains(&"130"), "{codes:?}");
+        let help = Cli::command().render_long_help().to_string();
+        let section = help
+            .split("Exit codes:")
+            .nth(1)
+            .and_then(|rest| rest.split("\n\n").next())
+            .expect("an exit code section in --help");
+        for code in codes {
+            assert!(
+                section
+                    .lines()
+                    .any(|line| line.split_whitespace().next() == Some(code)),
+                "exit code {code} is not in --help:\n{section}"
+            );
+        }
+        assert!(
+            section
+                .contains("Precedence: interrupted > 1 > 3 (incomplete) > 2 > 3 (no mutants) > 0"),
+            "{section}"
+        );
     }
 
     #[test]
