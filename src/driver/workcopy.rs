@@ -379,6 +379,14 @@ pub(super) fn sync_file(src: &Path, dst: &Path, state: &WorkCopy) -> Result<()> 
     let up_to_date = fs::symlink_metadata(dst).is_ok_and(|to| to.is_file() && !linked(&to))
         && same_bytes(src, dst);
     if up_to_date {
+        // The same bytes under other permissions (a `chmod` since the copy was made):
+        // the copy takes the user's, as a fresh copy would. Its times stay, so nothing
+        // is rebuilt for it.
+        if let (Ok(from), Ok(to)) = (fs::metadata(src), fs::metadata(dst))
+            && from.permissions() != to.permissions()
+        {
+            let _ = fs::set_permissions(dst, from.permissions());
+        }
         return Ok(());
     }
     if let Ok(existing) = fs::symlink_metadata(dst) {
