@@ -2237,6 +2237,20 @@ fn run_package_inner(
             build_test_binaries(observer, Some(limit))
         })
     };
+    // `build_changed(false)` for a change whose refusal is a verdict (a mutant, a change
+    // undone, the tests as they were): a refusal that rests only on errors without a code
+    // is confirmed with the code without the change (`without_change`) and the change
+    // again (`with_change`) before it is taken (`ChangedSources::build_confirming`).
+    let build_confirmed = |without_change: &mut dyn FnMut() -> Result<()>,
+                           with_change: &mut dyn FnMut() -> Result<()>|
+     -> Result<(SourceBuild, Option<std::process::Output>)> {
+        changed_sources.build_confirming(
+            true,
+            |limit| build_test_binaries(false, Some(limit)),
+            without_change,
+            with_change,
+        )
+    };
     let has_probe_sites = !options.source_only && files.iter().any(|f| !f.sites.is_empty());
     let repair_fingerprint = has_probe_sites.then(|| {
         let test_pkg_names: Vec<&str> = test_packages.iter().map(|p| p.name.as_str()).collect();
@@ -3713,21 +3727,71 @@ fn run_package_inner(
         }
         Ok(())
     };
+    // The tests as they were, written, built and run on the code as it is: their session
+    // if they pass, or why the weakened-test checks are skipped (said to the user). The
+    // tests as they were are left written either way. A refusal is confirmed with the
+    // tests as they are (`build_confirmed`).
+    let precheck_earlier = |earlier: &[(&SourceFile, String)]| -> Result<
+        std::result::Result<Session, report::WeakenedSkipReason>,
+    > {
+        write_earlier_sources(earlier)?;
+        let precheck = match build_confirmed(&mut || write_current_sources(earlier), &mut || {
+            write_earlier_sources(earlier)
+        })? {
+            (SourceBuild::Built, Some(build_out)) => {
+                let earlier_session = build_earlier_session(&build_out)?;
+                if earlier_session.binaries.is_empty() && selection.is_narrowing() {
+                    EarlierPrecheck::NoneSelected
+                } else {
+                    let all: Vec<&TestBinary> = earlier_session.binaries.iter().collect();
+                    match run_source_tests(&all)? {
+                        Outcome::Pass => return Ok(Ok(earlier_session)),
+                        outcome => EarlierPrecheck::Ran(outcome),
+                    }
+                }
+            }
+            (SourceBuild::Failed(why), _) => {
+                failed_builds.set(failed_builds.get() + 1);
+                EarlierPrecheck::BuildFailed(why)
+            }
+            _ => EarlierPrecheck::Refused,
+        };
+        let (reason, note) =
+            earlier_skip(&precheck, has_production_changes).expect("only a pass goes on");
+        session.note(&note);
+        Ok(Err(reason))
+    };
+    // The build that put the tests as they are back failed: what follows runs no tests
+    // (the binaries are of the tests as they were, or gone) and is left not evaluated, as
+    // after an interruption, which `report.interrupted` stands for until the end of the
+    // run; the run is not reported interrupted (formal/tla/WeakenedPrecheck.tla).
+    let tests_not_put_back = std::cell::Cell::new(false);
     let restore_current_after_earlier = |earlier: &[(&SourceFile, String)],
                                          report_interrupted: &mut bool|
      -> Result<()> {
         write_current_sources(earlier)?;
         if !crate::interrupt::is_interrupted() {
             // The binaries of the tests as they are: what the next mutant runs.
+            let not_put_back = |why: &str, report_interrupted: &mut bool| {
+                failed_builds.set(failed_builds.get() + 1);
+                session.note(&format!(
+                    "the crate was not rebuilt once its tests were put back as they are; the rest of the run is not evaluated: {why}"
+                ));
+                tests_not_put_back.set(true);
+                *report_interrupted = true;
+                for bin in &session.binaries {
+                    if let Some(exe) = bin.runner.executable() {
+                        let _ = fs::remove_file(exe);
+                    }
+                }
+            };
             match build_changed(false) {
                 Ok((SourceBuild::Built, _)) => {}
-                Ok((SourceBuild::Failed(why), _)) => {
-                    bail!(
-                        "the crate was not rebuilt once its tests were put back as they are: {why}"
-                    );
-                }
+                Ok((SourceBuild::Failed(why), _)) => not_put_back(&why, report_interrupted),
+                // The code and tests as they are built before: what refuses them now is
+                // not the code.
                 Ok((SourceBuild::Refused, _)) => {
-                    bail!("the crate does not build once its tests are put back as they are");
+                    not_put_back("the compiler refused the code as it is", report_interrupted);
                 }
                 Err(err)
                     if crate::interrupt::is_interrupted()
@@ -3941,62 +4005,13 @@ fn run_package_inner(
                         }
 
                         let precheck_and_compare = (|| -> Result<()> {
-                            write_earlier_sources(&earlier)?;
-                            let build_out = match build_changed(false)? {
-                                (SourceBuild::Built, Some(build_out)) => build_out,
-                                (SourceBuild::Failed(why), _) => {
-                                    failed_builds.set(failed_builds.get() + 1);
-                                    session.note(&format!(
-                                        "no binary of the tests as they were: skipping weakened-test checks: {why}"
-                                    ));
-                                    weakened_skip_reason =
-                                        Some(report::WeakenedSkipReason::PreviousTestsUnable);
-                                    return Ok(());
-                                }
-                                _ => {
-                                    session.note(
-                                        "the tests as they were do not build with the code as it is: skipping weakened-test checks",
-                                    );
-                                    weakened_skip_reason = Some(if has_production_changes {
-                                        report::WeakenedSkipReason::IncompatiblePreviousTests
-                                    } else {
-                                        report::WeakenedSkipReason::PreviousTestsFailed
-                                    });
+                            let earlier_session = match precheck_earlier(&earlier)? {
+                                Ok(earlier_session) => earlier_session,
+                                Err(reason) => {
+                                    weakened_skip_reason = Some(reason);
                                     return Ok(());
                                 }
                             };
-                            let earlier_session = build_earlier_session(&build_out)?;
-                            if earlier_session.binaries.is_empty() && selection.is_narrowing() {
-                                session.note(
-                                    "no earlier tests matched the requested test selection: skipping weakened-test checks",
-                                );
-                                weakened_skip_reason =
-                                    Some(report::WeakenedSkipReason::NoMatchingPreviousTests);
-                                return Ok(());
-                            }
-                            let all_earlier: Vec<&TestBinary> =
-                                earlier_session.binaries.iter().collect();
-                            let base_outcome = run_source_tests(&all_earlier)?;
-                            if base_outcome != Outcome::Pass {
-                                session.note(
-                                    "the tests as they were fail on the code as it is: skipping weakened-test checks",
-                                );
-                                weakened_skip_reason = Some(match base_outcome {
-                                    Outcome::Fail if has_production_changes => {
-                                        report::WeakenedSkipReason::IncompatiblePreviousTests
-                                    }
-                                    Outcome::Fail => {
-                                        report::WeakenedSkipReason::PreviousTestsFailed
-                                    }
-                                    Outcome::Timeout => {
-                                        report::WeakenedSkipReason::PreviousTestsTimedOut
-                                    }
-                                    Outcome::Unable | Outcome::Pass => {
-                                        report::WeakenedSkipReason::PreviousTestsUnable
-                                    }
-                                });
-                                return Ok(());
-                            }
 
                             // Earlier tests built and passed baseline! If unstarted `beyond` jobs
                             // remain, save `earlier_session` binaries, restore current sources AND
@@ -4185,57 +4200,13 @@ fn run_package_inner(
             ));
             if let Some(earlier) = build_earlier_sources() {
                 let attempted = (|| -> Result<Option<Vec<JobResult>>> {
-                    write_earlier_sources(&earlier)?;
-                    let build_out = match build_changed(false)? {
-                        (SourceBuild::Built, Some(build_out)) => build_out,
-                        (SourceBuild::Failed(why), _) => {
-                            failed_builds.set(failed_builds.get() + 1);
-                            session.note(&format!(
-                                "no binary of the tests as they were: skipping weakened-test checks: {why}"
-                            ));
-                            weakened_skip_reason =
-                                Some(report::WeakenedSkipReason::PreviousTestsUnable);
-                            return Ok(None);
-                        }
-                        _ => {
-                            session.note(
-                                "the tests as they were do not build with the code as it is: skipping weakened-test checks",
-                            );
-                            weakened_skip_reason = Some(if has_production_changes {
-                                report::WeakenedSkipReason::IncompatiblePreviousTests
-                            } else {
-                                report::WeakenedSkipReason::PreviousTestsFailed
-                            });
+                    let earlier_session = match precheck_earlier(&earlier)? {
+                        Ok(earlier_session) => earlier_session,
+                        Err(reason) => {
+                            weakened_skip_reason = Some(reason);
                             return Ok(None);
                         }
                     };
-                    let earlier_session = build_earlier_session(&build_out)?;
-                    if earlier_session.binaries.is_empty() && selection.is_narrowing() {
-                        session.note(
-                            "no earlier tests matched the requested test selection: skipping weakened-test checks",
-                        );
-                        weakened_skip_reason =
-                            Some(report::WeakenedSkipReason::NoMatchingPreviousTests);
-                        return Ok(None);
-                    }
-                    let all: Vec<&TestBinary> = earlier_session.binaries.iter().collect();
-                    let base_outcome = run_source_tests(&all)?;
-                    if base_outcome != Outcome::Pass {
-                        session.note(
-                            "the tests as they were fail on the code as it is: skipping weakened-test checks",
-                        );
-                        weakened_skip_reason = Some(match base_outcome {
-                            Outcome::Fail if has_production_changes => {
-                                report::WeakenedSkipReason::IncompatiblePreviousTests
-                            }
-                            Outcome::Fail => report::WeakenedSkipReason::PreviousTestsFailed,
-                            Outcome::Timeout => report::WeakenedSkipReason::PreviousTestsTimedOut,
-                            Outcome::Unable | Outcome::Pass => {
-                                report::WeakenedSkipReason::PreviousTestsUnable
-                            }
-                        });
-                        return Ok(None);
-                    }
                     let against_all: Vec<Job> = asked
                         .iter()
                         .map(|job| Job {
@@ -4302,6 +4273,66 @@ fn run_package_inner(
         }
     }
 
+    // With `--rebuild`, what a probe could not evaluate is tried from the source (7b):
+    // each mutant of the source that stands for a probe that was not evaluated and for
+    // none that was. The probes that were evaluated keep their verdicts and findings;
+    // a mutant of the source like one of them would count the same mutant twice. A
+    // negated comparison that no mutant of the source stands for is written out, as the
+    // audit does. A probe that nothing stands for stays not evaluated. Decided here,
+    // where it is counted, and only if the run goes on to 7b.
+    let retry_from_source = options.rebuild && !report.interrupted;
+    let mut retried_mutants: BTreeMap<u32, Vec<instrument::SourceMutant>> = BTreeMap::new();
+    let mut replaced_jobs: BTreeSet<usize> = BTreeSet::new();
+    if retry_from_source {
+        let unable = |j: usize| results[j].unable || results[j].unconfirmed_timeout;
+        for file in &files {
+            for site in file.sites.iter().filter(|site| !beyond.contains(&site.id)) {
+                let site_jobs = jobs_for_site(&jobs, site.id);
+                if !site_jobs.clone().any(unable) {
+                    continue;
+                }
+                let integers = session.binaries.iter().all(|bin| {
+                    let seen = bin.trace.merged(site.id);
+                    !seen.reached() || seen.valued()
+                });
+                let mut mutants = source_mutants(file, site, true);
+                if let SiteKind::Cmp { .. } = &site.kind
+                    && site_jobs
+                        .clone()
+                        .any(|j| jobs[j].mutation == Mutation::Negate)
+                    && !mutants.iter().any(|mutant| {
+                        mutations_like(site, mutant, integers).contains(&Mutation::Negate)
+                    })
+                {
+                    mutants.push(instrument::SourceMutant {
+                        start: site.start,
+                        end: site.end,
+                        replacement: format!("!({})", site.text),
+                        what: match &site.kind {
+                            SiteKind::Cmp { op, .. } => op.symbol().to_string(),
+                            _ => unreachable!(),
+                        },
+                        into: "!".to_string(),
+                    });
+                }
+                let mut kept = vec![];
+                for mutant in mutants {
+                    let like = mutations_like(site, &mutant, integers);
+                    let standing_for: Vec<usize> = site_jobs
+                        .clone()
+                        .filter(|&j| like.contains(&jobs[j].mutation))
+                        .collect();
+                    if standing_for.iter().any(|&j| unable(j))
+                        && !standing_for.iter().any(|&j| !unable(j))
+                    {
+                        replaced_jobs.extend(standing_for);
+                        kept.push(mutant);
+                    }
+                }
+                retried_mutants.insert(site.id, kept);
+            }
+        }
+    }
     let scoped_pre_job_not_evaluated = not_evaluated
         .iter()
         .filter(|id| !beyond.contains(id))
@@ -4322,7 +4353,7 @@ fn run_package_inner(
             })
             .map(|((_, job), _)| job.site),
     );
-    if !options.rebuild || report.interrupted {
+    if !retry_from_source {
         report.mutants_not_evaluated =
             scoped_pre_job_not_evaluated + beyond_pre_job_not_evaluated + unable;
     } else {
@@ -4336,7 +4367,19 @@ fn run_package_inner(
                     && (r.unable || r.unconfirmed_timeout)
             })
             .count();
-        report.mutants_not_evaluated = beyond_pre_job_not_evaluated + beyond_unable;
+        // The probes that no mutant of the source stands for are not tried again.
+        let not_retried = jobs
+            .iter()
+            .enumerate()
+            .zip(&results)
+            .filter(|((j, job), r)| {
+                !beyond.contains(&job.site)
+                    && !skipped_beyond_jobs.contains(j)
+                    && !replaced_jobs.contains(j)
+                    && (r.unable || r.unconfirmed_timeout)
+            })
+            .count();
+        report.mutants_not_evaluated = beyond_pre_job_not_evaluated + beyond_unable + not_retried;
     }
     report.mutants_run = executed_jobs - unable;
     report.mutants_killed = results
@@ -4631,13 +4674,19 @@ fn run_package_inner(
     for file in &files {
         // Tried again as the source says them: what did not compile as a probe, and
         // what a probe could not be (a range that ends at the top of its type).
+        // Not with `--rebuild` once they were counted as not evaluated (an interrupted run).
         let retried = file.sites.iter().filter(|site| {
-            !beyond.contains(&site.id)
+            (retry_from_source || !options.rebuild)
+                && !beyond.contains(&site.id)
                 && ((disabled.contains(&site.id) && !matches!(site.kind, SiteKind::Body { .. }))
                     || not_evaluated.contains(&site.id))
         });
         for site in file.rebuild_sites.iter().chain(retried) {
-            let mutants = source_mutants(file, site, true);
+            // A site with probes: only what stands for those not evaluated.
+            let mutants = match retried_mutants.get(&site.id) {
+                Some(kept) => kept.clone(),
+                None => source_mutants(file, site, true),
+            };
             if build_regular_mutants {
                 built.extend(mutants.into_iter().filter_map(|mutant| {
                     let selected = in_shard(index);
@@ -4893,15 +4942,29 @@ fn run_package_inner(
                             &file.original[mutant.end..]
                         );
                         // `None`: it does not build. Otherwise what stopped it, if anything did.
-                        let mut attempt = || -> Result<Option<Outcome>> {
+                        let rendered = file.rendered.as_ref().expect("rendered before building");
+                        let write_mutant = || {
                             changed_sources.write(
                                 &state,
                                 &file.path,
                                 &file.compiled_by,
                                 true,
                                 &instrumented(file, &mutated, root_mutant_suffix),
-                            )?;
-                            let (built, build_out) = build_changed(false)?;
+                            )
+                        };
+                        let write_rendered = || {
+                            changed_sources.write(
+                                &state,
+                                &file.path,
+                                &file.compiled_by,
+                                true,
+                                &instrumented(file, &rendered.text, &root_suffix),
+                            )
+                        };
+                        let mut attempt = || -> Result<Option<Outcome>> {
+                            write_mutant()?;
+                            let (built, build_out) =
+                                build_confirmed(&mut || write_rendered(), &mut || write_mutant())?;
                             match built {
                                 SourceBuild::Built => run_source_tests(&by_speed).map(Some),
                                 SourceBuild::Refused => {
@@ -4940,14 +5003,7 @@ fn run_package_inner(
                         };
                         let attempted = attempt();
                         // The file as it was, before another one is changed and whatever went wrong.
-                        let rendered = file.rendered.as_ref().expect("rendered before building");
-                        changed_sources.write(
-                            &state,
-                            &file.path,
-                            &file.compiled_by,
-                            true,
-                            &instrumented(file, &rendered.text, &root_suffix),
-                        )?;
+                        write_rendered()?;
                         let outcome = match attempted {
                             Ok(outcome) => outcome,
                             Err(err)
@@ -5226,102 +5282,118 @@ fn run_package_inner(
                 // `None`: it does not build.
                 let undone = |edits: &[(&SourceFile, &str)]| -> Result<Option<Outcome>> {
                     let attempted = (|| -> Result<Option<Outcome>> {
-                        for (file, text) in edits {
-                            write(file, text, root_mutant_suffix)?;
-                        }
-                        Ok(match build_changed(false)?.0 {
-                            SourceBuild::Built => {
-                                // Check that reverting the change did not silently remove
-                                // any baseline test (for example, undoing `pub mod foo;`).
-                                let mut removed_tests = Vec::new();
-                                for bin in &by_speed {
-                                    match &bin.runner {
-                                        Runner::Exe(exe) if !bin.tests.is_empty() => {
-                                            let current_all = list_tests(
-                                                exe,
-                                                &bin.cwd,
-                                                &bin.git_ceiling,
-                                                false,
-                                                false,
-                                                bin.work_lock.as_deref(),
-                                            )?;
-                                            let current_ignored = list_tests(
-                                                exe,
-                                                &bin.cwd,
-                                                &bin.git_ceiling,
-                                                true,
-                                                false,
-                                                bin.work_lock.as_deref(),
-                                            )
-                                            .unwrap_or_default();
-                                            for t in &bin.tests {
-                                                if !current_all.contains(t)
-                                                    || current_ignored.contains(t)
-                                                {
-                                                    removed_tests.push(t.clone());
+                        let write_edits = || -> Result<()> {
+                            for (file, text) in edits {
+                                write(file, text, root_mutant_suffix)?;
+                            }
+                            Ok(())
+                        };
+                        let write_rendered = || -> Result<()> {
+                            for (file, _) in edits {
+                                let rendered =
+                                    file.rendered.as_ref().expect("rendered before building");
+                                write(file, &rendered.text, &root_suffix)?;
+                            }
+                            Ok(())
+                        };
+                        write_edits()?;
+                        Ok(
+                            match build_confirmed(&mut || write_rendered(), &mut || write_edits())?
+                                .0
+                            {
+                                SourceBuild::Built => {
+                                    // Check that reverting the change did not silently remove
+                                    // any baseline test (for example, undoing `pub mod foo;`).
+                                    let mut removed_tests = Vec::new();
+                                    for bin in &by_speed {
+                                        match &bin.runner {
+                                            Runner::Exe(exe) if !bin.tests.is_empty() => {
+                                                let current_all = list_tests(
+                                                    exe,
+                                                    &bin.cwd,
+                                                    &bin.git_ceiling,
+                                                    false,
+                                                    false,
+                                                    bin.work_lock.as_deref(),
+                                                )?;
+                                                let current_ignored = list_tests(
+                                                    exe,
+                                                    &bin.cwd,
+                                                    &bin.git_ceiling,
+                                                    true,
+                                                    false,
+                                                    bin.work_lock.as_deref(),
+                                                )
+                                                .unwrap_or_default();
+                                                for t in &bin.tests {
+                                                    if !current_all.contains(t)
+                                                        || current_ignored.contains(t)
+                                                    {
+                                                        removed_tests.push(t.clone());
+                                                    }
                                                 }
                                             }
-                                        }
-                                        Runner::Isolated {
-                                            exe, test, ignored, ..
-                                        } => {
-                                            let current = list_tests(
-                                                exe,
-                                                &bin.cwd,
-                                                &bin.git_ceiling,
-                                                *ignored,
-                                                false,
-                                                bin.work_lock.as_deref(),
-                                            )?;
-                                            if !current.contains(test) {
-                                                removed_tests.push(test.clone());
+                                            Runner::Isolated {
+                                                exe, test, ignored, ..
+                                            } => {
+                                                let current = list_tests(
+                                                    exe,
+                                                    &bin.cwd,
+                                                    &bin.git_ceiling,
+                                                    *ignored,
+                                                    false,
+                                                    bin.work_lock.as_deref(),
+                                                )?;
+                                                if !current.contains(test) {
+                                                    removed_tests.push(test.clone());
+                                                }
                                             }
-                                        }
-                                        Runner::Nextest {
-                                            copy,
-                                            target_dir,
-                                            profile,
-                                            opt_level,
-                                            flags,
-                                        } if !bin.tests.is_empty() => {
-                                            let current = list_nextest_tests(
+                                            Runner::Nextest {
                                                 copy,
                                                 target_dir,
-                                                profile.as_deref(),
-                                                *opt_level,
+                                                profile,
+                                                opt_level,
                                                 flags,
-                                                &bin.git_ceiling,
-                                                bin.work_lock.as_deref(),
-                                            )?;
-                                            for t in &bin.tests {
-                                                if !current.contains(t) {
-                                                    removed_tests.push(t.clone());
+                                            } if !bin.tests.is_empty() => {
+                                                let current = list_nextest_tests(
+                                                    copy,
+                                                    target_dir,
+                                                    profile.as_deref(),
+                                                    *opt_level,
+                                                    flags,
+                                                    &bin.git_ceiling,
+                                                    bin.work_lock.as_deref(),
+                                                )?;
+                                                for t in &bin.tests {
+                                                    if !current.contains(t) {
+                                                        removed_tests.push(t.clone());
+                                                    }
                                                 }
                                             }
+                                            _ => {}
                                         }
-                                        _ => {}
                                     }
-                                }
-                                if !removed_tests.is_empty() {
-                                    session.note(&format!(
+                                    if !removed_tests.is_empty() {
+                                        session.note(&format!(
                                         "reverting this change removed {} baseline test(s) (e.g. `{}`); marking revert as not evaluated",
                                         removed_tests.len(),
                                         report::sanitize_inline(&removed_tests[0])
                                     ));
-                                    Some(Outcome::Unable)
-                                } else {
-                                    Some(run_source_tests(&by_speed)?)
+                                        Some(Outcome::Unable)
+                                    } else {
+                                        Some(run_source_tests(&by_speed)?)
+                                    }
                                 }
-                            }
-                            SourceBuild::Refused => None,
-                            SourceBuild::Failed(why) => {
-                                failed_builds.set(failed_builds.get() + 1);
-                                session.note(&format!(
+                                SourceBuild::Refused => None,
+                                SourceBuild::Failed(why) => {
+                                    failed_builds.set(failed_builds.get() + 1);
+                                    session.note(&format!(
                                 "a build failed without the compiler refusing the code; the change undone is not evaluated: {why}"
                             ));
-                                Some(Outcome::Unable)
-                            }
-                        })
+                                    Some(Outcome::Unable)
+                                }
+                            },
+                        )
                     })();
                     // The files as they were, whatever went wrong.
                     for (file, _) in edits {
@@ -5622,7 +5694,9 @@ fn run_package_inner(
                 if !write_edits(edits)? {
                     return Ok(None);
                 }
-                let (built, _) = build_changed(false)?;
+                let (built, _) = build_confirmed(&mut || write_restored(&restore), &mut || {
+                    write_edits(edits).map(drop)
+                })?;
                 Ok(match built {
                     SourceBuild::Built => Some(run_source_tests(&by_speed)?),
                     SourceBuild::Refused => None,
@@ -5850,14 +5924,17 @@ fn run_package_inner(
                             let attempted = (|| -> Result<WitnessTrial> {
                                 if paired {
                                     for edit in &candidate.edits {
-                                        match suite(std::slice::from_ref(edit))? {
-                                            Some(Outcome::Fail) => {}
-                                            Some(Outcome::Unable) => {
+                                        match compound_component(suite(std::slice::from_ref(edit))?)
+                                        {
+                                            Component::FoundOut => {}
+                                            Component::Unable => {
                                                 return Ok(WitnessTrial::Evaluated(
                                                     Outcome::Unable,
                                                 ));
                                             }
-                                            _ => return Ok(WitnessTrial::Inapplicable),
+                                            Component::SurvivesAlone => {
+                                                return Ok(WitnessTrial::Inapplicable);
+                                            }
                                         }
                                     }
                                 }
@@ -6288,6 +6365,9 @@ fn run_package_inner(
         Err(err) => return Err(err),
     }
 
+    if tests_not_put_back.get() && !crate::interrupt::is_interrupted() {
+        report.interrupted = false;
+    }
     if crate::interrupt::is_interrupted() {
         report.interrupted = true;
     }
@@ -7189,6 +7269,63 @@ fn apply_suppressions_and_finish(
         checkpoint.finish_if_complete()?;
     }
     Ok(())
+}
+
+/// What the check of the tests as they were came to, before surviving mutants are run
+/// against them (`--since`, weakened tests).
+#[derive(Debug, Clone, PartialEq)]
+enum EarlierPrecheck {
+    /// Their build ended without the compiler judging the code; what was said.
+    BuildFailed(String),
+    /// The compiler refused them with the code as it is.
+    Refused,
+    /// They built, and none of them is in the narrowed selection of tests.
+    NoneSelected,
+    /// They built and ran on the code as it is.
+    Ran(Outcome),
+}
+
+/// Why the weakened-test checks are skipped after `precheck`, with the note for the user;
+/// `None` when they go on (the tests as they were pass on the code as it is).
+fn earlier_skip(
+    precheck: &EarlierPrecheck,
+    has_production_changes: bool,
+) -> Option<(report::WeakenedSkipReason, String)> {
+    use report::WeakenedSkipReason as Skip;
+    // Tests that do not build or fail on the code as it is were written for code that
+    // changed since, unless nothing but tests changed.
+    let failed = if has_production_changes {
+        Skip::IncompatiblePreviousTests
+    } else {
+        Skip::PreviousTestsFailed
+    };
+    let skipping = "skipping weakened-test checks";
+    Some(match precheck {
+        EarlierPrecheck::BuildFailed(why) => (
+            Skip::PreviousTestsUnable,
+            format!("no binary of the tests as they were: {skipping}: {why}"),
+        ),
+        EarlierPrecheck::Refused => (
+            failed,
+            format!("the tests as they were do not build with the code as it is: {skipping}"),
+        ),
+        EarlierPrecheck::NoneSelected => (
+            Skip::NoMatchingPreviousTests,
+            format!("no earlier tests matched the requested test selection: {skipping}"),
+        ),
+        EarlierPrecheck::Ran(outcome) => {
+            let reason = match outcome {
+                Outcome::Pass => return None,
+                Outcome::Fail => failed,
+                Outcome::Timeout => Skip::PreviousTestsTimedOut,
+                Outcome::Unable => Skip::PreviousTestsUnable,
+            };
+            (
+                reason,
+                format!("the tests as they were fail on the code as it is: {skipping}"),
+            )
+        }
+    })
 }
 
 fn workspace_report_prefix(relative: &Path) -> String {

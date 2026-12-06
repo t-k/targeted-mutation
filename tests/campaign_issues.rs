@@ -2638,3 +2638,239 @@ fn a_backslash_in_a_unix_file_name_does_not_select_another_file() {
     assert!(!text.contains("src/a/b.rs"), "{text}");
     assert!(report["mutants_killed"].as_u64().unwrap() > 0, "{text}");
 }
+
+/// Writes a workspace whose crate calls a proc macro that reports a failure of what it
+/// depends on (a database out of connections, here a file that exists) through
+/// `compile_error!` at its call, as an online `sqlx::query!` does. Returns the file.
+fn with_an_outside_service(path: &Path, lib: &str) -> PathBuf {
+    let down = path.with_extension("service-down");
+    let _ = fs::remove_file(&down);
+    write(
+        path,
+        "Cargo.toml",
+        "[package]\nname = \"campaign-example\"\nversion = \"0.0.0\"\nedition = \"2021\"\n\n[dependencies]\nservice = { path = \"service\" }\n\n[workspace]\nmembers = [\"service\"]\n",
+    );
+    write(
+        path,
+        "service/Cargo.toml",
+        "[package]\nname = \"service\"\nversion = \"0.0.0\"\nedition = \"2021\"\n\n[lib]\nproc-macro = true\n",
+    );
+    write(
+        path,
+        "service/src/lib.rs",
+        &format!(
+            "use proc_macro::TokenStream;\n\n/// The number of the port, or the failure to reach the service, said at the call. A\n/// service that is down for one call only is up again after it (`.once`).\n#[proc_macro]\npub fn port(_: TokenStream) -> TokenStream {{\n    if std::path::Path::new({down:?}).exists() {{\n        if std::path::Path::new(&format!(\"{{}}.once\", {down:?})).exists() {{\n            let _ = std::fs::remove_file({down:?});\n        }}\n        return \"compile_error!(\\\"error communicating with database: too many clients already\\\")\".parse().unwrap();\n    }}\n    \"5432u16\".parse().unwrap()\n}}\n"
+        ),
+    );
+    write(
+        path,
+        "src/lib.rs",
+        &lib.replace("DOWN", &format!("{down:?}")),
+    );
+    down
+}
+
+/// A proc macro that reports a failure of its service at its call makes a build of a
+/// mutant fail with an error at the workspace's code that has no rustc code. With the
+/// service still down for the code without the change, that is no refusal of the
+/// mutant: the mutants are not evaluated and the run is incomplete (exit 3), never
+/// counted as unviable.
+#[test]
+fn a_proc_macro_that_cannot_reach_its_service_does_not_make_mutants_unviable() {
+    let path = package("refusal-outside-service");
+    // The service goes down once the tests of the code as it is have run.
+    let down = with_an_outside_service(
+        &path,
+        "pub fn port() -> u16 {\n    service::port!()\n}\n\npub fn double(n: u32) -> u32 {\n    n * 2\n}\n\n#[test]\nfn two_doubled_is_four() {\n    assert_eq!(double(2), 4);\n    assert_eq!(port(), 5432);\n    std::fs::write(DOWN, \"\").unwrap();\n}\n",
+    );
+    let run = command(&path, &["--source-only", "--json"])
+        .output()
+        .unwrap();
+    let _ = fs::remove_file(&down);
+    let stderr = String::from_utf8_lossy(&run.stderr);
+    let report: Value =
+        serde_json::from_slice(&run.stdout).unwrap_or_else(|err| panic!("{err}\n{stderr}"));
+    assert_eq!(run.status.code(), Some(3), "{report:#}\n{stderr}");
+    assert_eq!(
+        report["unviable_mutants"].as_u64().unwrap_or(0),
+        0,
+        "{report:#}\n{stderr}"
+    );
+    assert!(
+        report["failed_builds"].as_u64().unwrap_or(0) >= 1
+            && report["mutants_not_evaluated"].as_u64().unwrap_or(0) >= 1,
+        "{report:#}\n{stderr}"
+    );
+    assert!(
+        stderr.contains("too many clients already") && stderr.contains("without the change"),
+        "{stderr}"
+    );
+}
+
+/// A service that a proc macro reaches and that is down for one build only: the build of
+/// the code without the change goes through, and so does the second build of the mutant,
+/// which is then evaluated as any other.
+#[test]
+fn a_mutant_whose_build_met_a_service_down_for_a_moment_is_evaluated() {
+    let path = package("refusal-service-down-once");
+    // Each run of the tests takes the service down for the next build.
+    let down = with_an_outside_service(
+        &path,
+        "pub fn port() -> u16 {\n    service::port!()\n}\n\npub fn double(n: u32) -> u32 {\n    n * 2\n}\n\n#[test]\nfn two_doubled_is_four() {\n    assert_eq!(double(2), 4);\n    assert_eq!(port(), 5432);\n    std::fs::write(DOWN, \"\").unwrap();\n}\n",
+    );
+    let once = PathBuf::from(format!("{}.once", down.display()));
+    fs::write(&once, "").unwrap();
+    let run = command(&path, &["--source-only", "--json"])
+        .output()
+        .unwrap();
+    let _ = fs::remove_file(&down);
+    let _ = fs::remove_file(&once);
+    let stderr = String::from_utf8_lossy(&run.stderr);
+    let report: Value =
+        serde_json::from_slice(&run.stdout).unwrap_or_else(|err| panic!("{err}\n{stderr}"));
+    let count = |name: &str| report[name].as_u64().unwrap_or(0);
+    assert_eq!(
+        (
+            count("unviable_mutants"),
+            count("failed_builds"),
+            count("mutants_not_evaluated")
+        ),
+        (0, 0, 0),
+        "{report:#}\n{stderr}"
+    );
+    assert!(
+        report["mutants_run"].as_u64().unwrap_or(0) >= 1,
+        "{report:#}\n{stderr}"
+    );
+    assert_ne!(run.status.code(), Some(3), "{report:#}\n{stderr}");
+}
+
+/// When the build that puts the tests as they are back fails (here cargo itself fails
+/// once the tests as they were have been built), the run does not end in an error that
+/// loses what was found: it reports what it has, counts the failed build, leaves the
+/// rest not evaluated and exits 3, without claiming to be interrupted.
+#[cfg(unix)]
+#[test]
+fn a_failed_build_putting_the_tests_back_still_gives_a_partial_report() {
+    let path = package("tests-put-back-failed-build");
+    write(
+        &path,
+        ".gitignore",
+        "target/\nCargo.lock\nwork/\nshim/\nseen\n",
+    );
+    let lib = |asserts: &str| {
+        format!(
+            "pub fn limit(n: u32) -> bool {{\n    n > 3\n}}\n\n#[cfg(test)]\nmod tests {{\n    #[test]\n    fn edge() {{\n        assert!(super::limit(4));\n{asserts}    }}\n}}\n"
+        )
+    };
+    write(
+        &path,
+        "src/lib.rs",
+        &lib("        assert!(!super::limit(3));\n"),
+    );
+    git_in(&path, &["init", "-q"]);
+    git_in(&path, &["add", "-A"]);
+    git_in(&path, &["commit", "-q", "-m", "base"]);
+    // The test is weakened since.
+    write(&path, "src/lib.rs", &lib(""));
+    // Once the tests as they were have been built, cargo fails.
+    let seen = path.join("seen");
+    let search = cargo_shim(
+        &path,
+        &format!(
+            "if grep -q 'limit(3)' src/lib.rs 2>/dev/null; then touch {seen:?}; elif [ -f {seen:?} ]; then echo 'error: failed to get a lock' >&2; exit 101; fi"
+        ),
+    );
+    let work = path.join("work");
+    let run = command(
+        &path,
+        &[
+            "--since",
+            "HEAD",
+            "--json",
+            "--work-dir",
+            work.to_str().unwrap(),
+        ],
+    )
+    .env("PATH", search)
+    .env("TMT_TEST_REAL_CARGO", env!("CARGO"))
+    .output()
+    .unwrap();
+    let stderr = String::from_utf8_lossy(&run.stderr);
+    assert!(
+        seen.exists(),
+        "the tests as they were were not built\n{stderr}"
+    );
+    assert!(
+        stderr.contains("not rebuilt once its tests were put back"),
+        "{stderr}"
+    );
+    let report: Value =
+        serde_json::from_slice(&run.stdout).unwrap_or_else(|err| panic!("{err}\n{stderr}"));
+    assert!(
+        report["failed_builds"].as_u64().unwrap_or(0) >= 1,
+        "{report:#}\n{stderr}"
+    );
+    assert_ne!(report["interrupted"], true, "{report:#}\n{stderr}");
+    assert_eq!(run.status.code(), Some(3), "{report:#}\n{stderr}");
+}
+
+/// With `--rebuild`, a probe that could not be evaluated is tried from the source, and
+/// only it: the probes of the same site that ran keep their verdicts (a survivor among
+/// them stays reported) and are not counted a second time from the source, and the same
+/// survivor is not reported twice.
+#[test]
+fn a_site_evaluated_again_from_the_source_is_counted_once() {
+    let path = package("rebuild-partly-unable");
+    // The tests of `limit` leave its boundary open; a negated comparison cannot be
+    // evaluated as a probe (the run says so through `TMT_UNABLE`).
+    write(
+        &path,
+        "src/lib.rs",
+        "pub fn limit(n: u32) -> bool {\n    n > 3\n}\n\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn far_from_the_edge() {\n        if std::env::var(\"TMT_MUTANT\").is_ok_and(|mutant| mutant.ends_with(\":neg\")) {\n            if let Some(mark) = std::env::var_os(\"TMT_UNABLE\") {\n                let _ = std::fs::remove_file(mark);\n            }\n        }\n        assert!(super::limit(10));\n        assert!(!super::limit(0));\n    }\n}\n",
+    );
+    let run = command(&path, &["--rebuild", "-j", "1", "--json"])
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&run.stderr);
+    let report: Value =
+        serde_json::from_slice(&run.stdout).unwrap_or_else(|err| panic!("{err}\n{stderr}"));
+    let count = |name: &str| report[name].as_u64().unwrap_or(0);
+    // What the progress said: probes run, probes not evaluated, source mutants built.
+    let said = |before: &str, after: &str| -> u64 {
+        let line = stderr
+            .lines()
+            .find(|line| line.starts_with(before) && line.contains(after))
+            .unwrap_or_else(|| panic!("no `{before}`\n{stderr}"));
+        let end = line.find(after).unwrap();
+        let number = line[..end].rsplit([' ', '(']).next().unwrap();
+        number.parse().unwrap_or_else(|_| panic!("{line}"))
+    };
+    let probes = said("tmt: evaluating ", " mutant(s)");
+    let unable = said("tmt: mutants: ", " unevaluated");
+    let built = said("tmt: evaluating ", " source mutant(s)");
+    assert!(unable >= 1 && built >= 1, "{stderr}");
+    let counted = count("mutants_run") + count("mutants_not_evaluated") + count("unviable_mutants");
+    // Counted once: the negation that could not be evaluated as a probe is built from
+    // the source as `!(n > 3)`, and nothing else is (which would make `probes - unable +
+    // built` with more built).
+    assert_eq!(
+        (counted, built),
+        (probes, unable),
+        "{counted} of {probes} probes ({unable} unable) and {built} built\n{report:#}\n{stderr}"
+    );
+    assert_eq!(
+        count("mutants_run"),
+        count("mutants_killed") + count("mutants_survived"),
+        "{report:#}"
+    );
+    // The open boundary that the probes found is reported, once, and nothing of the
+    // source beside it.
+    let findings = report["findings"].as_array().unwrap();
+    let kinds: Vec<&str> = findings
+        .iter()
+        .map(|finding| finding["kind"].as_str().unwrap_or_default())
+        .collect();
+    assert_eq!(kinds.len(), 1, "{report:#}");
+    assert_ne!(kinds[0], "survivor", "{report:#}");
+}

@@ -1,0 +1,14 @@
+# How a build of changed source that the compiler refused is judged when the refusal may
+# be a failure of what the build depends on (a proc macro that reports one at its call).
+# Code: whether the errors at the workspace's code carry a rustc error code.
+# Origin: what gave the error (a proc macro at its call site or at a token of its input,
+# a `macro_rules!` `compile_error!`, rustc itself); the rule does not look at it.
+# Unchanged: the build of the code without the change.
+# Again: the build of the change once more.
+# Cache: what an earlier confirmation established for the same error: that it came from
+# the change (not remembered: confirmed again) or from what the build depends on.
+Code:      none, coded
+Origin:    proc_macro_call_site, proc_macro_input_span, macro_rules, rustc
+Unchanged: built, same_error, other_failure
+Again:     same_refusal, built, other_uncoded_refusal, coded_refusal, failed
+Cache:     none, change, environment
