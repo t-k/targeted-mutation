@@ -180,7 +180,7 @@ fn a_gap_wider_than_u64_is_reported_in_every_format() {
         );
         assert!(out.status.success(), "{file}: {}", text(&out.stderr));
         assert_count_fields(
-            &json(&text(&out.stdout)),
+            &json(&text(&out.stdout))["findings"][0],
             "survivor_count",
             "survivor_count_exact",
         );
