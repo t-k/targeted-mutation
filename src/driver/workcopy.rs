@@ -11,9 +11,32 @@ use crate::git_index;
 
 use super::*;
 
+/// Prepares a command run in the working copy (a build, a listing, a test, a wrapper):
+/// git stays inside the copy, and the variables that a campaign's identity leaves out
+/// (`campaign_identity::is_volatile`) do not reach it, unless the command is given one
+/// of its own. That is what makes leaving them out sound: no result depends on them.
 pub(super) fn isolate_copy_command(command: &mut Command, work: &Path) {
     git_index::remove_git_overrides(command);
     command.env("GIT_CEILING_DIRECTORIES", work);
+    remove_volatile(command, std::env::vars_os().map(|(name, _)| name));
+}
+
+/// Removes from `command` those of the variables `present` that are volatile, except
+/// the ones the command is given values of.
+pub(super) fn remove_volatile(
+    command: &mut Command,
+    present: impl IntoIterator<Item = std::ffi::OsString>,
+) {
+    let given: HashSet<std::ffi::OsString> = command
+        .get_envs()
+        .filter(|(_, value)| value.is_some())
+        .map(|(name, _)| name.to_owned())
+        .collect();
+    for name in present {
+        if crate::campaign_identity::is_volatile(&name) && !given.contains(&name) {
+            command.env_remove(name);
+        }
+    }
 }
 
 /// Name of the log of written files, beside the working copy.

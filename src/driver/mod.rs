@@ -2106,7 +2106,7 @@ fn run_package_inner(
             let settings =
                 serde_json::json!({"analysis": &report.analysis, "package": &package.name});
             let identity = crate::campaign_identity::compute(&copy, &settings, [], false)?;
-            checkpoint.start(&identity, settings)?;
+            checkpoint.start(&identity.digest, identity.recorded(settings))?;
             checkpoint.finish()?;
         }
         return Ok(report);
@@ -3191,20 +3191,26 @@ fn run_package_inner(
         );
     }
     if let (Some(checkpoint), Some(identity)) = (&checkpoint, &identity) {
+        if options.progress
+            && let Some(why) =
+                checkpoint_path.and_then(|path| identity.change_since(Path::new(path)))
+        {
+            eprintln!("tmt: checkpoint: {why}");
+        }
         checkpoint.start(
-            identity,
-            serde_json::json!({
+            &identity.digest,
+            identity.recorded(serde_json::json!({
                 "package": &package.name, "analysis": &report.analysis,
                 "runners": session.binaries.iter().map(|bin| &bin.name).collect::<Vec<_>>(),
                 "jobs": effective_jobs, "tool_version": env!("CARGO_PKG_VERSION")
-            }),
+            })),
         )?;
     }
     let phase = |name: &str, keys: Vec<String>| -> Result<Option<Phase<'_>>> {
         let total = keys.len();
         let started = checkpoint
             .as_ref()
-            .zip(identity.as_deref())
+            .zip(identity.as_ref().map(|identity| identity.digest.as_str()))
             .map(|(checkpoint, identity)| checkpoint.begin(name, identity, keys))
             .transpose()?;
         if let Some(phase) = &started

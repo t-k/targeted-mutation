@@ -2546,3 +2546,41 @@ fn git_index_reads_a_repository_that_injected_configuration_declares_safe() {
     let report = json(&run(true), 0);
     assert_eq!(report["mutants_killed"], 2);
 }
+
+#[test]
+fn checkpoint_survives_a_new_shell_and_names_the_variables_that_stop_its_reuse() {
+    let path = package("checkpoint-environment");
+    let args = [
+        "--source-only",
+        "--lines",
+        "src/lib.rs:1",
+        "--checkpoint",
+        "--json",
+    ];
+    let run = |env: &[(&str, &str)]| {
+        let mut command = command(&path, &args);
+        command.env_remove("TMT_CHECK_SETTING");
+        for (name, value) in env {
+            command.env(name, value);
+        }
+        command.output().unwrap()
+    };
+    let reused = |run: &Output| json(run, 0)["checkpoint_reused"].as_u64().unwrap_or(0);
+    let first = run(&[("SHLVL", "1"), ("TERM_SESSION_ID", "w0t0p0")]);
+    assert_eq!(reused(&first), 0);
+    // Another tab of the terminal, one shell deeper: the same campaign.
+    let again = run(&[("SHLVL", "2"), ("TERM_SESSION_ID", "w0t1p0")]);
+    assert_eq!(reused(&again), 2);
+    let stderr = String::from_utf8_lossy(&again.stderr);
+    assert!(!stderr.contains("not reusing"), "{stderr}");
+    // A variable that a test could read: not the same campaign, and it is said why.
+    let changed = run(&[("SHLVL", "2"), ("TMT_CHECK_SETTING", "on")]);
+    assert_eq!(reused(&changed), 0);
+    let stderr = String::from_utf8_lossy(&changed.stderr);
+    assert!(
+        stderr.contains(
+            "tmt: checkpoint: not reusing the results of the previous run: changed since: the environment variables TMT_CHECK_SETTING"
+        ),
+        "{stderr}"
+    );
+}
