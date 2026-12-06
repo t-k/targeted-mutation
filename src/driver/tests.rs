@@ -6018,7 +6018,8 @@ fn a_refusal_without_a_code_counts_only_when_the_code_without_the_change_builds(
         // What the rule says.
         let (expected, builds) = match (code, cache, unchanged, again) {
             (Some(_), ..) => ("refused", 1),
-            (None, "change", ..) => ("refused", 1),
+            // An error once confirmed to be the change's is confirmed again: a failure
+            // outside the build with the same words must not ride on it.
             (None, "environment", ..) => ("failed", 1),
             (None, _, "built", "same_refusal" | "coded_refusal") => ("refused", 3),
             (None, _, "built", "built") => ("built", 3),
@@ -6039,12 +6040,10 @@ fn a_refusal_without_a_code_counts_only_when_the_code_without_the_change_builds(
         {
             assert!(why.contains(said), "{row}: {why}");
         }
-        // The same error again is not confirmed again once it is known: for the change,
-        // or for what the build depends on. A confirmation that came to nothing teaches
-        // nothing.
-        let known = match (cache, code, unchanged, again) {
-            ("change", ..) | ("none", None, "built", "same_refusal") => Some("refused"),
-            ("environment", ..) | ("none", None, "same_error", _) => Some("failed"),
+        // The same error again is not confirmed again once the code without the change
+        // gave it: it is what the build depends on. Anything else teaches nothing.
+        let known = match (cache, code, unchanged) {
+            ("environment", ..) | (_, None, "same_error") => Some("failed"),
             _ => None,
         };
         let next = judge(
@@ -6056,7 +6055,6 @@ fn a_refusal_without_a_code_counts_only_when_the_code_without_the_change_builds(
             ],
         );
         match known {
-            Some("refused") => assert_eq!((next.0, next.1), (SourceBuild::Refused, 1), "{row}"),
             Some(_) => assert!(
                 matches!(next.0, SourceBuild::Failed(_)) && next.1 == 1,
                 "{row}"

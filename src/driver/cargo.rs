@@ -644,16 +644,6 @@ pub(super) fn uncoded_refusal(
     )
 }
 
-/// What a confirmed refusal was found to rest on.
-#[derive(Debug, Clone, Copy, PartialEq)]
-enum RefusalCause {
-    /// The code without the change built, and the change was refused the same way again.
-    Change,
-    /// The code without the change was refused the same way: what the build depends on
-    /// failed.
-    Environment,
-}
-
 /// One compilation that cargo reported for a build: the root file of its target, what
 /// it produced, and whether cargo reused an earlier compilation instead of running the
 /// compiler ("fresh").
@@ -864,9 +854,10 @@ pub(super) struct ChangedSources<'a> {
     longest_rebuild: std::cell::Cell<Option<std::time::Duration>>,
     /// The workspace root of the work copy, for errors in files named by absolute path.
     root: Option<PathBuf>,
-    /// What each error that a refusal rested on alone was confirmed to come from, so
-    /// that it is confirmed once (formal/tla/RefusalConfirm.tla).
-    refusals: RefCell<BTreeMap<RefusalKey, RefusalCause>>,
+    /// The errors that a refusal rested on alone and that the code without the change
+    /// gave as well: failures of what the build depends on, not confirmed again
+    /// (formal/tla/RefusalConfirm.tla).
+    environment_errors: RefCell<BTreeSet<RefusalKey>>,
 }
 
 impl<'a> ChangedSources<'a> {
@@ -876,7 +867,7 @@ impl<'a> ChangedSources<'a> {
             pending: RefCell::default(),
             longest_rebuild: std::cell::Cell::new(None),
             root: None,
-            refusals: RefCell::default(),
+            environment_errors: RefCell::default(),
         }
     }
 
@@ -1086,14 +1077,15 @@ impl ChangedSources<'_> {
     /// something else is what is returned (`Built`: its binary is the change's), and
     /// other errors without a code than the first time are `Failed`.
     ///
-    /// Each error is confirmed once: what it was found to come from is remembered, and
-    /// a refusal that rests on errors known to come from the change is taken as it is,
-    /// one that rests on an error known to come from the environment is `Failed`. The
-    /// files are left with the change or without it; the caller puts back what it wants.
-    ///
-    /// What this cannot tell: a failure outside the build that comes, goes and comes
-    /// again exactly between the three builds, with the same words each time
-    /// (formal/tla/RefusalConfirm.tla, `Flaps`).
+    /// An error that the code without the change gave as well is remembered: a refusal
+    /// that rests on it again is `Failed` without another build. An error confirmed to
+    /// come from the change is not remembered: a failure outside the build that comes,
+    /// goes and comes again between the three builds with the same words is taken for a
+    /// refusal of that change, and remembered it would be taken so for every change
+    /// after it (formal/tla/RefusalConfirm.tla, `CacheChange`). So each refusal without
+    /// a code costs two more builds, and those are rare: rustc gives a code to nearly
+    /// every judgement of the code. The files are left with the change or without it;
+    /// the caller puts back what it wants.
     pub(super) fn build_confirming(
         &self,
         settles: bool,
@@ -1126,21 +1118,8 @@ impl ChangedSources<'_> {
                 "the compiler gave {words} {how}: a failure of what the build depends on (a proc macro that reaches outside the build?), not of the change"
             ))
         };
-        {
-            let known = self.refusals.borrow();
-            let cause = |key: &RefusalKey| known.get(key).copied();
-            if said
-                .iter()
-                .any(|key| cause(key) == Some(RefusalCause::Environment))
-            {
-                return Ok((environment("also without the change before"), output));
-            }
-            if said
-                .iter()
-                .all(|key| cause(key) == Some(RefusalCause::Change))
-            {
-                return Ok((SourceBuild::Refused, output));
-            }
+        if !self.environment_errors.borrow().is_disjoint(&said) {
+            return Ok((environment("also without the change before"), output));
         }
         without_change()?;
         let (unchanged, unchanged_output) = self.build(settles, &mut build)?;
@@ -1162,10 +1141,9 @@ impl ChangedSources<'_> {
                     output,
                 ));
             }
-            let mut known = self.refusals.borrow_mut();
-            for key in shared {
-                known.insert(key.clone(), RefusalCause::Environment);
-            }
+            self.environment_errors
+                .borrow_mut()
+                .extend(shared.into_iter().cloned());
             return Ok((environment("also without the change"), output));
         }
         with_change()?;
@@ -1179,13 +1157,7 @@ impl ChangedSources<'_> {
         {
             // Refused by an error with a code this time: a judgement of the change.
             None => Ok((SourceBuild::Refused, again_output)),
-            Some(again_said) if again_said == said => {
-                let mut known = self.refusals.borrow_mut();
-                for key in said {
-                    known.insert(key, RefusalCause::Change);
-                }
-                Ok((SourceBuild::Refused, again_output))
-            }
+            Some(again_said) if again_said == said => Ok((SourceBuild::Refused, again_output)),
             Some(_) => Ok((
                 SourceBuild::Failed(format!(
                     "the compiler gave {words}, and other errors when the change was built again: not a judgement of the change"
