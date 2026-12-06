@@ -1010,9 +1010,54 @@ pub(crate) fn disjoint_bits(
     (lhs_ones & rhs_ones) == 0
 }
 
+// How "pure" an expression has to be depends on what the answer is used for, and the
+// predicates that answer it are kept apart on purpose: each allows what its user can
+// afford and no more, and they differ in exactly the places where their users differ.
+//
+// | predicate                        | used for                                   | `*x` | `v[i]` | calls             |
+// |----------------------------------|--------------------------------------------|------|--------|-------------------|
+// | `is_pure_expr` (here)            | calling an `&&`/`||` swap redundant        | yes  | yes    | read-only std list |
+// | `is_plain_place` (discover)      | probing `place op= value`                  | yes  | no     | no                |
+// | `is_infallible_bound` (discover) | naming a clamp bound twice                 | yes  | no     | no                |
+// | `is_pure_guard_operand`/`_body`  | `guarded_ne`: leaving out mutants          | no   | no     | no                |
+// | `is_pure_range_bound` (discover) | evaluating range bounds before the base    | no   | no     | no                |
+// | `is_pure_capacity_expr` (disc.)  | not mutating a capacity hint               | yes  | no     | arithmetic list   |
+// | `does_nothing_else` (body_values)| a body that is only its value              | yes  | no     | no                |
+//
+// `does_nothing_else` allows only unary and std binary operators, paths, literals,
+// fields, references, casts and tuples. Every one of them rejects a compound assignment
+// (`is_assign_op`).
+// The ones that leave out mutants or call one redundant are the ones soundness rests on:
+// `is_pure_expr`, `is_pure_guard_operand`/`is_pure_guard_body` and `is_plain_place`.
+
+/// Whether a binary operator is a compound assignment (`+=`, `<<=`, ...): an operation
+/// that writes its left operand.
+pub(super) fn is_assign_op(op: &syn::BinOp) -> bool {
+    use syn::BinOp::*;
+    matches!(
+        op,
+        AddAssign(_)
+            | SubAssign(_)
+            | MulAssign(_)
+            | DivAssign(_)
+            | RemAssign(_)
+            | BitXorAssign(_)
+            | BitAndAssign(_)
+            | BitOrAssign(_)
+            | ShlAssign(_)
+            | ShrAssign(_)
+    )
+}
+
 /// Whether a boolean right-hand side expression is syntactically side-effect-free (no
 /// blocks, assignments, mutable borrows, arbitrary function calls, or early exits), so
 /// skipping its evaluation under `&&` <-> `||` cannot hide an observable side effect.
+///
+/// Soundness: an `&&`/`||` swap is called redundant (`redundant_logic_swap`) only when
+/// every observed evaluation of this operand produced a value and this holds. An index
+/// and a dereference are allowed: leaving out an evaluation that did not panic is not
+/// observable, unless a user's `Index` or `Deref` has an effect, which is not assumed.
+/// The methods are read-only ones of the standard library, taken by name.
 pub(crate) fn is_pure_logic_operand(expr_text: &str) -> bool {
     let Ok(expr) = syn::parse_str::<syn::Expr>(expr_text) else {
         return false;
@@ -1062,20 +1107,7 @@ fn is_pure_expr(expr: &syn::Expr) -> bool {
         syn::Expr::Reference(e) => e.mutability.is_none() && is_pure_expr(&e.expr),
         syn::Expr::Unary(e) => is_pure_expr(&e.expr),
         syn::Expr::Binary(e) => {
-            !matches!(
-                e.op,
-                syn::BinOp::AddAssign(_)
-                    | syn::BinOp::SubAssign(_)
-                    | syn::BinOp::MulAssign(_)
-                    | syn::BinOp::DivAssign(_)
-                    | syn::BinOp::RemAssign(_)
-                    | syn::BinOp::BitXorAssign(_)
-                    | syn::BinOp::BitAndAssign(_)
-                    | syn::BinOp::BitOrAssign(_)
-                    | syn::BinOp::ShlAssign(_)
-                    | syn::BinOp::ShrAssign(_)
-            ) && is_pure_expr(&e.left)
-                && is_pure_expr(&e.right)
+            !is_assign_op(&e.op) && is_pure_expr(&e.left) && is_pure_expr(&e.right)
         }
         syn::Expr::Tuple(e) => e.elems.iter().all(is_pure_expr),
         syn::Expr::Array(e) => e.elems.iter().all(is_pure_expr),

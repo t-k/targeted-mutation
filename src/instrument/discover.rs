@@ -14,7 +14,8 @@ use super::body_values::{
     body_values_with_errors, does_nothing_else, may_bypass_result_probe, tokens_of,
 };
 use super::cfg::{
-    infer_bit_value_type, is_prim_type_name, is_skipped, is_test_only, parse_local_bit_type,
+    infer_bit_value_type, is_assign_op, is_prim_type_name, is_skipped, is_test_only,
+    parse_local_bit_type,
 };
 use super::model::{
     ArithOp, ArmGuard, BitCountOp, Discovery, EndianOp, LiteralSide, LocalBitType, NO_ID,
@@ -62,12 +63,14 @@ pub(crate) fn discover_parsed(
         .collect();
     let shadowed_prims = collect_shadowed_prim_types(file);
     let allocators = Allocators::of(file);
+    let has_allocator = allocators.any_in(file);
     let mut finder = Finder {
         source,
         next_id: first_id,
         found: Discovery::default(),
         local_macros,
         const_depth: 0,
+        allocator_depth: 0,
         in_loop: false,
         loop_allows_unit_break: false,
         error_values,
@@ -76,6 +79,9 @@ pub(crate) fn discover_parsed(
         probed_cast_spans: std::collections::HashSet::new(),
         type_scopes: vec![HashMap::new()],
         non_negative_scopes: vec![HashMap::new()],
+        deferred_scopes: vec![HashMap::new()],
+        whole_assignments: HashSet::new(),
+        has_allocator,
         shadowed_prims,
         allocators,
         ne_guards: Vec::new(),
@@ -98,9 +104,14 @@ struct Finder<'s> {
     source: &'s str,
     next_id: u32,
     found: Discovery,
-    /// How many `const fn` (or other code that cannot ask at run time which mutant is
-    /// on: a constant, the `impl` of a global allocator) the visitor is inside of.
+    /// How many `const fn`, constants or other code the compiler runs (and so cannot ask at
+    /// run time which mutant is on) the visitor is inside of. A closure, an `async` block or
+    /// a function written inside such code runs when it is called, at run time: there it
+    /// starts again from zero.
     const_depth: usize,
+    /// How many `impl` blocks of a global allocator the visitor is inside of. Everything
+    /// in one, closures and nested functions too, may run while the runtime allocates.
+    allocator_depth: usize,
     /// Whether the visitor is directly inside a loop body (reset across functions/closures).
     in_loop: bool,
     /// Whether the innermost enclosing loop is a `for` or `while` (always unit-typed, so
@@ -120,6 +131,18 @@ struct Finder<'s> {
     /// Lexical stack of static float / non-negative value bindings for rounding-gap hints
     /// and `likely_equivalent` annotations. `Other` explicitly shadows outer bindings.
     non_negative_scopes: Vec<HashMap<String, StaticFloatKind>>,
+    /// Lexical stack of the local variables declared without a value (`let total;`): `true`
+    /// while the variable may still be without one where the visitor is. Deleting the
+    /// assignment that gives it its value would make a later use of it fail to compile.
+    deferred_scopes: Vec<HashMap<String, bool>>,
+    /// Where the compound assignments start that are a whole statement, a match arm or a
+    /// closure body: there the temporaries of their value are dropped where the probe's
+    /// own block ends.
+    whole_assignments: HashSet<usize>,
+    /// Whether this file implements a global allocator. Code that a `static` runs to get
+    /// its value (`LazyLock::new(|| ..)`) holds the static's lock while it runs; a probe
+    /// there may allocate, and an allocator that reads the static would wait for itself.
+    has_allocator: bool,
     /// Primitive type names (integers, floats, `bool`, `char`) shadowed anywhere in this
     /// file by type aliases, structs, enums, unions, traits, explicit `use` imports, or
     /// type parameters.
@@ -424,8 +447,14 @@ impl Finder<'_> {
         self.found.rebuild_sites.push(site);
     }
 
+    /// Whether a site here can only be mutated by building it: the code cannot ask at run
+    /// time which mutant is on, or must not.
+    fn builds_only(&self) -> bool {
+        self.const_depth > 0 || self.allocator_depth > 0
+    }
+
     fn add(&mut self, mut site: Site) {
-        if self.const_depth > 0 {
+        if self.builds_only() {
             self.add_rebuild(site);
         } else {
             site.id = self.next_id;
@@ -437,6 +466,7 @@ impl Finder<'_> {
     fn push_type_scope(&mut self) {
         self.type_scopes.push(HashMap::new());
         self.non_negative_scopes.push(HashMap::new());
+        self.deferred_scopes.push(HashMap::new());
     }
 
     fn pop_type_scope(&mut self) {
@@ -446,9 +476,38 @@ impl Finder<'_> {
         if self.non_negative_scopes.len() > 1 {
             self.non_negative_scopes.pop();
         }
+        if self.deferred_scopes.len() > 1 {
+            self.deferred_scopes.pop();
+        }
+    }
+
+    /// Notes a compound assignment that is a whole statement, arm or closure body.
+    fn note_whole_assignment(&mut self, expr: &syn::Expr) {
+        if let syn::Expr::Binary(binary) = expr
+            && is_assign_op(&binary.op)
+            && let Some((start, _)) = self.range(binary.span())
+        {
+            self.whole_assignments.insert(start);
+        }
+    }
+
+    /// Whether the variable of this name may still be without a value here.
+    fn may_be_uninitialized(&self, name: &str) -> bool {
+        self.deferred_scopes
+            .iter()
+            .rev()
+            .find_map(|scope| scope.get(name).copied())
+            .unwrap_or(false)
+    }
+
+    fn set_initialized(&mut self, name: String, uninitialized: bool) {
+        if let Some(scope) = self.deferred_scopes.last_mut() {
+            scope.insert(name, uninitialized);
+        }
     }
 
     fn bind_type(&mut self, name: String, ty: Option<LocalBitType>) {
+        self.set_initialized(name.clone(), false);
         if let Some(scope) = self.non_negative_scopes.last_mut() {
             scope.insert(name.clone(), StaticFloatKind::Other);
         }
@@ -889,6 +948,35 @@ fn collect_pat_idents(pat: &syn::Pat, out: &mut Vec<String>) {
     PatIdents(out).visit_pat(pat);
 }
 
+/// Whether an assignment carries an attribute that may leave it out of the build.
+fn is_conditional_assignment(assign: &syn::ExprAssign) -> bool {
+    !assign.attrs.is_empty() || has_conditional_or_skip_attr(&assign.left)
+}
+
+/// The local variables an assignment writes: `x = ..`, `(a, b) = ..`, `[a, b] = ..`,
+/// `S { a, b } = ..`.
+fn assigned_names(left: &syn::Expr) -> Vec<String> {
+    fn collect(expr: &syn::Expr, out: &mut Vec<String>) {
+        match expr {
+            syn::Expr::Path(e) if e.qself.is_none() => {
+                if let Some(ident) = e.path.get_ident() {
+                    out.push(ident.to_string());
+                }
+            }
+            syn::Expr::Paren(e) => collect(&e.expr, out),
+            syn::Expr::Group(e) => collect(&e.expr, out),
+            syn::Expr::Tuple(e) => e.elems.iter().for_each(|elem| collect(elem, out)),
+            syn::Expr::Array(e) => e.elems.iter().for_each(|elem| collect(elem, out)),
+            syn::Expr::Call(e) => e.args.iter().for_each(|arg| collect(arg, out)),
+            syn::Expr::Struct(e) => e.fields.iter().for_each(|field| collect(&field.expr, out)),
+            _ => {}
+        }
+    }
+    let mut out = Vec::new();
+    collect(left, &mut out);
+    out
+}
+
 fn collect_expr_idents(expr: &syn::Expr, out: &mut BTreeSet<String>) {
     struct ExprIdents<'a>(&'a mut BTreeSet<String>);
     impl<'ast> Visit<'ast> for ExprIdents<'_> {
@@ -1031,10 +1119,14 @@ fn arith_op(op: &syn::BinOp) -> Option<(ArithOp, bool)> {
 /// a dereference of one.
 ///
 /// For numbers `place op= value` evaluates `value` first, for other types `place` first.
-/// The probe always takes the place first, which is the same thing only when evaluating
-/// the place cannot be observed. Indexing can panic and calls can do anything, so
-/// `v[i] += 1` and `f().x += 1` are not instrumented as operators (they can still be
-/// deleted as statements).
+/// The probe evaluates the value first (see `render`), which is the same thing for other
+/// types only when evaluating the place cannot be observed. Indexing can panic and calls
+/// can do anything, so `v[i] += 1` and `f().x += 1` are not instrumented as operators
+/// (they can still be deleted as statements). A dereference is taken to be plain: a
+/// `DerefMut` with an effect is not assumed.
+///
+/// Soundness: this is what makes the compound-assignment probe evaluate what the
+/// original evaluates, in an order no test can tell apart.
 fn is_plain_place(expr: &syn::Expr) -> bool {
     if has_conditional_or_skip_attr(expr) {
         return false;
@@ -1051,6 +1143,67 @@ fn is_plain_place(expr: &syn::Expr) -> bool {
         syn::Expr::Group(e) => is_plain_place(&e.expr),
         _ => false,
     }
+}
+
+/// The variable a place starts from: `x` of `x.a.b`, `*x` and `(*x).a`.
+fn place_root(expr: &syn::Expr) -> Option<String> {
+    match expr {
+        syn::Expr::Path(e) => e.path.get_ident().map(|ident| ident.to_string()),
+        syn::Expr::Field(e) => place_root(&e.base),
+        syn::Expr::Unary(e) => place_root(&e.expr),
+        syn::Expr::Paren(e) => place_root(&e.expr),
+        syn::Expr::Group(e) => place_root(&e.expr),
+        _ => None,
+    }
+}
+
+/// Whether evaluating `value` may change where `place` is: it assigns to the variable
+/// the place starts from or borrows that variable itself mutably (`p = &mut b`,
+/// `swap(&mut p, ..)`), or hands its name to a macro. In `*p += { p = &mut b; 1 }` a
+/// number is added to `b` and another type to what `p` pointed to before, so a probe,
+/// which evaluates the value first, would be right for one and wrong for the other.
+/// Calls of methods on the variable are not looked into: a method that changes where a
+/// reference points needs `&mut &mut T`, which is not assumed.
+fn writes_root(value: &syn::Expr, place: &syn::Expr) -> bool {
+    struct Writes<'a> {
+        root: &'a str,
+        found: bool,
+    }
+    impl<'ast> Visit<'ast> for Writes<'_> {
+        fn visit_expr_assign(&mut self, node: &'ast syn::ExprAssign) {
+            self.found |= place_root(&node.left).as_deref() == Some(self.root)
+                || assigned_names(&node.left)
+                    .iter()
+                    .any(|name| name == self.root);
+            visit::visit_expr_assign(self, node);
+        }
+        fn visit_expr_binary(&mut self, node: &'ast syn::ExprBinary) {
+            self.found |=
+                is_assign_op(&node.op) && place_root(&node.left).as_deref() == Some(self.root);
+            visit::visit_expr_binary(self, node);
+        }
+        fn visit_expr_reference(&mut self, node: &'ast syn::ExprReference) {
+            let mut inner = &*node.expr;
+            while let syn::Expr::Paren(e) = inner {
+                inner = &e.expr;
+            }
+            self.found |= node.mutability.is_some()
+                && matches!(inner, syn::Expr::Path(path) if path.path.is_ident(self.root));
+            visit::visit_expr_reference(self, node);
+        }
+        fn visit_macro(&mut self, node: &'ast syn::Macro) {
+            self.found |= has_ident(node.tokens.clone(), self.root);
+        }
+    }
+    let Some(root) = place_root(place) else {
+        return true;
+    };
+    let mut writes = Writes {
+        root: &root,
+        found: false,
+    };
+    writes.visit_expr(value);
+    writes.found
 }
 
 /// The value of an expression that is the word `true` or `false`, in parentheses or not.
@@ -1124,23 +1277,6 @@ const EXPR_MACROS: [&str; 18] = [
     "format_args",
     "matches",
 ];
-
-fn is_assign_op(op: &syn::BinOp) -> bool {
-    use syn::BinOp::*;
-    matches!(
-        op,
-        AddAssign(_)
-            | SubAssign(_)
-            | MulAssign(_)
-            | DivAssign(_)
-            | RemAssign(_)
-            | BitXorAssign(_)
-            | BitAndAssign(_)
-            | BitOrAssign(_)
-            | ShlAssign(_)
-            | ShrAssign(_)
-    )
-}
 
 fn char_ord(c: char) -> i128 {
     let u = c as u32;
@@ -1255,6 +1391,33 @@ fn has_conditional_or_skip_attr(expr: &syn::Expr) -> bool {
         syn::Expr::Group(e) => has_conditional_or_skip_attr(&e.expr),
         syn::Expr::Call(e) => has_conditional_or_skip_attr(&e.func),
         syn::Expr::MethodCall(e) => has_conditional_or_skip_attr(&e.receiver),
+        _ => false,
+    }
+}
+
+/// Whether an expression, or the statement it starts, is marked `#[cfg(test)]` (or
+/// otherwise only built for tests) or `#[mutants::skip]`. The parser hands the attributes
+/// of an expression statement to the expression at its left end (`#[cfg(test)] x += 1;`
+/// marks `x`), so the left end is looked at too; an attribute in any of these places is
+/// one of the statement's, as attributes on expressions are not stable Rust.
+fn marked_test_only_or_skipped(expr: &syn::Expr) -> bool {
+    let attrs = expr_attrs(expr);
+    if is_test_only(attrs) || is_skipped(attrs) {
+        return true;
+    }
+    match expr {
+        syn::Expr::Binary(e) => marked_test_only_or_skipped(&e.left),
+        syn::Expr::Assign(e) => marked_test_only_or_skipped(&e.left),
+        syn::Expr::Field(e) => marked_test_only_or_skipped(&e.base),
+        syn::Expr::Index(e) => marked_test_only_or_skipped(&e.expr),
+        syn::Expr::Call(e) => marked_test_only_or_skipped(&e.func),
+        syn::Expr::MethodCall(e) => marked_test_only_or_skipped(&e.receiver),
+        syn::Expr::Cast(e) => marked_test_only_or_skipped(&e.expr),
+        syn::Expr::Try(e) => marked_test_only_or_skipped(&e.expr),
+        syn::Expr::Await(e) => marked_test_only_or_skipped(&e.base),
+        syn::Expr::Range(syn::ExprRange {
+            start: Some(start), ..
+        }) => marked_test_only_or_skipped(start),
         _ => false,
     }
 }
@@ -1417,6 +1580,13 @@ fn is_plain_mut_place(expr: &syn::Expr) -> bool {
     }
 }
 
+/// A capacity hint's argument (`Vec::with_capacity(n * 2)`, `v.reserve(extra)`) made of
+/// literals, places and arithmetic and a list of read-only methods, with no assignment.
+///
+/// Soundness: a hint with such an argument is not mutated and its statement is not
+/// deleted, as the mutant could only change how much is allocated. A dereference is
+/// allowed (a `Deref` with an effect is not assumed); a wrong answer only leaves out a
+/// mutant, it never claims one survives.
 fn is_pure_capacity_expr(expr: &syn::Expr) -> bool {
     const PURE_CAP_METHODS: &[&str] = &[
         "len",
@@ -1534,12 +1704,28 @@ pub(super) fn has_ident(tokens: TokenStream, name: &str) -> bool {
 impl<'ast> Visit<'ast> for Finder<'_> {
     fn visit_attribute(&mut self, _: &'ast syn::Attribute) {}
     fn visit_local(&mut self, node: &'ast syn::Local) {
-        if !is_test_only(&node.attrs) && !is_skipped(&node.attrs) {
-            visit::visit_local(self, node);
-            if has_cfg_attr(&node.attrs) {
+        // A `let` that may not be built leaves its names as they were, except that one
+        // without a value may be the declaration the later code sees (see `visit_block`).
+        let conditional =
+            has_cfg_attr(&node.attrs) || is_test_only(&node.attrs) || is_skipped(&node.attrs);
+        if conditional {
+            let mut names = Vec::new();
+            collect_pat_idents(&node.pat, &mut names);
+            let before: Vec<bool> = names
+                .iter()
+                .map(|name| self.may_be_uninitialized(name))
+                .collect();
+            if !is_test_only(&node.attrs) && !is_skipped(&node.attrs) {
+                visit::visit_local(self, node);
                 self.bind_pat_unknown(&node.pat);
-                return;
             }
+            for (name, was) in names.into_iter().zip(before) {
+                self.set_initialized(name, was || node.init.is_none());
+            }
+            return;
+        }
+        {
+            visit::visit_local(self, node);
             // Evaluate initializer float/non-negativity BEFORE binding `node.pat` so
             // same-name rebindings like `let x = x;` still see the outer binding.
             let init_float_kind = node.init.as_ref().map_or(StaticFloatKind::Other, |init| {
@@ -1614,6 +1800,13 @@ impl<'ast> Visit<'ast> for Finder<'_> {
                 && init_float_kind != StaticFloatKind::Other
             {
                 self.bind_float_kind(name, init_float_kind);
+            }
+            if node.init.is_none() {
+                let mut names = Vec::new();
+                collect_pat_idents(&node.pat, &mut names);
+                for name in names {
+                    self.set_initialized(name, true);
+                }
             }
         }
     }
@@ -1798,13 +1991,13 @@ impl<'ast> Visit<'ast> for Finder<'_> {
             let prev_unit_break = self.loop_allows_unit_break;
             self.in_loop = false;
             self.loop_allows_unit_break = false;
-            self.const_depth += constant;
+            let outer_const_depth = std::mem::replace(&mut self.const_depth, constant);
             self.function_sites(&node.attrs, &node.sig, &node.block);
             self.push_type_scope();
             self.bind_sig_inputs(&node.sig);
             visit::visit_item_fn(self, node);
             self.pop_type_scope();
-            self.const_depth -= constant;
+            self.const_depth = outer_const_depth;
             self.in_loop = prev_in_loop;
             self.loop_allows_unit_break = prev_unit_break;
         }
@@ -1818,13 +2011,13 @@ impl<'ast> Visit<'ast> for Finder<'_> {
             let prev_unit_break = self.loop_allows_unit_break;
             self.in_loop = false;
             self.loop_allows_unit_break = false;
-            self.const_depth += constant;
+            let outer_const_depth = std::mem::replace(&mut self.const_depth, constant);
             self.function_sites(&node.attrs, &node.sig, &node.block);
             self.push_type_scope();
             self.bind_sig_inputs(&node.sig);
             visit::visit_impl_item_fn(self, node);
             self.pop_type_scope();
-            self.const_depth -= constant;
+            self.const_depth = outer_const_depth;
             self.in_loop = prev_in_loop;
             self.loop_allows_unit_break = prev_unit_break;
         }
@@ -1837,7 +2030,7 @@ impl<'ast> Visit<'ast> for Finder<'_> {
             let prev_unit_break = self.loop_allows_unit_break;
             self.in_loop = false;
             self.loop_allows_unit_break = false;
-            self.const_depth += constant;
+            let outer_const_depth = std::mem::replace(&mut self.const_depth, constant);
             if let Some(body) = &node.default {
                 self.function_sites(&node.attrs, &node.sig, body);
             }
@@ -1845,7 +2038,7 @@ impl<'ast> Visit<'ast> for Finder<'_> {
             self.bind_sig_inputs(&node.sig);
             visit::visit_trait_item_fn(self, node);
             self.pop_type_scope();
-            self.const_depth -= constant;
+            self.const_depth = outer_const_depth;
             self.in_loop = prev_in_loop;
             self.loop_allows_unit_break = prev_unit_break;
         }
@@ -1858,14 +2051,22 @@ impl<'ast> Visit<'ast> for Finder<'_> {
             // tests show of the site would depend on who allocated). Like the code of a
             // `const fn`, the code of a global allocator is mutated by building.
             let allocator = self.allocators.is_allocator_impl(node) as usize;
-            self.const_depth += allocator;
+            self.allocator_depth += allocator;
             visit::visit_item_impl(self, node);
-            self.const_depth -= allocator;
+            self.allocator_depth -= allocator;
         }
     }
 
     fn visit_expr_closure(&mut self, node: &'ast syn::ExprClosure) {
         if node.constness.is_none() {
+            // The body of a closure runs when it is called, even one written in the value
+            // of a `static` (`LazyLock::new(|| ..)`); but see `has_allocator`.
+            let outer_const_depth = if self.has_allocator {
+                self.const_depth
+            } else {
+                std::mem::take(&mut self.const_depth)
+            };
+            self.note_whole_assignment(&node.body);
             let prev_in_loop = self.in_loop;
             let prev_unit_break = self.loop_allows_unit_break;
             self.in_loop = false;
@@ -1882,10 +2083,17 @@ impl<'ast> Visit<'ast> for Finder<'_> {
             self.pop_type_scope();
             self.in_loop = prev_in_loop;
             self.loop_allows_unit_break = prev_unit_break;
+            self.const_depth = outer_const_depth;
         }
     }
 
     fn visit_expr_async(&mut self, node: &'ast syn::ExprAsync) {
+        // An `async` block runs when its future is polled.
+        let outer_const_depth = if self.has_allocator {
+            self.const_depth
+        } else {
+            std::mem::take(&mut self.const_depth)
+        };
         let prev_in_loop = self.in_loop;
         let prev_unit_break = self.loop_allows_unit_break;
         self.in_loop = false;
@@ -1893,11 +2101,93 @@ impl<'ast> Visit<'ast> for Finder<'_> {
         visit::visit_expr_async(self, node);
         self.in_loop = prev_in_loop;
         self.loop_allows_unit_break = prev_unit_break;
+        self.const_depth = outer_const_depth;
+    }
+
+    fn visit_stmt(&mut self, node: &'ast syn::Stmt) {
+        // A statement only a test build has, or one marked to be left alone, is left alone
+        // as a whole: a block, an `if`, a call.
+        let marked = match node {
+            syn::Stmt::Expr(expr, _) => marked_test_only_or_skipped(expr),
+            syn::Stmt::Macro(mac) => is_test_only(&mac.attrs) || is_skipped(&mac.attrs),
+            syn::Stmt::Local(_) | syn::Stmt::Item(_) => false,
+        };
+        if !marked {
+            visit::visit_stmt(self, node);
+            // Past an assignment written straight in a block, the variable has a value
+            // for the rest of the block.
+            if let syn::Stmt::Expr(syn::Expr::Assign(assign), _) = node
+                && !is_conditional_assignment(assign)
+            {
+                for name in assigned_names(&assign.left) {
+                    self.set_initialized(name, false);
+                }
+            }
+        }
+    }
+
+    fn visit_expr(&mut self, node: &'ast syn::Expr) {
+        let attrs = expr_attrs(node);
+        if !is_test_only(attrs) && !is_skipped(attrs) {
+            visit::visit_expr(self, node);
+        }
     }
 
     fn visit_block(&mut self, node: &'ast syn::Block) {
         for stmt in &node.stmts {
+            if let syn::Stmt::Expr(expr, _) = stmt {
+                self.note_whole_assignment(expr);
+            }
+        }
+        // Which variables declared without a value may still be without one, statement
+        // by statement, as `visit_local` and `visit_stmt` will find them.
+        let mut uninitialized: HashMap<String, bool> = HashMap::new();
+        for stmt in &node.stmts {
+            match stmt {
+                syn::Stmt::Local(local) => {
+                    let mut names = Vec::new();
+                    collect_pat_idents(&local.pat, &mut names);
+                    // A `let` under `cfg` (or for tests only) may be the one that is
+                    // built: one without a value counts. One with a value only counts
+                    // when it is built for sure.
+                    let conditional = has_cfg_attr(&local.attrs)
+                        || is_test_only(&local.attrs)
+                        || is_skipped(&local.attrs);
+                    for name in names {
+                        if local.init.is_none() {
+                            uninitialized.insert(name, true);
+                        } else if !conditional {
+                            uninitialized.insert(name, false);
+                        }
+                    }
+                    continue;
+                }
+                syn::Stmt::Expr(syn::Expr::Assign(assign), _)
+                    if !marked_test_only_or_skipped(&assign.left) =>
+                {
+                    let names = assigned_names(&assign.left);
+                    let initializes = names.iter().any(|name| {
+                        uninitialized
+                            .get(name)
+                            .copied()
+                            .unwrap_or_else(|| self.may_be_uninitialized(name))
+                    });
+                    // An assignment under `cfg` may be left out of the build.
+                    if !is_conditional_assignment(assign) {
+                        for name in names {
+                            uninitialized.insert(name, false);
+                        }
+                    }
+                    // Without the assignment that gives a variable its value, a later use
+                    // does not compile: the compiler would blame an unrelated site.
+                    if initializes {
+                        continue;
+                    }
+                }
+                _ => {}
+            }
             if let syn::Stmt::Expr(expr, Some(semi)) = stmt
+                && !marked_test_only_or_skipped(expr)
                 && deletable(expr)
                 && let (Some((start, _)), Some((_, end))) =
                     (self.range(expr.span()), self.range(semi.span()))
@@ -2401,7 +2691,7 @@ impl<'ast> Visit<'ast> for Finder<'_> {
             }
         }
         if name == "contains"
-            && self.const_depth == 0
+            && !self.builds_only()
             && node.args.len() == 1
             && node.turbofish.is_none()
             && node.attrs.is_empty()
@@ -2445,7 +2735,7 @@ impl<'ast> Visit<'ast> for Finder<'_> {
             self.push(kind, start, end, node.receiver.span());
         }
         if (name == "get" || name == "get_mut")
-            && self.const_depth == 0
+            && !self.builds_only()
             && node.args.len() == 1
             && node.turbofish.is_none()
             && node.attrs.is_empty()
@@ -2834,6 +3124,7 @@ impl<'ast> Visit<'ast> for Finder<'_> {
 
     fn visit_arm(&mut self, arm: &'ast syn::Arm) {
         if !is_test_only(&arm.attrs) && !is_skipped(&arm.attrs) {
+            self.note_whole_assignment(&arm.body);
             self.push_type_scope();
             self.bind_pat_unknown(&arm.pat);
             visit::visit_arm(self, arm);
@@ -3038,7 +3329,7 @@ impl<'ast> Visit<'ast> for Finder<'_> {
                 } else {
                     (Vec::new(), Vec::new())
                 };
-                let cast_probes = if is_disjoint_candidate && !literals && self.const_depth == 0 {
+                let cast_probes = if is_disjoint_candidate && !literals && !self.builds_only() {
                     self.collect_cast_probes(&node.left, &node.right)
                 } else {
                     Vec::new()
@@ -3053,7 +3344,14 @@ impl<'ast> Visit<'ast> for Finder<'_> {
                     shadowed_prims,
                     cast_probes,
                 };
-                if !literals && (!assign || is_plain_place(&node.left)) {
+                // The probe of `place op= value` evaluates the value first (see `render`).
+                // That cannot be seen when the place is plain, the value does not move
+                // the reference the place goes through, and the temporaries of the value
+                // are dropped where they were.
+                let probed_assignment = is_plain_place(&node.left)
+                    && self.whole_assignments.contains(&start)
+                    && !writes_root(&node.right, &node.left);
+                if !literals && (!assign || probed_assignment) {
                     self.push(kind, start, end, node.left.span());
                 } else {
                     // Which of the place and the value is evaluated first depends on
@@ -3159,6 +3457,9 @@ fn literal_array_receiver(mut expr: &syn::Expr) -> Option<&syn::ExprArray> {
 
 /// A clamp bound that cannot have side effects or panic (literals, negated literals, and
 /// plain paths/fields/derefs/references).
+///
+/// Soundness: the clamp probe names each bound more than once, so a bound must give the
+/// same value each time and do nothing else; no index (it can panic) and no call.
 fn is_infallible_bound(expr: &syn::Expr) -> bool {
     if has_conditional_or_skip_attr(expr) {
         return false;
@@ -3373,6 +3674,27 @@ impl Allocators {
     /// `unsafe impl GlobalAlloc for T`, by whatever path or name the trait is named, and
     /// any `unsafe impl` of a trait for the type of the `#[global_allocator]`: only an
     /// `unsafe impl` can be the allocator.
+    /// Whether the file has the `impl` of a global allocator, or its static, anywhere.
+    fn any_in(&self, file: &syn::File) -> bool {
+        struct Finds<'a>(&'a Allocators, bool);
+        impl<'ast> Visit<'ast> for Finds<'_> {
+            fn visit_item_impl(&mut self, node: &'ast syn::ItemImpl) {
+                self.1 |= self.0.is_allocator_impl(node);
+                visit::visit_item_impl(self, node);
+            }
+            fn visit_item_static(&mut self, node: &'ast syn::ItemStatic) {
+                self.1 |= node
+                    .attrs
+                    .iter()
+                    .any(|attr| attr.path().is_ident("global_allocator"));
+                visit::visit_item_static(self, node);
+            }
+        }
+        let mut finds = Finds(self, false);
+        finds.visit_file(file);
+        finds.1
+    }
+
     fn is_allocator_impl(&self, node: &syn::ItemImpl) -> bool {
         let Some((None, path, _)) = &node.trait_ else {
             return false;
@@ -3398,6 +3720,13 @@ fn type_name(ty: &syn::Type) -> Option<String> {
     }
 }
 
+/// An operand of `if a != b { return .. }` made of paths, fields, literals, shared
+/// references and negations: no call, no index, no dereference.
+///
+/// Soundness: a comparison of the same operands under the guard is taken to never see
+/// them equal (`guarded_ne`), which leaves out mutants. That is only true if the operands
+/// cannot change or give another value in between: what a user's `Deref` or `Index`
+/// returns could, so neither is allowed here.
 fn is_pure_guard_operand(expr: &syn::Expr) -> bool {
     match strip_parens_ref(expr) {
         syn::Expr::Path(p) => p.qself.is_none() && p.attrs.is_empty(),
@@ -3415,23 +3744,13 @@ fn is_pure_guard_operand(expr: &syn::Expr) -> bool {
     }
 }
 
+/// The body of a `!=` guard (`is_pure_guard_operand`): operators, casts and negations of
+/// guard operands, with no assignment, so nothing the guard compared is written before
+/// the comparison under it.
 fn is_pure_guard_body(expr: &syn::Expr) -> bool {
     match strip_parens_ref(expr) {
         syn::Expr::Binary(b) => {
-            !matches!(
-                b.op,
-                syn::BinOp::AddAssign(_)
-                    | syn::BinOp::SubAssign(_)
-                    | syn::BinOp::MulAssign(_)
-                    | syn::BinOp::DivAssign(_)
-                    | syn::BinOp::RemAssign(_)
-                    | syn::BinOp::BitXorAssign(_)
-                    | syn::BinOp::BitAndAssign(_)
-                    | syn::BinOp::BitOrAssign(_)
-                    | syn::BinOp::ShlAssign(_)
-                    | syn::BinOp::ShrAssign(_)
-            ) && is_pure_guard_body(&b.left)
-                && is_pure_guard_body(&b.right)
+            !is_assign_op(&b.op) && is_pure_guard_body(&b.left) && is_pure_guard_body(&b.right)
         }
         syn::Expr::Unary(u) => is_pure_guard_body(&u.expr),
         syn::Expr::Cast(c) => is_pure_guard_body(&c.expr),
@@ -3516,6 +3835,10 @@ fn is_simple_place(expr: &syn::Expr) -> bool {
 /// A range bound expression with no calls, method calls, assignments, or mutable borrows,
 /// so evaluating the bounds before indexing cannot reorder observable side effects with
 /// a custom `Deref` on the indexed container.
+///
+/// Soundness: the indexed-range probe evaluates the bounds before the container. No
+/// dereference is allowed in a bound for the same reason: a user's `Deref` in the bound
+/// would run at another time than in the original.
 fn is_pure_range_bound(expr: &syn::Expr) -> bool {
     if has_conditional_or_skip_attr(expr) {
         return false;
@@ -3534,19 +3857,7 @@ fn is_pure_range_bound(expr: &syn::Expr) -> bool {
         }
         syn::Expr::Binary(e) => {
             e.attrs.is_empty()
-                && !matches!(
-                    e.op,
-                    syn::BinOp::AddAssign(_)
-                        | syn::BinOp::SubAssign(_)
-                        | syn::BinOp::MulAssign(_)
-                        | syn::BinOp::DivAssign(_)
-                        | syn::BinOp::RemAssign(_)
-                        | syn::BinOp::BitXorAssign(_)
-                        | syn::BinOp::BitAndAssign(_)
-                        | syn::BinOp::BitOrAssign(_)
-                        | syn::BinOp::ShlAssign(_)
-                        | syn::BinOp::ShrAssign(_)
-                )
+                && !is_assign_op(&e.op)
                 && is_pure_range_bound(&e.left)
                 && is_pure_range_bound(&e.right)
         }
@@ -3562,7 +3873,7 @@ impl Finder<'_> {
         outer_span: Span,
         idx: &syn::ExprIndex,
     ) {
-        if self.const_depth > 0 || !idx.attrs.is_empty() || !is_simple_place(&idx.expr) {
+        if self.builds_only() || !idx.attrs.is_empty() || !is_simple_place(&idx.expr) {
             return;
         }
         let syn::Expr::Range(range) = strip_parens_ref(&idx.index) else {
@@ -3621,4 +3932,30 @@ impl Finder<'_> {
             text: self.source[range_start..range_end].to_string(),
         });
     }
+}
+
+/// Whether `arith_op` takes the operator for an assignment (`Some(true)`), for checking it
+/// against `is_assign_op`.
+#[cfg(test)]
+pub(super) fn arith_op_assigns(op: &syn::BinOp) -> Option<bool> {
+    arith_op(op).map(|(_, assign)| assign)
+}
+
+/// A predicate on expressions.
+#[cfg(test)]
+pub(super) type ExprPredicate = fn(&syn::Expr) -> bool;
+
+/// The purity predicates of this module, by name, for tests that hold them all to a rule.
+#[cfg(test)]
+pub(super) fn purity_predicates() -> Vec<(&'static str, ExprPredicate)> {
+    vec![
+        ("is_plain_place", is_plain_place),
+        ("is_pure_capacity_expr", is_pure_capacity_expr),
+        ("is_infallible_bound", is_infallible_bound),
+        ("is_pure_guard_operand", is_pure_guard_operand),
+        ("is_pure_guard_body", is_pure_guard_body),
+        ("is_pure_range_bound", is_pure_range_bound),
+        ("is_simple_place", is_simple_place),
+        ("does_nothing_else", does_nothing_else),
+    ]
 }

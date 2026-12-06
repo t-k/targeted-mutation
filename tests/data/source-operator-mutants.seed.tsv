@@ -1,0 +1,9 @@
+LeftShape	Operator	Generator
+cast	Ge	operator
+cast	Gt	operator
+cast	Shr	operator
+cast	Le	boundary
+sum_ending_in_cast	Gt	literal_operators
+cast_chain	Shr	literal_operators
+negated_cast	Ge	boundary
+plain	Lt	operator

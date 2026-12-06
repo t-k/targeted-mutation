@@ -232,7 +232,9 @@ fn awkward_constructs() {
             .unwrap_or_else(|| panic!("no {kind} at `{code}`: {report:#}"))
     };
 
-    // Both deletions fail as probes but are attempted as source edits.
+    // The deletion of a call that never returns fails as a probe but is attempted as a
+    // source edit. The assignment that gives `let value;` its value (line 64) is no site:
+    // without it the function does not compile.
     assert_eq!(report["skipped_sites"], 0, "{report:#}");
     let repaired: Vec<_> = report["skipped"]
         .as_array()
@@ -240,18 +242,20 @@ fn awkward_constructs() {
         .iter()
         .filter(|site| site["reason"] == "probe_replaced_by_source_rebuild")
         .collect();
-    assert_eq!(repaired.len(), 2, "{report:#}");
-    for line in [64, 104] {
-        assert!(
-            repaired.iter().any(|site| site["file"] == "src/lib.rs"
-                && site["line"] == line
-                && site["end_line"].as_u64().unwrap() >= line
-                && !site["diagnostic"].as_str().unwrap().is_empty()),
-            "{report:#}"
-        );
-    }
+    assert_eq!(repaired.len(), 1, "{report:#}");
     assert!(
-        report["unviable_mutants"].as_u64().unwrap() >= 2,
+        !report.to_string().contains("value = if flag"),
+        "{report:#}"
+    );
+    assert!(
+        repaired.iter().any(|site| site["file"] == "src/lib.rs"
+            && site["line"] == 104
+            && site["end_line"].as_u64().unwrap() >= 104
+            && !site["diagnostic"].as_str().unwrap().is_empty()),
+        "{report:#}"
+    );
+    assert!(
+        report["unviable_mutants"].as_u64().unwrap() >= 1,
         "{report:#}"
     );
     assert!(
@@ -4986,17 +4990,17 @@ fn arguments() {
     n <= 4
 }
 
-fn late_init(flag: bool) -> u32 {
-    let value;
-    value = if flag { 1 } else { 2 };
-    value
+fn longest(a: String, b: String) -> String {
+    let chosen =
+        a.max(b);
+    chosen
 }
 
 #[test]
 fn boundary() {
     assert!(allowed(4));
     assert!(!allowed(5));
-    assert_eq!(late_init(true), 1);
+    assert_eq!(longest("a".into(), "b".into()), "b");
 }
 "#,
                 )

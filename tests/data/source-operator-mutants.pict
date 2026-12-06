@@ -1,0 +1,5 @@
+# How a source mutant replaces a binary operator, by the shape of the operand to its
+# left: a `<` or `<<` after a cast would start the cast type's generic arguments.
+LeftShape: plain, cast, cast_chain, sum_ending_in_cast, negated_cast, parenthesised_cast, method_on_cast
+Operator: Lt, Le, Gt, Ge, Eq, Ne, Shl, Shr, Add, Sub, BitAnd, BitOr
+Generator: operator, boundary, literal_operators

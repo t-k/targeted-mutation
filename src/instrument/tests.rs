@@ -954,8 +954,9 @@ fn compound_assignment_negation_and_bit_operators() {
     let out = render(src, &sites, &all).text;
     syn::parse_file(&out).expect("instrumented source parses");
     for expected in [
-        "(match (&mut (*total), n) { (__tmt_a, __tmt_b) => { #[allow(unused_imports)] use crate::__tmt_rt::{AnyAddAssign as _, ArithAssignPrim as _}; (&crate::__tmt_rt::Aa::new(__tmt_a, __tmt_b)).tmt_add_assign(2u32) } });",
-        "use crate::__tmt_rt::{AnyShlAssign as _, BitAssignPrim as _}; (&crate::__tmt_rt::Aa::new(__tmt_a, __tmt_b)).tmt_shl_assign(3u32) } });",
+        // The value is evaluated before the place is borrowed, as on numbers.
+        "{ macro_rules! __tmt_assign { ($__tmt_place:expr, $($__tmt_value:tt)+) => { match ($($__tmt_value)+) { __tmt_b => match &mut ($__tmt_place) { __tmt_a => { #[allow(unused_imports)] use crate::__tmt_rt::{AnyAddAssign as _, ArithAssignPrim as _}; (&crate::__tmt_rt::Aa::new(__tmt_a, __tmt_b)).tmt_add_assign(2u32) } } } } } __tmt_assign!(*total, n) };",
+        "use crate::__tmt_rt::{AnyShlAssign as _, BitAssignPrim as _}; (&crate::__tmt_rt::Aa::new(__tmt_a, __tmt_b)).tmt_shl_assign(3u32) } } } } } __tmt_assign!(*total, 1) };",
         "if (match (ok) { __tmt_a => { #[allow(unused_imports)] use crate::__tmt_rt::{AnyNot as _, NotPrim as _}; (&crate::__tmt_rt::Un::new(__tmt_a)).tmt_not(4u32) } }) {",
         "(match (n, 7) { (__tmt_a, __tmt_b) => { #[allow(unused_imports)] use crate::__tmt_rt::{AnyBitAnd as _, BitPrim as _}; (&crate::__tmt_rt::Ar::new(__tmt_a, __tmt_b)).tmt_bitand(7u32) } })",
     ] {
@@ -4752,4 +4753,267 @@ fn a_guard_of_unequal_operands_counts_for_primitive_operands_only() {
         );
     }
     assert!(guarded_rows >= 10, "{guarded_rows}");
+}
+
+#[test]
+fn statements_and_expressions_marked_test_only_or_skipped_have_no_sites() {
+    let src = r#"
+        fn work(a: u32, log: &mut Vec<u32>) -> u32 {
+            #[cfg(test)]
+            {
+                if a > 10 { log.push(a - 10); }
+            }
+            #[cfg(test)]
+            if a > 20 { log.push(a); }
+            #[cfg(test)]
+            log.push(a * 2);
+            #[mutants::skip]
+            log.push(a * 3);
+            #[cfg_attr(test, mutants::skip)]
+            log.push(a * 4);
+            #[cfg(test)]
+            log[0] += a * 5;
+            #[cfg(all(test, feature = "trace"))]
+            std::println!("{}", a * 6);
+            #[cfg(not(test))]
+            log.push(a * 7);
+            a + 1
+        }
+    "#;
+    let found = discover(src, 0).unwrap();
+    let texts: Vec<&str> = found
+        .sites
+        .iter()
+        .chain(&found.rebuild_sites)
+        .filter(|site| !matches!(site.kind, SiteKind::Body { .. } | SiteKind::Return { .. }))
+        .map(|site| site.text.as_str())
+        .collect();
+    // Only the code that a build without `test` has, and that is not marked to be left
+    // alone, has sites.
+    assert_eq!(texts, ["a * 7", "a + 1"], "{texts:#?}");
+}
+
+#[test]
+fn assignments_that_initialise_a_deferred_let_are_not_deleted() {
+    let src = r#"
+        fn pick(fast: bool, a: u32, b: u32, out: &mut u32) -> u32 {
+            let total;
+            if fast {
+                total = a;
+            } else {
+                total = b;
+            }
+            let mut acc;
+            acc = total;
+            for step in 0..a {
+                acc = acc + step;
+            }
+            acc = acc * 2;
+            let (lo, hi);
+            (lo, hi) = (a, b);
+            let shadowed;
+            {
+                let shadowed = 3;
+                *out = shadowed;
+            }
+            shadowed = lo + hi;
+            let later = 0;
+            {
+                let later;
+                later = 5;
+                *out += later;
+            }
+            *out = later;
+            acc + shadowed
+        }
+    "#;
+    let found = discover(src, 0).unwrap();
+    let deleted: Vec<&str> = found
+        .sites
+        .iter()
+        .filter(|site| matches!(site.kind, SiteKind::Stmt))
+        .map(|site| site.text.as_str())
+        .collect();
+    assert_eq!(
+        deleted,
+        [
+            // After `acc = total;` on the way to it, `acc` holds a value.
+            "acc = acc * 2;",
+            "*out = later;",
+            "acc = acc + step;",
+            "*out = shadowed;",
+            "*out += later;",
+        ],
+        "{deleted:#?}"
+    );
+}
+
+#[test]
+fn code_that_runs_when_called_is_probed_even_inside_a_constant() {
+    let src = r#"
+        pub static RE: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| limit() > 3);
+        pub const CHECK: fn(u32) -> bool = |n| n > 4;
+        pub const LATER: () = { let _ = async { tick() > 5 }; };
+        pub const fn checker() -> fn(u32) -> bool { |n| n > 6 }
+        const _: () = { impl Gauge { pub fn full(&self, level: u32) -> bool { level > 7 } } };
+        pub const fn twice(n: u32) -> u32 { fn helper(m: u32) -> bool { m > 8 } n * 2 }
+        pub const SIZE: usize = 1 + 9;
+        pub const fn plain(n: u32) -> bool { n > 10 }
+    "#;
+    let found = discover(src, 0).unwrap();
+    let probed: Vec<&str> = found.sites.iter().map(|site| site.text.as_str()).collect();
+    let built: Vec<&str> = found
+        .rebuild_sites
+        .iter()
+        .map(|site| site.text.as_str())
+        .collect();
+    for text in [
+        "limit() > 3",
+        "n > 4",
+        "tick() > 5",
+        "n > 6",
+        "level > 7",
+        "m > 8",
+    ] {
+        assert!(
+            probed.contains(&text),
+            "`{text}` runs when called: {probed:?}"
+        );
+    }
+    // What the compiler computes is built.
+    for text in ["1 + 9", "n * 2", "n > 10"] {
+        assert!(built.contains(&text), "`{text}` is built: {built:?}");
+        assert!(!probed.contains(&text), "`{text}` is built: {probed:?}");
+    }
+
+    // In a file with a global allocator, everything the allocator runs is built, and so
+    // is what a `static` runs to get its value: it holds the static's lock meanwhile, and
+    // a probe that allocates would have an allocator that reads the static wait for
+    // itself.
+    let src = r#"
+        static FLAG: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| limit() > 3);
+        pub const fn twice(n: u32) -> u32 { fn helper(m: u32) -> bool { m > 8 } n * 2 }
+        unsafe impl std::alloc::GlobalAlloc for Counting {
+            unsafe fn alloc(&self, layout: std::alloc::Layout) -> *mut u8 {
+                let big = |size: usize| size > 11;
+                fn huge(size: usize) -> bool { size > 12 }
+                let _ = (big(layout.size()), huge(layout.size()), *FLAG);
+                unsafe { std::alloc::System.alloc(layout) }
+            }
+            unsafe fn dealloc(&self, ptr: *mut u8, layout: std::alloc::Layout) {
+                unsafe { std::alloc::System.dealloc(ptr, layout) }
+            }
+        }
+    "#;
+    let found = discover(src, 0).unwrap();
+    let probed: Vec<&str> = found.sites.iter().map(|site| site.text.as_str()).collect();
+    let built: Vec<&str> = found
+        .rebuild_sites
+        .iter()
+        .map(|site| site.text.as_str())
+        .collect();
+    assert!(probed.contains(&"m > 8"), "{probed:?}");
+    for text in ["limit() > 3", "size > 11", "size > 12"] {
+        assert!(built.contains(&text), "`{text}` is built: {built:?}");
+        assert!(!probed.contains(&text), "`{text}` is built: {probed:?}");
+    }
+}
+
+#[test]
+fn every_purity_predicate_rejects_a_compound_assignment() {
+    use super::cfg::is_assign_op;
+    let ops = ["+=", "-=", "*=", "/=", "%=", "^=", "&=", "|=", "<<=", ">>="];
+    for op in ops {
+        let parsed: syn::BinOp = syn::parse_str(op).unwrap();
+        assert!(is_assign_op(&parsed), "{op}");
+        // `arith_op` says the same of which operators assign.
+        assert_eq!(
+            super::discover::arith_op_assigns(&parsed),
+            Some(true),
+            "{op}"
+        );
+        let text = format!("x {op} 1");
+        assert!(!is_pure_logic_operand(&text), "{text}");
+        let expr: syn::Expr = syn::parse_str(&text).unwrap();
+        for (name, pure) in super::discover::purity_predicates() {
+            assert!(!pure(&expr), "{name} accepts `{text}`");
+        }
+    }
+    for op in [
+        "+", "-", "*", "/", "%", "^", "&", "|", "<<", ">>", "==", "<", "&&",
+    ] {
+        let parsed: syn::BinOp = syn::parse_str(op).unwrap();
+        assert!(!is_assign_op(&parsed), "{op}");
+        assert_ne!(
+            super::discover::arith_op_assigns(&parsed),
+            Some(true),
+            "{op}"
+        );
+    }
+}
+
+#[test]
+fn a_compound_assignment_is_probed_only_where_evaluating_the_value_first_cannot_be_seen() {
+    let src = r#"
+        fn f(mut x: u32, mut p: &mut S, mut q: &mut S, b: &mut S, flag: bool) -> u32 {
+            x += x >> 1;
+            *p += { p = &mut *b; 1 };
+            q.n += { std::mem::swap(&mut q, &mut &mut *b); 1 };
+            x += const { 1 };
+            match flag { true => x += 2, false => {} }
+            let add = |y: &mut u32| *y += 3;
+            add(&mut x);
+            let _ = (x += 4, g());
+            x
+        }
+    "#;
+    let found = discover(src, 0).unwrap();
+    let arith = |sites: &[Site]| -> Vec<String> {
+        sites
+            .iter()
+            .filter(|site| matches!(site.kind, SiteKind::Arith { assign: true, .. }))
+            .map(|site| site.text.clone())
+            .collect()
+    };
+    // A statement, an arm and a closure body end where the probe's block does.
+    assert_eq!(
+        arith(&found.sites),
+        ["x += x >> 1", "x += const { 1 }", "x += 2", "*y += 3"],
+    );
+    // Where the value moves the place the reference points to, the order shows; as an
+    // operand of a larger expression, so does when the value's temporaries are dropped.
+    assert_eq!(
+        arith(&found.rebuild_sites),
+        [
+            "*p += { p = &mut *b; 1 }",
+            "q.n += { std::mem::swap(&mut q, &mut &mut *b); 1 }",
+            "x += 4"
+        ],
+    );
+    let out = render(src, &found.sites, &all).text;
+    syn::parse_file(&out).expect("instrumented source parses");
+}
+
+#[test]
+fn a_deferred_let_under_cfg_still_keeps_its_initialising_assignment() {
+    let src = r#"
+        fn f() -> i32 {
+            #[cfg(unix)]
+            let x;
+            x = 1;
+            let y;
+            #[cfg(windows)]
+            y = 2;
+            y = 3;
+            x + y
+        }
+    "#;
+    let found = discover(src, 0).unwrap();
+    let deleted: Vec<&str> = found
+        .sites
+        .iter()
+        .filter(|site| matches!(site.kind, SiteKind::Stmt))
+        .map(|site| site.text.as_str())
+        .collect();
+    assert!(deleted.is_empty(), "{deleted:?}");
 }
