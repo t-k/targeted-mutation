@@ -497,25 +497,70 @@ pub(super) enum SourceBuild {
     Failed(String),
 }
 
-pub(super) fn source_build(output: &std::process::Output) -> SourceBuild {
+/// Crate metadata and crate lookup errors: rustc could not load a crate it was given
+/// (an invalid or missing `.rmeta`/`.rlib`, a crate compiled by another compiler).
+const CRATE_LOADING: [&str; 6] = ["E0460", "E0461", "E0462", "E0463", "E0514", "E0786"];
+
+/// Whether a compiler error carries a failure of the machine rather than a judgement of
+/// the code: an I/O error (rustc embeds the `io::Error`, as in "couldn't read `x`: No
+/// such file or directory (os error 2)") or a crate that could not be loaded. Such an
+/// error may point at the workspace's code (an `include_bytes!`, a `use`) and still say
+/// nothing against it.
+///
+/// The two ways to misread a failed build are not alike. Taking a failure of the
+/// machine for a refusal makes the mutant unviable: it is checkpointed and the run may
+/// exit 0 having evaluated nothing. Taking a refusal for a failure only counts a failed
+/// build, so the run exits 3 and the user looks. So the error shapes that carry I/O or
+/// crate-loading failures are excluded, even though a few of them may be caused by the
+/// change (a mutated path in `include_str!`).
+pub(super) fn is_infrastructure(error: &CompileError) -> bool {
+    error.rendered.contains("(os error ")
+        || error.message.contains("(os error ")
+        || error
+            .code
+            .as_deref()
+            .is_some_and(|code| CRATE_LOADING.contains(&code))
+}
+
+/// Whether a primary span is in a file of the workspace whose root is `root`: rustc
+/// names the workspace's files relative to its root, and others (the standard library,
+/// a registry, a file included by an absolute path) by absolute paths; `<...>` names
+/// are macro expansions and command-line sources. An absolute name counts when it is
+/// under the root, both canonicalised (a file the work copy reaches through
+/// `CARGO_MANIFEST_DIR`).
+fn in_workspace(file: &str, root: Option<&Path>) -> bool {
+    if file.starts_with('<') {
+        return false;
+    }
+    let path = Path::new(file);
+    if path.is_relative() {
+        return true;
+    }
+    let Some(root) = root else {
+        return false;
+    };
+    let canonical = |path: &Path| path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    canonical(path).starts_with(canonical(root))
+}
+
+/// What a finished build of changed source came to. The compiler refused the code if
+/// one of its errors is at the workspace's code (`root` is the workspace root of the
+/// work copy) and is not a failure of the machine ([`is_infrastructure`]). Such an
+/// error may show in another file than the one changed (a consumer of a constant the
+/// change broke), and may have no code (a borrow-checker or format-string error). An
+/// error with no span, or only spans outside the workspace, says nothing against the
+/// code: the linker, a full disk while writing an output, a summary.
+pub(super) fn source_build(output: &std::process::Output, root: Option<&Path>) -> SourceBuild {
     if output.status.success() {
         return SourceBuild::Built;
     }
     let parsed = parse_build_output(&String::from_utf8_lossy(&output.stdout), &[]);
-    // The compiler refused the code only by an error that judges code: one with a code
-    // (`E0308`, or the name of a lint that is denied) and a primary span in a file of
-    // the workspace, which rustc names relative to the workspace (others, such as the
-    // standard library or a registry, by an absolute path). Such an error may show in
-    // another file than the one changed (a consumer of a constant the change broke).
-    // An error without a code says nothing against the code wherever it points: the
-    // linker, a full disk while writing an output, a file that could not be read, a
-    // summary.
     let refused = parsed.errors.iter().any(|error| {
-        error.code.is_some()
+        !is_infrastructure(error)
             && error
                 .primary
                 .iter()
-                .any(|span| !span.file.starts_with('<') && Path::new(&span.file).is_relative())
+                .any(|span| in_workspace(&span.file, root))
     });
     if refused {
         return SourceBuild::Refused;
@@ -737,6 +782,8 @@ pub(super) struct ChangedSources<'a> {
     pending: RefCell<BTreeMap<PathBuf, (BTreeSet<PathBuf>, bool)>>,
     /// The longest build so far in which the mutated target was compiled.
     longest_rebuild: std::cell::Cell<Option<std::time::Duration>>,
+    /// The workspace root of the work copy, for errors in files named by absolute path.
+    root: Option<PathBuf>,
 }
 
 impl<'a> ChangedSources<'a> {
@@ -745,7 +792,14 @@ impl<'a> ChangedSources<'a> {
             disk,
             pending: RefCell::default(),
             longest_rebuild: std::cell::Cell::new(None),
+            root: None,
         }
+    }
+
+    /// The workspace of the work copy is at `root`.
+    pub(super) fn within(mut self, root: &Path) -> Self {
+        self.root = Some(root.to_path_buf());
+        self
     }
 
     /// The text of a file that the build compiles has changed. `owners` are the roots
@@ -902,7 +956,7 @@ impl<'a> ChangedSources<'a> {
             Ok(output) => output,
             Err(stopped) => return Ok((stopped, None)),
         };
-        let mut built = source_build(&output);
+        let mut built = source_build(&output, self.root.as_deref());
         if built == SourceBuild::Built {
             let mut compiled = BTreeSet::new();
             let reused = self.reused(&String::from_utf8_lossy(&output.stdout), &mut compiled);
@@ -914,7 +968,7 @@ impl<'a> ChangedSources<'a> {
                     Ok(output) => output,
                     Err(stopped) => return Ok((stopped, None)),
                 };
-                built = source_build(&output);
+                built = source_build(&output, self.root.as_deref());
                 let again = self.reused(&String::from_utf8_lossy(&output.stdout), &mut compiled);
                 if built == SourceBuild::Built && !again.is_empty() {
                     let names: Vec<String> = again

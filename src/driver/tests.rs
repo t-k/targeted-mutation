@@ -2062,6 +2062,8 @@ fn a_build_that_failed_is_not_code_the_compiler_refused() {
         stdout: stdout.as_bytes().to_vec(),
         stderr: stderr.as_bytes().to_vec(),
     };
+    // The work copy of the workspace, which rustc names absolute files in.
+    let copy = Path::new("/work/src");
     // An error-level message with a code (or none) and a primary span in `file` (or none).
     let error = |code: Option<&str>, file: Option<&str>, message: &str| {
         let code = code.map_or("null".to_string(), |code| {
@@ -2076,48 +2078,66 @@ fn a_build_that_failed_is_not_code_the_compiler_refused() {
     };
     let refusal = error(Some("E0308"), Some("src/lib.rs"), "mismatched types");
     let warning = r#"{"reason":"compiler-message","message":{"level":"warning","message":"unused","rendered":"warning: unused","spans":[]}}"#;
-    let refused =
-        |stdout: &str| source_build(&output(101 << 8, stdout, "error: could not compile"));
+    let judged = |stdout: &str| {
+        source_build(
+            &output(101 << 8, stdout, "error: could not compile"),
+            Some(copy),
+        )
+    };
     // A wait status: exit code 101 is 101 << 8, a signal is its number.
-    assert_eq!(source_build(&output(0, warning, "")), SourceBuild::Built);
-    assert_eq!(refused(&refusal), SourceBuild::Refused);
+    assert_eq!(
+        source_build(&output(0, warning, ""), Some(copy)),
+        SourceBuild::Built
+    );
+    assert_eq!(judged(&refusal), SourceBuild::Refused);
     // Ended badly with nothing said against the code: killed, or cargo itself failed.
-    let killed = source_build(&output(9, warning, "Compiling x\nlast words"));
+    let killed = source_build(&output(9, warning, "Compiling x\nlast words"), Some(copy));
     assert!(
         matches!(&killed, SourceBuild::Failed(why) if why.contains("last words")),
         "{killed:?}"
     );
-    let cargo = source_build(&output(
-        101 << 8,
-        "",
-        "error: failed to open lock\nno space left on device",
-    ));
+    let cargo = source_build(
+        &output(
+            101 << 8,
+            "",
+            "error: failed to open lock\nno space left on device",
+        ),
+        Some(copy),
+    );
     assert!(
         matches!(&cargo, SourceBuild::Failed(why) if why.contains("no space left")),
         "{cargo:?}"
     );
 
-    // An error that judges code is a refusal wherever in the workspace it shows: a
-    // constant the mutant changed breaks an array type in another module.
-    assert_eq!(
-        refused(&error(
-            Some("E0308"),
-            Some("src/consumer.rs"),
-            "mismatched types"
-        )),
-        SourceBuild::Refused
-    );
-    // A lint that is denied judges code too.
-    assert_eq!(
-        refused(&error(
+    // An error at the workspace's code is a refusal wherever in the workspace it shows,
+    // with a code or without one.
+    for stdout in [
+        // A constant the mutant changed breaks an array type in another module.
+        error(Some("E0308"), Some("src/consumer.rs"), "mismatched types"),
+        // A lint that is denied.
+        error(
             Some("unused_variables"),
             Some("src/lib.rs"),
-            "unused variable"
-        )),
-        SourceBuild::Refused
-    );
-    // Errors without a code say nothing against the code, wherever they point; and a
-    // coded one outside the workspace or without a primary span does not either.
+            "unused variable",
+        ),
+        // Errors that rustc gives without a code.
+        error(
+            None,
+            Some("src/lib.rs"),
+            "lifetime may not live long enough",
+        ),
+        error(None, Some("src/lib.rs"), "argument never used"),
+        // A file included by an absolute path (`CARGO_MANIFEST_DIR`) in the work copy.
+        error(
+            Some("E0308"),
+            Some("/work/src/src/rules.rs"),
+            "mismatched types",
+        ),
+    ] {
+        assert_eq!(judged(&stdout), SourceBuild::Refused, "{stdout}");
+    }
+    // Nothing said against the workspace's code: no span, a span only outside the
+    // workspace, an error that carries a failure to read or to load a crate.
     let secondary_only = r#"{"reason":"compiler-message","message":{"level":"error","code":{"code":"E0308","explanation":null},"message":"x","rendered":"error: x","spans":[{"file_name":"src/lib.rs","byte_start":0,"line_start":1,"is_primary":false}]}}"#;
     for stdout in [
         error(None, None, "linking with `cc` failed: exit status: 1"),
@@ -2127,38 +2147,166 @@ fn a_build_that_failed_is_not_code_the_compiler_refused() {
             "failed to write output: No space left on device (os error 28)",
         ),
         error(None, None, "aborting due to 1 previous error"),
-        // A read that failed at an `include_bytes!`, in the very file the mutant changed.
         error(
             None,
             Some("src/lib.rs"),
-            "couldn't read `src/data.bin`: Input/output error (os error 5)",
+            "couldn't read `src/data.bin`: No such file or directory (os error 2)",
         ),
         error(
-            Some("E0308"),
-            Some("/rustc/0123/library/core/src/lib.rs"),
-            "x",
+            Some("E0786"),
+            Some("src/lib.rs"),
+            "found invalid metadata files for crate `dep`",
+        ),
+        error(
+            Some("E0463"),
+            Some("src/lib.rs"),
+            "can't find crate for `dep`",
         ),
         error(
             Some("E0308"),
             Some("/home/u/.cargo/registry/src/x/lib.rs"),
             "x",
         ),
+        error(
+            Some("E0308"),
+            Some("/rustc/0123/library/core/src/lib.rs"),
+            "x",
+        ),
         error(Some("E0308"), Some("<anon>"), "x"),
         error(Some("E0308"), None, "x"),
         secondary_only.to_owned(),
     ] {
-        let built = refused(&stdout);
+        let built = judged(&stdout);
         assert!(
             matches!(built, SourceBuild::Failed(_)),
             "{stdout}: {built:?}"
         );
     }
-    // One error that judges the workspace's code among them is a refusal.
+    // One error at the workspace's code among them is a refusal.
     let mixed = format!(
         "{}\n{refusal}",
         error(None, None, "aborting due to 1 previous error")
     );
-    assert_eq!(refused(&mixed), SourceBuild::Refused);
+    assert_eq!(judged(&mixed), SourceBuild::Refused);
+}
+
+/// The refusal rule over the pairwise table PICT generated from the span of an error,
+/// its code, whether it carries an I/O error, and whether the workspace root is known.
+#[test]
+fn a_build_is_refused_only_by_an_error_at_the_workspace_that_is_not_infrastructure() {
+    use std::os::unix::process::ExitStatusExt;
+    let rows = [
+        "absolute_in_copy E0308 none given",
+        "relative none os_error given",
+        "relative E0786 none given",
+        "absolute_outside E0308 os_error absent",
+        "secondary_only E0308 none absent",
+        "absolute_outside none none absent",
+        "angle none none absent",
+        "none none os_error absent",
+        "absolute_outside E0786 os_error absent",
+        "relative E0308 os_error absent",
+        "angle E0786 os_error given",
+        "secondary_only E0786 os_error given",
+        "secondary_only none none given",
+        "absolute_in_copy E0786 os_error given",
+        "none E0786 none given",
+        "none E0308 os_error absent",
+        "angle E0308 none absent",
+        "absolute_in_copy none os_error given",
+        "absolute_outside E0786 none given",
+    ];
+    for row in rows {
+        let [span, code, infra, root]: [&str; 4] =
+            row.split(' ').collect::<Vec<_>>().try_into().unwrap();
+        let (file, primary) = match span {
+            "relative" => (Some("src/lib.rs"), true),
+            "absolute_in_copy" => (Some("/work/src/src/rules.rs"), true),
+            "absolute_outside" => (Some("/home/u/.cargo/registry/src/x/lib.rs"), true),
+            "angle" => (Some("<anon>"), true),
+            "secondary_only" => (Some("src/lib.rs"), false),
+            _ => (None, true),
+        };
+        let code = match code {
+            "none" => "null".to_string(),
+            code => format!(r#"{{"code":"{code}","explanation":null}}"#),
+        };
+        let message = if infra == "os_error" {
+            "couldn't read `src/data.bin`: No such file or directory (os error 2)"
+        } else {
+            "mismatched types"
+        };
+        let spans = file.map_or(String::new(), |file| {
+            format!(
+                r#"{{"file_name":"{file}","byte_start":0,"line_start":1,"is_primary":{primary}}}"#
+            )
+        });
+        let stdout = format!(
+            r#"{{"reason":"compiler-message","message":{{"level":"error","code":{code},"message":"{message}","rendered":"error: {message}","spans":[{spans}]}}}}"#
+        );
+        let output = std::process::Output {
+            status: std::process::ExitStatus::from_raw(101 << 8),
+            stdout: stdout.into_bytes(),
+            stderr: Vec::new(),
+        };
+        let root = (root == "given").then(|| Path::new("/work/src"));
+        let refused = matches!(span, "relative" | "absolute_in_copy")
+            && !row.contains("E0786")
+            && infra == "none";
+        let built = source_build(&output, root);
+        assert_eq!(built == SourceBuild::Refused, refused, "{row}: {built:?}");
+        assert!(
+            refused || matches!(built, SourceBuild::Failed(_)),
+            "{row}: {built:?}"
+        );
+    }
+}
+
+#[test]
+fn an_error_in_a_file_named_by_another_path_to_the_work_copy_is_a_refusal() {
+    use std::os::unix::process::ExitStatusExt;
+    // The work copy reached through a symbolic link, and a file in it named by its real
+    // path (as `CARGO_MANIFEST_DIR` may give it), and the other way round.
+    let base = scratch("refusal-canonical");
+    let real = base.join("real");
+    fs::create_dir_all(real.join("src")).unwrap();
+    fs::write(real.join("src/rules.rs"), "").unwrap();
+    let link = base.join("link");
+    std::os::unix::fs::symlink(&real, &link).unwrap();
+    let outside = base.join("registry");
+    fs::create_dir_all(&outside).unwrap();
+    fs::write(outside.join("lib.rs"), "").unwrap();
+    let judged = |root: &Path, file: &Path| {
+        let stdout = format!(
+            r#"{{"reason":"compiler-message","message":{{"level":"error","code":{{"code":"E0308","explanation":null}},"message":"mismatched types","rendered":"error: mismatched types","spans":[{{"file_name":"{}","byte_start":0,"line_start":1,"is_primary":true}}]}}}}"#,
+            file.display()
+        );
+        let output = std::process::Output {
+            status: std::process::ExitStatus::from_raw(101 << 8),
+            stdout: stdout.into_bytes(),
+            stderr: Vec::new(),
+        };
+        source_build(&output, Some(root))
+    };
+    let real_file = real.canonicalize().unwrap().join("src/rules.rs");
+    assert_eq!(judged(&link, &real_file), SourceBuild::Refused);
+    assert_eq!(
+        judged(&real, &link.join("src/rules.rs")),
+        SourceBuild::Refused
+    );
+    // A sibling whose name only starts like the root's is not in it.
+    let sibling = base.join("realm");
+    fs::create_dir_all(&sibling).unwrap();
+    fs::write(sibling.join("lib.rs"), "").unwrap();
+    assert!(matches!(
+        judged(&real, &sibling.join("lib.rs")),
+        SourceBuild::Failed(_)
+    ));
+    assert!(matches!(
+        judged(&link, &outside.join("lib.rs")),
+        SourceBuild::Failed(_)
+    ));
+    fs::remove_dir_all(&base).unwrap();
 }
 
 #[test]
