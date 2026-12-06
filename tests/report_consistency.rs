@@ -283,7 +283,11 @@ fn check_outputs(candidates: &[Candidate], report: &Report) -> Result<(), String
         .iter()
         .filter(|f| !f.at().id.is_empty())
         .count()
-        + report.weakened.iter().filter(|at| !at.id.is_empty()).count();
+        + report
+            .weakened
+            .iter()
+            .filter(|at| !at.id.is_empty())
+            .count();
     if fingerprints.len() != with_id {
         return Err(format!(
             "{} fingerprints for {with_id} findings and weakened results with an id",
