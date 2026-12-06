@@ -963,7 +963,25 @@ fn write_scoped_unless(
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_nanos())
     ));
-    if let Err(err) = std::fs::write(&tmp, &text) {
+    // The new text keeps the permissions of the file it replaces, and is on disk before
+    // its name is: a crash leaves the old baseline or the new one, never an empty file.
+    let permissions = std::fs::symlink_metadata(path)
+        .ok()
+        .map(|metadata| metadata.permissions());
+    let staged = (|| -> std::io::Result<()> {
+        use std::io::Write as _;
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)?;
+        file.write_all(text.as_bytes())?;
+        if let Some(permissions) = permissions {
+            file.set_permissions(permissions)?;
+        }
+        // tmt:ignore durability across a power loss, which a test cannot observe
+        file.sync_all()
+    })();
+    if let Err(err) = staged {
         let _ = std::fs::remove_file(&tmp);
         return Err(err).with_context(|| format!("writing {}", path.display()));
     }
@@ -976,11 +994,24 @@ fn write_scoped_unless(
         let _ = std::fs::remove_file(&tmp);
         return Err(err).with_context(|| format!("replacing {}", path.display()));
     }
+    sync_directory(parent);
     Ok(WriteSummary {
         written,
         preserved,
         removed,
     })
+}
+
+/// Makes a rename in `directory` durable. Best effort: the new file is in place already,
+/// and a filesystem that cannot sync a directory is no reason to fail the run.
+fn sync_directory(directory: &Path) {
+    #[cfg(unix)]
+    // tmt:ignore durability across a power loss, which a test cannot observe
+    if let Ok(directory) = std::fs::File::open(directory) {
+        let _ = directory.sync_all();
+    }
+    #[cfg(not(unix))]
+    let _ = directory;
 }
 
 pub fn write(path: &Path, findings: &[Finding]) -> Result<()> {
@@ -2483,6 +2514,24 @@ fn f() {
             entries.contains(&("".into(), "id-b".into(), "kept".into())),
             "{entries:?}"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Replacing a baseline keeps the permissions the user gave it, read-only included.
+    #[cfg(unix)]
+    #[test]
+    fn rewriting_a_baseline_keeps_its_mode() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = fresh_dir("mode");
+        let path = dir.join("baseline.json");
+        write_scoped(&path, "pkg", "", &[], None, Some("pkg")).unwrap();
+        for mode in [0o600, 0o640, 0o444] {
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+            write_scoped(&path, "pkg", "", &[finding_with_id("x")], None, Some("pkg")).unwrap();
+            let after = std::fs::metadata(&path).unwrap().permissions().mode() & 0o7777;
+            assert_eq!(after, mode, "{mode:o}");
+            assert!(std::fs::read_to_string(&path).unwrap().contains("\"x\""));
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 
