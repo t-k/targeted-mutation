@@ -737,3 +737,158 @@ fn a_signal_while_the_baseline_waits_for_its_lock_still_gives_the_report() {
     assert!(!baseline.exists());
     drop(other);
 }
+
+/// Starts `cargo tmt` with `args` on a crate whose test blocks under a mutant, sends
+/// SIGTERM while that test runs, and returns the exit code and stderr. With
+/// `close_stdout`, the reading end of stdout is closed first, so that the partial
+/// report meets EPIPE (as `cargo tmt | head` does). `config` is written as tmt.toml.
+#[cfg(unix)]
+fn sigterm_ending(
+    name: &str,
+    args: &[&str],
+    config: Option<&str>,
+    close_stdout: bool,
+) -> (Option<i32>, String) {
+    let marker = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("{name}-worker.pid"));
+    let _ = fs::remove_file(&marker);
+    let lib_rs = format!(
+        r#"
+pub fn positive(x: i32) -> bool {{
+    x > 0
+}}
+
+#[test]
+fn blocks_under_mutant_only() {{
+    if positive(1) {{
+        return;
+    }}
+    let tmp = "{marker}.tmp";
+    std::fs::write(tmp, format!("{{}}\n", std::process::id())).unwrap();
+    std::fs::rename(tmp, "{marker}").unwrap();
+    std::thread::sleep(std::time::Duration::from_secs(60));
+}}
+"#,
+        marker = marker.display(),
+    );
+    let pkg = temp_crate(name, &lib_rs);
+    if let Some(config) = config {
+        write(&pkg, "tmt.toml", config);
+    }
+    let work = pkg.join("work");
+    let mut all = vec![
+        "--lib",
+        "--no-effects",
+        "--work-dir",
+        work.to_str().unwrap(),
+        "--timeout",
+        "60",
+    ];
+    all.extend_from_slice(args);
+    let mut command = tmt_command(&pkg, &all);
+    command
+        .current_dir(&pkg)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    with_default_disposition(&mut command, &[1, 2, 3, 15]);
+    let mut child = command.spawn().unwrap();
+    if close_stdout {
+        drop(child.stdout.take());
+    }
+    let worker_pid = wait_for_pid_file(&marker, Duration::from_secs(45));
+    assert!(process_alive(worker_pid));
+    assert_eq!(
+        send_signal(child.id(), 15),
+        0,
+        "sending SIGTERM to cargo-tmt"
+    );
+    let started = Instant::now();
+    let output = child.wait_with_output().unwrap();
+    assert!(
+        started.elapsed() < Duration::from_secs(30),
+        "SIGTERM should stop the run"
+    );
+    (
+        output.status.code(),
+        String::from_utf8_lossy(&output.stderr).into_owned(),
+    )
+}
+
+/// An interruption decides the exit code even when the partial report cannot be
+/// written: `cargo tmt | head` stopped with Ctrl-C exits with the signal's code, not 1.
+#[cfg(unix)]
+#[test]
+fn an_interrupted_run_whose_report_cannot_be_written_still_exits_with_the_signal_code() {
+    for (name, format, written_by) in [
+        (
+            "sigterm-epipe",
+            "--json",
+            "tmt: error: failed to write report",
+        ),
+        ("sigterm-epipe-jsonl", "--format=jsonl", "tmt: error: "),
+    ] {
+        let (code, stderr) = sigterm_ending(
+            name,
+            &["--no-config", format, "--emit-todos", "todo.rs"],
+            None,
+            true,
+        );
+        assert_eq!(code, Some(143), "{format}: stderr: {stderr}");
+        assert!(stderr.contains(written_by), "{format}: stderr: {stderr}");
+        assert!(
+            stderr.contains("interrupted (SIGTERM)"),
+            "{format}: stderr: {stderr}"
+        );
+        assert!(
+            stderr.contains("tmt: the run was interrupted; skipped writing todo.rs"),
+            "{format}: stderr: {stderr}"
+        );
+    }
+}
+
+/// A workspace run, with the text report or JSONL, tells how to resume exactly when a
+/// member's settings turn the checkpoint on: only a `[package.<name>]` section turning
+/// it on gives the hint, and a top-level `checkpoint = true` that the member turns off
+/// gives none.
+#[cfg(unix)]
+#[test]
+fn a_workspace_run_gives_the_resume_hint_when_a_member_checkpoint_is_in_use() {
+    for (name, format, config, hint) in [
+        (
+            "ws-text-member-checkpoint",
+            "text",
+            "[package.ws-text-member-checkpoint]\ncheckpoint = true\n",
+            true,
+        ),
+        (
+            "jsonl-member-checkpoint",
+            "jsonl",
+            "[package.jsonl-member-checkpoint]\ncheckpoint = true\n",
+            true,
+        ),
+        (
+            "ws-text-member-no-checkpoint",
+            "text",
+            "checkpoint = true\n[package.ws-text-member-no-checkpoint]\ncheckpoint = false\n",
+            false,
+        ),
+        (
+            "jsonl-member-no-checkpoint",
+            "jsonl",
+            "checkpoint = true\n[package.jsonl-member-no-checkpoint]\ncheckpoint = false\n",
+            false,
+        ),
+    ] {
+        let (code, stderr) = sigterm_ending(
+            name,
+            &["--workspace", "--format", format],
+            Some(config),
+            false,
+        );
+        assert_eq!(code, Some(143), "{name}: stderr: {stderr}");
+        assert_eq!(
+            stderr.contains("rerun with the same --checkpoint"),
+            hint,
+            "{name}: stderr: {stderr}"
+        );
+    }
+}

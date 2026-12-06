@@ -1,0 +1,10 @@
+path	interrupted	write_failure	run_failure	emit_todos	checkpoint	gate
+single	yes	stdout	none	unset	base	2
+jsonl	no	none	whole_run	set	off	0
+jsonl	no	none	member	set	off	0
+jsonl	yes	none	none	unset	member_only	0
+workspace	yes	none	none	unset	member_only	2
+single	no	none	none	unset	off	0
+single	no	none	none	set	off	2
+workspace	yes	json_out	member	set	base	3
+single	yes	none	whole_run	set	off	0

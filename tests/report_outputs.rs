@@ -574,3 +574,336 @@ fn a_signal_stops_the_package_section_check_and_the_cargo_it_started() {
         let _ = fs::remove_dir_all(&dir);
     }
 }
+
+/// Runs `cargo-tmt` in `cwd` and gives up after `limit`: a FIFO opened without
+/// `O_NONBLOCK` would block the run for good.
+#[cfg(unix)]
+fn tmt_in_within(cwd: &Path, args: &[&str], limit: std::time::Duration) -> Output {
+    let mut child = common::fixture_command(bin())
+        .current_dir(cwd)
+        .args(args)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let started = std::time::Instant::now();
+    while child.try_wait().unwrap().is_none() {
+        if started.elapsed() > limit {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("cargo-tmt {args:?} did not finish within {limit:?}");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    child.wait_with_output().unwrap()
+}
+
+#[cfg(unix)]
+#[test]
+fn a_fifo_in_place_of_the_config_file_is_refused_without_blocking() {
+    let dir = scratch("fifo-config");
+    package(&dir, "fits", WIDE_GAP);
+    let fifo = dir.join("tmt.toml");
+    assert!(
+        std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap()
+            .success()
+    );
+    for args in [
+        &[".", "--quiet", "--list"][..],
+        &[".", "--quiet", "--list", "--config", "tmt.toml"][..],
+    ] {
+        let out = tmt_in_within(&dir, args, std::time::Duration::from_secs(60));
+        let stderr = text(&out.stderr);
+        assert_eq!(out.status.code(), Some(1), "{args:?}: stderr: {stderr}");
+        assert!(
+            stderr.contains("not a regular file"),
+            "{args:?}: stderr: {stderr}"
+        );
+    }
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// The report, the todo stubs and the baselines are different files: a report written
+/// over the baseline would cost the next run its suppressions. Refused before the
+/// campaign starts, wherever the baseline is named; a baseline that is also the
+/// `--write-baseline` file is how it is updated, and is not refused.
+#[test]
+fn a_report_or_stubs_that_would_overwrite_a_baseline_are_refused_before_the_run() {
+    let dir = scratch("overlapping-files");
+    package(&dir, "fits", WIDE_GAP);
+    let cases: [(&str, &[&str], &str); 5] = [
+        (
+            "",
+            &["--json-out", "base.json", "--write-baseline", "./base.json"],
+            "--json-out and --write-baseline name the same file `base.json`",
+        ),
+        (
+            "",
+            &["--emit-todos", "todo.rs", "--write-baseline", "todo.rs"],
+            "--emit-todos and --write-baseline name the same file `todo.rs`",
+        ),
+        (
+            "",
+            &["--json-out", "base.json", "--baseline", "base.json"],
+            "--json-out and --baseline name the same file",
+        ),
+        (
+            "baseline = \"base.json\"\n",
+            &["--json-out", "sub/../base.json"],
+            "--json-out and the `baseline` of the config file name the same file",
+        ),
+        (
+            "[package.fits]\nbaseline = \"base.json\"\n",
+            &["--workspace", "--json-out", "base.json"],
+            "--json-out and the `baseline` of `[package.fits]` name the same file",
+        ),
+    ];
+    fs::create_dir_all(dir.join("sub")).unwrap();
+    for (config, args, message) in cases {
+        let _ = fs::remove_file(dir.join("tmt.toml"));
+        if !config.is_empty() {
+            write(&dir.join("tmt.toml"), config);
+        }
+        write(&dir.join("base.json"), "{\"kept\": true}\n");
+        let mut all = vec![".", "--quiet", "--work-dir", "work"];
+        all.extend_from_slice(args);
+        let out = tmt_in(&dir, &all);
+        let stderr = text(&out.stderr);
+        assert_eq!(out.status.code(), Some(1), "{args:?}: stderr: {stderr}");
+        assert!(stderr.contains(message), "{args:?}: stderr: {stderr}");
+        assert!(out.stdout.is_empty(), "{args:?}: {}", text(&out.stdout));
+        assert!(!dir.join("work").exists(), "{args:?}: the run had started");
+        assert_eq!(
+            fs::read_to_string(dir.join("base.json")).unwrap(),
+            "{\"kept\": true}\n",
+            "{args:?}"
+        );
+        assert!(!dir.join("todo.rs").exists(), "{args:?}");
+    }
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// A run that fails writes no todo stubs and says why, on every output path: "no
+/// findings" would claim a result the run does not have.
+#[test]
+fn a_failed_run_skips_the_todo_stubs_and_says_why_on_every_output_path() {
+    for args in [
+        &[][..],
+        &["--format", "json"][..],
+        &["--format", "jsonl"][..],
+        &["--workspace"][..],
+        &["--workspace", "--format", "jsonl"][..],
+    ] {
+        // No manifest: the run fails before it has a report.
+        let dir = scratch("failed-todos");
+        let mut all = vec![".", "--quiet", "--emit-todos", "todo.rs"];
+        all.extend_from_slice(args);
+        let out = tmt_in(&dir, &all);
+        let stderr = text(&out.stderr);
+        assert_eq!(out.status.code(), Some(1), "{args:?}: stderr: {stderr}");
+        assert!(
+            stderr.contains("tmt: the run failed; skipped writing todo.rs"),
+            "{args:?}: stderr: {stderr}"
+        );
+        assert!(
+            !stderr.contains("no findings"),
+            "{args:?}: stderr: {stderr}"
+        );
+        assert!(!dir.join("todo.rs").exists(), "{args:?}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+}
+
+/// Only the members a workspace run analyses count: a baseline of a member left out of
+/// the `-p` list, or a top-level baseline that every selected member overrides, is not one the
+/// run uses.
+#[test]
+fn only_the_baselines_of_the_members_that_run_are_compared() {
+    let dir = scratch("overlap-members");
+    write(
+        &dir.join("Cargo.toml"),
+        "[workspace]\nmembers = [\"a\", \"b\", \"c\"]\nresolver = \"2\"\n",
+    );
+    for name in ["a", "b", "c"] {
+        package(&dir.join(name), name, "pub fn nothing() {}\n");
+    }
+    write(
+        &dir.join("tmt.toml"),
+        "baseline = \"top.json\"\n[package.a]\nbaseline = \"a.json\"\n[package.b]\nbaseline = \"b.json\"\n",
+    );
+    for (args, refused_by) in [
+        (&["-p", "a", "-p", "c", "--json-out", "b.json"][..], None),
+        (&["-p", "a", "-p", "b", "--json-out", "top.json"][..], None),
+        (
+            &["-p", "a", "-p", "b", "--json-out", "b.json"][..],
+            Some("the `baseline` of `[package.b]`"),
+        ),
+        (
+            &["-p", "a", "-p", "c", "--json-out", "top.json"][..],
+            Some("the `baseline` of the config file"),
+        ),
+        (
+            &["--workspace", "--json-out", "a.json"][..],
+            Some("the `baseline` of `[package.a]`"),
+        ),
+    ] {
+        let mut all = vec![".", "--quiet", "--work-dir", "work"];
+        all.extend_from_slice(args);
+        let out = tmt_in(&dir, &all);
+        let stderr = text(&out.stderr);
+        match refused_by {
+            Some(label) => {
+                assert_eq!(out.status.code(), Some(1), "{args:?}: stderr: {stderr}");
+                assert!(
+                    stderr.contains(&format!("--json-out and {label} name the same file")),
+                    "{args:?}: stderr: {stderr}"
+                );
+            }
+            None => assert!(
+                !stderr.contains("name the same file"),
+                "{args:?}: stderr: {stderr}"
+            ),
+        }
+        let _ = fs::remove_dir_all(dir.join("work"));
+    }
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// Updating a baseline in place (`--baseline X --write-baseline X`) is how a baseline is
+/// kept, and a baseline that tmt.toml names is taken from the config file's directory,
+/// not from where the command runs.
+#[test]
+fn a_baseline_is_updated_in_place_and_compared_where_the_config_puts_it() {
+    let dir = scratch("overlap-in-place");
+    package(&dir, "fits", WIDE_GAP);
+    let first = tmt_in(
+        &dir,
+        &[
+            ".",
+            "--quiet",
+            "--work-dir",
+            "work",
+            "--write-baseline",
+            "base.json",
+        ],
+    );
+    assert_eq!(first.status.code(), Some(2), "{}", text(&first.stderr));
+    let update = tmt_in(
+        &dir,
+        &[
+            ".",
+            "--quiet",
+            "--work-dir",
+            "work",
+            "--baseline",
+            "base.json",
+            "--write-baseline",
+            "base.json",
+        ],
+    );
+    assert_eq!(update.status.code(), Some(0), "{}", text(&update.stderr));
+    assert!(dir.join("base.json").is_file());
+
+    write(&dir.join("conf/tmt.toml"), "baseline = \"base.json\"\n");
+    let refused = tmt_in(
+        &dir,
+        &[
+            ".",
+            "--quiet",
+            "--work-dir",
+            "work",
+            "--config",
+            "conf/tmt.toml",
+            "--json-out",
+            "conf/base.json",
+        ],
+    );
+    let stderr = text(&refused.stderr);
+    assert_eq!(refused.status.code(), Some(1), "stderr: {stderr}");
+    assert!(
+        stderr.contains("--json-out and the `baseline` of the config file name the same file"),
+        "stderr: {stderr}"
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// A workspace run in which one member fails writes no stubs, not even those of the
+/// members that completed: the stub file is never overwritten, so a partial one would
+/// make the same command refuse to start once the failing member is fixed. The report
+/// still carries the completed member's findings.
+#[test]
+fn a_workspace_run_with_a_failed_member_writes_no_todo_stubs() {
+    let dir = scratch("failed-member-todos");
+    write(
+        &dir.join("Cargo.toml"),
+        "[workspace]\nmembers = [\"a\", \"b\"]\nresolver = \"2\"\n",
+    );
+    package(&dir.join("a"), "a", WIDE_GAP);
+    // The baseline tests of `b` fail, so `b` has no result.
+    package(
+        &dir.join("b"),
+        "b",
+        "pub fn one() -> u32 {\n    1\n}\n\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn broken() {\n        assert_eq!(super::one(), 2);\n    }\n}\n",
+    );
+    for format in ["json", "jsonl"] {
+        let out = tmt_in(
+            &dir,
+            &[
+                ".",
+                "--quiet",
+                "--workspace",
+                "--work-dir",
+                "work",
+                "--format",
+                format,
+                "--emit-todos",
+                "todo.rs",
+            ],
+        );
+        let (stdout, stderr) = (text(&out.stdout), text(&out.stderr));
+        assert_eq!(
+            out.status.code(),
+            Some(1),
+            "{format}: stdout: {stdout}\nstderr: {stderr}"
+        );
+        let documents: Vec<serde_json::Value> = match format {
+            "json" => vec![serde_json::from_str(&stdout).unwrap()],
+            _ => stdout
+                .lines()
+                .map(|line| serde_json::from_str(line).unwrap())
+                .collect(),
+        };
+        assert!(
+            documents
+                .iter()
+                .any(|document| has_findings_of(document, "a")),
+            "{format}: the completed member's findings are reported: {stdout}"
+        );
+        assert!(
+            stderr.contains("tmt: the run failed; skipped writing todo.rs"),
+            "{format}: stderr: {stderr}"
+        );
+        assert!(!dir.join("todo.rs").exists(), "{format}");
+        let _ = fs::remove_dir_all(dir.join("work"));
+    }
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// Whether `value` holds, at any depth, the report of `package` with a finding.
+fn has_findings_of(value: &serde_json::Value, package: &str) -> bool {
+    match value {
+        serde_json::Value::Object(map) => {
+            (map.get("package").and_then(|name| name.as_str()) == Some(package)
+                && map
+                    .get("findings")
+                    .and_then(|findings| findings.as_array())
+                    .is_some_and(|findings| !findings.is_empty()))
+                || map.values().any(|child| has_findings_of(child, package))
+        }
+        serde_json::Value::Array(items) => items.iter().any(|item| has_findings_of(item, package)),
+        _ => false,
+    }
+}

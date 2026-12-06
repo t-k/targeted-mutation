@@ -90,32 +90,8 @@ fn read_holder_pid(dir: &Path) -> Option<u32> {
     {
         use std::os::unix::fs::OpenOptionsExt;
         // O_NOFOLLOW rejects symlinks atomically; O_NONBLOCK prevents blocking on a FIFO.
-        #[cfg(any(
-            target_os = "macos",
-            target_os = "ios",
-            target_os = "freebsd",
-            target_os = "netbsd",
-            target_os = "openbsd",
-            target_os = "dragonfly"
-        ))]
-        const FLAGS: i32 = 0x0100 | 0x0004; // O_NOFOLLOW | O_NONBLOCK
-        #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "x86")))]
-        const FLAGS: i32 = 0o400000 | 0o4000; // O_NOFOLLOW | O_NONBLOCK
-        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-        const FLAGS: i32 = 0o100000 | 0o4000; // O_NOFOLLOW | O_NONBLOCK
-        #[cfg(not(any(
-            target_os = "macos",
-            target_os = "ios",
-            target_os = "freebsd",
-            target_os = "netbsd",
-            target_os = "openbsd",
-            target_os = "dragonfly",
-            all(
-                target_os = "linux",
-                any(target_arch = "x86_64", target_arch = "x86", target_arch = "aarch64")
-            )
-        )))]
-        const FLAGS: i32 = 0;
+        use crate::open_flags::{O_NOFOLLOW, O_NONBLOCK};
+        const FLAGS: i32 = O_NOFOLLOW | O_NONBLOCK;
         if FLAGS == 0 {
             return None;
         }

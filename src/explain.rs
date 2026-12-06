@@ -92,77 +92,7 @@ pub fn read_report_input(from: Option<&Path>) -> Result<String> {
         {
             use std::os::unix::fs::OpenOptionsExt as _;
 
-            #[cfg(any(
-                target_os = "macos",
-                target_os = "ios",
-                target_os = "freebsd",
-                target_os = "netbsd",
-                target_os = "openbsd",
-                target_os = "dragonfly"
-            ))]
-            const O_NONBLOCK: i32 = 0x0004;
-            #[cfg(any(
-                target_os = "macos",
-                target_os = "ios",
-                target_os = "freebsd",
-                target_os = "netbsd",
-                target_os = "openbsd",
-                target_os = "dragonfly"
-            ))]
-            const O_NOFOLLOW: i32 = 0x0100;
-
-            #[cfg(all(
-                target_os = "linux",
-                any(target_arch = "x86_64", target_arch = "x86", target_arch = "riscv64")
-            ))]
-            const O_NONBLOCK: i32 = 0o4000;
-            #[cfg(all(
-                target_os = "linux",
-                any(target_arch = "x86_64", target_arch = "x86", target_arch = "riscv64")
-            ))]
-            const O_NOFOLLOW: i32 = 0o400000;
-
-            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-            const O_NONBLOCK: i32 = 0o4000;
-            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-            const O_NOFOLLOW: i32 = 0o100000;
-
-            #[cfg(not(any(
-                target_os = "macos",
-                target_os = "ios",
-                target_os = "freebsd",
-                target_os = "netbsd",
-                target_os = "openbsd",
-                target_os = "dragonfly",
-                all(
-                    target_os = "linux",
-                    any(
-                        target_arch = "x86_64",
-                        target_arch = "x86",
-                        target_arch = "aarch64",
-                        target_arch = "riscv64"
-                    )
-                )
-            )))]
-            const O_NONBLOCK: i32 = 0;
-            #[cfg(not(any(
-                target_os = "macos",
-                target_os = "ios",
-                target_os = "freebsd",
-                target_os = "netbsd",
-                target_os = "openbsd",
-                target_os = "dragonfly",
-                all(
-                    target_os = "linux",
-                    any(
-                        target_arch = "x86_64",
-                        target_arch = "x86",
-                        target_arch = "aarch64",
-                        target_arch = "riscv64"
-                    )
-                )
-            )))]
-            const O_NOFOLLOW: i32 = 0;
+            use crate::open_flags::{O_NOFOLLOW, O_NONBLOCK};
 
             let flags = O_NONBLOCK | O_NOFOLLOW;
             if flags != 0 {

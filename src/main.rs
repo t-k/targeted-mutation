@@ -31,11 +31,16 @@ Examples:
   cargo tmt --source-only --shard 0/4     Run one shard in CI
 
 Exit codes:
-  0  No gaps found
-  1  Analysis or CLI error (invalid arguments or baseline tests failed)
-  2  Test gaps, unstable predictions, or audit discrepancies found
-  3  Incomplete evaluation (unconfirmed timeouts, no mutants executed, source-only timeout/unevaluated,
-     or a file changed since --since REV that was not evaluated)
+  0    No gaps found
+  1    Analysis or CLI error (invalid arguments or baseline tests failed)
+  2    Test gaps, unstable predictions, or audit discrepancies found
+  3    Incomplete evaluation (unconfirmed timeouts, no mutants executed, source-only timeout/unevaluated,
+       or a file changed since --since REV that was not evaluated)
+  129  Interrupted by SIGHUP (partial report)
+  130  Interrupted by SIGINT (partial report)
+  131  Interrupted by SIGQUIT (partial report)
+  143  Interrupted by SIGTERM (partial report)
+  Precedence: interrupted > 1 > 3 (incomplete) > 2 > 3 (no mutants) > 0
 
 Config file:
   Auto-discovered from the target directory upward to the nearest workspace root
@@ -928,7 +933,8 @@ fn parse_cli(given: impl IntoIterator<Item = std::ffi::OsString>) -> Result<Cli,
 }
 
 /// Exit codes: 0 no gaps, 1 analysis/CLI error, 2 gaps found, 3 incomplete evaluation,
-/// 130 SIGINT, 143 SIGTERM.
+/// 129 SIGHUP, 130 SIGINT, 131 SIGQUIT, 143 SIGTERM. An interruption comes before
+/// everything else, a failure to write the report included.
 fn exit_interrupted(checkpoint: bool) -> ExitCode {
     eprintln!(
         "tmt: interrupted ({})",
@@ -938,6 +944,111 @@ fn exit_interrupted(checkpoint: bool) -> ExitCode {
         eprintln!("tmt: rerun with the same --checkpoint and work dir to reuse completed outcomes");
     }
     ExitCode::from(targeted_mutation::interrupt::exit_code())
+}
+
+/// What became of a run once its report has been written, or could not be: the facts
+/// every output path (single package, workspace, JSONL) hands to [`finish_run`], so
+/// that the exit code, the resume hint and `--emit-todos` do not depend on the path.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Ending {
+    /// A signal stopped the run.
+    interrupted: bool,
+    /// The run, or a member of it, failed.
+    failed: bool,
+    /// The report could not be written to stdout or to `--json-out`.
+    write_failed: bool,
+    /// The exit code the reports give when none of the above applies.
+    code: u8,
+    /// A checkpoint was in use: the base settings', or any member's.
+    checkpoint: bool,
+}
+
+/// What becomes of `--emit-todos`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Todos {
+    NotRequested,
+    Write,
+    /// Not written, and said so: a stub file of part of the findings would also make
+    /// the same command refuse to start next time (the file is never overwritten).
+    SkipInterrupted,
+    SkipFailed,
+}
+
+/// How the process ends.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Exit {
+    /// The code of the signal (129, 130, 131 or 143), with the resume hint if a
+    /// checkpoint was in use.
+    Interrupted {
+        resume_hint: bool,
+    },
+    Code(u8),
+}
+
+/// The order of the README: interrupted > 1 (error, a report that could not be
+/// written included) > the code of the reports.
+fn decide(ending: Ending, emit_todos: bool) -> (Exit, Todos) {
+    let broken = ending.failed || ending.write_failed;
+    let exit = if ending.interrupted {
+        Exit::Interrupted {
+            resume_hint: ending.checkpoint,
+        }
+    } else if broken {
+        Exit::Code(1)
+    } else {
+        Exit::Code(ending.code)
+    };
+    let todos = if !emit_todos {
+        Todos::NotRequested
+    } else if ending.interrupted {
+        Todos::SkipInterrupted
+    } else if broken {
+        Todos::SkipFailed
+    } else {
+        Todos::Write
+    };
+    (exit, todos)
+}
+
+/// Ends the run: writes `--emit-todos` if it is to be written, says why if it is not,
+/// and gives the exit code.
+fn finish_run(
+    ending: Ending,
+    emit_todos: Option<&std::path::Path>,
+    reports: &[report::Report],
+) -> ExitCode {
+    // A signal that came while the report was being written still decides the end.
+    let ending = Ending {
+        interrupted: ending.interrupted || targeted_mutation::interrupt::is_interrupted(),
+        ..ending
+    };
+    let (exit, todos) = decide(ending, emit_todos.is_some());
+    let skipped = |why: &str| {
+        if let Some(path) = emit_todos {
+            eprintln!(
+                "tmt: {why}; skipped writing {}",
+                report::sanitize_inline(&path.display().to_string())
+            );
+        }
+    };
+    match todos {
+        Todos::NotRequested => {}
+        Todos::SkipInterrupted => skipped("the run was interrupted"),
+        Todos::SkipFailed => skipped("the run failed"),
+        Todos::Write => {
+            if let Err(err) = emit_todos_if_requested(emit_todos, reports) {
+                eprintln!(
+                    "tmt: error: {}",
+                    report::sanitize_terminal(&format!("{err:#}"))
+                );
+                return ExitCode::FAILURE;
+            }
+        }
+    }
+    match exit {
+        Exit::Interrupted { resume_hint } => exit_interrupted(resume_hint),
+        Exit::Code(code) => ExitCode::from(code),
+    }
 }
 
 fn emit_todos_if_requested(
@@ -1021,10 +1132,23 @@ fn main() -> ExitCode {
     let workspace = match loaded.as_ref().filter(|cfg| !cfg.file.package.is_empty()) {
         Some(_) => match config::workspace_packages(&target_dir) {
             Ok(workspace) => workspace,
-            Err(_) => return exit_interrupted(false),
+            Err(_) => {
+                return finish_run(
+                    Ending {
+                        interrupted: true,
+                        failed: false,
+                        write_failed: false,
+                        code: 1,
+                        checkpoint: false,
+                    },
+                    cli.emit_todos.as_deref(),
+                    &[],
+                );
+            }
         },
         None => None,
     };
+    let member_names = workspace.as_ref().map(|workspace| workspace.names.clone());
     if let Some(cfg) = loaded.as_ref()
         && let Some(workspace) = workspace
     {
@@ -1109,7 +1233,39 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let checkpoint_used = std::cell::Cell::new(options.checkpoint);
+    // The members a workspace run analyses, where that is known without running it.
+    let selected_members = if !is_workspace {
+        None
+    } else if cli.package.is_empty() {
+        member_names
+    } else {
+        Some(
+            cli.package
+                .iter()
+                .map(|spec| {
+                    spec.split_once('@')
+                        .map_or(spec.as_str(), |(name, _)| name)
+                        .to_owned()
+                })
+                .collect(),
+        )
+    };
+    if let Err(err) = check_run_files(
+        &cli,
+        &options,
+        is_workspace.then_some(loaded.as_ref()).flatten(),
+        selected_members.as_deref(),
+        &cli_settings,
+    ) {
+        eprintln!(
+            "tmt: error: {}",
+            report::sanitize_terminal(&format!("{err:#}"))
+        );
+        return ExitCode::FAILURE;
+    }
+    // In a workspace each member's own settings decide (see `per_package`, which the
+    // driver calls for every member before it starts any).
+    let checkpoint_used = std::cell::Cell::new(!is_workspace && options.checkpoint);
     let member_ignore_likely_eq =
         std::cell::RefCell::new(std::collections::BTreeMap::<String, bool>::new());
     let per_package = |name: &str, _base: &driver::Options| -> Result<driver::Options> {
@@ -1133,6 +1289,7 @@ fn main() -> ExitCode {
             cli.json_out.as_deref(),
             default_ignore_likely_equivalent,
             &member_ignore_likely_eq,
+            &checkpoint_used,
             per_package,
         );
     }
@@ -1143,46 +1300,69 @@ fn main() -> ExitCode {
                 if targeted_mutation::interrupt::is_interrupted()
                     || targeted_mutation::interrupt::is_interrupted_err(&err) =>
             {
-                let _ = show_workspace(
+                let shown = show_workspace(
                     vec![],
                     output_format,
                     show_unreached,
                     true,
-                    None,
                     cli.json_out.as_deref(),
                     default_ignore_likely_equivalent,
                     &member_ignore_likely_eq.borrow(),
                 );
-                return exit_interrupted(checkpoint_used.get());
+                return finish_run(
+                    Ending {
+                        interrupted: true,
+                        failed: false,
+                        write_failed: shown.write_failed,
+                        code: shown.code,
+                        checkpoint: checkpoint_used.get(),
+                    },
+                    cli.emit_todos.as_deref(),
+                    &[],
+                );
             }
             Err(err) => {
                 eprintln!(
                     "tmt: error: {}",
                     report::sanitize_terminal(&format!("{err:#}"))
                 );
-                return ExitCode::FAILURE;
+                return finish_run(
+                    Ending {
+                        interrupted: false,
+                        failed: true,
+                        write_failed: false,
+                        code: 1,
+                        checkpoint: checkpoint_used.get(),
+                    },
+                    cli.emit_todos.as_deref(),
+                    &[],
+                );
             }
         };
         let interrupted = targeted_mutation::interrupt::is_interrupted()
             || members
                 .iter()
                 .any(|(_, res)| res.as_ref().is_ok_and(|r| r.interrupted));
-        let code = show_workspace(
+        let shown = show_workspace(
             members,
             output_format,
             show_unreached,
             interrupted,
-            (!interrupted)
-                .then_some(cli.emit_todos.as_deref())
-                .flatten(),
             cli.json_out.as_deref(),
             default_ignore_likely_equivalent,
             &member_ignore_likely_eq.borrow(),
         );
-        if interrupted {
-            return exit_interrupted(checkpoint_used.get());
-        }
-        return code;
+        return finish_run(
+            Ending {
+                interrupted,
+                failed: shown.failed,
+                write_failed: shown.write_failed,
+                code: shown.code,
+                checkpoint: checkpoint_used.get(),
+            },
+            cli.emit_todos.as_deref(),
+            &shown.reports,
+        );
     }
     match driver::run(&options) {
         Ok(mut result) => {
@@ -1211,30 +1391,34 @@ fn main() -> ExitCode {
                     report::sanitize_terminal(&format!("{err:#}"))
                 );
             }
-            if shown.is_err() || json_written.is_err() {
-                return ExitCode::FAILURE;
-            }
-            if result.interrupted || targeted_mutation::interrupt::is_interrupted() {
-                exit_interrupted(options.checkpoint)
-            } else {
-                if let Err(err) = emit_todos_if_requested(
-                    cli.emit_todos.as_deref(),
-                    std::slice::from_ref(&result),
-                ) {
-                    eprintln!(
-                        "tmt: error: {}",
-                        report::sanitize_terminal(&format!("{err:#}"))
-                    );
-                    return ExitCode::FAILURE;
-                }
-                ExitCode::from(exit_code)
-            }
+            finish_run(
+                Ending {
+                    interrupted: result.interrupted
+                        || targeted_mutation::interrupt::is_interrupted(),
+                    failed: false,
+                    write_failed: shown.is_err() || json_written.is_err(),
+                    code: exit_code,
+                    checkpoint: checkpoint_used.get(),
+                },
+                cli.emit_todos.as_deref(),
+                std::slice::from_ref(&result),
+            )
         }
         Err(err)
             if targeted_mutation::interrupt::is_interrupted()
                 || targeted_mutation::interrupt::is_interrupted_err(&err) =>
         {
-            exit_interrupted(options.checkpoint)
+            finish_run(
+                Ending {
+                    interrupted: true,
+                    failed: false,
+                    write_failed: false,
+                    code: 1,
+                    checkpoint: checkpoint_used.get(),
+                },
+                cli.emit_todos.as_deref(),
+                &[],
+            )
         }
         Err(err) => {
             if let Some(baseline_err) = err.downcast_ref::<driver::BaselineError>() {
@@ -1270,7 +1454,17 @@ fn main() -> ExitCode {
                 "tmt: error: {}",
                 report::sanitize_terminal(&format!("{err:#}"))
             );
-            ExitCode::FAILURE
+            finish_run(
+                Ending {
+                    interrupted: false,
+                    failed: true,
+                    write_failed: false,
+                    code: 1,
+                    checkpoint: checkpoint_used.get(),
+                },
+                cli.emit_todos.as_deref(),
+                &[],
+            )
         }
     }
 }
@@ -1376,6 +1570,165 @@ fn check_destinations(
         check_destination("--json-out", path, cwd, true)?;
     }
     Ok(())
+}
+
+/// The files this run reads and writes at its end, as they are in effect (a baseline
+/// from `tmt.toml` included, and in a workspace each member's), checked for two that
+/// are one file: see [`check_overlapping_files`].
+fn check_run_files(
+    cli: &Cli,
+    options: &driver::Options,
+    workspace_config: Option<&config::LoadedConfig>,
+    selected_members: Option<&[String]>,
+    cli_settings: &config::Settings,
+) -> Result<()> {
+    let mut files = vec![];
+    let mut named = |role, label: String, path: Option<&std::path::Path>| {
+        if let Some(path) = path {
+            files.push((role, label, path.to_path_buf()));
+        }
+    };
+    named(
+        FileRole::JsonOut,
+        "--json-out".into(),
+        cli.json_out.as_deref(),
+    );
+    named(
+        FileRole::EmitTodos,
+        "--emit-todos".into(),
+        cli.emit_todos.as_deref(),
+    );
+    named(
+        FileRole::WriteBaseline,
+        "--write-baseline".into(),
+        cli.write_baseline.as_deref(),
+    );
+    let configured = if cli.baseline.is_some() {
+        "--baseline".to_owned()
+    } else {
+        "the `baseline` of the config file".to_owned()
+    };
+    match workspace_config {
+        // A workspace run whose members may have baselines of their own: the baseline
+        // each member that runs uses. Where the members are not known, every section's
+        // and the top-level one, which is the safe side.
+        Some(loaded) if cli.baseline.is_none() && !cli.list => {
+            let section = |name: &str| format!("the `baseline` of `[package.{name}]`");
+            match selected_members {
+                Some(members) => {
+                    for name in members {
+                        // A section that does not resolve stops the run later, with its
+                        // own error.
+                        if let Ok(member) = resolve_settings(Some(loaded), Some(name), cli_settings)
+                        {
+                            let label = if loaded.file.package.contains_key(name) {
+                                section(name)
+                            } else {
+                                configured.clone()
+                            };
+                            named(FileRole::Baseline, label, member.baseline.as_deref());
+                        }
+                    }
+                }
+                None => {
+                    named(FileRole::Baseline, configured, options.baseline.as_deref());
+                    for name in loaded.file.package.keys() {
+                        if let Ok(member) = resolve_settings(Some(loaded), Some(name), cli_settings)
+                        {
+                            named(
+                                FileRole::Baseline,
+                                section(name),
+                                member.baseline.as_deref(),
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        _ => named(FileRole::Baseline, configured, options.baseline.as_deref()),
+    }
+    let files: Vec<NamedFile<'_>> = files
+        .iter()
+        .map(|(role, label, path)| NamedFile {
+            role: *role,
+            label: report::sanitize_inline(label),
+            path,
+        })
+        .collect();
+    check_overlapping_files(&files, std::path::Path::new(""))
+}
+
+/// What a file named on the command line or in `tmt.toml` is for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FileRole {
+    JsonOut,
+    EmitTodos,
+    WriteBaseline,
+    Baseline,
+}
+
+/// A file a run reads or writes, with the flag or setting that names it (for messages).
+struct NamedFile<'a> {
+    role: FileRole,
+    label: String,
+    path: &'a std::path::Path,
+}
+
+/// Refuses two of `files` that are one file, before the run starts: the report written
+/// over the baseline, or the todo stubs over the report, would be found only at the
+/// end, and the baseline would be lost. A baseline may be the `--write-baseline` file
+/// (that is how a baseline is updated), and members may share one baseline.
+fn check_overlapping_files(files: &[NamedFile<'_>], cwd: &std::path::Path) -> Result<()> {
+    let may_share = |a: FileRole, b: FileRole| {
+        matches!(
+            (a, b),
+            (
+                FileRole::Baseline,
+                FileRole::Baseline | FileRole::WriteBaseline
+            ) | (FileRole::WriteBaseline, FileRole::Baseline)
+        )
+    };
+    let identities: Vec<_> = files
+        .iter()
+        .map(|file| destination_identity(file.path, cwd))
+        .collect();
+    let inodes: Vec<_> = files
+        .iter()
+        .map(|file| existing_file_identity(&cwd.join(file.path)))
+        .collect();
+    for (i, first) in files.iter().enumerate() {
+        for (j, second) in files.iter().enumerate().skip(i + 1) {
+            let same =
+                identities[i] == identities[j] || inodes[i].is_some() && inodes[i] == inodes[j];
+            if same && !may_share(first.role, second.role) {
+                bail!(
+                    "{} and {} name the same file {}",
+                    first.label,
+                    second.label,
+                    report::code_span(&first.path.display().to_string())
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The file an existing path is, whatever it is called: two hard links to one file, or
+/// a symlink and its target, are one file. `None` where nothing is there yet (or the
+/// system does not tell).
+fn existing_file_identity(path: &std::path::Path) -> Option<(u64, u64)> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        std::fs::metadata(path)
+            .ok()
+            .map(|meta| (meta.dev(), meta.ino()))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        None
+    }
 }
 
 /// What a destination path names, for telling whether two of them are one file: its
@@ -1491,61 +1844,9 @@ fn try_directory(
     })
 }
 
-/// `O_NOFOLLOW` where its value is known: opening a symlink then fails, in the same
-/// call that creates or truncates the file.
-#[cfg(any(
-    target_os = "macos",
-    target_os = "ios",
-    target_os = "freebsd",
-    target_os = "netbsd",
-    target_os = "openbsd",
-    target_os = "dragonfly"
-))]
-const O_NOFOLLOW: i32 = 0x0100;
-#[cfg(all(
-    target_os = "linux",
-    any(
-        target_arch = "x86_64",
-        target_arch = "x86",
-        target_arch = "riscv64",
-        target_arch = "loongarch64",
-        target_arch = "s390x"
-    )
-))]
-const O_NOFOLLOW: i32 = 0o400000;
-#[cfg(all(
-    target_os = "linux",
-    any(
-        target_arch = "aarch64",
-        target_arch = "arm",
-        target_arch = "powerpc64"
-    )
-))]
-const O_NOFOLLOW: i32 = 0o100000;
-// The negation of the three predicates above, arch for arch: a target named in one of
-// them and missing here would define the constant twice and not compile.
-#[cfg(not(any(
-    target_os = "macos",
-    target_os = "ios",
-    target_os = "freebsd",
-    target_os = "netbsd",
-    target_os = "openbsd",
-    target_os = "dragonfly",
-    all(
-        target_os = "linux",
-        any(
-            target_arch = "x86_64",
-            target_arch = "x86",
-            target_arch = "riscv64",
-            target_arch = "loongarch64",
-            target_arch = "s390x",
-            target_arch = "aarch64",
-            target_arch = "arm",
-            target_arch = "powerpc64"
-        )
-    )
-)))]
-const O_NOFOLLOW: i32 = 0;
+/// `O_NOFOLLOW` where its value is known (`0` elsewhere): opening a symlink then fails,
+/// in the same call that creates or truncates the file.
+use targeted_mutation::open_flags::O_NOFOLLOW;
 
 fn write_json_out(path: &std::path::Path, value: &serde_json::Value) -> Result<()> {
     use anyhow::Context as _;
@@ -1654,11 +1955,13 @@ fn stream_reports(
     json_out: Option<&std::path::Path>,
     default_ignore_likely_equivalent: bool,
     member_ignore_likely_eq: &std::cell::RefCell<std::collections::BTreeMap<String, bool>>,
+    checkpoint_used: &std::cell::Cell<bool>,
     options_for_package: impl FnMut(&str, &driver::Options) -> Result<driver::Options>,
 ) -> ExitCode {
     use std::io::Write as _;
     let mut stdout = std::io::stdout().lock();
     let mut status = (0, 0);
+    let mut member_failed = false;
     let mut collected = Vec::new();
     let mut collected_errors = Vec::new();
     let mut any_interrupted = false;
@@ -1694,6 +1997,7 @@ fn stream_reports(
                 {
                     return Err(targeted_mutation::interrupt::Interrupted.into());
                 }
+                member_failed = true;
                 // The record on stdout is for the program that reads it; with stdout
                 // redirected, a person looking at the job log has only stderr.
                 let message = report::sanitize_terminal(&format!("{err:#}"));
@@ -1746,9 +2050,10 @@ fn stream_reports(
             .as_ref()
             .err()
             .is_some_and(targeted_mutation::interrupt::is_interrupted_err);
-    let write_json = |is_interrupted: bool| -> std::result::Result<(), ExitCode> {
+    // Whether `--json-out` was written (or not asked for).
+    let write_json = |is_interrupted: bool| -> bool {
         let Some(json_path) = json_out else {
-            return Ok(());
+            return true;
         };
         let value = if workspace {
             workspace_json(&collected, &collected_errors, is_interrupted)
@@ -1771,35 +2076,38 @@ fn stream_reports(
                 "tmt: error: {}",
                 report::sanitize_terminal(&format!("{err:#}"))
             );
-            return Err(ExitCode::FAILURE);
+            return false;
         }
-        Ok(())
+        true
     };
-    if interrupted {
-        let _ = write_json(true);
-        return exit_interrupted(options.checkpoint);
-    }
-    if let Err(err) = result {
-        if !collected.is_empty() || !collected_errors.is_empty() {
-            let _ = write_json(false);
-        }
+    let json_written = if interrupted {
+        write_json(true)
+    } else if result.is_err() && collected.is_empty() && collected_errors.is_empty() {
+        true
+    } else {
+        write_json(false)
+    };
+    // The stop that an interruption makes is not an error; a record that could not be
+    // written is, interrupted or not, as on the other paths.
+    if let Err(err) = &result
+        && !targeted_mutation::interrupt::is_interrupted_err(err)
+    {
         eprintln!(
             "tmt: error: {}",
             report::sanitize_terminal(&format!("{err:#}"))
         );
-        return ExitCode::FAILURE;
     }
-    if let Err(code) = write_json(false) {
-        return code;
-    }
-    if let Err(err) = emit_todos_if_requested(emit_todos, &collected) {
-        eprintln!(
-            "tmt: error: {}",
-            report::sanitize_terminal(&format!("{err:#}"))
-        );
-        return ExitCode::FAILURE;
-    }
-    ExitCode::from(status.1)
+    finish_run(
+        Ending {
+            interrupted,
+            failed: member_failed || result.is_err(),
+            write_failed: !json_written,
+            code: status.1,
+            checkpoint: checkpoint_used.get(),
+        },
+        emit_todos,
+        &collected,
+    )
 }
 
 fn workspace_json(
@@ -1824,11 +2132,10 @@ fn show_workspace(
     format: OutputFormat,
     show_unreached: bool,
     interrupted: bool,
-    emit_todos: Option<&std::path::Path>,
     json_out: Option<&std::path::Path>,
     default_ignore_likely_equivalent: bool,
     member_ignore_likely_eq: &std::collections::BTreeMap<String, bool>,
-) -> ExitCode {
+) -> WorkspaceShown {
     use std::io::Write as _;
 
     let mut reports = vec![];
@@ -1941,16 +2248,6 @@ fn show_workspace(
             report::sanitize_terminal(&format!("{err:#}"))
         );
     }
-    if write_res.is_err() || json_written.is_err() {
-        return ExitCode::FAILURE;
-    }
-    if !interrupted && let Err(err) = emit_todos_if_requested(emit_todos, &reports) {
-        eprintln!(
-            "tmt: error: {}",
-            report::sanitize_terminal(&format!("{err:#}"))
-        );
-        return ExitCode::FAILURE;
-    }
     let exit_for = |report: &report::Report| {
         let ignore_le = member_ignore_likely_eq
             .get(&report.package)
@@ -1958,7 +2255,22 @@ fn show_workspace(
             .unwrap_or(default_ignore_likely_equivalent);
         report_exit(report, ignore_le)
     };
-    ExitCode::from(workspace_exit(has_errors, &reports, exit_for))
+    let code = workspace_exit(has_errors, &reports, exit_for);
+    WorkspaceShown {
+        write_failed: write_res.is_err() || json_written.is_err(),
+        failed: has_errors,
+        code,
+        reports,
+    }
+}
+
+/// What [`show_workspace`] did, for [`finish_run`].
+struct WorkspaceShown {
+    reports: Vec<report::Report>,
+    /// A member failed.
+    failed: bool,
+    write_failed: bool,
+    code: u8,
 }
 
 /// The exit code of a workspace run from its members' reports: a member that failed
@@ -2018,6 +2330,44 @@ mod tests {
             .into_iter()
             .map(|arg| arg.into_string().unwrap())
             .collect()
+    }
+
+    /// Every exit code of the README's table is in `--help`, with the order in which
+    /// they apply.
+    #[test]
+    fn help_lists_every_exit_code_of_the_readme() {
+        let readme = include_str!("../README.md");
+        let table = readme
+            .split("### Exit codes")
+            .nth(1)
+            .and_then(|rest| rest.split("\n\n").nth(1))
+            .expect("the README's exit code table");
+        let codes: Vec<&str> = table
+            .lines()
+            .filter_map(|line| line.strip_prefix("| **"))
+            .flat_map(|cell| cell.split("**").next().unwrap().split(" / "))
+            .map(|code| code.trim_matches('`'))
+            .collect();
+        assert!(codes.contains(&"130"), "{codes:?}");
+        let help = Cli::command().render_long_help().to_string();
+        let section = help
+            .split("Exit codes:")
+            .nth(1)
+            .and_then(|rest| rest.split("\n\n").next())
+            .expect("an exit code section in --help");
+        for code in codes {
+            assert!(
+                section
+                    .lines()
+                    .any(|line| line.split_whitespace().next() == Some(code)),
+                "exit code {code} is not in --help:\n{section}"
+            );
+        }
+        assert!(
+            section
+                .contains("Precedence: interrupted > 1 > 3 (incomplete) > 2 > 3 (no mutants) > 0"),
+            "{section}"
+        );
     }
 
     #[test]
@@ -2688,6 +3038,247 @@ mod tests {
             }
         }
         assert_eq!(rows, 51);
+    }
+
+    /// formal/pict/cli-finish.pict, with its seed rows: the decision every output path
+    /// hands its `Ending` to. The exit code follows the README's order (interrupted > 1 >
+    /// the reports' code), the resume hint follows the checkpoint that was in use, and
+    /// `--emit-todos` is written only by a run that completed. The `path` column does not
+    /// reach `decide`, which takes no path: how each path fills its `Ending` is checked
+    /// through the binary instead (`report_outputs` and `interrupt_and_baseline_timeout`,
+    /// for the failed run, the failed member, EPIPE under a signal and the member
+    /// checkpoint).
+    #[test]
+    fn cli_finish_pict_table() {
+        let table = include_str!("../tests/data/cli-finish.pict.tsv");
+        let mut lines = table.lines();
+        assert_eq!(
+            lines.next(),
+            Some("path\tinterrupted\twrite_failure\trun_failure\temit_todos\tcheckpoint\tgate")
+        );
+        let mut rows = 0;
+        for line in lines.filter(|line| !line.trim().is_empty()) {
+            rows += 1;
+            let cols: Vec<&str> = line.split('\t').collect();
+            let [
+                path,
+                interrupted,
+                write_failure,
+                run_failure,
+                emit_todos,
+                checkpoint,
+                gate,
+            ] = cols[..]
+            else {
+                panic!("row: {line}");
+            };
+            assert!(["single", "workspace", "jsonl"].contains(&path), "{line}");
+            let interrupted = interrupted == "yes";
+            let ending = Ending {
+                interrupted,
+                failed: run_failure != "none",
+                write_failed: write_failure != "none",
+                code: gate.parse().unwrap(),
+                checkpoint: checkpoint != "off",
+            };
+            let emit_todos = emit_todos == "set";
+            let (exit, todos) = decide(ending, emit_todos);
+            let broken = run_failure != "none" || write_failure != "none";
+            let expected_exit = if interrupted {
+                Exit::Interrupted {
+                    resume_hint: checkpoint != "off",
+                }
+            } else if broken {
+                Exit::Code(1)
+            } else {
+                Exit::Code(ending.code)
+            };
+            let expected_todos = match (emit_todos, interrupted, broken) {
+                (false, _, _) => Todos::NotRequested,
+                (true, true, _) => Todos::SkipInterrupted,
+                (true, false, true) => Todos::SkipFailed,
+                (true, false, false) => Todos::Write,
+            };
+            assert_eq!((exit, todos), (expected_exit, expected_todos), "{line}");
+        }
+        assert!(rows >= 27, "only {rows} rows");
+    }
+
+    /// Two hard links to one file are one file, whatever their names.
+    #[cfg(unix)]
+    #[test]
+    fn a_hard_link_to_the_baseline_is_the_baseline() {
+        let dir = std::env::temp_dir().join(format!("tmt-overlap-link-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("base.json"), "{}").unwrap();
+        std::fs::hard_link(dir.join("base.json"), dir.join("report.json")).unwrap();
+        let named = |role, label: &str, path: &'static str| NamedFile {
+            role,
+            label: label.to_owned(),
+            path: std::path::Path::new(path),
+        };
+        let refused = check_overlapping_files(
+            &[
+                named(FileRole::JsonOut, "--json-out", "report.json"),
+                named(FileRole::Baseline, "--baseline", "base.json"),
+            ],
+            &dir,
+        );
+        assert!(refused.is_err(), "{refused:?}");
+        std::fs::write(dir.join("other.json"), "{}").unwrap();
+        assert!(
+            check_overlapping_files(
+                &[
+                    named(FileRole::JsonOut, "--json-out", "other.json"),
+                    named(FileRole::Baseline, "--baseline", "base.json"),
+                ],
+                &dir,
+            )
+            .is_ok()
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// formal/pict/output-overlap.pict, with its seed rows: two files a run uses at its
+    /// end, by role, how their paths relate and where a baseline comes from.
+    #[test]
+    fn output_overlap_pict_table() {
+        use std::fs;
+        let table = include_str!("../tests/data/output-overlap.pict.tsv");
+        let mut lines = table.lines();
+        assert_eq!(
+            lines.next(),
+            Some("first\tsecond\trelation\tbaseline_source")
+        );
+        let base = std::env::temp_dir().join(format!("tmt-overlap-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let role = |name: &str| match name {
+            "json_out" => FileRole::JsonOut,
+            "emit_todos" => FileRole::EmitTodos,
+            "write_baseline" => FileRole::WriteBaseline,
+            "baseline" => FileRole::Baseline,
+            other => panic!("role {other}"),
+        };
+        let mut rows = 0;
+        for (idx, line) in lines.filter(|line| !line.trim().is_empty()).enumerate() {
+            rows += 1;
+            let cols: Vec<&str> = line.split('\t').collect();
+            let [first, second, relation, source] = cols[..] else {
+                panic!("row: {line}");
+            };
+            let cwd = base.join(format!("row-{idx}"));
+            fs::create_dir_all(cwd.join("shared")).unwrap();
+            let first_path = PathBuf::from("shared/out.file");
+            let second_path = match relation {
+                "same_spelling" => first_path.clone(),
+                "through_dot_dot" => PathBuf::from("shared/../shared/out.file"),
+                "through_symlinked_dir" => {
+                    #[cfg(unix)]
+                    std::os::unix::fs::symlink("shared", cwd.join("link")).unwrap();
+                    #[cfg(not(unix))]
+                    continue;
+                    #[allow(unreachable_code)]
+                    PathBuf::from("link/out.file")
+                }
+                "different_file" => PathBuf::from("shared/other.file"),
+                other => panic!("relation {other}"),
+            };
+            // A baseline from tmt.toml arrives absolute (resolved against the file's
+            // directory); one from the command line as given. Of two baselines, the
+            // first is the top-level one and the second a member's.
+            let both_baselines = first == "baseline" && second == "baseline";
+            let spell = |role_name: &str, path: PathBuf, is_second: bool| -> (String, PathBuf) {
+                if role_name != "baseline" {
+                    return (format!("--{}", role_name.replace('_', "-")), path);
+                }
+                let source = if both_baselines {
+                    if is_second {
+                        "config_package"
+                    } else {
+                        "config_top"
+                    }
+                } else {
+                    source
+                };
+                match source {
+                    "cli" => ("--baseline".to_owned(), path),
+                    "config_top" => ("`baseline` in tmt.toml".to_owned(), cwd.join(path)),
+                    "config_package" => (
+                        "`baseline` of `[package.member]` in tmt.toml".to_owned(),
+                        cwd.join(path),
+                    ),
+                    other => panic!("source {other}"),
+                }
+            };
+            let (first_label, first_full) = spell(first, first_path, false);
+            let (second_label, second_full) = spell(second, second_path, true);
+            let files = [
+                NamedFile {
+                    role: role(first),
+                    label: first_label.clone(),
+                    path: &first_full,
+                },
+                NamedFile {
+                    role: role(second),
+                    label: second_label.clone(),
+                    path: &second_full,
+                },
+            ];
+            let one_file = relation != "different_file";
+            let pair = [role(first), role(second)];
+            let allowed = pair.contains(&FileRole::Baseline)
+                && pair
+                    .iter()
+                    .all(|r| matches!(r, FileRole::Baseline | FileRole::WriteBaseline));
+            let verdict = check_overlapping_files(&files, &cwd);
+            if one_file && !allowed {
+                let message = format!("{:#}", verdict.expect_err(line));
+                assert!(
+                    message.contains(&first_label) && message.contains(&second_label),
+                    "row {idx} ({line}): {message}"
+                );
+            } else {
+                assert!(verdict.is_ok(), "row {idx} ({line}): {verdict:?}");
+            }
+        }
+        assert!(rows >= 8, "only {rows} rows");
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    /// The order does not matter, and a file that is in the list three times is
+    /// refused for the pair that cannot share it.
+    #[test]
+    fn overlapping_files_are_found_among_more_than_two() {
+        let cwd = std::env::temp_dir();
+        let base = std::path::Path::new("tmt-overlap-many.json");
+        let other = std::path::Path::new("tmt-overlap-other.json");
+        let named = |role, label: &str, path| NamedFile {
+            role,
+            label: label.to_owned(),
+            path,
+        };
+        assert!(
+            check_overlapping_files(
+                &[
+                    named(FileRole::Baseline, "--baseline", base),
+                    named(FileRole::WriteBaseline, "--write-baseline", base),
+                    named(FileRole::JsonOut, "--json-out", other),
+                ],
+                &cwd
+            )
+            .is_ok()
+        );
+        let refused = check_overlapping_files(
+            &[
+                named(FileRole::Baseline, "--baseline", base),
+                named(FileRole::WriteBaseline, "--write-baseline", base),
+                named(FileRole::JsonOut, "--json-out", base),
+            ],
+            &cwd,
+        )
+        .unwrap_err();
+        assert!(format!("{refused:#}").contains("--json-out"), "{refused:#}");
     }
 
     #[test]

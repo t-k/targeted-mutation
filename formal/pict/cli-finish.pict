@@ -1,0 +1,15 @@
+# How a run ends, after its report has been written or not: which of the three output
+# paths, whether a signal stopped it, whether writing the report failed, whether the
+# run or a member failed, whether --emit-todos was given, where a checkpoint was turned
+# on, and the code the reports give. Replayed by `cli_finish_pict_table` in
+# src/main.rs; the exit code, the resume hint and what becomes of --emit-todos must not
+# depend on the path.
+path: single, workspace, jsonl
+interrupted: no, yes
+write_failure: none, stdout, json_out
+run_failure: none, whole_run, member
+emit_todos: unset, set
+checkpoint: off, base, member_only
+gate: 0, 2, 3
+
+IF [path] = "single" THEN [run_failure] <> "member" AND [checkpoint] <> "member_only";
