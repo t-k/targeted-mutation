@@ -3055,10 +3055,14 @@ mod tests {
         assert_eq!(rows, 51);
     }
 
-    /// formal/pict/cli-finish.pict, with its seed rows: whatever the output path, the
-    /// exit code follows the README's order (interrupted > 1 > the reports' code), the
-    /// resume hint follows the checkpoint that was in use, and `--emit-todos` is
-    /// written only by a run that completed.
+    /// formal/pict/cli-finish.pict, with its seed rows: the decision every output path
+    /// hands its `Ending` to. The exit code follows the README's order (interrupted > 1 >
+    /// the reports' code), the resume hint follows the checkpoint that was in use, and
+    /// `--emit-todos` is written only by a run that completed. The `path` column does not
+    /// reach `decide`, which takes no path: how each path fills its `Ending` is checked
+    /// through the binary instead (`report_outputs` and `interrupt_and_baseline_timeout`,
+    /// for the failed run, the failed member, EPIPE under a signal and the member
+    /// checkpoint).
     #[test]
     fn cli_finish_pict_table() {
         let table = include_str!("../tests/data/cli-finish.pict.tsv");

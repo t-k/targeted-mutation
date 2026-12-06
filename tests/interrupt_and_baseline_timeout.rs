@@ -845,20 +845,46 @@ fn an_interrupted_run_whose_report_cannot_be_written_still_exits_with_the_signal
     }
 }
 
-/// A JSONL workspace run in which only a member's `[package.<name>]` section turns the
-/// checkpoint on tells how to resume it, as the other output paths do.
+/// A workspace run, with the text report or JSONL, tells how to resume exactly when a
+/// member's settings turn the checkpoint on: only a `[package.<name>]` section turning
+/// it on gives the hint, and a top-level `checkpoint = true` that the member turns off
+/// gives none.
 #[cfg(unix)]
 #[test]
-fn a_jsonl_workspace_run_with_a_member_checkpoint_gives_the_resume_hint() {
-    let (code, stderr) = sigterm_ending(
-        "jsonl-member-checkpoint",
-        &["--workspace", "--format", "jsonl"],
-        Some("[package.jsonl-member-checkpoint]\ncheckpoint = true\n"),
-        false,
-    );
-    assert_eq!(code, Some(143), "stderr: {stderr}");
-    assert!(
-        stderr.contains("rerun with the same --checkpoint"),
-        "stderr: {stderr}"
-    );
+fn a_workspace_run_gives_the_resume_hint_when_a_member_checkpoint_is_in_use() {
+    for (name, format, config, hint) in [
+        (
+            "ws-text-member-checkpoint",
+            "text",
+            "[package.ws-text-member-checkpoint]\ncheckpoint = true\n",
+            true,
+        ),
+        (
+            "jsonl-member-checkpoint",
+            "jsonl",
+            "[package.jsonl-member-checkpoint]\ncheckpoint = true\n",
+            true,
+        ),
+        (
+            "ws-text-member-no-checkpoint",
+            "text",
+            "checkpoint = true\n[package.ws-text-member-no-checkpoint]\ncheckpoint = false\n",
+            false,
+        ),
+        (
+            "jsonl-member-no-checkpoint",
+            "jsonl",
+            "checkpoint = true\n[package.jsonl-member-no-checkpoint]\ncheckpoint = false\n",
+            false,
+        ),
+    ] {
+        let (code, stderr) =
+            sigterm_ending(name, &["--workspace", "--format", format], Some(config), false);
+        assert_eq!(code, Some(143), "{name}: stderr: {stderr}");
+        assert_eq!(
+            stderr.contains("rerun with the same --checkpoint"),
+            hint,
+            "{name}: stderr: {stderr}"
+        );
+    }
 }
