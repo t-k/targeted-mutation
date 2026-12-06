@@ -4848,6 +4848,67 @@ fn assignments_that_initialise_a_deferred_let_are_not_deleted() {
     );
 }
 
+/// A variable that was read has its value, whichever branch gave it: an assignment after
+/// that (or one that reads the variable itself) is one like any other, and can be deleted.
+#[test]
+fn an_assignment_to_a_deferred_let_that_was_read_can_be_deleted() {
+    let src = r#"
+        fn pick(fast: bool, x: u32, out: &mut u32) -> u32 {
+            let mut value;
+            if fast {
+                value = 1;
+            } else {
+                value = 2;
+            }
+            value = x + value;
+            let mut other;
+            if fast {
+                other = 1;
+            } else {
+                other = 2;
+            }
+            *out = other;
+            other = 7;
+            let mut unread;
+            if fast {
+                unread = 1;
+            } else {
+                unread = 2;
+            }
+            unread = 9;
+            let mut inner;
+            if fast {
+                inner = 1;
+            } else {
+                inner = 2;
+            }
+            *out += inner;
+            {
+                inner = 3;
+            }
+            value + other + unread + inner
+        }
+    "#;
+    let found = discover(src, 0).unwrap();
+    let deleted: Vec<&str> = found
+        .sites
+        .iter()
+        .filter(|site| matches!(site.kind, SiteKind::Stmt))
+        .map(|site| site.text.as_str())
+        .collect();
+    assert_eq!(
+        deleted,
+        [
+            "value = x + value;",
+            "*out = other;",
+            "other = 7;",
+            "*out += inner;",
+            "inner = 3;",
+        ],
+        "{deleted:#?}"
+    );
+}
+
 #[test]
 fn code_that_runs_when_called_is_probed_even_inside_a_constant() {
     let src = r#"

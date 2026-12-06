@@ -977,6 +977,60 @@ fn assigned_names(left: &syn::Expr) -> Vec<String> {
     out
 }
 
+/// Whether a statement reads the local variable `name`: mentions it other than as what a
+/// plain assignment writes. The compiler only accepts a read of a variable that has its
+/// value on every path, so past such a statement a variable declared without a value has
+/// one. Macros are not looked into (one may write the variable), nor are nested items or
+/// a block that declares the name again.
+fn stmt_reads(stmt: &syn::Stmt, name: &str) -> bool {
+    struct Reads<'n> {
+        name: &'n str,
+        found: bool,
+    }
+    impl<'ast> Visit<'ast> for Reads<'_> {
+        fn visit_expr_path(&mut self, node: &'ast syn::ExprPath) {
+            if node.qself.is_none() && node.path.is_ident(self.name) {
+                self.found = true;
+            }
+        }
+        fn visit_expr_assign(&mut self, node: &'ast syn::ExprAssign) {
+            if !assigned_names(&node.left).iter().any(|n| n == self.name) {
+                self.visit_expr(&node.left);
+            }
+            self.visit_expr(&node.right);
+        }
+        fn visit_block(&mut self, node: &'ast syn::Block) {
+            let declares = node.stmts.iter().any(|stmt| {
+                let syn::Stmt::Local(local) = stmt else {
+                    return false;
+                };
+                let mut names = Vec::new();
+                collect_pat_idents(&local.pat, &mut names);
+                names.iter().any(|n| n == self.name)
+            });
+            if !declares {
+                visit::visit_block(self, node);
+            }
+        }
+        fn visit_macro(&mut self, _: &'ast syn::Macro) {}
+        fn visit_item(&mut self, _: &'ast syn::Item) {}
+    }
+    let mut reads = Reads { name, found: false };
+    match stmt {
+        syn::Stmt::Local(local) => {
+            if let Some(init) = &local.init {
+                reads.visit_expr(&init.expr);
+                if let Some((_, diverge)) = &init.diverge {
+                    reads.visit_expr(diverge);
+                }
+            }
+        }
+        syn::Stmt::Expr(expr, _) => reads.visit_expr(expr),
+        syn::Stmt::Macro(_) | syn::Stmt::Item(_) => {}
+    }
+    reads.found
+}
+
 fn collect_expr_idents(expr: &syn::Expr, out: &mut BTreeSet<String>) {
     struct ExprIdents<'a>(&'a mut BTreeSet<String>);
     impl<'ast> Visit<'ast> for ExprIdents<'_> {
@@ -2114,6 +2168,19 @@ impl<'ast> Visit<'ast> for Finder<'_> {
         };
         if !marked {
             visit::visit_stmt(self, node);
+            // Past a statement that reads a variable, it has a value.
+            let read: Vec<String> = self
+                .deferred_scopes
+                .iter()
+                .flatten()
+                .filter(|(name, uninitialized)| **uninitialized && stmt_reads(node, name))
+                .map(|(name, _)| name.clone())
+                .collect();
+            for name in read {
+                if self.may_be_uninitialized(&name) {
+                    self.set_initialized(name, false);
+                }
+            }
             // Past an assignment written straight in a block, the variable has a value
             // for the rest of the block.
             if let syn::Stmt::Expr(syn::Expr::Assign(assign), _) = node
@@ -2142,7 +2209,9 @@ impl<'ast> Visit<'ast> for Finder<'_> {
         // Which variables declared without a value may still be without one, statement
         // by statement, as `visit_local` and `visit_stmt` will find them.
         let mut uninitialized: HashMap<String, bool> = HashMap::new();
-        for stmt in &node.stmts {
+        // Where in the block each of its own variables was declared last.
+        let mut declared: HashMap<String, usize> = HashMap::new();
+        for (index, stmt) in node.stmts.iter().enumerate() {
             match stmt {
                 syn::Stmt::Local(local) => {
                     let mut names = Vec::new();
@@ -2154,6 +2223,7 @@ impl<'ast> Visit<'ast> for Finder<'_> {
                         || is_test_only(&local.attrs)
                         || is_skipped(&local.attrs);
                     for name in names {
+                        declared.insert(name.clone(), index);
                         if local.init.is_none() {
                             uninitialized.insert(name, true);
                         } else if !conditional {
@@ -2166,11 +2236,18 @@ impl<'ast> Visit<'ast> for Finder<'_> {
                     if !marked_test_only_or_skipped(&assign.left) =>
                 {
                     let names = assigned_names(&assign.left);
+                    // A variable that this statement, or one before it in the block (since
+                    // the variable was declared), reads has its value already: this is
+                    // then an assignment like any other.
                     let initializes = names.iter().any(|name| {
+                        let since = declared.get(name).map_or(0, |at| at + 1);
                         uninitialized
                             .get(name)
                             .copied()
                             .unwrap_or_else(|| self.may_be_uninitialized(name))
+                            && !node.stmts[since..=index]
+                                .iter()
+                                .any(|earlier| stmt_reads(earlier, name))
                     });
                     // An assignment under `cfg` may be left out of the build.
                     if !is_conditional_assignment(assign) {
