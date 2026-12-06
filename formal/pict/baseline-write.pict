@@ -1,0 +1,15 @@
+# Rewriting a baseline for one package (`--write-baseline`), with one existing entry.
+# Scope: a full analysis, a partial one whose line scope covers the entry's whole file,
+#   or a partial one that keeps every existing entry (shard, test filter, incomplete run).
+# Entry: the existing entry, recorded for this package, for another package, or for no
+#   package (a v2 list of IDs, or a v3 object with a reason but no package).
+# Selection: `-p` (a single-package run, which may pin the file's top-level package) or
+#   `--workspace` (a batch, which never does).
+# Members: the package is the only member of its workspace, or one of many (so a file
+#   without packages may be shared by them).
+# Detected: the run finds the entry's finding again in this package.
+Scope: Full, PartialLines, PartialAll
+Entry: OwnScoped, OtherScoped, UnscopedV2, UnscopedV3Reason
+Selection: Package, Workspace
+Members: Sole, Many
+Detected: Yes, No

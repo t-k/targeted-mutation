@@ -861,3 +861,130 @@ fn review_hardening_traversal_v1_protection_and_unscoped_baseline_merge() {
     );
     assert_eq!(code, 0, "stderr: {stderr}");
 }
+
+/// A baseline without packages may be shared by the members of a workspace: a full
+/// analysis of one member that rewrites it keeps the entries (and their reasons) that
+/// may be another member's, and does not pin the file to the member written. Where the
+/// package is the workspace's only member, the same rewrite moves the entries to it.
+#[test]
+fn a_full_rewrite_for_one_member_keeps_a_shared_baseline_for_the_others() {
+    let ws = create_two_pkg_workspace("shared_unscoped_full");
+    let shared = ws.join("shared.json");
+    let (code, _, stderr) = tmt(
+        &ws,
+        &[
+            "--workspace",
+            "--write-baseline",
+            shared.to_str().unwrap(),
+            "--quiet",
+        ],
+    );
+    assert_eq!(code, 2, "stderr: {stderr}");
+    let written: Value = serde_json::from_str(&fs::read_to_string(&shared).unwrap()).unwrap();
+    let mut ids: Vec<String> = written["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|entry| entry["id"].as_str().unwrap().to_string())
+        .collect();
+    ids.sort();
+    ids.dedup();
+    assert!(!ids.is_empty());
+    // The file as a team kept it before entries had packages: reasons, no packages.
+    let unscoped = |extra: &str| {
+        let mut findings: Vec<Value> = ids
+            .iter()
+            .map(|id| serde_json::json!({"id": id, "reason": "reviewed"}))
+            .collect();
+        findings.push(serde_json::json!({"id": extra, "reason": "kept for another member"}));
+        serde_json::json!({"version": 3, "findings": findings}).to_string()
+    };
+    fs::write(&shared, unscoped("elsewhere")).unwrap();
+
+    let (code, _, stderr) = tmt(
+        &ws,
+        &[
+            "-p",
+            "pricing",
+            "--baseline",
+            shared.to_str().unwrap(),
+            "--write-baseline",
+            shared.to_str().unwrap(),
+            "--quiet",
+        ],
+    );
+    assert_eq!(code, 0, "stderr: {stderr}");
+    let rewritten: Value = serde_json::from_str(&fs::read_to_string(&shared).unwrap()).unwrap();
+    assert!(rewritten.get("package").is_none(), "{rewritten:#}");
+    let entries = rewritten["findings"].as_array().unwrap();
+    for id in ids.iter().map(String::as_str).chain(["elsewhere"]) {
+        assert!(
+            entries
+                .iter()
+                .any(|e| e["id"] == id && e.get("package").is_none() && e["reason"] != ""),
+            "{id} lost its entry without a package: {rewritten:#}"
+        );
+    }
+    // Each finding of the package has an entry of its own, with the reason it matched.
+    let mut written: Vec<&str> = entries
+        .iter()
+        .filter(|e| e["package"] == "pricing")
+        .map(|e| {
+            assert_eq!(e["reason"], "reviewed", "{rewritten:#}");
+            e["id"].as_str().unwrap()
+        })
+        .collect();
+    written.sort_unstable();
+    assert_eq!(written, ids, "{rewritten:#}");
+    // The other member still uses the file, and its findings are still known.
+    let (code, text, stderr) = tmt(
+        &ws,
+        &[
+            "-p",
+            "returns",
+            "--baseline",
+            shared.to_str().unwrap(),
+            "--quiet",
+        ],
+    );
+    assert_eq!(code, 0, "stderr: {stderr}\nstdout: {text}");
+
+    // The only member of its workspace owns every entry without a package.
+    fs::write(
+        ws.join("Cargo.toml"),
+        "[workspace]\nmembers = [\"crates/pricing\"]\nresolver = \"2\"\n",
+    )
+    .unwrap();
+    fs::write(&shared, unscoped("resolved")).unwrap();
+    let (code, _, stderr) = tmt(
+        &ws,
+        &[
+            "-p",
+            "pricing",
+            "--baseline",
+            shared.to_str().unwrap(),
+            "--write-baseline",
+            shared.to_str().unwrap(),
+            "--quiet",
+        ],
+    );
+    assert_eq!(code, 0, "stderr: {stderr}");
+    let migrated: Value = serde_json::from_str(&fs::read_to_string(&shared).unwrap()).unwrap();
+    assert_eq!(migrated["package"], "pricing", "{migrated:#}");
+    let entries = migrated["findings"].as_array().unwrap();
+    let mut moved: Vec<&str> = entries
+        .iter()
+        .map(|e| {
+            assert_eq!(e["package"], "pricing", "{migrated:#}");
+            assert_eq!(e["reason"], "reviewed", "{migrated:#}");
+            e["id"].as_str().unwrap()
+        })
+        .collect();
+    moved.sort_unstable();
+    assert_eq!(moved, ids, "{migrated:#}");
+    assert!(
+        !entries.iter().any(|e| e["id"] == "resolved"),
+        "{migrated:#}"
+    );
+    let _ = fs::remove_dir_all(&ws);
+}
