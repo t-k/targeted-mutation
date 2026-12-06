@@ -1506,61 +1506,9 @@ fn try_directory(
     })
 }
 
-/// `O_NOFOLLOW` where its value is known: opening a symlink then fails, in the same
-/// call that creates or truncates the file.
-#[cfg(any(
-    target_os = "macos",
-    target_os = "ios",
-    target_os = "freebsd",
-    target_os = "netbsd",
-    target_os = "openbsd",
-    target_os = "dragonfly"
-))]
-const O_NOFOLLOW: i32 = 0x0100;
-#[cfg(all(
-    target_os = "linux",
-    any(
-        target_arch = "x86_64",
-        target_arch = "x86",
-        target_arch = "riscv64",
-        target_arch = "loongarch64",
-        target_arch = "s390x"
-    )
-))]
-const O_NOFOLLOW: i32 = 0o400000;
-#[cfg(all(
-    target_os = "linux",
-    any(
-        target_arch = "aarch64",
-        target_arch = "arm",
-        target_arch = "powerpc64"
-    )
-))]
-const O_NOFOLLOW: i32 = 0o100000;
-// The negation of the three predicates above, arch for arch: a target named in one of
-// them and missing here would define the constant twice and not compile.
-#[cfg(not(any(
-    target_os = "macos",
-    target_os = "ios",
-    target_os = "freebsd",
-    target_os = "netbsd",
-    target_os = "openbsd",
-    target_os = "dragonfly",
-    all(
-        target_os = "linux",
-        any(
-            target_arch = "x86_64",
-            target_arch = "x86",
-            target_arch = "riscv64",
-            target_arch = "loongarch64",
-            target_arch = "s390x",
-            target_arch = "aarch64",
-            target_arch = "arm",
-            target_arch = "powerpc64"
-        )
-    )
-)))]
-const O_NOFOLLOW: i32 = 0;
+/// `O_NOFOLLOW` where its value is known (`0` elsewhere): opening a symlink then fails,
+/// in the same call that creates or truncates the file.
+use targeted_mutation::open_flags::O_NOFOLLOW;
 
 fn write_json_out(path: &std::path::Path, value: &serde_json::Value) -> Result<()> {
     use anyhow::Context as _;

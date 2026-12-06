@@ -31,6 +31,8 @@ pub mod interrupt;
 mod leftovers;
 mod modules;
 #[doc(hidden)]
+pub mod open_flags;
+#[doc(hidden)]
 pub mod output_fixture;
 #[doc(hidden)]
 pub mod plan;

@@ -574,3 +574,54 @@ fn a_signal_stops_the_package_section_check_and_the_cargo_it_started() {
         let _ = fs::remove_dir_all(&dir);
     }
 }
+
+/// Runs `cargo-tmt` in `cwd` and gives up after `limit`: a FIFO opened without
+/// `O_NONBLOCK` would block the run for good.
+#[cfg(unix)]
+fn tmt_in_within(cwd: &Path, args: &[&str], limit: std::time::Duration) -> Output {
+    let mut child = common::fixture_command(bin())
+        .current_dir(cwd)
+        .args(args)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let started = std::time::Instant::now();
+    while child.try_wait().unwrap().is_none() {
+        if started.elapsed() > limit {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("cargo-tmt {args:?} did not finish within {limit:?}");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    child.wait_with_output().unwrap()
+}
+
+#[cfg(unix)]
+#[test]
+fn a_fifo_in_place_of_the_config_file_is_refused_without_blocking() {
+    let dir = scratch("fifo-config");
+    package(&dir, "fits", WIDE_GAP);
+    let fifo = dir.join("tmt.toml");
+    assert!(
+        std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap()
+            .success()
+    );
+    for args in [
+        &[".", "--quiet", "--list"][..],
+        &[".", "--quiet", "--list", "--config", "tmt.toml"][..],
+    ] {
+        let out = tmt_in_within(&dir, args, std::time::Duration::from_secs(60));
+        let stderr = text(&out.stderr);
+        assert_eq!(out.status.code(), Some(1), "{args:?}: stderr: {stderr}");
+        assert!(
+            stderr.contains("not a regular file"),
+            "{args:?}: stderr: {stderr}"
+        );
+    }
+    let _ = fs::remove_dir_all(&dir);
+}

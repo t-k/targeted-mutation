@@ -410,63 +410,20 @@ fn open_regular_config(path: &Path, reject_symlink: bool) -> Result<File> {
     options.read(true);
     #[cfg(unix)]
     {
+        use crate::open_flags::{O_NOFOLLOW, O_NONBLOCK};
         use std::os::unix::fs::OpenOptionsExt;
-        #[cfg(any(
-            target_os = "macos",
-            target_os = "ios",
-            target_os = "freebsd",
-            target_os = "netbsd",
-            target_os = "openbsd",
-            target_os = "dragonfly"
-        ))]
-        const O_NONBLOCK: i32 = 0x0004;
-        #[cfg(any(
-            target_os = "macos",
-            target_os = "ios",
-            target_os = "freebsd",
-            target_os = "netbsd",
-            target_os = "openbsd",
-            target_os = "dragonfly"
-        ))]
-        const O_NOFOLLOW: i32 = 0x0100;
 
-        #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "x86")))]
-        const O_NONBLOCK: i32 = 0o4000;
-        #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "x86")))]
-        const O_NOFOLLOW: i32 = 0o400000;
-
-        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-        const O_NONBLOCK: i32 = 0o4000;
-        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-        const O_NOFOLLOW: i32 = 0o100000;
-
-        #[cfg(not(any(
-            target_os = "macos",
-            target_os = "ios",
-            target_os = "freebsd",
-            target_os = "netbsd",
-            target_os = "openbsd",
-            target_os = "dragonfly",
-            all(
-                target_os = "linux",
-                any(target_arch = "x86_64", target_arch = "x86", target_arch = "aarch64")
-            )
-        )))]
-        const O_NONBLOCK: i32 = 0;
-        #[cfg(not(any(
-            target_os = "macos",
-            target_os = "ios",
-            target_os = "freebsd",
-            target_os = "netbsd",
-            target_os = "openbsd",
-            target_os = "dragonfly",
-            all(
-                target_os = "linux",
-                any(target_arch = "x86_64", target_arch = "x86", target_arch = "aarch64")
-            )
-        )))]
-        const O_NOFOLLOW: i32 = 0;
-
+        // On a target whose flags are not known, a check before the open is what there
+        // is: it narrows the window in which a FIFO or a symlink could be opened.
+        if O_NONBLOCK == 0 && fs::metadata(path).is_ok_and(|meta| !meta.is_file()) {
+            bail!("config path is not a regular file: {}", path.display());
+        }
+        if reject_symlink
+            && O_NOFOLLOW == 0
+            && fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_symlink())
+        {
+            bail!("config path is not a regular file: {}", path.display());
+        }
         let flags = if reject_symlink {
             O_NONBLOCK | O_NOFOLLOW
         } else {
