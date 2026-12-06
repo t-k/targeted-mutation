@@ -4848,8 +4848,7 @@ fn assignments_that_initialise_a_deferred_let_are_not_deleted() {
     );
 }
 
-/// A variable that was read where the code always runs, or assigned on every path, has
-/// its value: an assignment after that (or one that reads the variable itself) is one
+/// A variable that was read where the code always runs has its value: an assignment after that (or one that reads the variable itself) is one
 /// like any other, and can be deleted. A read or an assignment that only some paths reach
 /// shows nothing.
 #[test]
@@ -4913,7 +4912,16 @@ fn an_assignment_to_a_deferred_let_that_was_read_can_be_deleted() {
                 }
             }
             matched = 5;
-            value + other + unread + inner + once + either + looped + matched
+            let mut left;
+            'early: {
+                if fast {
+                    break 'early;
+                }
+                left = 1;
+                *out = left;
+            }
+            left = 6;
+            value + other + unread + inner + once + either + looped + matched + left
         }
     "#;
     let found = discover(src, 0).unwrap();
@@ -4929,16 +4937,15 @@ fn an_assignment_to_a_deferred_let_that_was_read_can_be_deleted() {
             "value = x + value;",
             "*out = other;",
             "other = 7;",
-            // Both branches gave `unread` its value.
-            "unread = 9;",
             "*out += inner;",
-            // Every arm gave `matched` its value.
-            "matched = 5;",
             "inner = 3;",
             // In its branch, `once` has its value; after the `if` it may have none, and
-            // neither have `either` (assigned on the right of `||`) and `looped`.
+            // neither have `either` (assigned on the right of `||`), `looped`, `left` (the
+            // block may be left early), nor `unread` and `matched` (assigned in every
+            // branch, which is not counted).
             "*out = once;",
             "*out = looped;",
+            "*out = left;",
         ],
         "{deleted:#?}"
     );

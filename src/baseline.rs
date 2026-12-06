@@ -941,7 +941,13 @@ fn write_scoped_unless(
         let mut survivors = finding.survivors().to_vec();
         if partial.is_some() {
             let mut merged: Vec<String> = vec![];
-            for prev in replaced.iter().filter(|prev| same_site(prev, finding)) {
+            // Not those of an entry without a package that the package's own entry was
+            // hiding: they were not accepted for the package, and are not now.
+            let hidden = |prev: &BaselineEntry| prev.package.is_empty() && own_ids.contains(&at.id);
+            for prev in replaced
+                .iter()
+                .filter(|prev| same_site(prev, finding) && !hidden(prev))
+            {
                 for s in &prev.survivors {
                     if !merged.contains(s) {
                         merged.push(s.clone());
@@ -2777,7 +2783,8 @@ fn f() {
             &path,
             r#"{"version": 3, "findings": [
                 {"id": "e", "package": "pkg_a", "kind": "assertion_gap", "file": "src/lib.rs", "code": "x > 0", "survivors": ["`x > 2`"]},
-                {"id": "e", "kind": "assertion_gap", "file": "src/lib.rs", "code": "x > 0", "survivors": ["`x > 1`"]}
+                {"id": "e", "kind": "assertion_gap", "file": "src/lib.rs", "code": "x > 0", "survivors": ["`x > 1`"]},
+                {"id": "e", "kind": "assertion_gap", "file": "src/lib.rs", "code": "x > 0", "survivors": ["`x >= 0`", "`x > 3`"]}
             ]}"#,
         )
         .unwrap();
@@ -2813,6 +2820,8 @@ fn f() {
         assert!(baseline.knows_in_package("pkg_a", &with("`x > 2`")));
         assert!(baseline.knows_in_package("pkg_a", &with("`x >= 0`")));
         assert!(!baseline.knows_in_package("pkg_a", &with("`x > 1`")));
+        // Nor those of a hidden entry that accepts what was found.
+        assert!(!baseline.knows_in_package("pkg_a", &with("`x > 3`")));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

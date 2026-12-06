@@ -579,8 +579,15 @@ pub(super) fn source_build(output: &std::process::Output, root: Option<&Path>) -
     // A failure of the machine among the errors leaves the others unexplained: a macro
     // that could not reach what it needs reports that, and the code that wanted what the
     // macro did not generate is then refused with an ordinary error code.
-    if !parsed.errors.iter().any(is_infrastructure)
-        && parsed.errors.iter().any(|error| refuses(error, root))
+    // (An error with an ordinary code that quotes such words is a judgement of the code.)
+    let machine = |error: &CompileError| {
+        is_infrastructure(error)
+            && error
+                .code
+                .as_deref()
+                .is_none_or(|code| CRATE_LOADING.contains(&code))
+    };
+    if !parsed.errors.iter().any(machine) && parsed.errors.iter().any(|error| refuses(error, root))
     {
         return SourceBuild::Refused;
     }

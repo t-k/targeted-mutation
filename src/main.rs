@@ -1656,22 +1656,32 @@ fn check_run_files(
         })
         .collect();
     check_overlapping_files(&files, std::path::Path::new(""))?;
-    if let Some(work) = options.work_dir.as_deref() {
-        check_not_checkpoint_files(&files, work, std::path::Path::new(""))?;
+    if options.checkpoint {
+        check_not_checkpoint_files(
+            &files,
+            options.work_dir.as_deref(),
+            std::path::Path::new(""),
+        )?;
     }
     Ok(())
 }
 
-/// Refuses a report, stubs or a new baseline written over the checkpoint that the run
-/// keeps in its work directory (`checkpoint.jsonl` and its key, in the directory itself
-/// or a member's below it): the report is written last and would cut the log short.
+/// Refuses a report, stubs or a new baseline written over the checkpoint that a run with
+/// `--checkpoint` keeps in its work directory (`checkpoint.jsonl` and its key, in the
+/// directory itself or a member's directly below it): the report is written last and
+/// would cut the log short. Without `--work-dir` the directory is `tmt` in cargo's
+/// target directory, which is not known yet: a directory of that name is taken for it.
 fn check_not_checkpoint_files(
     files: &[NamedFile<'_>],
-    work: &std::path::Path,
+    work: Option<&std::path::Path>,
     cwd: &std::path::Path,
 ) -> Result<()> {
-    let Ok(work) = std::fs::canonicalize(cwd.join(work)) else {
-        return Ok(()); // no work directory yet: nothing in it to write over
+    let work = match work {
+        Some(work) => match std::fs::canonicalize(cwd.join(work)) {
+            Ok(work) => Some(work),
+            Err(_) => return Ok(()), // no work directory yet: nothing in it to write over
+        },
+        None => None,
     };
     for file in files.iter().filter(|file| file.role != FileRole::Baseline) {
         let destination = destination_identity(file.path, cwd);
@@ -1679,7 +1689,16 @@ fn check_not_checkpoint_files(
             let name = name.to_string_lossy().to_lowercase();
             name == "checkpoint.jsonl" || name == "checkpoint.key"
         });
-        if reserved && destination.starts_with(&work) {
+        // The directory of the file, and the one above it (a member's is one below).
+        let in_work = destination
+            .ancestors()
+            .skip(1)
+            .take(2)
+            .any(|dir| match &work {
+                Some(work) => dir == work,
+                None => dir.file_name().is_some_and(|name| name == "tmt"),
+            });
+        if reserved && in_work {
             bail!(
                 "{} names {}, where the work directory keeps its checkpoint",
                 file.label,
@@ -1762,15 +1781,14 @@ fn differ_in_case_only(first: &std::path::Path, second: &std::path::Path) -> boo
     a.to_lowercase() == b.to_lowercase() && directory_ignores_case(dir).unwrap_or(true)
 }
 
-/// Whether names in `dir` are found whatever their letter case: asked of the nearest
-/// directory at or above it whose own name has a letter, by looking it up under the name
-/// with every letter's case changed. `None` where no such directory is found or the
-/// system does not tell files apart by identity.
+/// Whether names in `dir` are found whatever their letter case. Asked of the directory
+/// itself where it has an entry with a letter in its name: the entry is looked up under
+/// the name with every letter's case changed, and found as itself only where case is
+/// ignored. An empty directory is asked of the nearest directory at or above it with a
+/// letter in its own name (another volume may be mounted there and differ). `None` where
+/// nothing tells.
 fn directory_ignores_case(dir: &std::path::Path) -> Option<bool> {
-    for at in dir.ancestors() {
-        let (Some(parent), Some(name)) = (at.parent(), at.file_name()) else {
-            continue;
-        };
+    let swapped = |name: &std::ffi::OsStr| {
         let name = name.to_string_lossy();
         let swapped: String = name
             .chars()
@@ -1782,13 +1800,39 @@ fn directory_ignores_case(dir: &std::path::Path) -> Option<bool> {
                 }
             })
             .collect();
-        if swapped == name {
-            continue;
+        (swapped != name).then_some(swapped)
+    };
+    // The entry itself, not what a link of that name points at.
+    let entry = |path: &std::path::Path| {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt as _;
+            std::fs::symlink_metadata(path)
+                .ok()
+                .map(|meta| (meta.dev(), meta.ino()))
         }
-        let this = existing_file_identity(at)?;
-        return Some(existing_file_identity(&parent.join(swapped)) == Some(this));
+        #[cfg(not(unix))]
+        {
+            let _ = path;
+            None::<(u64, u64)>
+        }
+    };
+    let same_entry = |parent: &std::path::Path, name: &std::ffi::OsStr| {
+        let other = swapped(name)?;
+        let this = entry(&parent.join(name))?;
+        Some(entry(&parent.join(other)) == Some(this))
+    };
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        for found in entries.flatten().take(64) {
+            if let Some(ignores) = same_entry(dir, &found.file_name()) {
+                return Some(ignores);
+            }
+        }
     }
-    None
+    dir.ancestors().find_map(|at| {
+        let (parent, name) = (at.parent()?, at.file_name()?);
+        same_entry(parent, name)
+    })
 }
 
 /// The file an existing path is, whatever it is called: two hard links to one file, or
@@ -3231,10 +3275,17 @@ mod tests {
         fs::write(cwd.join("Shared/Probe"), "").unwrap();
         let ignores = cwd.join("Shared/probe").exists();
         fs::remove_file(cwd.join("Shared/Probe")).unwrap();
-        assert_eq!(
-            directory_ignores_case(&fs::canonicalize(cwd.join("Shared")).unwrap()),
-            Some(ignores)
-        );
+        let shared = fs::canonicalize(cwd.join("Shared")).unwrap();
+        // Asked of the empty directory's own name, then of an entry in it.
+        assert_eq!(directory_ignores_case(&shared), Some(ignores));
+        fs::write(shared.join("Entry"), "").unwrap();
+        // A link to the directory under its name in the other case is another entry.
+        #[cfg(unix)]
+        if !ignores {
+            std::os::unix::fs::symlink(&shared, cwd.join("sHARED")).unwrap();
+        }
+        assert_eq!(directory_ignores_case(&shared), Some(ignores));
+        fs::remove_file(shared.join("Entry")).unwrap();
         let pair = |first: &str, second: &str| {
             check_overlapping_files(
                 &[
@@ -3277,7 +3328,7 @@ mod tests {
                     label: "--json-out".into(),
                     path: std::path::Path::new(path),
                 }],
-                std::path::Path::new("work"),
+                Some(std::path::Path::new("work")),
                 &cwd,
             )
         };
@@ -3296,25 +3347,43 @@ mod tests {
             // A baseline that is only read is no destination.
             assert!(check(FileRole::Baseline, refused).is_ok(), "{refused}");
         }
+        fs::create_dir_all(cwd.join("work/member/reports")).unwrap();
+        fs::create_dir_all(cwd.join("target/tmt")).unwrap();
         for allowed in [
             "work/report.json",
+            "work/member/reports/checkpoint.jsonl",
             "elsewhere/checkpoint.jsonl",
             "checkpoint.jsonl",
+            "target/tmt/checkpoint.jsonl",
         ] {
             assert!(check(FileRole::JsonOut, allowed).is_ok(), "{allowed}");
         }
+        // Without `--work-dir`, the work directory is `tmt` in the target directory.
+        let default = |path: &str| {
+            check_not_checkpoint_files(
+                &[NamedFile {
+                    role: FileRole::JsonOut,
+                    label: "--json-out".into(),
+                    path: std::path::Path::new(path),
+                }],
+                None,
+                &cwd,
+            )
+        };
+        assert!(default("target/tmt/checkpoint.jsonl").is_err());
+        assert!(default("target/tmt/report.json").is_ok());
+        assert!(default("work/checkpoint.jsonl").is_ok());
         let _ = fs::remove_dir_all(&cwd);
     }
 
-    /// The names with every letter's case changed are told apart only by a directory
-    /// that keeps case; no directory with a letter in its name says nothing.
+    /// Two names are compared only when they are in one directory and differ; where
+    /// nothing tells whether the directory ignores case, they are taken for one file.
     #[test]
-    fn a_path_without_a_letter_does_not_say_whether_case_is_ignored() {
-        assert_eq!(directory_ignores_case(std::path::Path::new("/")), None);
-        assert!(differ_in_case_only(
-            std::path::Path::new("/A"),
-            std::path::Path::new("/a")
-        ));
+    fn only_names_in_one_directory_that_differ_in_case_are_compared() {
+        assert_eq!(
+            differ_in_case_only(std::path::Path::new("/A"), std::path::Path::new("/a")),
+            directory_ignores_case(std::path::Path::new("/")).unwrap_or(true)
+        );
         assert!(!differ_in_case_only(
             std::path::Path::new("/a"),
             std::path::Path::new("/a")
