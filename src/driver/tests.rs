@@ -5903,3 +5903,264 @@ fn a_component_of_a_compound_mutant_that_times_out_alone_is_found_out() {
         assert_eq!(compound_component(outcome), expected, "{outcome:?}");
     }
 }
+
+/// A refusal that rests only on errors without a rustc code (what a proc macro reports
+/// through `compile_error!`, a failure of a database it reaches included) is taken only
+/// when the code without the change builds and the change is refused the same way once
+/// more. Over the pairwise table PICT generated (formal/pict/refusal_confirm.pict).
+#[cfg(unix)]
+#[test]
+fn a_refusal_without_a_code_counts_only_when_the_code_without_the_change_builds() {
+    // An error at `src/lib.rs`, with a code or none, from a macro's expansion or not.
+    let refused = |code: Option<&str>, message: &str, origin: &str| {
+        let expansion = match origin {
+            "proc_macro_call_site" => serde_json::json!({"macro_decl_name": "db::query!"}),
+            "macro_rules" => serde_json::json!({"macro_decl_name": "check!"}),
+            _ => serde_json::Value::Null,
+        };
+        let stdout = serde_json::json!({
+            "reason": "compiler-message",
+            "message": {
+                "level": "error",
+                "code": code.map(|code| serde_json::json!({"code": code, "explanation": null})),
+                "message": message,
+                "rendered": format!("error: {message}"),
+                "spans": [{"file_name": "src/lib.rs", "byte_start": 4, "line_start": 1, "is_primary": true, "expansion": expansion}],
+                "children": [],
+            }
+        })
+        .to_string();
+        build_output(101, stdout)
+    };
+    let built = || build_output(0, String::new());
+    let killed = || {
+        use std::os::unix::process::ExitStatusExt as _;
+        std::process::Output {
+            status: std::process::ExitStatus::from_raw(9),
+            stdout: Vec::new(),
+            stderr: b"killed".to_vec(),
+        }
+    };
+    let said = "error communicating with database: too many clients";
+    let disk = SimulatedDisk::new(Duration::from_secs(1));
+    // Runs one judgement over the builds in turn; says what it came to, how many builds
+    // it ran, and how often it wrote the code without the change and with it.
+    let judge = |changed: &ChangedSources<'_>, builds: Vec<std::process::Output>| {
+        let mut builds = builds.into_iter();
+        let mut ran = 0;
+        let (mut without, mut with) = (0, 0);
+        let (judged, _) = changed
+            .build_confirming(
+                true,
+                |_| {
+                    ran += 1;
+                    Ok(builds.next().expect("no more builds than were given"))
+                },
+                &mut || {
+                    without += 1;
+                    Ok(())
+                },
+                &mut || {
+                    with += 1;
+                    Ok(())
+                },
+            )
+            .unwrap();
+        (judged, ran, without, with)
+    };
+    let mut rows = include_str!("../../tests/data/refusal_confirm.pict.tsv").lines();
+    assert_eq!(rows.next(), Some("Code\tOrigin\tUnchanged\tAgain\tCache"));
+    let mut count = 0;
+    for row in rows {
+        count += 1;
+        let [code, origin, unchanged, again, cache]: [&str; 5] =
+            row.split('\t').collect::<Vec<_>>().try_into().unwrap();
+        let code = (code == "coded").then_some("E0308");
+        let changed = ChangedSources::new(&disk).within(Path::new("/work/src"));
+        // What an earlier confirmation of the same error established.
+        match cache {
+            "change" => {
+                let earlier = judge(
+                    &changed,
+                    vec![
+                        refused(None, said, origin),
+                        built(),
+                        refused(None, said, origin),
+                    ],
+                );
+                assert_eq!(earlier.0, SourceBuild::Refused, "{row}");
+            }
+            "environment" => {
+                let earlier = judge(
+                    &changed,
+                    vec![refused(None, said, origin), refused(None, said, origin)],
+                );
+                assert!(matches!(earlier.0, SourceBuild::Failed(_)), "{row}");
+            }
+            _ => {}
+        }
+        let unchanged_build = match unchanged {
+            "built" => built(),
+            "same_error" => refused(None, said, origin),
+            _ => killed(),
+        };
+        let again_build = match again {
+            "same_refusal" => refused(code, said, origin),
+            "built" => built(),
+            "other_uncoded_refusal" => refused(None, "expected `;`", origin),
+            "coded_refusal" => refused(Some("E0308"), "mismatched types", origin),
+            _ => killed(),
+        };
+        let (judged, ran, without, with) = judge(
+            &changed,
+            vec![refused(code, said, origin), unchanged_build, again_build],
+        );
+        // What the rule says.
+        let (expected, builds) = match (code, cache, unchanged, again) {
+            (Some(_), ..) => ("refused", 1),
+            (None, "change", ..) => ("refused", 1),
+            (None, "environment", ..) => ("failed", 1),
+            (None, _, "built", "same_refusal" | "coded_refusal") => ("refused", 3),
+            (None, _, "built", "built") => ("built", 3),
+            (None, _, "built", _) => ("failed", 3),
+            (None, ..) => ("failed", 2),
+        };
+        let what = match &judged {
+            SourceBuild::Built => "built",
+            SourceBuild::Refused => "refused",
+            SourceBuild::Failed(_) => "failed",
+        };
+        assert_eq!((what, ran), (expected, builds), "{row}: {judged:?}");
+        assert_eq!(without, usize::from(builds > 1), "{row}");
+        assert_eq!(with, usize::from(builds > 2), "{row}");
+        if let SourceBuild::Failed(why) = &judged
+            && builds == 2
+            && unchanged == "same_error"
+        {
+            assert!(why.contains(said), "{row}: {why}");
+        }
+        // The same error again is not confirmed again once it is known: for the change,
+        // or for what the build depends on. A confirmation that came to nothing teaches
+        // nothing.
+        let known = match (cache, code, unchanged, again) {
+            ("change", ..) | ("none", None, "built", "same_refusal") => Some("refused"),
+            ("environment", ..) | ("none", None, "same_error", _) => Some("failed"),
+            _ => None,
+        };
+        let next = judge(
+            &changed,
+            vec![
+                refused(None, said, origin),
+                built(),
+                refused(None, said, origin),
+            ],
+        );
+        match known {
+            Some("refused") => assert_eq!((next.0, next.1), (SourceBuild::Refused, 1), "{row}"),
+            Some(_) => assert!(
+                matches!(next.0, SourceBuild::Failed(_)) && next.1 == 1,
+                "{row}"
+            ),
+            None => assert_eq!((next.0, next.1), (SourceBuild::Refused, 3), "{row}"),
+        }
+    }
+    assert!(count >= 15, "{count} rows");
+}
+
+#[test]
+fn the_check_of_the_tests_as_they_were_says_why_it_skips_the_weakened_test_checks() {
+    use report::WeakenedSkipReason as Skip;
+    let failed = || EarlierPrecheck::BuildFailed("killed".to_string());
+    // (what the check came to, production code changed, the reason, the start of the note)
+    let cases = [
+        (
+            failed(),
+            true,
+            Some(Skip::PreviousTestsUnable),
+            "no binary of the tests as they were",
+        ),
+        (
+            failed(),
+            false,
+            Some(Skip::PreviousTestsUnable),
+            "no binary of the tests as they were",
+        ),
+        (
+            EarlierPrecheck::Refused,
+            true,
+            Some(Skip::IncompatiblePreviousTests),
+            "the tests as they were do not build",
+        ),
+        (
+            EarlierPrecheck::Refused,
+            false,
+            Some(Skip::PreviousTestsFailed),
+            "the tests as they were do not build",
+        ),
+        (
+            EarlierPrecheck::NoneSelected,
+            true,
+            Some(Skip::NoMatchingPreviousTests),
+            "no earlier tests matched",
+        ),
+        (
+            EarlierPrecheck::NoneSelected,
+            false,
+            Some(Skip::NoMatchingPreviousTests),
+            "no earlier tests matched",
+        ),
+        (
+            EarlierPrecheck::Ran(Outcome::Fail),
+            true,
+            Some(Skip::IncompatiblePreviousTests),
+            "the tests as they were fail",
+        ),
+        (
+            EarlierPrecheck::Ran(Outcome::Fail),
+            false,
+            Some(Skip::PreviousTestsFailed),
+            "the tests as they were fail",
+        ),
+        (
+            EarlierPrecheck::Ran(Outcome::Timeout),
+            true,
+            Some(Skip::PreviousTestsTimedOut),
+            "the tests as they were fail",
+        ),
+        (
+            EarlierPrecheck::Ran(Outcome::Timeout),
+            false,
+            Some(Skip::PreviousTestsTimedOut),
+            "the tests as they were fail",
+        ),
+        (
+            EarlierPrecheck::Ran(Outcome::Unable),
+            true,
+            Some(Skip::PreviousTestsUnable),
+            "the tests as they were fail",
+        ),
+        (
+            EarlierPrecheck::Ran(Outcome::Unable),
+            false,
+            Some(Skip::PreviousTestsUnable),
+            "the tests as they were fail",
+        ),
+        (EarlierPrecheck::Ran(Outcome::Pass), true, None, ""),
+        (EarlierPrecheck::Ran(Outcome::Pass), false, None, ""),
+    ];
+    for (precheck, production, reason, note) in cases {
+        let skipped = earlier_skip(&precheck, production);
+        assert_eq!(
+            skipped.as_ref().map(|(reason, _)| *reason),
+            reason,
+            "{precheck:?} {production}"
+        );
+        if let Some((_, said)) = &skipped {
+            assert!(said.starts_with(note), "{precheck:?}: {said}");
+            assert!(
+                said.ends_with("skipping weakened-test checks") || said.ends_with(": killed"),
+                "{said}"
+            );
+        }
+    }
+}

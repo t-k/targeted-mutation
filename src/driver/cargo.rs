@@ -576,14 +576,7 @@ pub(super) fn source_build(output: &std::process::Output, root: Option<&Path>) -
         return SourceBuild::Built;
     }
     let parsed = parse_build_output(&String::from_utf8_lossy(&output.stdout), &[]);
-    let refused = parsed.errors.iter().any(|error| {
-        !is_infrastructure(error)
-            && error
-                .primary
-                .iter()
-                .any(|span| in_workspace(&span.file, root))
-    });
-    if refused {
+    if parsed.errors.iter().any(|error| refuses(error, root)) {
         return SourceBuild::Refused;
     }
     let said = String::from_utf8_lossy(&output.stderr);
@@ -593,6 +586,72 @@ pub(super) fn source_build(output: &std::process::Output, root: Option<&Path>) -
         last.insert(0, first.lines().next().unwrap_or_default());
     }
     SourceBuild::Failed(format!("{} ({})", last.join(" / "), output.status))
+}
+
+/// Whether an error is a judgement of the workspace's code: at it, and not a failure of
+/// the machine.
+fn refuses(error: &CompileError, root: Option<&Path>) -> bool {
+    !is_infrastructure(error)
+        && error
+            .primary
+            .iter()
+            .any(|span| in_workspace(&span.file, root))
+}
+
+/// An error at the workspace's code as one is told from another: the file it points at
+/// and what it says.
+pub(super) type RefusalKey = (String, String);
+
+/// What a refusal rests on when none of the errors at the workspace's code has a rustc
+/// error code; `None` for a build that was not refused or that one of them has a code
+/// for.
+///
+/// rustc gives a code to nearly every judgement of the code; a proc macro cannot give
+/// one (it reports through `compile_error!`), and neither can a `macro_rules!` macro. A
+/// proc macro that reaches outside the build (an online `sqlx::query!` and its
+/// database) reports a failure there at its call in the workspace, as if the code were
+/// wrong. Such a refusal says nothing against the change until it is confirmed
+/// ([`ChangedSources::build_confirming`]). The few errors that rustc gives without a
+/// code (a lifetime, a format string) are confirmed as well: that costs builds, not
+/// verdicts.
+pub(super) fn uncoded_refusal(
+    output: &std::process::Output,
+    root: Option<&Path>,
+) -> Option<BTreeSet<RefusalKey>> {
+    if output.status.success() {
+        return None;
+    }
+    let parsed = parse_build_output(&String::from_utf8_lossy(&output.stdout), &[]);
+    let refusing: Vec<&CompileError> = parsed
+        .errors
+        .iter()
+        .filter(|error| refuses(error, root))
+        .collect();
+    if refusing.is_empty() || refusing.iter().any(|error| error.code.is_some()) {
+        return None;
+    }
+    Some(
+        refusing
+            .iter()
+            .filter_map(|error| {
+                let span = error
+                    .primary
+                    .iter()
+                    .find(|span| in_workspace(&span.file, root))?;
+                Some((span.file.clone(), error.message.clone()))
+            })
+            .collect(),
+    )
+}
+
+/// What a confirmed refusal was found to rest on.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum RefusalCause {
+    /// The code without the change built, and the change was refused the same way again.
+    Change,
+    /// The code without the change was refused the same way: what the build depends on
+    /// failed.
+    Environment,
 }
 
 /// One compilation that cargo reported for a build: the root file of its target, what
@@ -805,6 +864,9 @@ pub(super) struct ChangedSources<'a> {
     longest_rebuild: std::cell::Cell<Option<std::time::Duration>>,
     /// The workspace root of the work copy, for errors in files named by absolute path.
     root: Option<PathBuf>,
+    /// What each error that a refusal rested on alone was confirmed to come from, so
+    /// that it is confirmed once (formal/tla/RefusalConfirm.tla).
+    refusals: RefCell<BTreeMap<RefusalKey, RefusalCause>>,
 }
 
 impl<'a> ChangedSources<'a> {
@@ -814,6 +876,7 @@ impl<'a> ChangedSources<'a> {
             pending: RefCell::default(),
             longest_rebuild: std::cell::Cell::new(None),
             root: None,
+            refusals: RefCell::default(),
         }
     }
 
@@ -1010,6 +1073,126 @@ impl<'a> ChangedSources<'a> {
             self.pending.borrow_mut().clear();
         }
         Ok((built, Some(output)))
+    }
+}
+
+impl ChangedSources<'_> {
+    /// [`ChangedSources::build`], with a refusal that rests only on errors without a
+    /// code ([`uncoded_refusal`]) confirmed before it is taken: `without_change` writes
+    /// the code as it was and `with_change` the change again. The refusal stands if the
+    /// code without the change builds and the change is refused with the same errors
+    /// once more. If the code without the change does not build, what the build depends
+    /// on failed: `Failed`, no verdict. A second build of the change that comes to
+    /// something else is what is returned (`Built`: its binary is the change's), and
+    /// other errors without a code than the first time are `Failed`.
+    ///
+    /// Each error is confirmed once: what it was found to come from is remembered, and
+    /// a refusal that rests on errors known to come from the change is taken as it is,
+    /// one that rests on an error known to come from the environment is `Failed`. The
+    /// files are left with the change or without it; the caller puts back what it wants.
+    ///
+    /// What this cannot tell: a failure outside the build that comes, goes and comes
+    /// again exactly between the three builds, with the same words each time
+    /// (formal/tla/RefusalConfirm.tla, `Flaps`).
+    pub(super) fn build_confirming(
+        &self,
+        settles: bool,
+        mut build: impl FnMut(std::time::Duration) -> Result<std::process::Output>,
+        without_change: &mut dyn FnMut() -> Result<()>,
+        with_change: &mut dyn FnMut() -> Result<()>,
+    ) -> Result<(SourceBuild, Option<std::process::Output>)> {
+        let (built, output) = self.build(settles, &mut build)?;
+        let root = self.root.as_deref();
+        let Some(said) = output
+            .as_ref()
+            .filter(|_| built == SourceBuild::Refused)
+            .and_then(|output| uncoded_refusal(output, root))
+        else {
+            return Ok((built, output));
+        };
+        let words = said
+            .iter()
+            .map(|(file, message)| {
+                format!(
+                    "`{}` at {}",
+                    crate::report::sanitize_inline(message),
+                    crate::report::sanitize_inline(file)
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        let environment = |how: &str| {
+            SourceBuild::Failed(format!(
+                "the compiler gave {words} {how}: a failure of what the build depends on (a proc macro that reaches outside the build?), not of the change"
+            ))
+        };
+        {
+            let known = self.refusals.borrow();
+            let cause = |key: &RefusalKey| known.get(key).copied();
+            if said
+                .iter()
+                .any(|key| cause(key) == Some(RefusalCause::Environment))
+            {
+                return Ok((environment("also without the change before"), output));
+            }
+            if said
+                .iter()
+                .all(|key| cause(key) == Some(RefusalCause::Change))
+            {
+                return Ok((SourceBuild::Refused, output));
+            }
+        }
+        without_change()?;
+        let (unchanged, unchanged_output) = self.build(settles, &mut build)?;
+        if unchanged != SourceBuild::Built {
+            let again: BTreeSet<RefusalKey> = unchanged_output
+                .as_ref()
+                .and_then(|output| uncoded_refusal(output, root))
+                .unwrap_or_default();
+            let shared: Vec<&RefusalKey> = said.intersection(&again).collect();
+            if shared.is_empty() {
+                return Ok((
+                    SourceBuild::Failed(format!(
+                        "the compiler gave {words}, and the code without the change did not build either ({}): a failure of what the build depends on, not of the change",
+                        match &unchanged {
+                            SourceBuild::Failed(why) => why.as_str(),
+                            _ => "refused",
+                        }
+                    )),
+                    output,
+                ));
+            }
+            let mut known = self.refusals.borrow_mut();
+            for key in shared {
+                known.insert(key.clone(), RefusalCause::Environment);
+            }
+            return Ok((environment("also without the change"), output));
+        }
+        with_change()?;
+        let (again, again_output) = self.build(settles, &mut build)?;
+        if again != SourceBuild::Refused {
+            return Ok((again, again_output));
+        }
+        match again_output
+            .as_ref()
+            .and_then(|output| uncoded_refusal(output, root))
+        {
+            // Refused by an error with a code this time: a judgement of the change.
+            None => Ok((SourceBuild::Refused, again_output)),
+            Some(again_said) if again_said == said => {
+                let mut known = self.refusals.borrow_mut();
+                for key in said {
+                    known.insert(key, RefusalCause::Change);
+                }
+                Ok((SourceBuild::Refused, again_output))
+            }
+            Some(_) => Ok((
+                SourceBuild::Failed(format!(
+                    "the compiler gave {words}, and other errors when the change was built again: not a judgement of the change"
+                )),
+                again_output,
+            )),
+        }
     }
 }
 
