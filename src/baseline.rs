@@ -501,28 +501,32 @@ fn read_existing(path: &Path) -> Result<Option<ParsedBaseline>> {
     Ok(Some(parsed))
 }
 
-fn normalize_workspace_file(package_prefix: &str, file: &str) -> String {
-    let combined = if package_prefix.is_empty() {
-        Path::new(file).to_path_buf()
-    } else {
-        Path::new(package_prefix).join(file)
-    };
-    let mut parts: Vec<String> = Vec::new();
-    for component in combined.components() {
+/// Normalizes `base.join(rel)` lexically, without letting `..` ascend past the root
+/// that `base` is relative to: `None` if `rel` is absolute or leaves that root.
+pub(crate) fn normalize_within_root(base: &Path, rel: &Path) -> Option<std::path::PathBuf> {
+    let mut parts: Vec<&std::ffi::OsStr> = Vec::new();
+    for component in base.components().chain(rel.components()) {
         match component {
-            std::path::Component::Normal(name) => {
-                parts.push(name.to_string_lossy().into_owned());
-            }
-            std::path::Component::ParentDir => {
-                if parts.pop().is_none() {
-                    parts.push("..".to_string());
-                }
-            }
+            std::path::Component::Normal(name) => parts.push(name),
             std::path::Component::CurDir => {}
-            std::path::Component::RootDir | std::path::Component::Prefix(_) => {}
+            std::path::Component::ParentDir => {
+                parts.pop()?;
+            }
+            std::path::Component::RootDir | std::path::Component::Prefix(_) => return None,
         }
     }
-    parts.join("/")
+    Some(parts.into_iter().collect())
+}
+
+/// The workspace-relative path (with `/` separators) of the package-relative `file`, as
+/// [`crate::scope::Scope`] names files: `None` for a file outside the workspace.
+fn workspace_file(package_prefix: &str, file: &str) -> Option<String> {
+    let path = normalize_within_root(Path::new(package_prefix), Path::new(file))?;
+    let parts: Vec<_> = path
+        .components()
+        .map(|part| part.as_os_str().to_string_lossy())
+        .collect();
+    Some(parts.join("/"))
 }
 
 /// OS-enforced exclusive lock around baseline read-merge-write cycles, released by the
@@ -700,7 +704,11 @@ fn entry_in_evaluated_scope(
         let ws_file = if !entry.workspace_file.is_empty() {
             entry.workspace_file.clone()
         } else {
-            normalize_workspace_file(workspace_package_prefix, &entry.file)
+            // A file outside the workspace is in no line scope.
+            let Some(ws_file) = workspace_file(workspace_package_prefix, &entry.file) else {
+                return false;
+            };
+            ws_file
         };
         // Only prune existing entries when the entire file was in scope; a narrow line
         // range may miss an entry whose line number shifted after earlier edits.
@@ -816,7 +824,7 @@ fn write_scoped_unless(
         }
         preserved_keys.remove(&key);
         new_keys.insert(key.clone());
-        let workspace_file = normalize_workspace_file(workspace_package_prefix, &at.file);
+        let workspace_file = workspace_file(workspace_package_prefix, &at.file).unwrap_or_default();
         // Inherit legacy unscoped reason only from an entry whose metadata matches this finding.
         let matching_unscoped_reason = unscoped_entries.iter().find_map(|entry| {
             (entry.id == at.id
@@ -2171,6 +2179,70 @@ fn f() {
             BaselineMatch::NotFound
         );
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn workspace_paths_never_leave_the_workspace_root() {
+        let within = |base: &str, rel: &str| {
+            normalize_within_root(Path::new(base), Path::new(rel))
+                .map(|path| path.to_string_lossy().replace('\\', "/"))
+        };
+        assert_eq!(
+            within("crates/a", "src/lib.rs").as_deref(),
+            Some("crates/a/src/lib.rs")
+        );
+        assert_eq!(
+            within("crates/a", "../shared.rs").as_deref(),
+            Some("crates/shared.rs")
+        );
+        assert_eq!(
+            within("crates/a", "./src/../lib.rs").as_deref(),
+            Some("crates/a/lib.rs")
+        );
+        assert_eq!(within("", "src/lib.rs").as_deref(), Some("src/lib.rs"));
+        assert_eq!(within("crates/a", "../../x.rs").as_deref(), Some("x.rs"));
+        for (base, rel) in [
+            ("", "../x.rs"),
+            ("", "../../x.rs"),
+            ("crates/a", "../../../x.rs"),
+            ("crates/a", "../../../../crates/a/x.rs"),
+            ("", "/abs/x.rs"),
+        ] {
+            assert_eq!(within(base, rel), None, "{base} + {rel}");
+        }
+        assert_eq!(
+            workspace_file("crates/a", "../shared.rs").as_deref(),
+            Some("crates/shared.rs")
+        );
+        // A second `..` above the root must not cancel the first.
+        assert_eq!(workspace_file("", "../../x.rs"), None);
+    }
+
+    /// An entry whose file lies outside the workspace is not in any line scope: a scope
+    /// over the workspace file of the same name must not prune it.
+    #[test]
+    fn a_partial_write_keeps_entries_of_files_outside_the_workspace() {
+        let dir = fresh_dir("outside-root");
+        let path = dir.join("baseline.json");
+        std::fs::write(
+            &path,
+            r#"{"version": 3, "findings": [{"id": "outside", "package": "pkg", "file": "../../x.rs", "reason": "kept"}]}"#,
+        )
+        .unwrap();
+        let mut scope = crate::scope::Scope::default();
+        scope.add_whole_file("x.rs");
+        let partial = PartialScope {
+            scope: Some(&scope),
+            exclude_files: &[],
+            exclude_base_dir: None,
+            exclude_allowed_root: None,
+            preserve_all_existing: false,
+        };
+        let summary = write_scoped(&path, "pkg", "", &[], Some(&partial), Some("pkg")).unwrap();
+        assert_eq!((summary.preserved, summary.removed), (1, 0));
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("\"kept\""), "{text}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

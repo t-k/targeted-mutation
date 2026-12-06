@@ -4,6 +4,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use std::collections::HashSet;
 use std::path::Path;
 
+use crate::baseline::normalize_within_root;
 use crate::instrument::{self, LiteralSide};
 use crate::scope::Scope;
 
@@ -24,27 +25,6 @@ pub(super) fn audit_source_comparison(probe: &JobResult, built: Option<Outcome>)
     let built = built.filter(|outcome| *outcome != Outcome::Unable)?;
     let as_probe = probe.survived.is_some();
     Some((built == Outcome::Pass) != as_probe)
-}
-
-/// Normalizes `base.join(rel)` without allowing `..` to ascend past the root.
-/// Returns `None` if `rel` is absolute or traverses above the root.
-fn normalize_within_root(base: &Path, rel: &Path) -> Option<PathBuf> {
-    let mut parts: Vec<std::ffi::OsString> = Vec::new();
-    for component in base.components().chain(rel.components()) {
-        match component {
-            std::path::Component::Normal(name) => parts.push(name.to_os_string()),
-            std::path::Component::CurDir => {}
-            std::path::Component::ParentDir => {
-                parts.pop()?;
-            }
-            std::path::Component::RootDir | std::path::Component::Prefix(_) => return None,
-        }
-    }
-    let mut out = PathBuf::new();
-    for part in parts {
-        out.push(part);
-    }
-    Some(out)
 }
 
 /// Checks that `full` exists as a regular file whose canonical target remains inside `workspace_canon`.
