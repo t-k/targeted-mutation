@@ -925,6 +925,8 @@ impl Among {
 /// expression can be at all. `None` when no value it can be lies between the values
 /// the tests gave it: every shifted threshold then answers like the original, always.
 /// Otherwise the values to add are ones it can be, and a side that has none is left out.
+/// It may narrow a gap [`never_equal`] has narrowed already (operands never equal, of
+/// which one has a reach): what is left meets both. The other order is not supported.
 pub fn within_reach(
     gap: InputGap,
     op: CmpOp,
@@ -1125,13 +1127,25 @@ fn boundary_among(
         let inside = if to > from { found < to } else { found > to };
         inside.then(|| difference(found)).flatten()
     };
-    let down = nearest(w_minus, below);
-    let up_side = nearest(w_plus, above);
-    let missing: Vec<i128> = [(w_minus, down), (w_plus, up_side)]
-        .into_iter()
-        .filter(|(w, _)| missing.contains(w))
-        .filter_map(|(_, nearest)| nearest)
-        .collect();
+    // The difference asked for on each side, nearest the boundary: `w_minus` or `w_plus`
+    // as `plan_boundary` gives the gap, or, once the gap has been narrowed already (by
+    // `never_equal`, before `within_reach`), the difference that left, further out. The
+    // search goes on outward from there, so that what is asked for keeps meeting the
+    // earlier narrowing too; a side that is gone stays gone. (A side `plan_boundary`
+    // asks nothing for is one the tests gave `w` on: `below` or `above` is `w` then.)
+    let asked_below = missing
+        .iter()
+        .copied()
+        .filter(|&m| below < m && m <= w_minus)
+        .max();
+    let asked_above = missing
+        .iter()
+        .copied()
+        .filter(|&m| w_plus <= m && m < above)
+        .min();
+    let down = asked_below.and_then(|m| nearest(m, below));
+    let up_side = asked_above.and_then(|m| nearest(m, above));
+    let missing: Vec<i128> = [down, up_side].into_iter().flatten().collect();
     if missing.is_empty() {
         return None;
     }
@@ -3060,6 +3074,82 @@ mod tests {
         // Both answers are met many times: the check is not empty on either side.
         assert!(
             kept > 100_000 && dropped > 1_000,
+            "{kept} kept, {dropped} dropped"
+        );
+    }
+
+    /// Ground truth for `never_equal` followed by `within_reach`, as a comparison inside
+    /// `if a != b` whose operand has a reach is planned: the gap left asks only for
+    /// differences that are not zero and that the expression can make. Every reach of a
+    /// 4-bit type, every literal on either side, every ordering operator, every pair of
+    /// values the tests gave (and the literal itself, where the guard then did not hold).
+    #[test]
+    fn gaps_of_operands_never_equal_within_reach_for_every_value_of_a_small_type() {
+        let (mut kept, mut dropped) = (0u32, 0u32);
+        for (low, high) in [(0_i128, 15), (-8, 7)] {
+            for reach in reaches_of(4) {
+                let values: Vec<i128> = (low..=high).filter(|v| reach.holds(*v)).collect();
+                for literal in low..=high {
+                    for literal_is_rhs in [true, false] {
+                        let d_of = |v: i128| {
+                            if literal_is_rhs {
+                                v - literal
+                            } else {
+                                literal - v
+                            }
+                        };
+                        for (at, first) in values.iter().enumerate() {
+                            for second in &values[at + 1..] {
+                                for with_literal in [false, true] {
+                                    if with_literal && !values.contains(&literal) {
+                                        continue;
+                                    }
+                                    let mut ds = vec![d_of(*first), d_of(*second)];
+                                    if with_literal {
+                                        ds.push(0);
+                                    }
+                                    let obs = obs_of(&ds);
+                                    // Equal operands were given: the guard does not hold.
+                                    let can_be: Vec<i128> = values
+                                        .iter()
+                                        .map(|v| d_of(*v))
+                                        .filter(|d| obs.eq || *d != 0)
+                                        .collect();
+                                    for op in ORDERINGS {
+                                        let Some(gap @ InputGap::Boundary { .. }) =
+                                            plan_cmp(op, &obs, None).gap
+                                        else {
+                                            continue;
+                                        };
+                                        let answer =
+                                            never_equal(gap.clone(), op, &obs).and_then(|gap| {
+                                                within_reach(
+                                                    gap,
+                                                    op,
+                                                    &obs,
+                                                    reach,
+                                                    literal,
+                                                    literal_is_rhs,
+                                                )
+                                            });
+                                        let ctx = format!(
+                                            "never equal, {reach:?} in {low}..={high} {op:?} {literal} (rhs: {literal_is_rhs}) given {first}, {second}, literal: {with_literal}: {answer:?}"
+                                        );
+                                        if check_among(&gap, &answer, op, &ds, &can_be, &ctx) {
+                                            dropped += 1;
+                                        } else {
+                                            kept += 1;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert!(
+            kept > 10_000 && dropped > 1_000,
             "{kept} kept, {dropped} dropped"
         );
     }
