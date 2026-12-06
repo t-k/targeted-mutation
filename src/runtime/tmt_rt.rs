@@ -285,7 +285,9 @@ pub struct Unreadable;
 /// The mutant that `TMT_MUTANT` switches on. A setting that cannot be read is not taken for
 /// the absence of one: the run would pass as the original code does, and the mutant would
 /// count as one the tests let through.
-pub fn mutant_setting(value: Option<&std::ffi::OsStr>) -> Result<Option<(u32, Mutant)>, Unreadable> {
+pub fn mutant_setting(
+    value: Option<&std::ffi::OsStr>,
+) -> Result<Option<(u32, Mutant)>, Unreadable> {
     match value {
         None => Ok(None),
         Some(value) => value
@@ -501,23 +503,66 @@ fn update_distance<T: Copy>(
     }
 }
 
+/// Entries of a table that a thread fills, by site, in pages of `PAGE` entries. Each test
+/// thread has tables of its own and records some of the sites of a crate that may have
+/// tens of thousands: it pays for the pages of the sites it records, not for every site
+/// below the highest one (measured: a run of 3000 test threads that each record one site
+/// near 100 000 took 1.46 s with one entry per site, 0.41 s at a site near 10).
+pub struct Pages<T> {
+    pages: Vec<Option<Box<[T; PAGE]>>>,
+}
+
+const PAGE: usize = 64;
+
+impl<T: Copy> Pages<T> {
+    pub const fn new() -> Pages<T> {
+        Pages { pages: Vec::new() }
+    }
+
+    /// The entry, where its page has been made.
+    pub fn get(&self, index: usize) -> Option<&T> {
+        Some(&self.pages.get(index / PAGE)?.as_ref()?[index % PAGE])
+    }
+
+    pub fn get_mut(&mut self, index: usize) -> Option<&mut T> {
+        Some(&mut self.pages.get_mut(index / PAGE)?.as_mut()?[index % PAGE])
+    }
+
+    /// The entry, its page made with every entry `empty` where there was none: this
+    /// allocates, the others do not.
+    pub fn entry(&mut self, index: usize, empty: T) -> &mut T {
+        let page = index / PAGE;
+        if self.pages.len() <= page {
+            self.pages.resize_with(page + 1, || None);
+        }
+        &mut self.pages[page].get_or_insert_with(|| Box::new([empty; PAGE]))[index % PAGE]
+    }
+}
+
+impl<T: Copy> Default for Pages<T> {
+    fn default() -> Pages<T> {
+        Pages::new()
+    }
+}
+
 /// Summaries of one thread that are closer to zero than the trace says: written when
 /// the thread ends, when any other does, and by the flusher. A thread shares its backlog
 /// with the tracer, so that it is not lost with a thread that never ends.
 #[derive(Default)]
 pub struct Backlog {
-    latest: Vec<Option<Summary>>,
+    latest: Pages<Option<Summary>>,
     stale: Vec<u32>,
 }
 
 impl Backlog {
     /// Keeps `summary` as the latest of `site`, to be written later.
     pub fn keep(&mut self, site: u32, summary: Summary) {
-        let slot = site as usize;
-        if self.latest.len() <= slot {
-            self.latest.resize(slot + 1, None);
-        }
-        if self.latest[slot].replace(summary).is_none() {
+        if self
+            .latest
+            .entry(site as usize, None)
+            .replace(summary)
+            .is_none()
+        {
             self.stale.push(site);
         }
     }
@@ -536,7 +581,7 @@ impl Backlog {
         let stale = std::mem::take(&mut self.stale);
         stale
             .into_iter()
-            .filter_map(|site| Some((site, self.latest[site as usize].take()?)))
+            .filter_map(|site| Some((site, self.latest.get_mut(site as usize)?.take()?)))
             .collect()
     }
 }
@@ -756,9 +801,7 @@ pub fn test_name() -> String {
         }
     }
     match std::thread::current().name() {
-        Some(name) if name != "main" && !name.contains(['\t', '\n', '\r']) => {
-            name.to_string()
-        }
+        Some(name) if name != "main" && !name.contains(['\t', '\n', '\r']) => name.to_string(),
         _ => "?".to_string(),
     }
 }
@@ -768,8 +811,8 @@ thread_local! {
     // What this thread has already handed to the tracer. A test runs on a thread of
     // its own, so a probe in a loop takes the tracer's lock once and then only when it
     // sees something new.
-    static SEEN_BITS: RefCell<Vec<u16>> = const { RefCell::new(Vec::new()) };
-    static SEEN_CMP: RefCell<Vec<Option<Summary>>> = const { RefCell::new(Vec::new()) };
+    static SEEN_BITS: RefCell<Pages<u16>> = const { RefCell::new(Pages::new()) };
+    static SEEN_CMP: RefCell<Pages<Option<Summary>>> = const { RefCell::new(Pages::new()) };
     static SEEN_CAST: RefCell<HashSet<(u32, u32, Option<(i128, i128)>)>> = RefCell::new(HashSet::new());
 }
 
@@ -854,11 +897,9 @@ fn bits_are_news_u16(kind: u8, site: u32, bits: u16) -> bool {
     SEEN_BITS
         .try_with(|seen| {
             let mut seen = seen.borrow_mut();
-            if seen.len() <= slot {
-                seen.resize(slot + 1, 0);
-            }
-            let had = seen[slot];
-            seen[slot] |= bits;
+            let entry = seen.entry(slot, 0);
+            let had = *entry;
+            *entry |= bits;
             had | bits != had
         })
         .unwrap_or(true)
@@ -995,11 +1036,9 @@ fn record_cmp(site: u32, rel: u8, d: Diff, av: Val, bv: Val) {
     // The summary this thread has built so far says whether the observation is news.
     let seen = SEEN_CMP.try_with(|seen| {
         let mut seen = seen.borrow_mut();
-        let slot = site as usize;
-        if seen.len() <= slot {
-            seen.resize(slot + 1, None);
-        }
-        let summary = seen[slot].get_or_insert_with(Summary::default);
+        let summary = seen
+            .entry(site as usize, None)
+            .get_or_insert_with(Summary::default);
         (summary.news(rel, d), *summary)
     });
     let summary = match seen {

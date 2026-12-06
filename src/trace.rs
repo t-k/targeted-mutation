@@ -711,9 +711,8 @@ mod tests {
         ];
         samples.extend(CmpOp::ALL.into_iter().map(Mutation::Op));
         samples.extend([i128::MIN, -4, -1, 1, 4, i128::MAX].map(Mutation::Shift));
-        samples.extend(
-            [-10.25, -1.0, 1e-7, 0.5, 3.0, 1e300, f64::MIN_POSITIVE].map(Mutation::ShiftF),
-        );
+        samples
+            .extend([-10.25, -1.0, 1e-7, 0.5, 3.0, 1e300, f64::MIN_POSITIVE].map(Mutation::ShiftF));
         samples.extend((0..8).map(Mutation::DropLiteralElem));
         let mut covered = [false; MUTATION_VARIANTS];
         for m in samples {
@@ -743,7 +742,9 @@ mod tests {
             mutant_setting(Some(OsStr::new("12:del"))),
             Ok(Some((12, Mutant::Delete)))
         );
-        for unreadable in ["", "12", "12:", "12:zzz", "x:del", "12:op9", "12:dle8", " 12:del"] {
+        for unreadable in [
+            "", "12", "12:", "12:zzz", "x:del", "12:op9", "12:dle8", " 12:del",
+        ] {
             assert!(
                 mutant_setting(Some(OsStr::new(unreadable))).is_err(),
                 "{unreadable:?}"
@@ -1439,6 +1440,33 @@ mod tests {
         assert_eq!((summary.max_neg, summary.min_pos), (Some(-1), Some(1)));
         assert_eq!(summary.f_max_neg, Some(-f64::MIN_POSITIVE));
         assert_eq!(summary.f_min_pos, Some(f64::MIN_POSITIVE));
+    }
+
+    /// A thread's table makes the pages of the sites it records and no others.
+    #[test]
+    fn a_paged_table_holds_what_was_put_in_and_nothing_else() {
+        let mut pages = tmt_rt::Pages::<u16>::new();
+        assert_eq!(pages.get(0), None);
+        *pages.entry(100_000, 0) |= 3;
+        assert_eq!(pages.get(100_000), Some(&3));
+        // The rest of that page (99 968..100 032) reads as empty, other pages as not made.
+        assert_eq!(
+            (pages.get(99_968), pages.get(100_031)),
+            (Some(&0), Some(&0))
+        );
+        assert_eq!((pages.get(99_967), pages.get(100_032)), (None, None));
+        assert_eq!(pages.get(0), None);
+        assert_eq!(pages.get(200_000), None);
+        assert_eq!(pages.get_mut(5), None);
+        for index in [0, 63, 64, 127, 128] {
+            *pages.entry(index, 0) = index as u16 + 1;
+        }
+        for index in [0, 63, 64, 127, 128] {
+            assert_eq!(pages.get(index), Some(&(index as u16 + 1)));
+        }
+        *pages.get_mut(64).unwrap() = 9;
+        assert_eq!((pages.get(63), pages.get(64)), (Some(&64), Some(&9)));
+        assert_eq!(*pages.entry(64, 0), 9);
     }
 
     #[test]
