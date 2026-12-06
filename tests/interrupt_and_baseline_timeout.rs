@@ -818,22 +818,31 @@ fn blocks_under_mutant_only() {{
 #[cfg(unix)]
 #[test]
 fn an_interrupted_run_whose_report_cannot_be_written_still_exits_with_the_signal_code() {
-    let (code, stderr) = sigterm_ending(
-        "sigterm-epipe",
-        &["--no-config", "--json", "--emit-todos", "todo.rs"],
-        None,
-        true,
-    );
-    assert_eq!(code, Some(143), "stderr: {stderr}");
-    assert!(
-        stderr.contains("tmt: error: failed to write report"),
-        "stderr: {stderr}"
-    );
-    assert!(stderr.contains("interrupted (SIGTERM)"), "stderr: {stderr}");
-    assert!(
-        stderr.contains("tmt: the run was interrupted; skipped writing todo.rs"),
-        "stderr: {stderr}"
-    );
+    for (name, format, written_by) in [
+        (
+            "sigterm-epipe",
+            "--json",
+            "tmt: error: failed to write report",
+        ),
+        ("sigterm-epipe-jsonl", "--format=jsonl", "tmt: error: "),
+    ] {
+        let (code, stderr) = sigterm_ending(
+            name,
+            &["--no-config", format, "--emit-todos", "todo.rs"],
+            None,
+            true,
+        );
+        assert_eq!(code, Some(143), "{format}: stderr: {stderr}");
+        assert!(stderr.contains(written_by), "{format}: stderr: {stderr}");
+        assert!(
+            stderr.contains("interrupted (SIGTERM)"),
+            "{format}: stderr: {stderr}"
+        );
+        assert!(
+            stderr.contains("tmt: the run was interrupted; skipped writing todo.rs"),
+            "{format}: stderr: {stderr}"
+        );
+    }
 }
 
 /// A JSONL workspace run in which only a member's `[package.<name>]` section turns the

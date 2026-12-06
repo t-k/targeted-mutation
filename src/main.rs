@@ -1032,6 +1032,11 @@ fn finish_run(
     emit_todos: Option<&std::path::Path>,
     reports: &[report::Report],
 ) -> ExitCode {
+    // A signal that came while the report was being written still decides the end.
+    let ending = Ending {
+        interrupted: ending.interrupted || targeted_mutation::interrupt::is_interrupted(),
+        ..ending
+    };
     let (exit, todos) = decide(ending, emit_todos.is_some());
     let skipped = |why: &str| {
         if let Some(path) = emit_todos {
@@ -1142,10 +1147,23 @@ fn main() -> ExitCode {
     let workspace = match loaded.as_ref().filter(|cfg| !cfg.file.package.is_empty()) {
         Some(_) => match config::workspace_packages(&target_dir) {
             Ok(workspace) => workspace,
-            Err(_) => return exit_interrupted(false),
+            Err(_) => {
+                return finish_run(
+                    Ending {
+                        interrupted: true,
+                        failed: false,
+                        write_failed: false,
+                        code: 1,
+                        checkpoint: false,
+                    },
+                    cli.emit_todos.as_deref(),
+                    &[],
+                );
+            }
         },
         None => None,
     };
+    let member_names = workspace.as_ref().map(|workspace| workspace.names.clone());
     if let Some(cfg) = loaded.as_ref()
         && let Some(workspace) = workspace
     {
@@ -1230,10 +1248,28 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    // The members a workspace run analyses, where that is known without running it.
+    let selected_members = if !is_workspace {
+        None
+    } else if cli.package.is_empty() {
+        member_names
+    } else {
+        Some(
+            cli.package
+                .iter()
+                .map(|spec| {
+                    spec.split_once('@')
+                        .map_or(spec.as_str(), |(name, _)| name)
+                        .to_owned()
+                })
+                .collect(),
+        )
+    };
     if let Err(err) = check_run_files(
         &cli,
         &options,
         is_workspace.then_some(loaded.as_ref()).flatten(),
+        selected_members.as_deref(),
         &cli_settings,
     ) {
         eprintln!(
@@ -1242,7 +1278,9 @@ fn main() -> ExitCode {
         );
         return ExitCode::FAILURE;
     }
-    let checkpoint_used = std::cell::Cell::new(options.checkpoint);
+    // In a workspace each member's own settings decide (see `per_package`, which the
+    // driver calls for every member before it starts any).
+    let checkpoint_used = std::cell::Cell::new(!is_workspace && options.checkpoint);
     let member_ignore_likely_eq =
         std::cell::RefCell::new(std::collections::BTreeMap::<String, bool>::new());
     let per_package = |name: &str, _base: &driver::Options| -> Result<driver::Options> {
@@ -1556,6 +1594,7 @@ fn check_run_files(
     cli: &Cli,
     options: &driver::Options,
     workspace_config: Option<&config::LoadedConfig>,
+    selected_members: Option<&[String]>,
     cli_settings: &config::Settings,
 ) -> Result<()> {
     let mut files = vec![];
@@ -1584,21 +1623,44 @@ fn check_run_files(
     } else {
         "the `baseline` of the config file".to_owned()
     };
-    named(FileRole::Baseline, configured, options.baseline.as_deref());
-    if let Some(loaded) = workspace_config
-        && cli.baseline.is_none()
-        && !cli.list
-    {
-        for name in loaded.file.package.keys() {
-            // A section that does not resolve stops the run later, with its own error.
-            if let Ok(member) = resolve_settings(Some(loaded), Some(name), cli_settings) {
-                named(
-                    FileRole::Baseline,
-                    format!("the `baseline` of `[package.{name}]`"),
-                    member.baseline.as_deref(),
-                );
+    match workspace_config {
+        // A workspace run whose members may have baselines of their own: the baseline
+        // each member that runs uses. Where the members are not known, every section's
+        // and the top-level one, which is the safe side.
+        Some(loaded) if cli.baseline.is_none() && !cli.list => {
+            let section = |name: &str| format!("the `baseline` of `[package.{name}]`");
+            match selected_members {
+                Some(members) => {
+                    for name in members {
+                        // A section that does not resolve stops the run later, with its
+                        // own error.
+                        if let Ok(member) = resolve_settings(Some(loaded), Some(name), cli_settings)
+                        {
+                            let label = if loaded.file.package.contains_key(name) {
+                                section(name)
+                            } else {
+                                configured.clone()
+                            };
+                            named(FileRole::Baseline, label, member.baseline.as_deref());
+                        }
+                    }
+                }
+                None => {
+                    named(FileRole::Baseline, configured, options.baseline.as_deref());
+                    for name in loaded.file.package.keys() {
+                        if let Ok(member) = resolve_settings(Some(loaded), Some(name), cli_settings)
+                        {
+                            named(
+                                FileRole::Baseline,
+                                section(name),
+                                member.baseline.as_deref(),
+                            );
+                        }
+                    }
+                }
             }
         }
+        _ => named(FileRole::Baseline, configured, options.baseline.as_deref()),
     }
     let files: Vec<NamedFile<'_>> = files
         .iter()
@@ -1645,9 +1707,15 @@ fn check_overlapping_files(files: &[NamedFile<'_>], cwd: &std::path::Path) -> Re
         .iter()
         .map(|file| destination_identity(file.path, cwd))
         .collect();
+    let inodes: Vec<_> = files
+        .iter()
+        .map(|file| existing_file_identity(&cwd.join(file.path)))
+        .collect();
     for (i, first) in files.iter().enumerate() {
         for (j, second) in files.iter().enumerate().skip(i + 1) {
-            if identities[i] == identities[j] && !may_share(first.role, second.role) {
+            let same =
+                identities[i] == identities[j] || inodes[i].is_some() && inodes[i] == inodes[j];
+            if same && !may_share(first.role, second.role) {
                 bail!(
                     "{} and {} name the same file {}",
                     first.label,
@@ -1658,6 +1726,24 @@ fn check_overlapping_files(files: &[NamedFile<'_>], cwd: &std::path::Path) -> Re
         }
     }
     Ok(())
+}
+
+/// The file an existing path is, whatever it is called: two hard links to one file, or
+/// a symlink and its target, are one file. `None` where nothing is there yet (or the
+/// system does not tell).
+fn existing_file_identity(path: &std::path::Path) -> Option<(u64, u64)> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        std::fs::metadata(path)
+            .ok()
+            .map(|meta| (meta.dev(), meta.ino()))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        None
+    }
 }
 
 /// What a destination path names, for telling whether two of them are one file: its
@@ -2016,8 +2102,10 @@ fn stream_reports(
     } else {
         write_json(false)
     };
+    // The stop that an interruption makes is not an error; a record that could not be
+    // written is, interrupted or not, as on the other paths.
     if let Err(err) = &result
-        && !interrupted
+        && !targeted_mutation::interrupt::is_interrupted_err(err)
     {
         eprintln!(
             "tmt: error: {}",
@@ -3025,6 +3113,42 @@ mod tests {
             assert_eq!((exit, todos), (expected_exit, expected_todos), "{line}");
         }
         assert!(rows >= 27, "only {rows} rows");
+    }
+
+    /// Two hard links to one file are one file, whatever their names.
+    #[cfg(unix)]
+    #[test]
+    fn a_hard_link_to_the_baseline_is_the_baseline() {
+        let dir = std::env::temp_dir().join(format!("tmt-overlap-link-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("base.json"), "{}").unwrap();
+        std::fs::hard_link(dir.join("base.json"), dir.join("report.json")).unwrap();
+        let named = |role, label: &str, path: &'static str| NamedFile {
+            role,
+            label: label.to_owned(),
+            path: std::path::Path::new(path),
+        };
+        let refused = check_overlapping_files(
+            &[
+                named(FileRole::JsonOut, "--json-out", "report.json"),
+                named(FileRole::Baseline, "--baseline", "base.json"),
+            ],
+            &dir,
+        );
+        assert!(refused.is_err(), "{refused:?}");
+        std::fs::write(dir.join("other.json"), "{}").unwrap();
+        assert!(
+            check_overlapping_files(
+                &[
+                    named(FileRole::JsonOut, "--json-out", "other.json"),
+                    named(FileRole::Baseline, "--baseline", "base.json"),
+                ],
+                &dir,
+            )
+            .is_ok()
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// formal/pict/output-overlap.pict, with its seed rows: two files a run uses at its

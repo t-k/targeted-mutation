@@ -195,8 +195,11 @@ mod tests {
     #[test]
     fn the_host_flags_do_what_they_are_named_for() {
         use std::os::unix::fs::OpenOptionsExt as _;
-        assert_ne!(O_NONBLOCK, 0);
-        assert_ne!(O_NOFOLLOW, 0);
+        // A target outside the table has no flags to test (its callers check before
+        // they open); the const assertion above keeps the main systems in the table.
+        if HOST.is_none() {
+            return;
+        }
         let dir = std::env::temp_dir().join(format!("tmt-open-flags-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();

@@ -716,3 +716,116 @@ fn a_failed_run_skips_the_todo_stubs_and_says_why_on_every_output_path() {
         let _ = fs::remove_dir_all(&dir);
     }
 }
+
+/// Only the members a workspace run analyses count: a baseline of a member left out of
+/// the `-p` list, or a top-level baseline that every selected member overrides, is not one the
+/// run uses.
+#[test]
+fn only_the_baselines_of_the_members_that_run_are_compared() {
+    let dir = scratch("overlap-members");
+    write(
+        &dir.join("Cargo.toml"),
+        "[workspace]\nmembers = [\"a\", \"b\", \"c\"]\nresolver = \"2\"\n",
+    );
+    for name in ["a", "b", "c"] {
+        package(&dir.join(name), name, "pub fn nothing() {}\n");
+    }
+    write(
+        &dir.join("tmt.toml"),
+        "baseline = \"top.json\"\n[package.a]\nbaseline = \"a.json\"\n[package.b]\nbaseline = \"b.json\"\n",
+    );
+    for (args, refused_by) in [
+        (&["-p", "a", "-p", "c", "--json-out", "b.json"][..], None),
+        (&["-p", "a", "-p", "b", "--json-out", "top.json"][..], None),
+        (
+            &["-p", "a", "-p", "b", "--json-out", "b.json"][..],
+            Some("the `baseline` of `[package.b]`"),
+        ),
+        (
+            &["-p", "a", "-p", "c", "--json-out", "top.json"][..],
+            Some("the `baseline` of the config file"),
+        ),
+        (
+            &["--workspace", "--json-out", "a.json"][..],
+            Some("the `baseline` of `[package.a]`"),
+        ),
+    ] {
+        let mut all = vec![".", "--quiet", "--work-dir", "work"];
+        all.extend_from_slice(args);
+        let out = tmt_in(&dir, &all);
+        let stderr = text(&out.stderr);
+        match refused_by {
+            Some(label) => {
+                assert_eq!(out.status.code(), Some(1), "{args:?}: stderr: {stderr}");
+                assert!(
+                    stderr.contains(&format!("--json-out and {label} name the same file")),
+                    "{args:?}: stderr: {stderr}"
+                );
+            }
+            None => assert!(
+                !stderr.contains("name the same file"),
+                "{args:?}: stderr: {stderr}"
+            ),
+        }
+        let _ = fs::remove_dir_all(dir.join("work"));
+    }
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// Updating a baseline in place (`--baseline X --write-baseline X`) is how a baseline is
+/// kept, and a baseline that tmt.toml names is taken from the config file's directory,
+/// not from where the command runs.
+#[test]
+fn a_baseline_is_updated_in_place_and_compared_where_the_config_puts_it() {
+    let dir = scratch("overlap-in-place");
+    package(&dir, "fits", WIDE_GAP);
+    let first = tmt_in(
+        &dir,
+        &[
+            ".",
+            "--quiet",
+            "--work-dir",
+            "work",
+            "--write-baseline",
+            "base.json",
+        ],
+    );
+    assert_eq!(first.status.code(), Some(2), "{}", text(&first.stderr));
+    let update = tmt_in(
+        &dir,
+        &[
+            ".",
+            "--quiet",
+            "--work-dir",
+            "work",
+            "--baseline",
+            "base.json",
+            "--write-baseline",
+            "base.json",
+        ],
+    );
+    assert_eq!(update.status.code(), Some(0), "{}", text(&update.stderr));
+    assert!(dir.join("base.json").is_file());
+
+    write(&dir.join("conf/tmt.toml"), "baseline = \"base.json\"\n");
+    let refused = tmt_in(
+        &dir,
+        &[
+            ".",
+            "--quiet",
+            "--work-dir",
+            "work",
+            "--config",
+            "conf/tmt.toml",
+            "--json-out",
+            "conf/base.json",
+        ],
+    );
+    let stderr = text(&refused.stderr);
+    assert_eq!(refused.status.code(), Some(1), "stderr: {stderr}");
+    assert!(
+        stderr.contains("--json-out and the `baseline` of the config file name the same file"),
+        "stderr: {stderr}"
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
