@@ -214,6 +214,24 @@ pub(super) struct SiteWork<'a> {
     pub(super) runs: Vec<(Mutation, usize)>,
 }
 
+/// The trace of a surviving mutant's traced run, if it can be compared with the baseline:
+/// the run passed (otherwise it is not the run seen before), and its trace was read and
+/// parses whole. A trace that is missing, cannot be read, is empty or has a malformed
+/// line (cut short by a write that did not finish) has lost observations, and comparing
+/// it would report every site the baseline saw as no longer run. The baseline's own
+/// trace is held to the same standard (`malformed_lines` fails it).
+pub(super) fn mutated_effects(outcome: Outcome, read: std::io::Result<String>) -> Option<Trace> {
+    if outcome != Outcome::Pass {
+        return None;
+    }
+    // An empty trace is also what a run leaves that reached nothing but the mutated
+    // site (whose probe does not record): not comparing it can only leave a change
+    // unreported, where comparing a lost one would report changes that did not happen.
+    let text = read.ok().filter(|text| !text.trim().is_empty())?;
+    let trace = Trace::parse(&text);
+    (trace.malformed_lines == 0).then_some(trace)
+}
+
 impl Session {
     pub(super) fn note(&self, text: &str) {
         if self.progress {
@@ -982,12 +1000,11 @@ impl Session {
                 RunOutput::Quiet,
                 sharing,
             )?;
-            let text = fs::read_to_string(&path).unwrap_or_default();
+            let read = fs::read_to_string(&path);
             let _ = fs::remove_file(&path);
-            if outcome != Outcome::Pass {
-                continue; // not the run we saw before: say nothing rather than guess
-            }
-            let mutated = Trace::parse(&text);
+            let Some(mutated) = mutated_effects(outcome, read) else {
+                continue; // say nothing rather than guess
+            };
             let ran: Option<BTreeSet<String>> =
                 filter.as_ref().map(|names| names.iter().cloned().collect());
             let baseline = bin
