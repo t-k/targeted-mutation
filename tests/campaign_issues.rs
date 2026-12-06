@@ -541,19 +541,15 @@ mod unrelated {
 #[test]
 fn repair_cache_avoids_second_rebuild_on_repeat_run_and_invalidates_on_edit() {
     let path = package("repair-cache-e2e");
-    // `late_init` triggers a definite-initialization error when instrumented with a probe,
-    // forcing a repair rebuild on the first run.
+    // `longest` takes the larger of two `String`s by value, which the `max` probe (it only
+    // borrows the receiver) cannot do: a compile error forces a repair rebuild on the
+    // first run.
     write(
         &path,
         "src/lib.rs",
-        r#"pub fn late_init(flag: bool) -> u32 {
-    let value;
-    if flag {
-        value = 1;
-    } else {
-        value = 2;
-    }
-    value
+        r#"pub fn longest(a: String, b: String) -> String {
+    let suffix = "1";
+    a.max(b) + suffix
 }
 
 pub fn check(n: u32) -> bool {
@@ -562,8 +558,7 @@ pub fn check(n: u32) -> bool {
 
 #[test]
 fn covers_both() {
-    assert_eq!(late_init(true), 1);
-    assert_eq!(late_init(false), 2);
+    assert_eq!(longest("a".into(), "b".into()), "b1");
     assert!(!check(3));
     assert!(check(4));
 }
@@ -600,14 +595,9 @@ fn covers_both() {
     write(
         &path,
         "src/lib.rs",
-        r#"pub fn late_init(flag: bool) -> u32 {
-    let value;
-    if flag {
-        value = 10;
-    } else {
-        value = 20;
-    }
-    value
+        r#"pub fn longest(a: String, b: String) -> String {
+    let suffix = "10";
+    a.max(b) + suffix
 }
 
 pub fn check(n: u32) -> bool {
@@ -616,8 +606,7 @@ pub fn check(n: u32) -> bool {
 
 #[test]
 fn covers_both() {
-    assert_eq!(late_init(true), 10);
-    assert_eq!(late_init(false), 20);
+    assert_eq!(longest("a".into(), "b".into()), "b10");
     assert!(!check(3));
     assert!(check(4));
 }
