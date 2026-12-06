@@ -6,7 +6,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use common::fixture_command;
+use common::{OutputWithinLimit, fixture_command};
 use serde_json::Value;
 
 /// Copies a fixture into this test's own directory so tests can edit it and run in parallel.
@@ -46,7 +46,7 @@ fn tmt(dir: &Path, args: &[&str]) -> Run {
     let output = fixture_command(env!("CARGO_BIN_EXE_cargo-tmt"))
         .arg(dir)
         .args(args)
-        .output()
+        .output_within_limit()
         .unwrap();
     Run {
         code: output.status.code().unwrap(),
@@ -1262,7 +1262,7 @@ fn source_only_can_use_the_literal_operator_edit_used_by_cargo_mutants() {
 fn source_only_nextest_uses_the_chosen_profile() {
     let installed = Command::new("cargo")
         .args(["nextest", "--version"])
-        .output()
+        .output_within_limit()
         .is_ok_and(|output| output.status.success());
     if !installed {
         eprintln!("nextest executable is unavailable");
@@ -1632,11 +1632,9 @@ fn doc_tests_are_used_on_request() {
 fn files_ignored_by_git_stay_out_of_the_working_copy() {
     let dir = fixture("eligibility", "git-ignored");
     let git = |args: &[&str]| {
-        let status = Command::new("git")
-            .arg("-C")
-            .arg(&dir)
+        let status = common::git_command(&dir)
             .args(args)
-            .output()
+            .output_within_limit()
             .unwrap()
             .status;
         assert!(status.success(), "git {args:?}");
@@ -1679,7 +1677,7 @@ fn cargo_intermediates_stay_inside_the_work_directory() {
         .args(["--json", "--quiet", "--doc", "--rebuild", "--work-dir"])
         .arg(&work)
         .env("CARGO_BUILD_BUILD_DIR", &ordinary)
-        .output()
+        .output_within_limit()
         .unwrap();
     assert!(
         matches!(output.status.code(), Some(0 | 2)),
@@ -1869,11 +1867,9 @@ fn probes_do_not_change_what_the_code_does() {
 }
 
 fn git_output(dir: &Path, args: &[&str]) -> String {
-    let output = Command::new("git")
-        .arg("-C")
-        .arg(dir)
+    let output = common::git_command(dir)
         .args(args)
-        .output()
+        .output_within_limit()
         .unwrap();
     assert!(
         output.status.success(),
@@ -4836,7 +4832,7 @@ fn a_run_given_up_inside_a_program_a_test_started_is_not_a_failed_test() {
         .args(["--json", "--quiet"])
         .current_dir(&dir)
         .env("TMPDIR", ".")
-        .output()
+        .output_within_limit()
         .unwrap();
     let relative: Value = serde_json::from_slice(&output.stdout)
         .unwrap_or_else(|e| panic!("{e}: {}", String::from_utf8_lossy(&output.stderr)));
@@ -4858,7 +4854,7 @@ fn started_by_cargo_as_one_of_its_subcommands() {
         .args(["tmt", "--json", "--quiet"])
         .current_dir(&dir)
         .env("PATH", std::env::join_paths(path).unwrap())
-        .output()
+        .output_within_limit()
         .unwrap();
     assert_eq!(
         output.status.code(),
@@ -4872,7 +4868,10 @@ fn started_by_cargo_as_one_of_its_subcommands() {
     // Started by its own name it is the same, and it says how it is called.
     let (_, direct) = json(&dir);
     assert_eq!(direct["findings"], report["findings"]);
-    let help = fixture_command(exe).arg("--help").output().unwrap();
+    let help = fixture_command(exe)
+        .arg("--help")
+        .output_within_limit()
+        .unwrap();
     assert!(
         String::from_utf8_lossy(&help.stdout).contains("Usage: cargo tmt"),
         "{}",
@@ -5351,7 +5350,7 @@ fn what_a_failed_test_left_running_in_another_group_is_stopped() {
         .arg(&dir)
         .arg("--json")
         .env("LEAVING_PIDS", &list)
-        .output()
+        .output_within_limit()
         .unwrap();
     let stderr = String::from_utf8(output.stderr).unwrap();
     let report: Value = serde_json::from_slice(&output.stdout).unwrap();
@@ -5372,7 +5371,7 @@ fn what_a_failed_test_left_running_in_another_group_is_stopped() {
         .filter(|pid| {
             let listed = std::process::Command::new("ps")
                 .args(["-o", "stat=", "-p", pid.as_str()])
-                .output()
+                .output_within_limit()
                 .unwrap();
             let state = String::from_utf8_lossy(&listed.stdout);
             !state.trim().is_empty() && !state.trim().starts_with('Z')
@@ -5845,12 +5844,9 @@ mod tests {
     .unwrap();
 
     let git = |args: &[&str]| {
-        let out = Command::new("git")
-            .current_dir(&dir)
-            .env("GIT_CONFIG_GLOBAL", "/dev/null")
-            .env("GIT_CONFIG_NOSYSTEM", "1")
+        let out = common::git_command(&dir)
             .args(args)
-            .output()
+            .output_within_limit()
             .unwrap();
         assert!(
             out.status.success(),

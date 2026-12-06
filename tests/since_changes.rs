@@ -7,9 +7,8 @@ mod common;
 use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
-use common::fixture_command;
+use common::{OutputWithinLimit, fixture_command};
 use serde_json::Value;
 
 struct Run {
@@ -24,7 +23,7 @@ fn tmt_with(dir: &Path, args: &[&str], env: &[(&str, &Path)]) -> Run {
     for (name, value) in env {
         command.env(name, value);
     }
-    let output = command.output().unwrap();
+    let output = command.output_within_limit().unwrap();
     Run {
         code: output.status.code().unwrap(),
         stdout: String::from_utf8(output.stdout).unwrap(),
@@ -42,11 +41,9 @@ fn report(run: &Run) -> Value {
 }
 
 fn git(dir: &Path, args: &[&str]) -> String {
-    let output = Command::new("git")
-        .arg("-C")
-        .arg(dir)
+    let output = common::git_command(dir)
         .args(args)
-        .output()
+        .output_within_limit()
         .unwrap();
     assert!(
         output.status.success(),
@@ -464,7 +461,7 @@ fn a_commit_made_while_the_run_goes_on_does_not_change_what_is_undone() {
         "since-commit-meanwhile",
         "pub fn limit(n: u32) -> bool {\n    n > 3\n}\n\
          #[cfg(test)]\nmod tests {\n    #[test]\n    fn checks() {\n        assert!(super::limit(9));\n        assert!(!super::limit(1));\n    }\n\
-         \x20   #[test]\n    fn commits_meanwhile() {\n        if let Some(repo) = std::env::var_os(\"SINCE_MEANWHILE_REPO\") {\n            let _ = std::process::Command::new(\"git\")\n                .arg(\"-C\")\n                .arg(repo)\n                .args([\"commit\", \"-q\", \"-a\", \"-m\", \"meanwhile\"])\n                .output();\n        }\n    }\n}\n",
+         \x20   #[test]\n    fn commits_meanwhile() {\n        if let Some(repo) = std::env::var_os(\"SINCE_MEANWHILE_REPO\") {\n            let _ = std::process::Command::new(\"git\")\n                .arg(\"-C\")\n                .arg(repo)\n                .args([\"-c\", \"commit.gpgsign=false\", \"commit\", \"-q\", \"-a\", \"-m\", \"meanwhile\"])\n                .output();\n        }\n    }\n}\n",
     );
     commit_all(&dir, "base");
     let base = git(&dir, &["rev-parse", "HEAD"]);

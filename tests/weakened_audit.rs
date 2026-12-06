@@ -4,7 +4,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use common::fixture_command;
+use common::{OutputWithinLimit, fixture_command};
 use serde_json::Value;
 use targeted_mutation::report::{
     Analysis, Evaluation, Finding, Location, Report, SurvivorBreakdown, WeakenedChecks,
@@ -21,7 +21,7 @@ fn tmt(dir: &Path, args: &[&str]) -> Run {
     let output = fixture_command(env!("CARGO_BIN_EXE_cargo-tmt"))
         .arg(dir)
         .args(args)
-        .output()
+        .output_within_limit()
         .unwrap();
     Run {
         code: output.status.code().unwrap(),
@@ -31,11 +31,9 @@ fn tmt(dir: &Path, args: &[&str]) -> Run {
 }
 
 fn git(dir: &Path, args: &[&str]) -> String {
-    let out = Command::new("git")
-        .arg("-C")
-        .arg(dir)
+    let out = common::git_command(dir)
         .args(args)
-        .output()
+        .output_within_limit()
         .unwrap();
     assert!(
         out.status.success(),
@@ -941,7 +939,7 @@ mod tests {{
     let wait_start = Instant::now();
     while !marker.is_file() {
         if let Some(status) = child.try_wait().unwrap() {
-            let out = child.wait_with_output().unwrap();
+            let out = common::wait_within_limit(child).unwrap();
             panic!(
                 "cargo-tmt exited early ({status:?}) before Phase 6c marker:\nstdout={}\nstderr={}",
                 String::from_utf8_lossy(&out.stdout),
@@ -956,7 +954,7 @@ mod tests {{
     }
 
     assert_eq!(unsafe { kill(child.id() as i32, 2) }, 0);
-    let out = child.wait_with_output().unwrap();
+    let out = common::wait_within_limit(child).unwrap();
     assert_eq!(
         out.status.code(),
         Some(130),
@@ -1075,7 +1073,7 @@ fn round1_checkpoint_single_canary_doctest_false_no_verify_and_quiet_formats() {
 
     let real_cargo_out = Command::new("sh")
         .args(["-c", "command -v cargo"])
-        .output()
+        .output_within_limit()
         .unwrap();
     let real_cargo = String::from_utf8(real_cargo_out.stdout)
         .unwrap()
@@ -1168,7 +1166,7 @@ mod tests {
             .arg(&dir)
             .args(args)
             .env("PATH", &path_with_wrap)
-            .output()
+            .output_within_limit()
             .unwrap();
         Run {
             code: out.status.code().unwrap(),

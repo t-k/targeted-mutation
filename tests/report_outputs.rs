@@ -4,6 +4,8 @@
 
 mod common;
 
+use common::OutputWithinLimit;
+
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Output;
@@ -63,7 +65,7 @@ fn tmt_in(cwd: &Path, args: &[&str]) -> Output {
     common::fixture_command(bin())
         .current_dir(cwd)
         .args(args)
-        .output()
+        .output_within_limit()
         .unwrap()
 }
 
@@ -365,11 +367,9 @@ fn a_jsonl_failure_is_reported_on_stderr_as_well_as_in_the_record() {
 }
 
 fn git(dir: &Path, args: &[&str]) {
-    let out = std::process::Command::new("git")
-        .arg("-C")
-        .arg(dir)
+    let out = common::git_command(dir)
         .args(args)
-        .output()
+        .output_within_limit()
         .unwrap();
     assert!(out.status.success(), "git {args:?}: {}", text(&out.stderr));
 }

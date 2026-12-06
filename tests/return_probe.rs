@@ -3,7 +3,7 @@ mod common;
 use std::fs;
 use std::path::Path;
 
-use common::fixture_command;
+use common::{OutputWithinLimit, fixture_command};
 use serde_json::Value;
 use targeted_mutation::instrument::{SiteKind, discover};
 
@@ -95,7 +95,7 @@ fn known_true_and_false_are_both_asserted() {
             .arg(&dir)
             .args(["--no-effects", "--quiet", "--json"])
             .args(mode)
-            .output()
+            .output_within_limit()
             .unwrap();
         let report: Value = serde_json::from_slice(&run.stdout)
             .unwrap_or_else(|_| panic!("{}", String::from_utf8_lossy(&run.stderr)));

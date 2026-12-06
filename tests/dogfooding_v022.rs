@@ -13,7 +13,7 @@ use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 
-use common::fixture_command;
+use common::{OutputWithinLimit, fixture_command};
 use serde_json::Value;
 use targeted_mutation::explain;
 use targeted_mutation::report::{self, Analysis, Finding, LikelyEquivalent, Location, Report};
@@ -22,7 +22,7 @@ fn tmt(dir: &Path, args: &[&str]) -> (i32, String, String) {
     let output = fixture_command(env!("CARGO_BIN_EXE_cargo-tmt"))
         .arg(dir)
         .args(args)
-        .output()
+        .output_within_limit()
         .unwrap();
     (
         output.status.code().unwrap(),
@@ -444,7 +444,7 @@ mod tests {
         .unwrap()
         .write_all(json_out.as_bytes())
         .unwrap();
-    let explain_out = child.wait_with_output().unwrap();
+    let explain_out = common::wait_within_limit(child).unwrap();
     assert_eq!(
         explain_out.status.code(),
         Some(0),

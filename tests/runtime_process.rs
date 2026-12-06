@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::{Duration, Instant};
 
-use common::fixture_command;
+use common::{OutputWithinLimit, fixture_command};
 
 const RUNTIME: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/src/runtime/tmt_rt.rs");
 
@@ -34,7 +34,7 @@ fn build(dir: &Path, name: &str, flags: &[&str], program: &str) -> PathBuf {
         .arg(&exe)
         .args(flags)
         .arg(&source)
-        .output()
+        .output_within_limit()
         .unwrap();
     assert!(
         output.status.success(),
@@ -65,7 +65,7 @@ fn run(exe: &Path, args: &[&str], envs: &[(&str, &Path)], limit: Duration) -> Op
     let started = Instant::now();
     loop {
         if child.try_wait().unwrap().is_some() {
-            let output = child.wait_with_output().unwrap();
+            let output = common::wait_within_limit(child).unwrap();
             return Some(Ended {
                 code: output.status.code(),
                 stdout: String::from_utf8_lossy(&output.stdout).into_owned(),

@@ -68,11 +68,17 @@ jobs:
         run: cargo clippy --all-targets --locked -- -D warnings
       - name: Unit tests and the parity check
         run: cargo test --locked --lib --bins --test parity
-      # The signal and process-group handling differs on macOS (kqueue, lsof).
+      # The signal and process-group handling differs on macOS (kqueue, lsof). A filter
+      # that matches no test passes: each run must have run tests (`ran` checks the count),
+      # and the test named with `--exact` must exist (tests/harness.rs checks the name).
       - name: Signal and leftover-process tests
+        shell: bash
         run: |
-          cargo test --locked --test interrupt_and_baseline_timeout -- --test-threads=2
-          cargo test --locked --test e2e what_a_failed_test_left_running_in_another_group_is_stopped
+          ran() { grep -Eq '^test result: ok\. [1-9][0-9]* passed' "$1" || { echo "no test ran in $1" >&2; exit 1; }; }
+          cargo test --locked --test interrupt_and_baseline_timeout -- --test-threads=2 | tee interrupt.log
+          ran interrupt.log
+          cargo test --locked --test e2e -- --exact what_a_failed_test_left_running_in_another_group_is_stopped | tee e2e.log
+          ran e2e.log
 
   # Windows is not a supported platform (there is no process-tree handling for it), but
   # the code that is compiled there has to keep compiling.

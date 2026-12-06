@@ -13,7 +13,7 @@ use std::process::Stdio;
 #[cfg(unix)]
 use std::time::{Duration, Instant};
 
-use common::fixture_command;
+use common::{OutputWithinLimit, fixture_command};
 use serde_json::Value;
 use targeted_mutation::report::{self, Evaluation, Report};
 
@@ -21,7 +21,7 @@ fn tmt(dir: &Path, args: &[&str]) -> (i32, String, String) {
     let output = fixture_command(env!("CARGO_BIN_EXE_cargo-tmt"))
         .arg(dir)
         .args(args)
-        .output()
+        .output_within_limit()
         .unwrap();
     (
         output.status.code().unwrap(),
@@ -220,7 +220,7 @@ fn slow_test_under_mutant() {{
     // Send SIGTERM (15) to cargo-tmt.
     assert_eq!(send_signal(child.id(), 15), 0);
 
-    let output = child.wait_with_output().unwrap();
+    let output = common::wait_within_limit(child).unwrap();
     let code = output.status.code().unwrap();
     let stdout = String::from_utf8(output.stdout).unwrap();
     let stderr = String::from_utf8(output.stderr).unwrap();
@@ -456,7 +456,7 @@ fn slow_test_under_mutant() {{
     // Send SIGINT (2) to cargo-tmt.
     assert_eq!(send_signal(child.id(), 2), 0);
 
-    let output = child.wait_with_output().unwrap();
+    let output = common::wait_within_limit(child).unwrap();
     let code = output.status.code().unwrap();
     let stdout = String::from_utf8(output.stdout).unwrap();
     let stderr = String::from_utf8(output.stderr).unwrap();

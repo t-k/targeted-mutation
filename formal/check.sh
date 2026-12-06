@@ -52,10 +52,17 @@ done
 # The order of a model under formal/pict is the one formal/README.md lists; the models
 # kept beside their tables under tests/data are pairwise.
 check_table() { # model seed order table
-  local out
+  local out seed=()
   out="$tmp/$(basename "$4").new"
-  if [ -f "$2" ]; then pict "$1" "/o:$3" "/e:$2" > "$out" 2>/dev/null
-  else pict "$1" "/o:$3" > "$out" 2>/dev/null; fi
+  [ -f "$2" ] && seed=("/e:$2")
+  # A model that pict cannot generate from is named with pict's own message, and the other
+  # models are still checked.
+  if ! pict "$1" "/o:$3" ${seed[@]+"${seed[@]}"} > "$out" 2> "$out.err"; then
+    failed=1
+    echo "PICT $(basename "$1"): FAILED (pict exited with an error)" >&2
+    cat "$out.err" >&2 || true
+    return 0
+  fi
   if cmp -s "$out" "$4"; then
     echo "PICT $(basename "$1"): ok (order $3, $(($(wc -l < "$4") - 1)) rows)"
   else

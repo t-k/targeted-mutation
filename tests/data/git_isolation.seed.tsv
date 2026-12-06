@@ -1,0 +1,7 @@
+Redirect	Signing	Operation
+none	none	commit
+GIT_DIR	global	commit
+GIT_DIR	global	tag
+GIT_INDEX_FILE	parameters	stage
+none	template	tag
+none	repository	tag

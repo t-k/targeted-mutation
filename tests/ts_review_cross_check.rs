@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-use common::fixture_command;
+use common::{OutputWithinLimit, fixture_command};
 use serde_json::Value;
 
 fn temp_dir(name: &str) -> PathBuf {
@@ -21,7 +21,7 @@ fn tmt(dir: &Path, args: &[&str]) -> (i32, String, String) {
     let output = fixture_command(env!("CARGO_BIN_EXE_cargo-tmt"))
         .arg(dir)
         .args(args)
-        .output()
+        .output_within_limit()
         .unwrap();
     (
         output.status.code().unwrap(),
@@ -80,12 +80,11 @@ mod tests {
         &["add", "."],
         &["commit", "-q", "--no-gpg-sign", "-m", "init"],
     ] {
-        let status = Command::new("git")
-            .current_dir(&dir)
+        let out = common::git_command(&dir)
             .args(args)
-            .status()
+            .output_within_limit()
             .unwrap();
-        assert!(status.success(), "git {args:?} failed");
+        assert!(out.status.success(), "git {args:?} failed: {out:?}");
     }
 
     let (code, stdout, stderr) = tmt(
@@ -191,7 +190,7 @@ mod tests {
         .unwrap();
     assert!(kill_status.success());
 
-    let output = child.wait_with_output().unwrap();
+    let output = common::wait_within_limit(child).unwrap();
     let elapsed_after_sigint = sent_at.elapsed();
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
