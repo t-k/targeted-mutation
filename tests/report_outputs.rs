@@ -829,3 +829,79 @@ fn a_baseline_is_updated_in_place_and_compared_where_the_config_puts_it() {
     );
     let _ = fs::remove_dir_all(&dir);
 }
+
+/// A workspace run in which one member fails writes no stubs, not even those of the
+/// members that completed: the stub file is never overwritten, so a partial one would
+/// make the same command refuse to start once the failing member is fixed. The report
+/// still carries the completed member's findings.
+#[test]
+fn a_workspace_run_with_a_failed_member_writes_no_todo_stubs() {
+    let dir = scratch("failed-member-todos");
+    write(
+        &dir.join("Cargo.toml"),
+        "[workspace]\nmembers = [\"a\", \"b\"]\nresolver = \"2\"\n",
+    );
+    package(&dir.join("a"), "a", WIDE_GAP);
+    // The baseline tests of `b` fail, so `b` has no result.
+    package(
+        &dir.join("b"),
+        "b",
+        "pub fn one() -> u32 {\n    1\n}\n\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn broken() {\n        assert_eq!(super::one(), 2);\n    }\n}\n",
+    );
+    for format in ["json", "jsonl"] {
+        let out = tmt_in(
+            &dir,
+            &[
+                ".",
+                "--quiet",
+                "--workspace",
+                "--work-dir",
+                "work",
+                "--format",
+                format,
+                "--emit-todos",
+                "todo.rs",
+            ],
+        );
+        let (stdout, stderr) = (text(&out.stdout), text(&out.stderr));
+        assert_eq!(
+            out.status.code(),
+            Some(1),
+            "{format}: stdout: {stdout}\nstderr: {stderr}"
+        );
+        let documents: Vec<serde_json::Value> = match format {
+            "json" => vec![serde_json::from_str(&stdout).unwrap()],
+            _ => stdout
+                .lines()
+                .map(|line| serde_json::from_str(line).unwrap())
+                .collect(),
+        };
+        assert!(
+            documents.iter().any(|document| has_findings_of(document, "a")),
+            "{format}: the completed member's findings are reported: {stdout}"
+        );
+        assert!(
+            stderr.contains("tmt: the run failed; skipped writing todo.rs"),
+            "{format}: stderr: {stderr}"
+        );
+        assert!(!dir.join("todo.rs").exists(), "{format}");
+        let _ = fs::remove_dir_all(dir.join("work"));
+    }
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// Whether `value` holds, at any depth, the report of `package` with a finding.
+fn has_findings_of(value: &serde_json::Value, package: &str) -> bool {
+    match value {
+        serde_json::Value::Object(map) => {
+            (map.get("package").and_then(|name| name.as_str()) == Some(package)
+                && map
+                    .get("findings")
+                    .and_then(|findings| findings.as_array())
+                    .is_some_and(|findings| !findings.is_empty()))
+                || map.values().any(|child| has_findings_of(child, package))
+        }
+        serde_json::Value::Array(items) => items.iter().any(|item| has_findings_of(item, package)),
+        _ => false,
+    }
+}
