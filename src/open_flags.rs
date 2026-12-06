@@ -246,6 +246,36 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    /// No other module writes out its own value of the two flags: a second table is
+    /// how a copy that only knew some architectures was left behind before.
+    #[test]
+    fn no_other_module_defines_the_flags() {
+        fn visit(dir: &std::path::Path, found: &mut Vec<String>) {
+            for entry in std::fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    visit(&path, found);
+                } else if path.extension().is_some_and(|ext| ext == "rs")
+                    && !path.ends_with("open_flags.rs")
+                {
+                    let text = std::fs::read_to_string(&path).unwrap();
+                    for (number, line) in text.lines().enumerate() {
+                        let line = line.trim_start();
+                        if ["const O_NONBLOCK", "const O_NOFOLLOW"]
+                            .iter()
+                            .any(|name| line.starts_with(name) || line.contains(&format!(" {name}")))
+                        {
+                            found.push(format!("{}:{}", path.display(), number + 1));
+                        }
+                    }
+                }
+            }
+        }
+        let mut found = Vec::new();
+        visit(&std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src"), &mut found);
+        assert!(found.is_empty(), "open(2) flags defined outside open_flags.rs: {found:?}");
+    }
+
     /// Every Linux and Android target the installed `rustc` knows has an entry. Runs
     /// `rustc --print cfg` once per target (about ten seconds), hence ignored by default;
     /// run it when the toolchain is updated:
