@@ -454,6 +454,7 @@ fn parses_cargo_json_messages() {
                 byte_start: 2,
                 line: 1
             }],
+            notes: vec![],
             rendered: "E0308".into(),
         }]
     );
@@ -578,6 +579,7 @@ fn a_primary_blame_does_not_inspect_later_fallbacks() {
         message: String::new(),
         primary: vec![span("primary.rs", probe)],
         secondary: vec![span("secondary.rs", 0)],
+        notes: vec![],
         rendered: String::new(),
     };
     assert_eq!(
@@ -2309,6 +2311,68 @@ fn an_error_in_a_file_named_by_another_path_to_the_work_copy_is_a_refusal() {
     fs::remove_dir_all(&base).unwrap();
 }
 
+#[cfg(unix)]
+#[test]
+fn a_failure_of_the_machine_is_read_from_what_rustc_said_not_from_the_quoted_source() {
+    use std::os::unix::process::ExitStatusExt;
+    // An error at `src/lib.rs` with a code, the message, a note, and what rustc rendered
+    // (which quotes the line of source it points at).
+    let error = |code: &str, message: &str, note: &str, rendered: &str| {
+        let note = serde_json::json!({
+            "message": note,
+            "level": "note",
+            "code": null,
+            "spans": [],
+            "children": [],
+            "rendered": null,
+        });
+        serde_json::json!({
+            "reason": "compiler-message",
+            "message": {
+                "level": "error",
+                "code": { "code": code, "explanation": null },
+                "message": message,
+                "rendered": rendered,
+                "spans": [{"file_name": "src/lib.rs", "byte_start": 0, "line_start": 1, "is_primary": true}],
+                "children": [note],
+            }
+        })
+        .to_string()
+    };
+    let judged = |stdout: String| {
+        source_build(
+            &std::process::Output {
+                status: std::process::ExitStatus::from_raw(101 << 8),
+                stdout: stdout.into_bytes(),
+                stderr: Vec::new(),
+            },
+            Some(Path::new("/work/src")),
+        )
+    };
+    // A type error on a line of source that holds the words: the change was refused.
+    let quoted = "error[E0308]: mismatched types\n --> src/lib.rs:1:1\n  |\n1 | let n: u8 = \"(os error \";\n  |             ^^^^^^^^^^^^ expected `u8`, found `&str`\n";
+    assert_eq!(
+        judged(error("E0308", "mismatched types", "expected `u8`", quoted)),
+        SourceBuild::Refused
+    );
+    // The failure in a note under the error, as rustc gives some I/O errors.
+    let built = judged(error(
+        "E0583",
+        "file not found for module `gen`",
+        "couldn't read `src/gen.rs`: Permission denied (os error 13)",
+        "error[E0583]: file not found for module `gen`",
+    ));
+    assert!(matches!(built, SourceBuild::Failed(_)), "{built:?}");
+    // In the message itself.
+    let built = judged(error(
+        "E0308",
+        "couldn't read `src/data.bin`: No such file or directory (os error 2)",
+        "",
+        "error: couldn't read",
+    ));
+    assert!(matches!(built, SourceBuild::Failed(_)), "{built:?}");
+}
+
 #[test]
 fn concurrent_runs_share_the_cores() {
     // Alone a binary has them all; four at a time have a quarter each.
@@ -2970,6 +3034,7 @@ fn an_error_is_blamed_on_the_file_it_names() {
             line: 1,
         }],
         secondary: vec![],
+        notes: vec![],
         rendered: String::new(),
     };
     assert_eq!(blame_error(&error, &files, copy, &HashSet::new()), [blamed]);
@@ -3021,6 +3086,7 @@ fn non_probe_errors_are_detected_and_never_blamed() {
             message: message.to_string(),
             primary: vec![span.clone()],
             secondary: vec![],
+            notes: vec![],
             rendered: rendered.to_string(),
         };
         assert!(is_non_probe_error(&error, &files, copy), "{message}");
@@ -3045,6 +3111,7 @@ fn non_probe_errors_are_detected_and_never_blamed() {
             line: 1,
         }],
         secondary: vec![],
+        notes: vec![],
         rendered: "error: environment variable `TMT_UNSET` not defined at compile time".into(),
     };
     assert!(!is_non_probe_error(&probe_env_error, &files, copy));
@@ -3329,6 +3396,7 @@ fn repair_cache_matches_pict_table() {
                 message: "mismatched types".into(),
                 primary: vec![],
                 secondary: vec![],
+                notes: vec![],
                 rendered: "error[E0308]: mismatched types".into(),
             }),
             "include_str_missing" => Some(CompileError {
@@ -3336,6 +3404,7 @@ fn repair_cache_matches_pict_table() {
                 message: "couldn't read `../../missing`: No such file or directory".into(),
                 primary: vec![],
                 secondary: vec![],
+                notes: vec![],
                 rendered: "error: couldn't read `../../missing`: No such file or directory".into(),
             }),
             "env_missing" => Some(CompileError {
@@ -3343,6 +3412,7 @@ fn repair_cache_matches_pict_table() {
                 message: "environment variable `FOO` not defined at compile time".into(),
                 primary: vec![],
                 secondary: vec![],
+                notes: vec![],
                 rendered: "error: environment variable `FOO` not defined at compile time".into(),
             }),
             "mod_missing" => Some(CompileError {
@@ -3350,6 +3420,7 @@ fn repair_cache_matches_pict_table() {
                 message: "file not found for module `bar`".into(),
                 primary: vec![],
                 secondary: vec![],
+                notes: vec![],
                 rendered: "error[E0583]: file not found for module `bar`".into(),
             }),
             _ => panic!("unknown err_kind: {err_kind}"),

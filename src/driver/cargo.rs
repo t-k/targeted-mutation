@@ -445,6 +445,21 @@ pub(super) struct Diagnostic {
     pub(super) message: Option<String>,
     #[serde(default)]
     pub(super) spans: Vec<DiagnosticSpan>,
+    /// The notes and help under the message, each a diagnostic of its own.
+    #[serde(default)]
+    pub(super) children: Vec<Diagnostic>,
+}
+
+impl Diagnostic {
+    /// The messages of the notes under this one, and of theirs.
+    fn notes(&self) -> Vec<String> {
+        let mut notes = vec![];
+        for child in &self.children {
+            notes.extend(child.message.clone());
+            notes.extend(child.notes());
+        }
+        notes
+    }
 }
 
 #[derive(Deserialize)]
@@ -470,6 +485,8 @@ pub(super) struct CompileError {
     pub(super) message: String,
     pub(super) primary: Vec<ErrorSpan>,
     pub(super) secondary: Vec<ErrorSpan>,
+    /// The messages of the notes and help under the error.
+    pub(super) notes: Vec<String>,
     pub(super) rendered: String,
 }
 
@@ -513,9 +530,13 @@ const CRATE_LOADING: [&str; 6] = ["E0460", "E0461", "E0462", "E0463", "E0514", "
 /// build, so the run exits 3 and the user looks. So the error shapes that carry I/O or
 /// crate-loading failures are excluded, even though a few of them may be caused by the
 /// change (a mutated path in `include_str!`).
+///
+/// Only what rustc said is read (the message and the notes under it), not what it
+/// rendered: that quotes the source the error points at, which may hold the same words.
 pub(super) fn is_infrastructure(error: &CompileError) -> bool {
-    error.rendered.contains("(os error ")
-        || error.message.contains("(os error ")
+    std::iter::once(&error.message)
+        .chain(&error.notes)
+        .any(|said| said.contains("(os error "))
         || error
             .code
             .as_deref()
@@ -1078,6 +1099,7 @@ pub(super) fn parse_build_output(stdout: &str, packages: &[&str]) -> BuildOutput
                 if diag.level != "error" {
                     continue;
                 }
+                let notes = diag.notes();
                 let raw_message = diag.message.unwrap_or_default();
                 let rendered = diag.rendered.unwrap_or_else(|| raw_message.clone());
                 if !rendered.is_empty() && !out.diagnostics.contains(&rendered) {
@@ -1103,6 +1125,7 @@ pub(super) fn parse_build_output(stdout: &str, packages: &[&str]) -> BuildOutput
                         .filter(|s| !s.is_primary)
                         .map(span)
                         .collect(),
+                    notes,
                     rendered,
                 };
                 // "aborting due to N previous errors" and friends carry no location, and the
