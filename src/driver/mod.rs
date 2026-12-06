@@ -4260,26 +4260,63 @@ fn run_package_inner(
         }
     }
 
-    // With `--rebuild`, a site of which a probe could not be evaluated is evaluated from
-    // the source, all of its mutants (7b): its probes that did run are no longer the
-    // site's verdict, and are taken as not evaluated, so that the site is neither counted
-    // nor reported twice. Without a source evaluation to come (no `--rebuild`, or an
-    // interrupted run), they stay.
-    let unable_sites: BTreeSet<_> = jobs
-        .iter()
-        .enumerate()
-        .zip(&results)
-        .filter(|((j, job), result)| {
-            !beyond.contains(&job.site)
-                && !skipped_beyond_jobs.contains(j)
-                && (result.unable || result.unconfirmed_timeout)
-        })
-        .map(|((_, job), _)| job.site)
-        .collect();
-    if options.rebuild && !report.interrupted {
-        for (job, result) in jobs.iter().zip(results.iter_mut()) {
-            if unable_sites.contains(&job.site) {
-                *result = JobResult::not_evaluated();
+    // With `--rebuild`, what a probe could not evaluate is tried from the source (7b):
+    // each mutant of the source that stands for a probe that was not evaluated and for
+    // none that was. The probes that were evaluated keep their verdicts and findings;
+    // a mutant of the source like one of them would count the same mutant twice. A
+    // negated comparison that no mutant of the source stands for is written out, as the
+    // audit does. A probe that nothing stands for stays not evaluated. Decided here,
+    // where it is counted, and only if the run goes on to 7b.
+    let retry_from_source = options.rebuild && !report.interrupted;
+    let mut retried_mutants: BTreeMap<u32, Vec<instrument::SourceMutant>> = BTreeMap::new();
+    let mut replaced_jobs: BTreeSet<usize> = BTreeSet::new();
+    if retry_from_source {
+        let unable = |j: usize| results[j].unable || results[j].unconfirmed_timeout;
+        for file in &files {
+            for site in file.sites.iter().filter(|site| !beyond.contains(&site.id)) {
+                let site_jobs = jobs_for_site(&jobs, site.id);
+                if !site_jobs.clone().any(unable) {
+                    continue;
+                }
+                let integers = session.binaries.iter().all(|bin| {
+                    let seen = bin.trace.merged(site.id);
+                    !seen.reached() || seen.valued()
+                });
+                let mut mutants = source_mutants(file, site, true);
+                if let SiteKind::Cmp { .. } = &site.kind
+                    && site_jobs
+                        .clone()
+                        .any(|j| jobs[j].mutation == Mutation::Negate)
+                    && !mutants.iter().any(|mutant| {
+                        mutations_like(site, mutant, integers).contains(&Mutation::Negate)
+                    })
+                {
+                    mutants.push(instrument::SourceMutant {
+                        start: site.start,
+                        end: site.end,
+                        replacement: format!("!({})", site.text),
+                        what: match &site.kind {
+                            SiteKind::Cmp { op, .. } => op.symbol().to_string(),
+                            _ => unreachable!(),
+                        },
+                        into: "!".to_string(),
+                    });
+                }
+                let mut kept = vec![];
+                for mutant in mutants {
+                    let like = mutations_like(site, &mutant, integers);
+                    let standing_for: Vec<usize> = site_jobs
+                        .clone()
+                        .filter(|&j| like.contains(&jobs[j].mutation))
+                        .collect();
+                    if standing_for.iter().any(|&j| unable(j))
+                        && !standing_for.iter().any(|&j| !unable(j))
+                    {
+                        replaced_jobs.extend(standing_for);
+                        kept.push(mutant);
+                    }
+                }
+                retried_mutants.insert(site.id, kept);
             }
         }
     }
@@ -4303,7 +4340,7 @@ fn run_package_inner(
             })
             .map(|((_, job), _)| job.site),
     );
-    if !options.rebuild || report.interrupted {
+    if !retry_from_source {
         report.mutants_not_evaluated =
             scoped_pre_job_not_evaluated + beyond_pre_job_not_evaluated + unable;
     } else {
@@ -4317,7 +4354,19 @@ fn run_package_inner(
                     && (r.unable || r.unconfirmed_timeout)
             })
             .count();
-        report.mutants_not_evaluated = beyond_pre_job_not_evaluated + beyond_unable;
+        // The probes that no mutant of the source stands for are not tried again.
+        let not_retried = jobs
+            .iter()
+            .enumerate()
+            .zip(&results)
+            .filter(|((j, job), r)| {
+                !beyond.contains(&job.site)
+                    && !skipped_beyond_jobs.contains(j)
+                    && !replaced_jobs.contains(j)
+                    && (r.unable || r.unconfirmed_timeout)
+            })
+            .count();
+        report.mutants_not_evaluated = beyond_pre_job_not_evaluated + beyond_unable + not_retried;
     }
     report.mutants_run = executed_jobs - unable;
     report.mutants_killed = results
@@ -4612,13 +4661,19 @@ fn run_package_inner(
     for file in &files {
         // Tried again as the source says them: what did not compile as a probe, and
         // what a probe could not be (a range that ends at the top of its type).
+        // Not with `--rebuild` once they were counted as not evaluated (an interrupted run).
         let retried = file.sites.iter().filter(|site| {
-            !beyond.contains(&site.id)
+            (retry_from_source || !options.rebuild)
+                && !beyond.contains(&site.id)
                 && ((disabled.contains(&site.id) && !matches!(site.kind, SiteKind::Body { .. }))
                     || not_evaluated.contains(&site.id))
         });
         for site in file.rebuild_sites.iter().chain(retried) {
-            let mutants = source_mutants(file, site, true);
+            // A site with probes: only what stands for those not evaluated.
+            let mutants = match retried_mutants.get(&site.id) {
+                Some(kept) => kept.clone(),
+                None => source_mutants(file, site, true),
+            };
             if build_regular_mutants {
                 built.extend(mutants.into_iter().filter_map(|mutant| {
                     let selected = in_shard(index);

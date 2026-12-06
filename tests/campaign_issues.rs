@@ -2641,9 +2641,10 @@ fn a_failed_build_putting_the_tests_back_still_gives_a_partial_report() {
     assert_eq!(run.status.code(), Some(3), "{report:#}\n{stderr}");
 }
 
-/// With `--rebuild`, a site of which one probe could not be evaluated is evaluated from
-/// the source, all of it: the probes of that site that did run are not counted as well,
-/// and the same survivor is not reported twice (as a gap and as a survivor).
+/// With `--rebuild`, a probe that could not be evaluated is tried from the source, and
+/// only it: the probes of the same site that ran keep their verdicts (a survivor among
+/// them stays reported) and are not counted a second time from the source, and the same
+/// survivor is not reported twice.
 #[test]
 fn a_site_evaluated_again_from_the_source_is_counted_once() {
     let path = package("rebuild-partly-unable");
@@ -2676,10 +2677,12 @@ fn a_site_evaluated_again_from_the_source_is_counted_once() {
     let built = said("tmt: evaluating ", " source mutant(s)");
     assert!(unable >= 1 && built >= 1, "{stderr}");
     let counted = count("mutants_run") + count("mutants_not_evaluated") + count("unviable_mutants");
-    // Counted once: the site's probes that ran are taken back, not added to its source
-    // mutants (which would make `probes - unable + built`).
-    assert!(
-        counted >= built && counted < probes - unable + built,
+    // Counted once: the negation that could not be evaluated as a probe is built from
+    // the source as `!(n > 3)`, and nothing else is (which would make `probes - unable +
+    // built` with more built).
+    assert_eq!(
+        (counted, built),
+        (probes, unable),
         "{counted} of {probes} probes ({unable} unable) and {built} built\n{report:#}\n{stderr}"
     );
     assert_eq!(
@@ -2687,12 +2690,13 @@ fn a_site_evaluated_again_from_the_source_is_counted_once() {
         count("mutants_killed") + count("mutants_survived"),
         "{report:#}"
     );
-    // The boundary survives once, from the source; no gap of the probes beside it.
+    // The open boundary that the probes found is reported, once, and nothing of the
+    // source beside it.
     let findings = report["findings"].as_array().unwrap();
     let kinds: Vec<&str> = findings
         .iter()
         .map(|finding| finding["kind"].as_str().unwrap_or_default())
         .collect();
-    assert_eq!(kinds, ["survivor"], "{report:#}");
-    assert_eq!(count("mutants_survived"), 1, "{report:#}");
+    assert_eq!(kinds.len(), 1, "{report:#}");
+    assert_ne!(kinds[0], "survivor", "{report:#}");
 }
