@@ -32,7 +32,7 @@ pub fn parse_line_spec(spec: &str) -> Result<(String, (usize, usize))> {
     if file.is_empty() {
         bail!("not a line range: `{spec}` (expected FILE:FROM-TO)");
     }
-    Ok((file.replace('\\', "/"), range))
+    Ok((with_separators(file).into_owned(), range))
 }
 
 /// Number of lines in `source` (0 for an empty file).
@@ -79,7 +79,7 @@ impl Scope {
 
     pub fn add(&mut self, file: &str, range: (usize, usize)) {
         self.files
-            .entry(file.replace('\\', "/"))
+            .entry(with_separators(file).into_owned())
             .or_default()
             .push(range);
     }
@@ -104,13 +104,7 @@ impl Scope {
 
     /// Whether lines `first..=last` of `file` touch the scope.
     pub fn touches(&self, file: &str, first: usize, last: usize) -> bool {
-        let ranges = self.files.get(file).or_else(|| {
-            if file.contains('\\') {
-                self.files.get(&file.replace('\\', "/"))
-            } else {
-                None
-            }
-        });
+        let ranges = self.files.get(with_separators(file).as_ref());
         ranges.is_some_and(|ranges| {
             ranges
                 .iter()
@@ -120,13 +114,7 @@ impl Scope {
 
     /// Whether the entire `file` (`1..=usize::MAX`) is covered by the scope.
     pub fn covers_whole_file(&self, file: &str) -> bool {
-        let ranges = self.files.get(file).or_else(|| {
-            if file.contains('\\') {
-                self.files.get(&file.replace('\\', "/"))
-            } else {
-                None
-            }
-        });
+        let ranges = self.files.get(with_separators(file).as_ref());
         ranges.is_some_and(|ranges| {
             ranges
                 .iter()
@@ -208,7 +196,7 @@ pub fn hunks(diff: &str) -> Vec<Hunk> {
         }
         if let Some(file) = &file {
             found.push(Hunk {
-                file: file.replace('\\', "/"),
+                file: with_separators(file).into_owned(),
                 start,
                 count,
                 old,
@@ -419,15 +407,21 @@ pub fn line_of(source: &str, offset: usize) -> usize {
         + 1
 }
 
+/// `path` with `/` between its directories. A backslash separates directories only on
+/// Windows: elsewhere it is a character of a file name (`src/a\b.rs` beside `src/a/b.rs`).
+fn with_separators(path: &str) -> std::borrow::Cow<'_, str> {
+    if cfg!(windows) && path.contains('\\') {
+        std::borrow::Cow::Owned(path.replace('\\', "/"))
+    } else {
+        std::borrow::Cow::Borrowed(path)
+    }
+}
+
 /// Normalizes a package-relative path or glob pattern without leading `./`.
-/// Backslashes are treated as path separators only on Windows so Unix filenames
-/// containing literal `\` are not conflated with subdirectories.
+/// Backslashes are treated as path separators only on Windows (`with_separators`).
 fn normalize_glob_path(input: &str) -> String {
-    #[cfg(windows)]
-    let replaced = input.replace('\\', "/");
-    #[cfg(not(windows))]
-    let replaced = input.to_string();
-    let mut s = replaced.as_str();
+    let replaced = with_separators(input);
+    let mut s = replaced.as_ref();
     while let Some(rest) = s.strip_prefix("./") {
         s = rest;
     }
@@ -669,10 +663,8 @@ mod tests {
         assert!(!scope.touches("src/a.rs", 31, 99));
         assert!(scope.touches("src/b.rs", 7, 7));
         assert!(!scope.touches("src/c.rs", 7, 7));
-        assert!(
-            scope.touches("src\\b.rs", 1, 1),
-            "separators are normalised"
-        );
+        // A backslash separates directories on Windows only.
+        assert_eq!(scope.touches("src\\b.rs", 1, 1), cfg!(windows));
         assert_eq!(scope.files().collect::<Vec<_>>(), ["src/a.rs", "src/b.rs"]);
         assert!(!scope.is_empty());
         assert!(Scope::default().is_empty());
@@ -690,6 +682,46 @@ mod tests {
         // A Windows drive letter or a name with a colon is a file, not a range.
         let odd = Scope::parse_lines(&specs(&["dir:name/a.rs"])).unwrap();
         assert!(odd.touches("dir:name/a.rs", 1, 1));
+    }
+
+    #[test]
+    fn a_backslash_is_a_separator_only_where_the_system_says_so() {
+        // `src/a\b.rs` is a file of its own on Unix (`#[path]` can name it), beside
+        // `src/a/b.rs`: the scope of one is not the scope of the other.
+        let scope = Scope::parse_lines(&specs(&["src/a\\b.rs:3"])).unwrap();
+        assert_eq!(scope.touches("src/a/b.rs", 3, 3), cfg!(windows));
+        assert_eq!(scope.covers_whole_file("src/a/b.rs"), false);
+        assert!(scope.touches("src/a\\b.rs", 3, 3));
+        let mut added = Scope::default();
+        added.add_whole_file("src/a\\b.rs");
+        assert_eq!(added.covers_whole_file("src/a/b.rs"), cfg!(windows));
+        assert!(added.covers_whole_file("src/a\\b.rs"));
+        let expected: &[&str] = if cfg!(windows) {
+            &["src/a/b.rs"]
+        } else {
+            &["src/a\\b.rs"]
+        };
+        assert_eq!(added.files().collect::<Vec<_>>(), expected);
+        let (file, _) = parse_line_spec("src\\c.rs:1").unwrap();
+        assert_eq!(
+            file,
+            if cfg!(windows) {
+                "src/c.rs"
+            } else {
+                "src\\c.rs"
+            }
+        );
+        let diff = "diff --git a/x b/x\n--- a/x\n+++ \"b/src/a\\\\b.rs\"\n@@ -1,0 +2,1 @@\n+new\n";
+        let found = hunks(diff);
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert_eq!(
+            found[0].file,
+            if cfg!(windows) {
+                "src/a/b.rs"
+            } else {
+                "src/a\\b.rs"
+            }
+        );
     }
 
     #[test]
@@ -806,8 +838,12 @@ new file mode 100644
         assert_eq!(
             scope.files().collect::<Vec<_>>(),
             [
-                // Stored with `/`, as every path is (a Windows separator).
-                "src/a\"b/c\td e.rs",
+                // A backslash is a character of the name, except on Windows.
+                if cfg!(windows) {
+                    "src/a\"b/c\td e.rs"
+                } else {
+                    "src/a\"b\\c\td e.rs"
+                },
                 "src/two words.rs",
                 "src/価格 表.rs",
                 "src/価格.rs"
