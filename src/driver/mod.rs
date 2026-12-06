@@ -5837,14 +5837,17 @@ fn run_package_inner(
                             let attempted = (|| -> Result<WitnessTrial> {
                                 if paired {
                                     for edit in &candidate.edits {
-                                        match suite(std::slice::from_ref(edit))? {
-                                            Some(Outcome::Fail) => {}
-                                            Some(Outcome::Unable) => {
+                                        match compound_component(suite(std::slice::from_ref(edit))?)
+                                        {
+                                            Component::FoundOut => {}
+                                            Component::Unable => {
                                                 return Ok(WitnessTrial::Evaluated(
                                                     Outcome::Unable,
                                                 ));
                                             }
-                                            _ => return Ok(WitnessTrial::Inapplicable),
+                                            Component::SurvivesAlone => {
+                                                return Ok(WitnessTrial::Inapplicable);
+                                            }
                                         }
                                     }
                                 }

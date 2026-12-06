@@ -182,6 +182,28 @@ pub(super) fn witness_location(
     }
 }
 
+/// What one component of a compound mutant (several edits that only together are a
+/// survivor) came to when the suite ran it alone.
+#[derive(Debug, PartialEq)]
+pub(super) enum Component {
+    /// The tests found it out on its own: they failed or ran out of time, as a mutant
+    /// found out does everywhere else.
+    FoundOut,
+    /// The run says nothing: the compound mutant is not evaluated.
+    Unable,
+    /// It passes alone, or does not build: the compound mutant is no candidate.
+    SurvivesAlone,
+}
+
+/// What the suite made of one component alone (`None`: it did not build).
+pub(super) fn compound_component(outcome: Option<Outcome>) -> Component {
+    match outcome {
+        Some(Outcome::Fail | Outcome::Timeout) => Component::FoundOut,
+        Some(Outcome::Unable) => Component::Unable,
+        Some(Outcome::Pass) | None => Component::SurvivesAlone,
+    }
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(super) enum WitnessTrial {

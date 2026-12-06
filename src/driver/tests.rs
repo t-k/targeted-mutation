@@ -5888,3 +5888,18 @@ fn a_change_named_by_two_detectors_is_one_change_not_evaluated() {
     assert_eq!(paths, ["src/orphan.rs", "src/other.rs"]);
     assert_eq!(changes[0].why, "no module declaration leads to it");
 }
+
+#[test]
+fn a_component_of_a_compound_mutant_that_times_out_alone_is_found_out() {
+    // What the suite made of one component alone (`None`: it did not build).
+    let cases = [
+        (Some(Outcome::Fail), Component::FoundOut),
+        (Some(Outcome::Timeout), Component::FoundOut),
+        (Some(Outcome::Unable), Component::Unable),
+        (Some(Outcome::Pass), Component::SurvivesAlone),
+        (None, Component::SurvivesAlone),
+    ];
+    for (outcome, expected) in cases {
+        assert_eq!(compound_component(outcome), expected, "{outcome:?}");
+    }
+}
