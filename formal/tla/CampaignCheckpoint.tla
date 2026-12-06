@@ -6,10 +6,10 @@ CONSTANTS Phases, Jobs, Campaigns, Inventories, Absent
 (* A context represents the campaign and the phase's ordered candidate identities.
    The persistent history holds only the most recent inventory per phase.
    The tail models one serialized write that can tear before it commits.
-   `last` is the campaign the log started last. Opening the log compacts it: the
-   records of the phases of the last campaign are written to a staged file, which
-   replaces the log by a rename; a crash before the rename leaves the log as it was
-   and the staged file is discarded. *)
+   `last` is the campaign the log started last. Opening the log compacts it: the last
+   record of every phase (of whatever campaign), the last campaign and whether it
+   completed are written to a staged file, which replaces the log by a rename; a crash
+   before the rename leaves the log as it was and the staged file is discarded. *)
 VARIABLES identities, committed, tail, running, active, done,
           before, reused, exact, complete, last, staged
 
@@ -18,8 +18,6 @@ vars == <<identities, committed, tail, running, active, done,
 
 Contexts == Campaigns \X Inventories
 NoStage == [none |-> TRUE]
-\* The phases recorded for the campaign that started last.
-Current(p) == identities[p] # Absent /\ last # Absent /\ identities[p][1] = last
 
 Empty == [p \in Phases |-> {}]
 NoTail == <<>>
@@ -104,14 +102,14 @@ Recover ==
     /\ UNCHANGED <<identities, committed, running, active, done,
                   before, reused, exact, complete, last, staged>>
 
-\* Opening the log: the records of the last campaign's phases are staged.
+\* Opening the log: what it replays to is staged.
 CompactStage ==
     /\ ~running
     /\ tail = NoTail
     /\ staged = NoStage
     /\ last # Absent
-    /\ staged' = [ids |-> [p \in Phases |-> IF Current(p) THEN identities[p] ELSE Absent],
-                  jobs |-> [p \in Phases |-> IF Current(p) THEN committed[p] ELSE {}]]
+    /\ staged' = [ids |-> identities, jobs |-> committed, last |-> last,
+                  complete |-> complete]
     /\ UNCHANGED <<identities, committed, tail, running, active, done,
                   before, reused, exact, complete, last>>
 
@@ -120,8 +118,10 @@ CompactCommit ==
     /\ staged # NoStage
     /\ identities' = staged.ids
     /\ committed' = staged.jobs
+    /\ last' = staged.last
+    /\ complete' = staged.complete
     /\ staged' = NoStage
-    /\ UNCHANGED <<tail, running, active, done, before, reused, exact, complete, last>>
+    /\ UNCHANGED <<tail, running, active, done, before, reused, exact>>
 
 \* A crash before the rename: the log is as it was, the staged file is discarded.
 CompactCrash ==
@@ -208,17 +208,22 @@ CompletionSound ==
 \* campaign's records.
 StagedOnlyWhenIdle == staged # NoStage => ~running /\ tail = NoTail
 
-StagedKeepsCurrent ==
+\* What is staged is what the log replays to: every phase's last record, of the last
+\* campaign and of earlier ones (a later run may start an earlier campaign again).
+StagedIsTheLog ==
     staged # NoStage =>
-        \A p \in Phases :
-            /\ Current(p) => staged.ids[p] = identities[p] /\ staged.jobs[p] = committed[p]
-            /\ ~Current(p) => staged.ids[p] = Absent /\ staged.jobs[p] = {}
+        /\ staged.ids = identities
+        /\ staged.jobs = committed
+        /\ staged.last = last
+        /\ staged.complete = complete
 
 \* No step of compaction, whether it is committed or crashes, loses or changes a
-\* recorded outcome of the last campaign's phases.
-CompactionKeepsCurrent ==
+\* recorded outcome of any phase, the campaign started last or its completion.
+CompactionKeepsTheLog ==
     [][staged # NoStage =>
-        \A p \in Phases :
-            Current(p) => identities'[p] = identities[p] /\ committed'[p] = committed[p]]_vars
+        /\ identities' = identities
+        /\ committed' = committed
+        /\ last' = last
+        /\ complete' = complete]_vars
 
 =============================================================================

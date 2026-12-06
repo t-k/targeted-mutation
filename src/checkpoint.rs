@@ -209,28 +209,43 @@ impl State {
 }
 
 impl State {
-    /// The records that replay to what a later run can use of this state: the phases of
-    /// the campaign started last, the ones it has not begun (yet) under a start of their
-    /// own before it. Phases of other campaigns are left out: a run resumes only phases
-    /// of the campaign it starts, and a phase begun in another campaign replaced them.
-    /// `None` before any campaign started.
+    /// The records that replay to what a later run can use of this state: the last
+    /// record of every phase (a phase begun anew replaced the one before it), each under
+    /// a start of its campaign, then the campaign started last, the phases it began and
+    /// whether it completed. `None` before any campaign started.
+    ///
+    /// Phases of earlier campaigns are kept: a later run that starts one of them again
+    /// resumes them. The log then holds at most one record per phase and candidate.
     fn compacted(&self) -> Option<Vec<Event>> {
         let campaign = self.campaign.as_ref()?;
-        let started = || Event::CampaignStarted {
-            context: campaign.clone(),
-            metadata: self.metadata.clone(),
-        };
-        let (active, earlier): (Vec<_>, Vec<_>) = self
-            .phases
-            .iter()
-            .filter(|(_, phase)| &phase.campaign == campaign)
-            .partition(|(name, _)| self.active.contains(*name));
+        let mut groups: BTreeMap<(u8, &str), Vec<(&String, &PhaseState)>> = BTreeMap::new();
+        for (name, phase) in &self.phases {
+            // Earlier campaigns first, then the last one's phases it has not begun, then
+            // the ones it has.
+            let order = if &phase.campaign != campaign {
+                0
+            } else if self.active.contains(name) {
+                2
+            } else {
+                1
+            };
+            groups
+                .entry((order, phase.campaign.as_str()))
+                .or_default()
+                .push((name, phase));
+        }
+        groups.entry((2, campaign.as_str())).or_default();
         let mut events = vec![];
-        for (start, phases) in [(!earlier.is_empty(), earlier), (true, active)] {
-            if !start {
-                continue;
-            }
-            events.push(started());
+        for ((_, owner), phases) in groups {
+            events.push(Event::CampaignStarted {
+                context: owner.to_owned(),
+                // What an earlier campaign was started with is not kept: nothing reads it.
+                metadata: if owner == campaign {
+                    self.metadata.clone()
+                } else {
+                    Value::Null
+                },
+            });
             for (name, phase) in phases {
                 events.push(Event::PhaseStarted {
                     phase: name.clone(),
@@ -302,8 +317,7 @@ impl Checkpoint {
     /// run can use ([`State::compacted`]), so that it does not grow with every campaign.
     pub(crate) fn open(path: &Path) -> Result<Self> {
         let load = || -> Result<Self> {
-            // What a compaction cut short left: never the log itself.
-            let _ = fs::remove_file(staged_path(path));
+            remove_staged_leftovers(path);
             match fs::symlink_metadata(path) {
                 Ok(metadata) => check_file(&metadata)?,
                 // tmt:ignore whatever else keeps the path from being inspected keeps it from being opened below
@@ -484,20 +498,59 @@ impl Phase<'_> {
     }
 }
 
-/// Where the compacted log is written before it replaces the log.
+/// The name a compaction stages the log at `path` under starts with this, followed by
+/// `<pid>-<nanoseconds>`.
+fn staged_prefix(path: &Path) -> String {
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    format!(".{name}.tmt-compacting-")
+}
+
 fn staged_path(path: &Path) -> std::path::PathBuf {
-    let mut name = path.file_name().unwrap_or_default().to_os_string();
-    name.push(".compacting");
-    path.with_file_name(name)
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |since| since.as_nanos());
+    path.with_file_name(format!(
+        "{}{}-{nanos}",
+        staged_prefix(path),
+        std::process::id()
+    ))
+}
+
+/// Removes what a compaction cut short left beside the log: regular files named as
+/// [`staged_path`] names them, nothing else.
+fn remove_staged_leftovers(path: &Path) {
+    let prefix = staged_prefix(path);
+    let Ok(entries) = fs::read_dir(log_directory(path)) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(rest) = name.to_str().and_then(|name| name.strip_prefix(&prefix)) else {
+            continue;
+        };
+        let staged_name = rest.split_once('-').is_some_and(|(pid, nanos)| {
+            [pid, nanos]
+                .iter()
+                .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
+        });
+        if staged_name && entry.file_type().is_ok_and(|kind| kind.is_file()) {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
+}
+
+fn log_directory(path: &Path) -> &Path {
+    path.parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or(Path::new("."))
 }
 
 /// Replaces the log at `path`, `length` bytes long and recovered into `state`, by the
-/// records [`State::compacted`] gives where they are shorter, and opens the new log:
-/// `None` where the log is left as it is. The compacted log is on disk under another
-/// name before it replaces the log by a rename, so a crash leaves one or the other whole.
-/// Compacting is best effort: where the new log cannot be written, the old one is kept.
-/// Once it has replaced the old one, the old handle writes to no log: failing to open the
-/// new one is an error.
+/// records [`State::compacted`] gives where they are shorter, and returns the new log,
+/// opened at its start: `None` where the log is left as it is. The compacted log is on
+/// disk, with the log's permissions, under another name before it replaces the log by a
+/// rename, so a crash leaves one or the other whole. Compacting is best effort: where the
+/// new log cannot be written, the old one is kept.
 fn compact(path: &Path, state: &State, length: u64) -> Result<Option<File>> {
     let Some(events) = state.compacted() else {
         return Ok(None);
@@ -510,30 +563,54 @@ fn compact(path: &Path, state: &State, length: u64) -> Result<Option<File>> {
     if records.len() as u64 >= length {
         return Ok(None);
     }
+    let permissions = fs::metadata(path)?.permissions();
     let staged = staged_path(path);
-    let written = (|| -> std::io::Result<()> {
-        let mut file = File::options().write(true).create_new(true).open(&staged)?;
+    let mut options = File::options();
+    options.read(true).write(true).create_new(true);
+    // Readable by its owner alone until it has the log's permissions.
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    let written = options.open(&staged).and_then(|mut file| {
         file.write_all(&records)?;
+        file.set_permissions(permissions)?;
         // tmt:ignore durability across a power loss, which a test cannot observe
         file.sync_all()?;
-        fs::rename(&staged, path)
-    })();
-    // tmt:ignore a disk that refuses the compacted log, which a test cannot provoke
-    if written.is_err() {
-        let _ = fs::remove_file(&staged);
-        return Ok(None);
-    }
-    let directory = path
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
-    crate::baseline::sync_directory(directory);
-    let file = File::options()
-        .read(true)
-        .write(true)
-        .open(path)
-        .context("reopening the compacted checkpoint")?;
+        // tmt:ignore a rename that fails yet is done (NFS after a server restart), which a test cannot provoke
+        if let Err(err) = fs::rename(&staged, path)
+            && !names_file(path, &file)
+        {
+            return Err(err);
+        }
+        Ok(file)
+    });
+    let mut file = match written {
+        Ok(file) => file,
+        // tmt:ignore a disk that refuses the compacted log, which a test cannot provoke
+        Err(_) => {
+            let _ = fs::remove_file(&staged);
+            return Ok(None);
+        }
+    };
+    crate::baseline::sync_directory(log_directory(path));
+    file.seek(SeekFrom::Start(0))?;
     Ok(Some(file))
+}
+
+/// Whether `path` names the file `file` has open.
+fn names_file(path: &Path, file: &File) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        match (fs::symlink_metadata(path), file.metadata()) {
+            (Ok(at), Ok(open)) => at.dev() == open.dev() && at.ino() == open.ino(),
+            _ => false,
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (path, file);
+        false
+    }
 }
 
 fn check_file(metadata: &fs::Metadata) -> Result<()> {
@@ -1021,7 +1098,7 @@ mod tests {
     }
 
     /// What a later run can see of a recovered log: the campaign started last, whether it
-    /// completed, its active phases, and the phases recorded for it.
+    /// completed, its active phases, and every phase recorded (with its campaign).
     #[allow(clippy::type_complexity)]
     fn seen(
         state: &State,
@@ -1029,16 +1106,16 @@ mod tests {
         Option<String>,
         bool,
         BTreeSet<String>,
-        BTreeMap<String, (String, Vec<String>, Vec<Option<Value>>, bool)>,
+        BTreeMap<String, (String, String, Vec<String>, Vec<Option<Value>>, bool)>,
     ) {
         let phases = state
             .phases
             .iter()
-            .filter(|(_, phase)| Some(&phase.campaign) == state.campaign.as_ref())
             .map(|(name, phase)| {
                 (
                     name.clone(),
                     (
+                        phase.campaign.clone(),
                         phase.context.clone(),
                         phase.keys.clone(),
                         phase.outcomes.clone(),
@@ -1120,10 +1197,10 @@ mod tests {
         ),
     ];
 
-    /// Opening a log keeps what a later run can use, the records of the campaign started
-    /// last, and nothing of the campaigns before it.
+    /// Opening a log keeps what a later run can use: the last record of every phase, the
+    /// campaign started last and what of it is active and complete.
     #[test]
-    fn opening_a_checkpoint_compacts_it_to_the_campaign_started_last() {
+    fn opening_a_checkpoint_compacts_it_to_what_a_later_run_can_use() {
         for torn in [false, true] {
             let dir = Scratch::new();
             for &(name, history) in HISTORIES {
@@ -1146,13 +1223,28 @@ mod tests {
                 let after = fs::read(&path).unwrap();
                 assert!(after.len() <= before.len(), "{name}");
                 assert_eq!(seen(&replay(&after)), expected, "{name}");
-                // Nothing of another campaign is left.
+                // A campaign is started again only for a phase recorded under it, and the
+                // last one with what it was started with.
                 let current = expected.0.clone().unwrap();
-                for event in events(&path) {
-                    if event["event"] == "campaign_started" {
-                        assert_eq!(event["context"], current.as_str(), "{name}");
-                        assert_eq!(event["metadata"], json!({"campaign": current}), "{name}");
-                    }
+                let owners: BTreeSet<&str> =
+                    expected.3.values().map(|phase| phase.0.as_str()).collect();
+                let started: Vec<_> = events(&path)
+                    .into_iter()
+                    .filter(|event| event["event"] == "campaign_started")
+                    .collect();
+                assert_eq!(
+                    started.last().unwrap()["context"],
+                    current.as_str(),
+                    "{name}"
+                );
+                assert_eq!(
+                    started.last().unwrap()["metadata"],
+                    json!({"campaign": current}),
+                    "{name}"
+                );
+                for event in &started {
+                    let context = event["context"].as_str().unwrap();
+                    assert!(context == current || owners.contains(context), "{name}");
                 }
                 // A log that is compact already is left alone, not written anew.
                 #[cfg(unix)]
@@ -1211,14 +1303,70 @@ mod tests {
             let phase = log.begin("probe", "ctx", keys(&["a", "b"])).unwrap();
             phase.record(1, &2).unwrap();
         }
-        let staged = dir.0.join("checkpoint.jsonl.compacting");
+        let staged = dir.0.join(".checkpoint.jsonl.tmt-compacting-123-456");
         fs::write(&staged, br#"{"event":"format","ver"#).unwrap();
+        // Files that are not what a compaction stages are not touched.
+        let others = [
+            "checkpoint.jsonl.compacting",
+            ".checkpoint.jsonl.tmt-compacting-",
+            ".checkpoint.jsonl.tmt-compacting-1-x",
+            ".other.jsonl.tmt-compacting-1-2",
+        ];
+        for other in others {
+            fs::write(dir.0.join(other), "mine").unwrap();
+        }
         let log = Checkpoint::open(&path).unwrap();
         assert!(!staged.exists());
+        for other in others {
+            assert_eq!(fs::read_to_string(dir.0.join(other)).unwrap(), "mine");
+        }
         log.start("two", Value::Null).unwrap();
         let phase = log.begin("probe", "ctx", keys(&["a", "b"])).unwrap();
         assert_eq!(phase.reused(), 1);
         assert_eq!(phase.get::<u8>(1).unwrap(), Some(2));
         assert!(!fs::read_to_string(&path).unwrap().contains("\"one\""));
+    }
+
+    /// A run of another campaign that begins no phase (a scope with nothing to evaluate)
+    /// does not take from the next run the phases it can resume.
+    #[test]
+    fn a_campaign_without_phases_leaves_the_others_resumable() {
+        let dir = Scratch::new();
+        let path = dir.path();
+        play(&path, &[("one", &[("probe", 3), ("source", 1)], false)]);
+        play(&path, &[("two", &[], true)]);
+        let log = Checkpoint::open(&path).unwrap();
+        log.start("one", Value::Null).unwrap();
+        let probe = log.begin("probe", "ctx", keys(&["a", "b", "c"])).unwrap();
+        assert_eq!(probe.reused(), 3);
+        let source = log.begin("source", "ctx", keys(&["a", "b", "c"])).unwrap();
+        assert_eq!(source.reused(), 1);
+    }
+
+    /// Compacting keeps the log's permissions.
+    #[cfg(unix)]
+    #[test]
+    fn compacting_a_checkpoint_keeps_its_mode() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = Scratch::new();
+        let path = dir.path();
+        play(
+            &path,
+            &[
+                ("one", &[("probe", 3)], true),
+                ("two", &[("probe", 3)], true),
+            ],
+        );
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        let before = fs::read(&path).unwrap();
+        let log = Checkpoint::open(&path).unwrap();
+        assert!(fs::read(&path).unwrap().len() < before.len());
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        // The log opened is the one at the path.
+        log.start("two", Value::Null).unwrap();
+        assert_eq!(events(&path).last().unwrap()["event"], "campaign_started");
     }
 }
