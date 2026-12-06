@@ -6898,7 +6898,12 @@ fn run_effects_phase(
             workers.clamp(1, effect_jobs.len()),
         )
     })?;
-    for ((finding, job), mut changes) in effect_jobs.iter().zip(traced) {
+    for ((finding, job), changes) in effect_jobs.iter().zip(traced) {
+        // A mutant whose traced run could not be compared gets no account of its effects
+        // (saying that the tests reach the same code would be a guess).
+        let Some(mut changes) = changes else {
+            continue;
+        };
         // What happens inside the mutated code itself is not an effect of it: deleting
         // a statement trivially stops the expressions in it from running.
         if let Some((mutated_file, mutated)) = sites.get(&jobs[*job].site) {

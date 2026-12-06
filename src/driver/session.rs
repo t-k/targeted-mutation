@@ -983,13 +983,15 @@ impl Session {
     }
 
     /// Runs a surviving mutant once more with tracing on, and returns what it changed in
-    /// each test compared with the original run.
+    /// each test compared with the original run. `None` when the trace of one of its runs
+    /// could not be compared (not read whole, or the run did not pass): nothing can then
+    /// be said of the mutant, not even that it changed nothing.
     pub(super) fn trace_job(
         &self,
         job: &Job,
         scratch: &Path,
         sharing: usize,
-    ) -> Result<BTreeMap<String, BTreeSet<Change>>> {
+    ) -> Result<Option<BTreeMap<String, BTreeSet<Change>>>> {
         let spec = format!("{}:{}", job.site, job.mutation.encode());
         let mut all: BTreeMap<String, BTreeSet<Change>> = BTreeMap::new();
         for (index, filter) in &job.tests {
@@ -1008,7 +1010,7 @@ impl Session {
             let read = fs::read_to_string(&path);
             let _ = fs::remove_file(&path);
             let Some(mutated) = mutated_effects(outcome, read) else {
-                continue; // say nothing rather than guess
+                return Ok(None); // say nothing rather than guess
             };
             let ran: Option<BTreeSet<String>> =
                 filter.as_ref().map(|names| names.iter().cloned().collect());
@@ -1019,7 +1021,7 @@ impl Session {
                 all.entry(test).or_default().extend(found);
             }
         }
-        Ok(all)
+        Ok(Some(all))
     }
 
     /// Runs every job exactly once on `workers` threads (formal/tla/JobPool.tla) and
