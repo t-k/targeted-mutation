@@ -864,13 +864,30 @@ fn write_scoped_unless(
         let key = (pkg.clone(), at.id.clone());
         // What this finding replaces: the package's own entries kept under its name and,
         // where entries without a package are this package's, those that accept it.
-        let mut replaced = kept.remove(&key).unwrap_or_default();
+        // An entry kept under the same package and ID for another place (a distinct
+        // guard) is not this finding's to replace.
+        let (mut replaced, others): (Vec<_>, Vec<_>) = kept
+            .remove(&key)
+            .unwrap_or_default()
+            .into_iter()
+            .partition(|prev| {
+                same_site(prev, finding) || BaselineGuard::from_entry(prev).verify(finding).is_ok()
+            });
+        if !others.is_empty() {
+            kept.insert(key.clone(), others);
+        }
         if can_migrate_unscoped {
             let unscoped_key = (String::new(), at.id.clone());
             if let Some(entries) = kept.get_mut(&unscoped_key) {
-                let (matching, others): (Vec<_>, Vec<_>) = std::mem::take(entries)
-                    .into_iter()
-                    .partition(|e| BaselineGuard::from_entry(e).verify(finding).is_ok());
+                // In a partial run, an entry for the same place that accepts other
+                // survivors (not evaluated this time) is the finding's as well: left
+                // behind, the package's new entry would decide alone and those survivors
+                // would no longer be accepted.
+                let (matching, others): (Vec<_>, Vec<_>) =
+                    std::mem::take(entries).into_iter().partition(|e| {
+                        BaselineGuard::from_entry(e).verify(finding).is_ok()
+                            || (partial.is_some() && same_site(e, finding))
+                    });
                 *entries = others;
                 if entries.is_empty() {
                     kept.remove(&unscoped_key);
@@ -889,12 +906,17 @@ fn write_scoped_unless(
         let matching_unscoped_reason = unscoped_entries.iter().find_map(|entry| {
             (entry.id == at.id
                 && !entry.reason.is_empty()
-                && BaselineGuard::from_entry(entry).verify(finding).is_ok())
+                && (BaselineGuard::from_entry(entry).verify(finding).is_ok()
+                    || (can_migrate_unscoped && partial.is_some() && same_site(entry, finding))))
             .then(|| entry.reason.clone())
         });
-        let reason = reasons
-            .get(&key)
-            .cloned()
+        // The reason of the entry for this place where one was kept; the file's reason
+        // for the ID otherwise.
+        let reason = replaced
+            .iter()
+            .find(|prev| prev.package == pkg && !prev.reason.is_empty())
+            .map(|prev| prev.reason.clone())
+            .or_else(|| reasons.get(&key).cloned())
             .or(matching_unscoped_reason)
             .unwrap_or_default();
         // On partial updates, preserve previously accepted survivors for the same finding
@@ -2664,6 +2686,113 @@ fn f() {
         assert_eq!(
             findings[0]["survivors"],
             serde_json::json!(["`x >= 0`", "`x > 1`"])
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// In a workspace of one, a partial run that finds another survivor at the place of an
+    /// entry without a package takes that entry along: left behind, the package's new
+    /// entry would decide alone, and the survivor accepted before would be new again.
+    #[test]
+    fn a_partial_run_that_finds_another_survivor_keeps_the_one_accepted_without_a_package() {
+        let dir = fresh_dir("migrate-partial-other-survivor");
+        let path = dir.join("baseline.json");
+        std::fs::write(
+            &path,
+            r#"{"version": 3, "findings": [{"id": "e", "kind": "assertion_gap", "file": "src/lib.rs", "code": "x > 0", "survivors": ["`x > 1`"], "reason": "kept"}]}"#,
+        )
+        .unwrap();
+        let partial = PartialScope {
+            scope: None,
+            exclude_files: &[],
+            exclude_base_dir: None,
+            exclude_allowed_root: None,
+            preserve_all_existing: true,
+        };
+        let target = WriteTarget {
+            single_package: Some("pkg_a"),
+            sole_member: true,
+        };
+        let found = finding_with_id("e");
+        assert_eq!(found.survivors(), ["`x >= 0`"]);
+        write_scoped_for(&path, "pkg_a", "", &[found], Some(&partial), target).unwrap();
+        let raw: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        let findings = raw["findings"].as_array().unwrap();
+        assert_eq!(findings.len(), 1, "{raw:#}");
+        assert_eq!(findings[0]["package"], "pkg_a");
+        assert_eq!(findings[0]["reason"], "kept");
+        assert_eq!(
+            findings[0]["survivors"],
+            serde_json::json!(["`x > 1`", "`x >= 0`"])
+        );
+        // The survivor accepted before is still accepted for the package.
+        let mut earlier = finding_with_id("e");
+        let Finding::AssertionGap { survivors, .. } = &mut earlier else {
+            unreachable!()
+        };
+        *survivors = vec!["`x > 1`".into()];
+        let baseline = parse(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert!(baseline.knows_in_package("pkg_a", &earlier));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A finding found again replaces the package's entry for its place only: another
+    /// entry under the same ID for another place (a distinct guard, outside what a
+    /// partial run evaluated) stays, with its reason.
+    #[test]
+    fn a_finding_found_again_leaves_the_guard_of_another_place_under_its_id() {
+        let dir = fresh_dir("distinct-guard-kept");
+        let path = dir.join("baseline.json");
+        std::fs::write(
+            &path,
+            r#"{"version": 3, "findings": [
+                {"id": "e", "package": "pkg_a", "kind": "assertion_gap", "file": "src/lib.rs", "code": "x > 0", "survivors": ["`x >= 0`"], "reason": "here"},
+                {"id": "e", "package": "pkg_a", "kind": "assertion_gap", "file": "src/other.rs", "code": "y > 0", "survivors": ["`y >= 0`"], "reason": "elsewhere"}
+            ]}"#,
+        )
+        .unwrap();
+        let partial = PartialScope {
+            scope: None,
+            exclude_files: &[],
+            exclude_base_dir: None,
+            exclude_allowed_root: None,
+            preserve_all_existing: true,
+        };
+        let target = WriteTarget {
+            single_package: Some("pkg_a"),
+            sole_member: false,
+        };
+        write_scoped_for(
+            &path,
+            "pkg_a",
+            "",
+            &[finding_with_id("e")],
+            Some(&partial),
+            target,
+        )
+        .unwrap();
+        let raw: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        let mut kept: Vec<(String, String)> = raw["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|entry| {
+                (
+                    entry["file"].as_str().unwrap().to_string(),
+                    entry["reason"].as_str().unwrap().to_string(),
+                )
+            })
+            .collect();
+        kept.sort();
+        assert_eq!(
+            kept,
+            [
+                ("src/lib.rs".to_string(), "here".to_string()),
+                ("src/other.rs".to_string(), "elsewhere".to_string()),
+            ],
+            "{raw:#}"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
