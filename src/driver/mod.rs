@@ -2067,14 +2067,17 @@ fn run_package_inner(
                 exclude_allowed_root: Some(&copy),
                 preserve_all_existing: true,
             };
-            let single_pkg = batch.is_none().then_some(package.name.as_str());
-            let written = crate::baseline::write_scoped(
+            let target = crate::baseline::WriteTarget {
+                single_package: batch.is_none().then_some(package.name.as_str()),
+                sole_member: metadata.packages.len() == 1,
+            };
+            let written = crate::baseline::write_scoped_for(
                 path,
                 &package.name,
                 &ws_package_prefix,
                 &[],
                 Some(&partial),
-                single_pkg,
+                target,
             );
             // A signal while the baseline waited for its lock: the report is still given,
             // only the baseline is left as it was.
@@ -6329,6 +6332,7 @@ fn run_package_inner(
         ws_package_prefix: &ws_package_prefix,
         partial_scope: partial_scope.as_ref(),
         single_package_run: batch.is_none(),
+        sole_member: metadata.packages.len() == 1,
         note: &note,
     };
     apply_suppressions_and_finish(
@@ -6838,6 +6842,8 @@ struct BaselineWriteContext<'a> {
     ws_package_prefix: &'a str,
     partial_scope: Option<&'a crate::baseline::PartialScope<'a>>,
     single_package_run: bool,
+    /// The package is the only member of its workspace.
+    sole_member: bool,
     note: &'a dyn Fn(&str),
 }
 
@@ -7088,16 +7094,19 @@ fn apply_suppressions_and_finish(
         && let Some(path) = &options.write_baseline
     {
         let unignored: Vec<Finding> = after_inline.iter().map(|(f, _, _)| f.clone()).collect();
-        let single_pkg = write_ctx
-            .single_package_run
-            .then_some(report.package.as_str());
-        let written = crate::baseline::write_scoped(
+        let target = crate::baseline::WriteTarget {
+            single_package: write_ctx
+                .single_package_run
+                .then_some(report.package.as_str()),
+            sole_member: write_ctx.sole_member,
+        };
+        let written = crate::baseline::write_scoped_for(
             path,
             &report.package,
             write_ctx.ws_package_prefix,
             &unignored,
             write_ctx.partial_scope,
-            single_pkg,
+            target,
         );
         // A signal while the baseline waited for its lock: the report is still given,
         // only the baseline is left as it was.
