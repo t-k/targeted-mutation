@@ -15,8 +15,10 @@ use std::time::{Duration, Instant};
 ///
 /// Nor does a fixture inherit what would point git at another repository (see
 /// [`GIT_ENVIRONMENT`]): `cargo tmt` clears it for its own git, but the tests of a fixture
-/// that run git would otherwise work on the repository `cargo test` was started from.
-/// A test that wants such a variable sets it on the command after this.
+/// that run git would otherwise work on the repository `cargo test` was started from. And
+/// git, the tool's and the fixture's, reads neither the user's nor the system's
+/// configuration (hooks, diff settings, signing), so that a run is the same on every
+/// machine. A test that wants any of these sets it on the command after this.
 pub fn fixture_command(program: impl AsRef<OsStr>) -> Command {
     let mut command = Command::new(program);
     for name in [
@@ -31,6 +33,9 @@ pub fn fixture_command(program: impl AsRef<OsStr>) -> Command {
     for name in GIT_ENVIRONMENT {
         command.env_remove(name);
     }
+    command
+        .env("GIT_CONFIG_GLOBAL", null_device())
+        .env("GIT_CONFIG_NOSYSTEM", "1");
     command
 }
 
@@ -256,14 +261,8 @@ impl Descendants {
         #[cfg(unix)]
         {
             let table = process_table();
-            let mut parents = vec![root];
-            while let Some(parent) = parents.pop() {
-                for (pid, (ppid, started)) in &table {
-                    if *ppid == parent && !self.seen.contains_key(pid) {
-                        self.seen.insert(*pid, started.clone());
-                        parents.push(*pid);
-                    }
-                }
+            for (pid, started) in descendants_in(&table, root) {
+                self.seen.entry(pid).or_insert(started);
             }
         }
         #[cfg(not(unix))]
@@ -281,6 +280,22 @@ impl Descendants {
             }
         }
     }
+}
+
+/// The processes under `root` in `table` now, at any depth, with their start times.
+#[cfg(unix)]
+fn descendants_in(table: &BTreeMap<u32, (u32, String)>, root: u32) -> Vec<(u32, String)> {
+    let mut found = Vec::new();
+    let mut parents = vec![root];
+    while let Some(parent) = parents.pop() {
+        for (pid, (ppid, started)) in table {
+            if *ppid == parent && *pid != root && !found.iter().any(|(seen, _)| seen == pid) {
+                found.push((*pid, started.clone()));
+                parents.push(*pid);
+            }
+        }
+    }
+    found
 }
 
 /// Every process: pid, then parent pid and start time.
@@ -306,8 +321,11 @@ fn process_table() -> BTreeMap<u32, (u32, String)> {
 }
 
 /// Kills a process that a test reads from as it goes (and so cannot wait on with
-/// [`wait_within`]) if it is still there after `limit`: the reads then end and the test
-/// fails instead of hanging. Dropping the watchdog calls it off.
+/// [`wait_within`]) if it is still there after `limit`, with the processes seen running
+/// under it, so that the reads end and the test fails instead of hanging. The process is
+/// only signalled while it is still a child of the test that has not been reaped (its
+/// parent is this process), so a pid that was reaped and reused is never touched.
+/// Dropping the watchdog calls it off.
 pub struct Watchdog {
     _call_off: mpsc::Sender<()>,
 }
@@ -315,16 +333,50 @@ pub struct Watchdog {
 impl Watchdog {
     pub fn start(pid: u32, limit: Duration) -> Watchdog {
         let (call_off, called_off) = mpsc::channel::<()>();
+        let deadline = Instant::now() + limit;
         thread::spawn(move || {
-            if let Err(mpsc::RecvTimeoutError::Timeout) = called_off.recv_timeout(limit) {
-                eprintln!("process {pid} still running after {limit:?}: killed");
-                #[cfg(unix)]
-                signal(pid, "-KILL");
+            let mut descendants = Descendants::default();
+            loop {
+                let wait = deadline
+                    .saturating_duration_since(Instant::now())
+                    .min(Duration::from_millis(500));
+                match called_off.recv_timeout(wait) {
+                    Err(mpsc::RecvTimeoutError::Timeout) => {}
+                    _ => return,
+                }
+                let ours = is_our_child(pid);
+                if ours {
+                    descendants.look(pid);
+                }
+                if Instant::now() >= deadline {
+                    eprintln!("process {pid} still running after {limit:?}: killed");
+                    #[cfg(unix)]
+                    if ours {
+                        signal(pid, "-KILL");
+                    }
+                    descendants.kill_those_left();
+                    return;
+                }
             }
         });
         Watchdog {
             _call_off: call_off,
         }
+    }
+}
+
+/// Whether `pid` is a process whose parent is this one: a child not yet reaped.
+fn is_our_child(pid: u32) -> bool {
+    #[cfg(unix)]
+    {
+        process_table()
+            .get(&pid)
+            .is_some_and(|(ppid, _)| *ppid == std::process::id())
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = pid;
+        false
     }
 }
 

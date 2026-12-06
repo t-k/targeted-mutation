@@ -1,4 +1,4 @@
 # The environment a test's git command inherits, and what the command does: no combination may change the repository outside, or sign anything.
 Redirect: none, GIT_DIR, GIT_WORK_TREE, GIT_INDEX_FILE, GIT_OBJECT_DIRECTORY, GIT_COMMON_DIR
-Signing: none, global, system, template, parameters, count
+Signing: none, global, system, template, repository, parameters, count
 Operation: commit, tag, stage

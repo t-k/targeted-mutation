@@ -64,6 +64,11 @@ fn git_isolation_probe() {
     fs::create_dir_all(&repo).unwrap();
     fs::write(repo.join("inner.txt"), "inner\n").unwrap();
     git(&repo, plain, &["init", "-q"]);
+    if let Some(config) = std::env::var_os("TMT_HARNESS_GIT_PROBE_CONFIG") {
+        let mut local = fs::read_to_string(repo.join(".git/config")).unwrap();
+        local.push_str(&fs::read_to_string(config).unwrap());
+        fs::write(repo.join(".git/config"), local).unwrap();
+    }
     git(&repo, plain, &["add", "inner.txt"]);
     assert_eq!(git(&repo, plain, &["ls-files"]), "inner.txt");
     match operation.as_str() {
@@ -157,11 +162,15 @@ fn outer_environment(
             let template = config.with_extension("template");
             fs::create_dir_all(&template).unwrap();
             fs::write(template.join("config"), &file).unwrap();
-            // A template brings hooks along too: this one refuses every commit.
+            // A template brings hooks along too: this one refuses every commit. Not for a
+            // tag, whose control run has to get past its commit to the tag.
             fs::create_dir_all(template.join("hooks")).unwrap();
             fs::write(template.join("hooks/pre-commit"), "#!/bin/sh\nexit 1\n").unwrap();
+            if operation == "tag" {
+                fs::remove_file(template.join("hooks/pre-commit")).unwrap();
+            }
             #[cfg(unix)]
-            {
+            if operation != "tag" {
                 use std::os::unix::fs::PermissionsExt;
                 fs::set_permissions(
                     template.join("hooks/pre-commit"),
@@ -171,6 +180,9 @@ fn outer_environment(
             }
             env.push(("GIT_TEMPLATE_DIR".into(), path(&template)));
         }
+        // The test's own repository asks for signing (the probe copies the file into its
+        // configuration): only the settings `git_command` passes keep it from signing.
+        "repository" => env.push(("TMT_HARNESS_GIT_PROBE_CONFIG".into(), path(config))),
         "parameters" => env.push((
             "GIT_CONFIG_PARAMETERS".into(),
             settings
@@ -343,16 +355,16 @@ mod waiting {
 
     /// Whether the process `pid` is gone, waiting for it a little: a process killed by
     /// the helper is reaped by its new parent.
+    /// A zombie, waiting for a parent that does not reap it, counts as gone.
     fn gone(pid: &str) -> bool {
         let began = Instant::now();
         while began.elapsed() < Duration::from_secs(10) {
-            let alive = Command::new("kill")
-                .args(["-0", pid])
-                .stderr(std::process::Stdio::null())
-                .status()
-                .unwrap()
-                .success();
-            if !alive {
+            let state = Command::new("ps")
+                .args(["-o", "stat=", "-p", pid])
+                .output()
+                .unwrap();
+            let state = text(&state.stdout);
+            if state.trim().is_empty() || state.trim_start().starts_with('Z') {
                 return true;
             }
             std::thread::sleep(Duration::from_millis(50));
@@ -411,16 +423,51 @@ mod waiting {
         assert!(left, "process {} left running", pid.trim());
     }
 
+    /// A process started after the helper first looked, under one it had already seen, is
+    /// killed too.
+    #[test]
+    fn what_is_started_after_the_first_look_is_killed_too() {
+        let dir = scratch("started-later");
+        let pid_file = dir.join("pid");
+        let script = format!(
+            "( sleep 1; sleep 60 & echo $! > '{}'; wait ) & echo started; wait",
+            pid_file.to_str().unwrap()
+        );
+        let failed = catch_unwind(AssertUnwindSafe(|| {
+            output_within(&mut sh(&script), Duration::from_secs(3))
+        }));
+        let pid = fs::read_to_string(&pid_file).unwrap();
+        let left = gone(pid.trim());
+        if !left {
+            let _ = Command::new("kill").arg(pid.trim()).status();
+        }
+        let message = panic_text(failed);
+        assert!(message.contains("still running after 3s"), "{message}");
+        assert!(left, "process {} left running", pid.trim());
+    }
+
     /// The watchdog kills a process still there at its limit, and does nothing once it is
     /// dropped.
     #[test]
     fn a_watchdog_kills_at_its_limit_and_not_after_it_is_dropped() {
-        let mut slow = sh("exec sleep 60").spawn().unwrap();
-        let _watchdog = common::Watchdog::start(slow.id(), Duration::from_secs(1));
+        let dir = scratch("watchdog");
+        let pid_file = dir.join("pid");
+        let script = format!(
+            "sleep 60 & echo $! > '{}'; wait",
+            pid_file.to_str().unwrap()
+        );
+        let mut slow = sh(&script).spawn().unwrap();
+        let _watchdog = common::Watchdog::start(slow.id(), Duration::from_secs(2));
         let began = Instant::now();
         let status = slow.wait().unwrap();
         assert!(began.elapsed() < Duration::from_secs(10));
         assert!(!status.success());
+        let pid = fs::read_to_string(&pid_file).unwrap();
+        let left = gone(pid.trim());
+        if !left {
+            let _ = Command::new("kill").arg(pid.trim()).status();
+        }
+        assert!(left, "process {} left running", pid.trim());
 
         let mut quick = sh("sleep 2").spawn().unwrap();
         drop(common::Watchdog::start(quick.id(), Duration::from_secs(1)));
