@@ -7119,7 +7119,9 @@ fn apply_suppressions_and_finish(
             ));
         }
     }
-    let mut active_weakened = 0usize;
+    // `report.weakened` was made before any suppression: from here on it names only the
+    // weakened findings that are still reported, so SARIF and JSON say what text does.
+    let mut reported_weakened: Vec<report::Location> = Vec::new();
     for (finding, run_survivors, is_weakened) in after_inline {
         match known
             .as_ref()
@@ -7139,22 +7141,23 @@ fn apply_suppressions_and_finish(
                 );
                 report.survivor_breakdown.reported += run_survivors;
                 if is_weakened {
-                    active_weakened += 1;
+                    reported_weakened.push(finding.at().clone());
                 }
                 report.findings.push(finding);
             }
             Some(crate::baseline::BaselineMatch::NotFound) | None => {
                 report.survivor_breakdown.reported += run_survivors;
                 if is_weakened {
-                    active_weakened += 1;
+                    reported_weakened.push(finding.at().clone());
                 }
                 report.findings.push(finding);
             }
         }
     }
     report.suppressed = before - report.findings.len();
+    report.weakened = reported_weakened;
     if let Some(wc) = report.weakened_checks.as_mut() {
-        wc.weakened = active_weakened;
+        wc.weakened = report.weakened.len();
         wc.suppressed = suppressed_weakened;
     }
     if crate::interrupt::is_interrupted() {

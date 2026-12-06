@@ -544,6 +544,30 @@ pub enum SkipReason {
     ChangeNotEvaluated,
 }
 
+impl SkipReason {
+    /// Every reason, in declaration order.
+    pub const ALL: [SkipReason; 6] = [
+        SkipReason::ProbeCompileError,
+        SkipReason::ProbeReplacedBySourceRebuild,
+        SkipReason::RequiresSourceRebuild,
+        SkipReason::SourceNotBuilt,
+        SkipReason::UnparseableSource,
+        SkipReason::ChangeNotEvaluated,
+    ];
+
+    /// The reason as JSON spells it (`requires_source_rebuild`), for the other formats.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            SkipReason::ProbeCompileError => "probe_compile_error",
+            SkipReason::ProbeReplacedBySourceRebuild => "probe_replaced_by_source_rebuild",
+            SkipReason::RequiresSourceRebuild => "requires_source_rebuild",
+            SkipReason::SourceNotBuilt => "source_not_built",
+            SkipReason::UnparseableSource => "unparseable_source",
+            SkipReason::ChangeNotEvaluated => "change_not_evaluated",
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct SkippedSite {
     #[serde(flatten)]
@@ -848,6 +872,14 @@ pub struct Report {
     pub weakened_checks: Option<WeakenedChecks>,
 }
 
+/// Whether a weakened-test location names the finding at `at`: the same place, and the
+/// same code and id where both are known.
+fn weakened_location_matches(before: &Location, at: &Location) -> bool {
+    (before.file.as_str(), before.line, before.column) == (at.file.as_str(), at.line, at.column)
+        && (before.code.is_empty() || at.code.is_empty() || before.code == at.code)
+        && (before.id.is_empty() || at.id.is_empty() || before.id == at.id)
+}
+
 impl Default for Report {
     fn default() -> Self {
         Self {
@@ -956,6 +988,7 @@ impl Report {
     /// - `mutants_timed_out <= mutants_killed`
     /// - `mutants_survived == survivor_breakdown.checked_total()`
     /// - `weakened_checks` sub-counts reconcile with scoped and surviving mutant counts
+    /// - `weakened` has one entry per unsuppressed weakened finding (`weakened_checks.weakened`)
     pub fn counts_reconcile(&self) -> bool {
         let wc_ok = self.weakened_checks.as_ref().is_none_or(|wc| {
             let Some(scoped_run) = self.mutants_run.checked_sub(wc.evaluated) else {
@@ -1004,6 +1037,14 @@ impl Report {
                 && accounted_beyond_survived <= beyond_survived
                 && wc.weakened <= self.findings.len()
                 && wc.suppressed <= self.suppressed
+                // `weakened` lists the weakened findings that are still reported: one entry
+                // per finding, none for a finding that was suppressed.
+                && self.weakened.len() == wc.weakened
+                && self.weakened.iter().all(|before| {
+                    self.findings
+                        .iter()
+                        .any(|finding| weakened_location_matches(before, finding.at()))
+                })
         });
         self.mutants_killed.checked_add(self.mutants_survived) == Some(self.mutants_run)
             && self.mutants_timed_out <= self.mutants_killed
@@ -1022,12 +1063,9 @@ impl Report {
 
     /// Whether `at` matches a weakened-test location from `--since`.
     pub fn is_weakened(&self, at: &Location) -> bool {
-        self.weakened.iter().any(|before| {
-            (before.file.as_str(), before.line, before.column)
-                == (at.file.as_str(), at.line, at.column)
-                && (before.code.is_empty() || at.code.is_empty() || before.code == at.code)
-                && (before.id.is_empty() || at.id.is_empty() || before.id == at.id)
-        })
+        self.weakened
+            .iter()
+            .any(|before| weakened_location_matches(before, at))
     }
 
     /// Number of findings annotated as statically `likely_equivalent`.
@@ -2826,11 +2864,94 @@ fn sarif_uri_for(prefix: &str, file: &str, backslash_is_separator: bool) -> Opti
     Some(segments.join("/"))
 }
 
+/// The fingerprints of a finding's SARIF result: its [`finding_id`] (`tmtFindingId/v2`,
+/// the name baselines know it by) and what tells it apart from the other findings of
+/// the run (`tmtFindingId/v3`).
+struct SarifFingerprints<'a> {
+    id: &'a str,
+    variant: String,
+}
+
+/// The `tmtFindingId/v3` of each finding, `None` for one without an id.
+///
+/// One site can have several findings of one kind (the two bounds of a `clamp`, the
+/// two other roundings, each element of a set of literals), and those share their
+/// [`finding_id`]. The v3 fingerprint adds the surviving mutants, sorted and written as
+/// a JSON array, so it names the variant and stays the same from run to run. Findings
+/// that are alike in that too get `#1`, `#2`, ... after the first, in report order. A
+/// key without a suffix ends in `]` and one with a suffix in a digit, and a suffix is
+/// counted per key, so no two findings of a run have the same v3 fingerprint.
+fn sarif_variant_fingerprints(findings: &[Finding]) -> Vec<Option<String>> {
+    let mut seen: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    findings
+        .iter()
+        .map(|finding| {
+            let id = &finding.at().id;
+            if id.is_empty() {
+                return None;
+            }
+            let mut survivors: Vec<&str> = finding.survivors().iter().map(String::as_str).collect();
+            survivors.sort_unstable();
+            let key = format!(
+                "{id}|{}",
+                serde_json::to_string(&survivors).expect("strings serialise")
+            );
+            let count = seen.entry(key.clone()).or_insert(0);
+            let fingerprint = if *count == 0 {
+                key
+            } else {
+                format!("{key}#{count}")
+            };
+            *count += 1;
+            Some(fingerprint)
+        })
+        .collect()
+}
+
+/// The `tmtFindingId/v3` of each `weakened-test` result, `None` for one without an id.
+///
+/// The driver lists one weakened location per weakened finding it reports, in report
+/// order, and the variants of one site share that location. So each location takes the
+/// v3 fingerprint of the first finding it names that no earlier location took, and the
+/// `weakened-test` results of one site are told apart as their findings are. A location
+/// no finding is left for gets its id, with `#1`, `#2`, ... after the first such one.
+fn sarif_weakened_fingerprints(
+    report: &Report,
+    variants: &[Option<String>],
+) -> Vec<Option<String>> {
+    let mut taken = vec![false; report.findings.len()];
+    let mut unmatched: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
+    report
+        .weakened
+        .iter()
+        .map(|at| {
+            if at.id.is_empty() {
+                return None;
+            }
+            let named = report.findings.iter().enumerate().position(|(i, finding)| {
+                !taken[i] && variants[i].is_some() && weakened_location_matches(at, finding.at())
+            });
+            if let Some(i) = named {
+                taken[i] = true;
+                return variants[i].clone();
+            }
+            let count = unmatched.entry(at.id.as_str()).or_insert(0);
+            let fingerprint = if *count == 0 {
+                at.id.clone()
+            } else {
+                format!("{}#{count}", at.id)
+            };
+            *count += 1;
+            Some(fingerprint)
+        })
+        .collect()
+}
+
 fn sarif_result(
     rule_id: &str,
     level: &str,
     text: String,
-    fingerprint: Option<&str>,
+    fingerprints: Option<SarifFingerprints<'_>>,
     prefix: &str,
     at: &Location,
     properties: Option<serde_json::Value>,
@@ -2840,9 +2961,12 @@ fn sarif_result(
         "level": level,
         "message": { "text": text },
     });
-    if let Some(id) = fingerprint.filter(|id| !id.is_empty()) {
+    if let Some(fingerprints) = fingerprints.filter(|f| !f.id.is_empty()) {
         // What the service tells a finding of one run from that of another by.
-        result["partialFingerprints"] = serde_json::json!({ "tmtFindingId/v2": id });
+        result["partialFingerprints"] = serde_json::json!({
+            "tmtFindingId/v2": fingerprints.id,
+            "tmtFindingId/v3": fingerprints.variant,
+        });
     }
     if let Some(uri) = sarif_uri(prefix, &at.file) {
         let mut region = serde_json::Map::new();
@@ -2983,10 +3107,13 @@ fn sarif_document(runs: Vec<serde_json::Value>) -> serde_json::Value {
 
 fn sarif_run(report: &Report) -> serde_json::Value {
     let prefix = report.analysis.package_path.as_str();
+    let variants = sarif_variant_fingerprints(&report.findings);
+    let weakened_variants = sarif_weakened_fingerprints(report, &variants);
     let mut results: Vec<serde_json::Value> = report
         .findings
         .iter()
-        .map(|finding| {
+        .zip(variants)
+        .map(|(finding, variant)| {
             let (kind, at) = finding_parts(finding);
             let rule = match kind {
                 "INPUT GAP" => "input-gap",
@@ -2999,11 +3126,15 @@ fn sarif_run(report: &Report) -> serde_json::Value {
                 code_span(&at.code),
                 finding_body(finding, false).join("; ")
             );
+            let fingerprints = variant.map(|variant| SarifFingerprints {
+                id: &at.id,
+                variant,
+            });
             sarif_result(
                 rule,
                 "warning",
                 text,
-                Some(&at.id),
+                fingerprints,
                 prefix,
                 at,
                 Some(sarif_finding_properties(finding)),
@@ -3021,7 +3152,11 @@ fn sarif_run(report: &Report) -> serde_json::Value {
             None,
         ));
     }
-    for at in &report.weakened {
+    for (at, variant) in report.weakened.iter().zip(weakened_variants) {
+        let fingerprints = variant.map(|variant| SarifFingerprints {
+            id: &at.id,
+            variant,
+        });
         results.push(sarif_result(
             "weakened-test",
             "warning",
@@ -3029,7 +3164,7 @@ fn sarif_run(report: &Report) -> serde_json::Value {
                 "{}: mutant in unchanged code now survives after test changes",
                 code_span(&at.code)
             ),
-            None,
+            fingerprints,
             prefix,
             at,
             None,
@@ -3724,13 +3859,11 @@ pub fn render_text(report: &Report, show_unreached: bool) -> String {
         }
         for differs in &audit.source_disagreements {
             out.push_str(&format!(
-                "  {}:{}:{}  {}: {} as a probe, {} built\n",
+                "  {}:{}:{}  {}\n",
                 sanitize_inline(&differs.at.file),
                 differs.at.line,
                 differs.at.column,
-                sanitize_inline(&differs.mutant),
-                sanitize_inline(&differs.as_probe),
-                sanitize_inline(&differs.built)
+                sanitize_inline(&source_disagreement_phrase(differs))
             ));
         }
         if audit.trace_rerun_incomplete {
@@ -3805,38 +3938,8 @@ pub fn render_text(report: &Report, show_unreached: bool) -> String {
             out.push('\n');
         }
     }
-    if report.survivor_breakdown.unreported() > 0 {
-        let breakdown = &report.survivor_breakdown;
-        let mut parts = vec![];
-        if breakdown.redundant_constant > 0 {
-            parts.push(format!(
-                "{} redundant constant",
-                breakdown.redundant_constant
-            ));
-        }
-        if breakdown.preexisting_unchanged > 0 {
-            parts.push(format!(
-                "{} preexisting in unchanged code",
-                breakdown.preexisting_unchanged
-            ));
-        }
-        if breakdown.unchanged_not_compared > 0 {
-            parts.push(format!(
-                "{} in unchanged code (earlier tests could not be evaluated)",
-                breakdown.unchanged_not_compared
-            ));
-        }
-        if breakdown.unconfirmed_gap > 0 {
-            parts.push(format!(
-                "{} from unconfirmed gaps",
-                breakdown.unconfirmed_gap
-            ));
-        }
-        out.push_str(&format!(
-            "({} surviving mutants not reported as findings: {})\n",
-            breakdown.unreported(),
-            parts.join(", ")
-        ));
+    if let Some(note) = unreported_survivors_note(&report.survivor_breakdown) {
+        out.push_str(&format!("({note})\n"));
     }
     if report.suppressed > 0
         && let Some(baseline) = &report.baseline
@@ -3901,6 +4004,43 @@ pub fn render_text(report: &Report, show_unreached: bool) -> String {
         out.push_str("(--show-unreached lists the code no test executes)\n");
     }
     sanitize_terminal(&out)
+}
+
+/// What a source rebuild audit found at one place, in the words every format uses.
+fn source_disagreement_phrase(differs: &SourceDisagreement) -> String {
+    format!(
+        "{}: {} as a probe, {} built",
+        differs.mutant, differs.as_probe, differs.built
+    )
+}
+
+/// The surviving mutants that are neither findings nor suppressed, by why, in the
+/// words every format uses; `None` when there are none.
+fn unreported_survivors_note(breakdown: &SurvivorBreakdown) -> Option<String> {
+    if breakdown.unreported() == 0 {
+        return None;
+    }
+    let parts: Vec<String> = [
+        (breakdown.redundant_constant, "redundant constant"),
+        (
+            breakdown.preexisting_unchanged,
+            "preexisting in unchanged code",
+        ),
+        (
+            breakdown.unchanged_not_compared,
+            "in unchanged code (earlier tests could not be evaluated)",
+        ),
+        (breakdown.unconfirmed_gap, "from unconfirmed gaps"),
+    ]
+    .into_iter()
+    .filter(|&(count, _)| count > 0)
+    .map(|(count, why)| format!("{count} {why}"))
+    .collect();
+    Some(format!(
+        "{} surviving mutants not reported as findings: {}",
+        breakdown.unreported(),
+        parts.join(", ")
+    ))
 }
 
 fn scoped_breakdown(report: &Report, wc: &WeakenedChecks) -> (usize, usize, usize, usize) {
@@ -4259,9 +4399,9 @@ fn render_markdown_impl(report: &Report, show_unreached: bool, compact: bool) ->
                     .map(|d| format!(" ({})", md_text(d)))
                     .unwrap_or_default();
                 out.push_str(&format!(
-                    "- {} — `{:?}`{detail}\n",
+                    "- {} — {}{detail}\n",
                     md_code(&loc),
-                    skip.reason
+                    md_code(skip.reason.as_str())
                 ));
             }
             out.push('\n');
@@ -4309,7 +4449,15 @@ fn render_markdown_impl(report: &Report, show_unreached: bool, compact: bool) ->
         ));
     }
     if report.suppressed > 0 {
-        out.push_str(&format!("- **Suppressed**: {}\n", report.suppressed));
+        let baseline = report
+            .baseline
+            .as_ref()
+            .map(|path| format!(" (baseline {})", md_code(&path.display().to_string())))
+            .unwrap_or_default();
+        out.push_str(&format!(
+            "- **Suppressed**: {}{baseline}\n",
+            report.suppressed
+        ));
     }
     if report.checkpoint_reused > 0 {
         out.push_str(&format!(
@@ -4465,6 +4613,10 @@ fn render_markdown_impl(report: &Report, show_unreached: bool, compact: bool) ->
             out.push_str(&format!(", {} could not be judged", audit.not_audited));
         }
         out.push('\n');
+        for at in &audit.disagreements {
+            let loc = format!("{}:{}:{}", at.file, at.line, at.column);
+            out.push_str(&format!("  - {} — {}\n", md_code(&loc), md_code(&at.code)));
+        }
         if audit.rebuilt > 0 {
             out.push_str(&format!(
                 "- Source rebuild audit: {} chosen, {} compared, {} disagreement(s), {} not compared\n",
@@ -4472,6 +4624,17 @@ fn render_markdown_impl(report: &Report, show_unreached: bool, compact: bool) ->
                 audit.compared,
                 audit.source_disagreements.len(),
                 audit.not_compared
+            ));
+        }
+        for differs in &audit.source_disagreements {
+            let loc = format!(
+                "{}:{}:{}",
+                differs.at.file, differs.at.line, differs.at.column
+            );
+            out.push_str(&format!(
+                "  - {} — {}\n",
+                md_code(&loc),
+                md_text(&source_disagreement_phrase(differs))
             ));
         }
         if audit.trace_rerun_incomplete {
@@ -4523,6 +4686,9 @@ fn render_markdown_impl(report: &Report, show_unreached: bool, compact: bool) ->
     }
     if !report.skipped.is_empty() {
         notes.push(format!("{} skipped entries", report.skipped.len()));
+    }
+    if let Some(note) = unreported_survivors_note(&report.survivor_breakdown) {
+        notes.push(md_text(&note));
     }
     if !report.unassessed_test_changes.is_empty() {
         notes.push(format!(
@@ -7232,6 +7398,298 @@ fn g(s: &str) -> Option<&str> {
     }
 
     #[test]
+    fn markdown_lists_the_audit_disagreements_and_unreported_survivors_text_does() {
+        let at = |line: usize, code: &str| Location {
+            file: "src/lib.rs".into(),
+            line,
+            column: 9,
+            code: code.into(),
+            ..Location::default()
+        };
+        let report = Report {
+            package: "demo".into(),
+            mutants_run: 9,
+            mutants_killed: 4,
+            mutants_survived: 5,
+            survivor_breakdown: SurvivorBreakdown {
+                redundant_constant: 2,
+                preexisting_unchanged: 1,
+                unchanged_not_compared: 1,
+                unconfirmed_gap: 1,
+                ..SurvivorBreakdown::default()
+            },
+            suppressed: 1,
+            baseline: Some(PathBuf::from("tmt-baseline.json")),
+            audit: Some(Audit {
+                survivors: 4,
+                sampled: 2,
+                disagreements: vec![at(12, "x > 0")],
+                rebuilt: 1,
+                compared: 1,
+                source_disagreements: vec![SourceDisagreement {
+                    at: at(30, "a + b"),
+                    mutant: "`a - b`".into(),
+                    as_probe: "passes".into(),
+                    built: "fails".into(),
+                }],
+                ..Audit::default()
+            }),
+            ..Report::default()
+        };
+        let text = render_text(&report, false);
+        let unreported = "5 surviving mutants not reported as findings: 2 redundant constant, 1 preexisting in unchanged code, 1 in unchanged code (earlier tests could not be evaluated), 1 from unconfirmed gaps";
+        assert!(text.contains(&format!("({unreported})\n")), "{text}");
+        assert!(text.contains("  src/lib.rs:12:9  x > 0\n"), "{text}");
+        assert!(
+            text.contains("  src/lib.rs:30:9  `a - b`: passes as a probe, fails built\n"),
+            "{text}"
+        );
+        for md in [
+            render_markdown(&report, false),
+            render_markdown_summary(&report, false),
+        ] {
+            assert!(md.contains(&format!("- {unreported}\n")), "{md}");
+            assert!(md.contains("  - `src/lib.rs:12:9` — `x > 0`\n"), "{md}");
+            assert!(
+                md.contains("  - `src/lib.rs:30:9` — `a - b`: passes as a probe, fails built\n"),
+                "{md}"
+            );
+            assert!(
+                md.contains("- **Suppressed**: 1 (baseline `tmt-baseline.json`)\n"),
+                "{md}"
+            );
+        }
+    }
+
+    #[test]
+    fn skip_reasons_are_spelled_as_in_json_everywhere() {
+        for reason in SkipReason::ALL {
+            // A new reason must be added to `ALL`: this match does not compile without it.
+            match reason {
+                SkipReason::ProbeCompileError
+                | SkipReason::ProbeReplacedBySourceRebuild
+                | SkipReason::RequiresSourceRebuild
+                | SkipReason::SourceNotBuilt
+                | SkipReason::UnparseableSource
+                | SkipReason::ChangeNotEvaluated => {}
+            }
+            assert_eq!(
+                serde_json::to_value(reason).unwrap(),
+                serde_json::json!(reason.as_str())
+            );
+        }
+        let report = Report {
+            mutants: Some(vec![]),
+            skipped: vec![SkippedSite::new(
+                Location {
+                    file: "src/lib.rs".into(),
+                    line: 2,
+                    column: 5,
+                    code: "a < b".into(),
+                    ..Location::default()
+                },
+                (2, 10),
+                SkipReason::RequiresSourceRebuild,
+                None,
+            )],
+            ..Report::default()
+        };
+        let md = render_markdown(&report, false);
+        assert!(
+            md.contains("- `src/lib.rs:2:5` — `requires_source_rebuild`\n"),
+            "{md}"
+        );
+    }
+
+    #[test]
+    fn sarif_fingerprints_tell_apart_the_variants_at_one_site() {
+        let at = Location {
+            file: "src/lib.rs".into(),
+            line: 3,
+            column: 5,
+            code: "x.clamp(lo, hi)".into(),
+            item: "f".into(),
+            id: "input_gap|src/lib.rs|f|x.clamp(lo, hi)|0".into(),
+        };
+        let gap = |survivor: &str| Finding::InputGap {
+            at: at.clone(),
+            survivors: vec![survivor.into()],
+            survivor_count: 1,
+            add_tests: vec![],
+            observed: None,
+            tests: vec![],
+            verified: false,
+            likely_equivalent: None,
+        };
+        let report = Report {
+            findings: vec![
+                gap("`x.max(lo)`"),
+                gap("`x.min(hi)`"),
+                // The same words twice still make two results.
+                gap("`x.min(hi)`"),
+            ],
+            ..Report::default()
+        };
+        let sarif: serde_json::Value = serde_json::from_str(&render_sarif(&report)).unwrap();
+        let results = sarif["runs"][0]["results"].as_array().unwrap();
+        // The id baselines use is kept as it was.
+        for result in results {
+            assert_eq!(
+                result["partialFingerprints"]["tmtFindingId/v2"],
+                at.id.as_str()
+            );
+        }
+        let v3: Vec<&str> = results
+            .iter()
+            .map(|r| {
+                r["partialFingerprints"]["tmtFindingId/v3"]
+                    .as_str()
+                    .unwrap()
+            })
+            .collect();
+        assert_eq!(
+            v3,
+            [
+                "input_gap|src/lib.rs|f|x.clamp(lo, hi)|0|[\"`x.max(lo)`\"]",
+                "input_gap|src/lib.rs|f|x.clamp(lo, hi)|0|[\"`x.min(hi)`\"]",
+                "input_gap|src/lib.rs|f|x.clamp(lo, hi)|0|[\"`x.min(hi)`\"]#1",
+            ]
+        );
+        // The same report gives the same fingerprints.
+        assert_eq!(render_sarif(&report), render_sarif(&report));
+    }
+
+    #[test]
+    fn sarif_weakened_test_results_carry_the_fingerprints_of_the_findings_they_name() {
+        let at = Location {
+            file: "src/lib.rs".into(),
+            line: 3,
+            column: 5,
+            code: "x.clamp(lo, hi)".into(),
+            item: "f".into(),
+            id: "input_gap|src/lib.rs|f|x.clamp(lo, hi)|0".into(),
+        };
+        let gap = |survivor: &str| Finding::InputGap {
+            at: at.clone(),
+            survivors: vec![survivor.into()],
+            survivor_count: 1,
+            add_tests: vec![],
+            observed: None,
+            tests: vec![],
+            verified: false,
+            likely_equivalent: None,
+        };
+        // Both bounds of one `clamp` in unchanged code survive after the tests changed.
+        let report = Report {
+            findings: vec![gap("`x.max(lo)`"), gap("`x.min(hi)`")],
+            weakened: vec![at.clone(), at.clone()],
+            ..Report::default()
+        };
+        let sarif: serde_json::Value = serde_json::from_str(&render_sarif(&report)).unwrap();
+        let results = sarif["runs"][0]["results"].as_array().unwrap();
+        let v3_of = |rule: &str| -> Vec<String> {
+            results
+                .iter()
+                .filter(|r| r["ruleId"] == rule)
+                .map(|r| {
+                    assert_eq!(
+                        r["partialFingerprints"]["tmtFindingId/v2"],
+                        at.id.as_str(),
+                        "{r:#}"
+                    );
+                    r["partialFingerprints"]["tmtFindingId/v3"]
+                        .as_str()
+                        .unwrap_or_else(|| panic!("no v3 fingerprint: {r:#}"))
+                        .to_string()
+                })
+                .collect()
+        };
+        let gaps = v3_of("input-gap");
+        // Each weakened-test result is told apart from the other, by the variant it names.
+        assert_eq!(v3_of("weakened-test"), gaps);
+        assert_ne!(gaps[0], gaps[1]);
+
+        // A weakened location no finding has (a report not made by the driver) still
+        // gets a fingerprint of its own.
+        let report = Report {
+            findings: vec![],
+            weakened: vec![at.clone(), at.clone()],
+            ..Report::default()
+        };
+        let sarif: serde_json::Value = serde_json::from_str(&render_sarif(&report)).unwrap();
+        let v3: Vec<&str> = sarif["runs"][0]["results"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| {
+                r["partialFingerprints"]["tmtFindingId/v3"]
+                    .as_str()
+                    .unwrap()
+            })
+            .collect();
+        assert_eq!(v3, [at.id.clone(), format!("{}#1", at.id)]);
+    }
+
+    #[test]
+    fn counts_reconcile_requires_one_weakened_entry_per_reported_weakened_finding() {
+        let at = Location {
+            file: "src/lib.rs".into(),
+            line: 4,
+            column: 8,
+            code: "age >= 18".into(),
+            id: "input_gap|src/lib.rs|f|age >= 18|0".into(),
+            ..Location::default()
+        };
+        let finding = Finding::Survivor {
+            at: at.clone(),
+            survivors: vec!["`age > 18`".into()],
+            witness: None,
+            change_since: None,
+            advice: None,
+            likely_equivalent: None,
+        };
+        let base = Report {
+            sites: 1,
+            mutants_run: 2,
+            mutants_killed: 0,
+            mutants_survived: 2,
+            suppressed: 1,
+            survivor_breakdown: SurvivorBreakdown {
+                reported: 1,
+                suppressed: 1,
+                ..SurvivorBreakdown::default()
+            },
+            findings: vec![finding],
+            weakened: vec![at.clone()],
+            weakened_checks: Some(WeakenedChecks {
+                sites: 1,
+                evaluated: 2,
+                weakened: 1,
+                suppressed: 1,
+                ..WeakenedChecks::default()
+            }),
+            ..Report::default()
+        };
+        assert!(base.counts_reconcile());
+        // A suppressed weakened finding left in `weakened` (what SARIF and JSON print).
+        let mut stale = base.clone();
+        stale.weakened.push(Location {
+            line: 9,
+            code: "x < 3".into(),
+            id: "input_gap|src/lib.rs|f|x < 3|0".into(),
+            ..at.clone()
+        });
+        assert!(!stale.counts_reconcile());
+        // The entry of a weakened finding that is gone, even with the counts right.
+        let mut gone = base.clone();
+        gone.weakened[0].line = 9;
+        assert!(!gone.counts_reconcile());
+        let mut missing = base;
+        missing.weakened.clear();
+        assert!(!missing.counts_reconcile());
+    }
+
+    #[test]
     fn sarif_emits_weakened_and_audit_disagreements_and_has_gaps() {
         let loc = Location {
             file: "src/lib.rs".into(),
@@ -7822,6 +8280,7 @@ fn g(s: &str) -> Option<&str> {
                 suppressed: 1,
                 ..WeakenedChecks::default()
             }),
+            weakened: vec![Location::default()],
             ..Report::default()
         };
         assert!(valid.counts_reconcile());
@@ -7920,6 +8379,7 @@ fn g(s: &str) -> Option<&str> {
             ..Location::default()
         };
         let mut skipped_rep = valid;
+        skipped_rep.weakened.clear();
         skipped_rep.findings.push(Finding::Survivor {
             at: Location {
                 file: "src/lib.rs".into(),

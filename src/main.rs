@@ -170,22 +170,7 @@ fn run_explain(args: Vec<std::ffi::OsString>) -> ExitCode {
             stdout.flush()
         })(),
         ExplainFormat::Json => (|| {
-            if found.len() == 1 {
-                writeln!(stdout, "{}", explain::render_explanation_json(found[0]))?;
-            } else {
-                let items: Vec<serde_json::Value> = found
-                    .iter()
-                    .map(|f| {
-                        serde_json::from_str(&explain::render_explanation_json(f))
-                            .expect("finding explanation parses")
-                    })
-                    .collect();
-                writeln!(
-                    stdout,
-                    "{}",
-                    serde_json::to_string_pretty(&items).expect("finding list serialises")
-                )?;
-            }
+            writeln!(stdout, "{}", explain::render_explanations_json(&found))?;
             stdout.flush()
         })(),
     };

@@ -1,0 +1,10 @@
+suppression	weakened	variants	audit	unreported	format
+none	none	single	none	none	text
+baseline	suppressed	single	none	none	sarif
+baseline	suppressed	single	none	none	json
+inline	both	single	none	none	sarif
+none	none	same_survivors	none	none	sarif
+none	none	distinct_survivors	none	none	sarif
+none	none	single	both	some	markdown
+none	none	single	both	some	markdown_summary
+none	kept	single	both	some	text

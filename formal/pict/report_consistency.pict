@@ -1,0 +1,12 @@
+# What a report says about suppressed findings, the variants at one site, the audit and
+# the survivors it does not report, in every output format. Replayed by
+# `report_consistency_pict_table` in tests/report_consistency.rs.
+suppression: none, inline, baseline, both
+weakened: none, kept, suppressed, both
+variants: single, distinct_survivors, same_survivors, no_id
+audit: none, selective, source, both
+unreported: none, some
+format: text, markdown, markdown_summary, json, sarif
+
+# Only a suppression can take a weakened finding out.
+IF [suppression] = "none" THEN [weakened] IN {"none", "kept"};
