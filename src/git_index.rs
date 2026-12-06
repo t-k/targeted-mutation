@@ -92,6 +92,25 @@ pub(crate) const PINNED_DIFF: [&str; 7] = [
     "--no-relative",
 ];
 
+/// Git as it is run on the disposable repository of the working copy: like any command in
+/// the copy, without what would point it elsewhere and without the injected configuration
+/// (an injected `core.fsmonitor` would run a hook on it). The repository is this
+/// process's own, so it is declared safe on the command line, where git takes the
+/// declaration from (a user whose files a container maps to another owner).
+fn copy_repository(copy: &Path) -> Result<Command> {
+    let copy = copy
+        .canonicalize()
+        .with_context(|| format!("resolving {}", copy.display()))?;
+    let mut command = Command::new("git");
+    remove_git_overrides(&mut command);
+    command
+        .arg("-c")
+        .arg(format!("safe.directory={}", copy.display()))
+        .arg("-C")
+        .arg(&copy);
+    Ok(command)
+}
+
 fn output(result: Output, operation: &str) -> Result<Vec<u8>> {
     if !result.status.success() {
         bail!(
@@ -104,9 +123,9 @@ fn output(result: Output, operation: &str) -> Result<Vec<u8>> {
 
 /// Copy the workspace-relative stage entries without linking to the source repository.
 ///
-/// Every command is `user_repository`'s: the injected configuration stays, both for the
-/// user's repository (a container may need its `safe.directory` to read it at all) and for
-/// the new one, which is configured like any repository of the user's.
+/// The questions about the user's repository are `user_repository`'s: the injected
+/// configuration stays (a container may need its `safe.directory` to read it at all). The
+/// new repository in the copy is `copy_repository`'s.
 pub(crate) fn snapshot(workspace: &Path, copy: &Path) -> Result<()> {
     if !fs::symlink_metadata(copy)?.is_dir() {
         bail!(
@@ -137,7 +156,7 @@ pub(crate) fn snapshot(workspace: &Path, copy: &Path) -> Result<()> {
         "ls-files --cached --stage",
     )?;
     output(
-        user_repository(copy)
+        copy_repository(copy)?
             .args(["init", "--quiet", "--template="])
             .arg(format!("--object-format={format}"))
             .output()
@@ -145,7 +164,7 @@ pub(crate) fn snapshot(workspace: &Path, copy: &Path) -> Result<()> {
         "init",
     )?;
 
-    let mut child = user_repository(copy)
+    let mut child = copy_repository(copy)?
         .args(["update-index", "-z", "--index-info"])
         .stdin(Stdio::piped())
         .stdout(Stdio::null())

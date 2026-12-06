@@ -2588,7 +2588,11 @@ fn a_checkpoint_not_reused_names_the_variables_that_changed() {
         .as_str()
         .unwrap()
         .to_owned();
-    assert!(!fs::read_to_string(&checkpoint).unwrap().contains("secret-value"));
+    assert!(
+        !fs::read_to_string(&checkpoint)
+            .unwrap()
+            .contains("secret-value")
+    );
 }
 
 /// On Unix a backslash is a character of a file name: `src/a\b.rs` (which `#[path]`
