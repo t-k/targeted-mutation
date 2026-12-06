@@ -955,7 +955,7 @@ fn compound_assignment_negation_and_bit_operators() {
     syn::parse_file(&out).expect("instrumented source parses");
     for expected in [
         // The value is evaluated before the place is borrowed, as on numbers.
-        "{ macro_rules! __tmt_assign { ($__tmt_place:expr, $__tmt_value:expr) => { match $__tmt_value { __tmt_b => match &mut ($__tmt_place) { __tmt_a => { #[allow(unused_imports)] use crate::__tmt_rt::{AnyAddAssign as _, ArithAssignPrim as _}; (&crate::__tmt_rt::Aa::new(__tmt_a, __tmt_b)).tmt_add_assign(2u32) } } } } } __tmt_assign!(*total, n) };",
+        "{ macro_rules! __tmt_assign { ($__tmt_place:expr, $($__tmt_value:tt)+) => { match ($($__tmt_value)+) { __tmt_b => match &mut ($__tmt_place) { __tmt_a => { #[allow(unused_imports)] use crate::__tmt_rt::{AnyAddAssign as _, ArithAssignPrim as _}; (&crate::__tmt_rt::Aa::new(__tmt_a, __tmt_b)).tmt_add_assign(2u32) } } } } } __tmt_assign!(*total, n) };",
         "use crate::__tmt_rt::{AnyShlAssign as _, BitAssignPrim as _}; (&crate::__tmt_rt::Aa::new(__tmt_a, __tmt_b)).tmt_shl_assign(3u32) } } } } } __tmt_assign!(*total, 1) };",
         "if (match (ok) { __tmt_a => { #[allow(unused_imports)] use crate::__tmt_rt::{AnyNot as _, NotPrim as _}; (&crate::__tmt_rt::Un::new(__tmt_a)).tmt_not(4u32) } }) {",
         "(match (n, 7) { (__tmt_a, __tmt_b) => { #[allow(unused_imports)] use crate::__tmt_rt::{AnyBitAnd as _, BitPrim as _}; (&crate::__tmt_rt::Ar::new(__tmt_a, __tmt_b)).tmt_bitand(7u32) } })",
@@ -4859,17 +4859,6 @@ fn code_that_runs_when_called_is_probed_even_inside_a_constant() {
         pub const fn twice(n: u32) -> u32 { fn helper(m: u32) -> bool { m > 8 } n * 2 }
         pub const SIZE: usize = 1 + 9;
         pub const fn plain(n: u32) -> bool { n > 10 }
-        unsafe impl std::alloc::GlobalAlloc for Counting {
-            unsafe fn alloc(&self, layout: std::alloc::Layout) -> *mut u8 {
-                let big = |size: usize| size > 11;
-                fn huge(size: usize) -> bool { size > 12 }
-                let _ = (big(layout.size()), huge(layout.size()));
-                unsafe { std::alloc::System.alloc(layout) }
-            }
-            unsafe fn dealloc(&self, ptr: *mut u8, layout: std::alloc::Layout) {
-                unsafe { std::alloc::System.dealloc(ptr, layout) }
-            }
-        }
     "#;
     let found = discover(src, 0).unwrap();
     let probed: Vec<&str> = found.sites.iter().map(|site| site.text.as_str()).collect();
@@ -4891,8 +4880,40 @@ fn code_that_runs_when_called_is_probed_even_inside_a_constant() {
             "`{text}` runs when called: {probed:?}"
         );
     }
-    // What the compiler computes, and everything an allocator runs, is built.
-    for text in ["1 + 9", "n * 2", "n > 10", "size > 11", "size > 12"] {
+    // What the compiler computes is built.
+    for text in ["1 + 9", "n * 2", "n > 10"] {
+        assert!(built.contains(&text), "`{text}` is built: {built:?}");
+        assert!(!probed.contains(&text), "`{text}` is built: {probed:?}");
+    }
+
+    // In a file with a global allocator, everything the allocator runs is built, and so
+    // is what a `static` runs to get its value: it holds the static's lock meanwhile, and
+    // a probe that allocates would have an allocator that reads the static wait for
+    // itself.
+    let src = r#"
+        static FLAG: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| limit() > 3);
+        pub const fn twice(n: u32) -> u32 { fn helper(m: u32) -> bool { m > 8 } n * 2 }
+        unsafe impl std::alloc::GlobalAlloc for Counting {
+            unsafe fn alloc(&self, layout: std::alloc::Layout) -> *mut u8 {
+                let big = |size: usize| size > 11;
+                fn huge(size: usize) -> bool { size > 12 }
+                let _ = (big(layout.size()), huge(layout.size()), *FLAG);
+                unsafe { std::alloc::System.alloc(layout) }
+            }
+            unsafe fn dealloc(&self, ptr: *mut u8, layout: std::alloc::Layout) {
+                unsafe { std::alloc::System.dealloc(ptr, layout) }
+            }
+        }
+    "#;
+    let found = discover(src, 0).unwrap();
+    let probed: Vec<&str> = found.sites.iter().map(|site| site.text.as_str()).collect();
+    let built: Vec<&str> = found
+        .rebuild_sites
+        .iter()
+        .map(|site| site.text.as_str())
+        .collect();
+    assert!(probed.contains(&"m > 8"), "{probed:?}");
+    for text in ["limit() > 3", "size > 11", "size > 12"] {
         assert!(built.contains(&text), "`{text}` is built: {built:?}");
         assert!(!probed.contains(&text), "`{text}` is built: {probed:?}");
     }
@@ -4929,4 +4950,70 @@ fn every_purity_predicate_rejects_a_compound_assignment() {
             "{op}"
         );
     }
+}
+
+#[test]
+fn a_compound_assignment_is_probed_only_where_evaluating_the_value_first_cannot_be_seen() {
+    let src = r#"
+        fn f(mut x: u32, mut p: &mut S, mut q: &mut S, b: &mut S, flag: bool) -> u32 {
+            x += x >> 1;
+            *p += { p = &mut *b; 1 };
+            q.n += { std::mem::swap(&mut q, &mut &mut *b); 1 };
+            x += const { 1 };
+            match flag { true => x += 2, false => {} }
+            let add = |y: &mut u32| *y += 3;
+            add(&mut x);
+            let _ = (x += 4, g());
+            x
+        }
+    "#;
+    let found = discover(src, 0).unwrap();
+    let arith = |sites: &[Site]| -> Vec<String> {
+        sites
+            .iter()
+            .filter(|site| matches!(site.kind, SiteKind::Arith { assign: true, .. }))
+            .map(|site| site.text.clone())
+            .collect()
+    };
+    // A statement, an arm and a closure body end where the probe's block does.
+    assert_eq!(
+        arith(&found.sites),
+        ["x += x >> 1", "x += const { 1 }", "x += 2", "*y += 3"],
+    );
+    // Where the value moves the place the reference points to, the order shows; as an
+    // operand of a larger expression, so does when the value's temporaries are dropped.
+    assert_eq!(
+        arith(&found.rebuild_sites),
+        [
+            "*p += { p = &mut *b; 1 }",
+            "q.n += { std::mem::swap(&mut q, &mut &mut *b); 1 }",
+            "x += 4"
+        ],
+    );
+    let out = render(src, &found.sites, &all).text;
+    syn::parse_file(&out).expect("instrumented source parses");
+}
+
+#[test]
+fn a_deferred_let_under_cfg_still_keeps_its_initialising_assignment() {
+    let src = r#"
+        fn f() -> i32 {
+            #[cfg(unix)]
+            let x;
+            x = 1;
+            let y;
+            #[cfg(windows)]
+            y = 2;
+            y = 3;
+            x + y
+        }
+    "#;
+    let found = discover(src, 0).unwrap();
+    let deleted: Vec<&str> = found
+        .sites
+        .iter()
+        .filter(|site| matches!(site.kind, SiteKind::Stmt))
+        .map(|site| site.text.as_str())
+        .collect();
+    assert!(deleted.is_empty(), "{deleted:?}");
 }

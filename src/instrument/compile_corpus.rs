@@ -68,6 +68,11 @@ pub fn wrap(mut n: std::num::Wrapping<u8>) -> std::num::Wrapping<u8> {
     n
 }
 
+pub fn bump_const(mut x: u32) -> u32 {
+    x += const { 2 };
+    x
+}
+
 pub fn xorshift(mut x: u64) -> u64 {
     x ^= x >> 33;
     x ^= x << 13;
@@ -181,6 +186,7 @@ fn main() {{
     assert_eq!(lexer.leap(), 29);
     assert_eq!(greet("hi ".to_string(), &"ann".to_string()), "hi anna");
     assert_eq!(wrap(std::num::Wrapping(100)), std::num::Wrapping(144));
+    assert_eq!(bump_const(1), 3);
     assert_eq!(xorshift(7), {xorshift7}u64);
     assert_eq!(xorshift(0x1234_5678_9abc), {xorshift_big}u64);
     assert_eq!(fnv(b"tmt"), {fnv_tmt}u64);
@@ -267,6 +273,7 @@ fn common_code_is_instrumented_without_a_repair_round_in_both_editions() {
     for text in [
         "x ^= x >> 33",
         "x ^= x << 13",
+        "x += const { 2 }",
         "self.pos += self.peek_len()",
         "self.pos += self.stride",
         "self.pos *= self.pos",

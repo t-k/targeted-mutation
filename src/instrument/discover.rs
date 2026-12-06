@@ -63,6 +63,7 @@ pub(crate) fn discover_parsed(
         .collect();
     let shadowed_prims = collect_shadowed_prim_types(file);
     let allocators = Allocators::of(file);
+    let has_allocator = allocators.any_in(file);
     let mut finder = Finder {
         source,
         next_id: first_id,
@@ -79,6 +80,8 @@ pub(crate) fn discover_parsed(
         type_scopes: vec![HashMap::new()],
         non_negative_scopes: vec![HashMap::new()],
         deferred_scopes: vec![HashMap::new()],
+        whole_assignments: HashSet::new(),
+        has_allocator,
         shadowed_prims,
         allocators,
         ne_guards: Vec::new(),
@@ -132,6 +135,14 @@ struct Finder<'s> {
     /// while the variable may still be without one where the visitor is. Deleting the
     /// assignment that gives it its value would make a later use of it fail to compile.
     deferred_scopes: Vec<HashMap<String, bool>>,
+    /// Where the compound assignments start that are a whole statement, a match arm or a
+    /// closure body: there the temporaries of their value are dropped where the probe's
+    /// own block ends.
+    whole_assignments: HashSet<usize>,
+    /// Whether this file implements a global allocator. Code that a `static` runs to get
+    /// its value (`LazyLock::new(|| ..)`) holds the static's lock while it runs; a probe
+    /// there may allocate, and an allocator that reads the static would wait for itself.
+    has_allocator: bool,
     /// Primitive type names (integers, floats, `bool`, `char`) shadowed anywhere in this
     /// file by type aliases, structs, enums, unions, traits, explicit `use` imports, or
     /// type parameters.
@@ -467,6 +478,16 @@ impl Finder<'_> {
         }
         if self.deferred_scopes.len() > 1 {
             self.deferred_scopes.pop();
+        }
+    }
+
+    /// Notes a compound assignment that is a whole statement, arm or closure body.
+    fn note_whole_assignment(&mut self, expr: &syn::Expr) {
+        if let syn::Expr::Binary(binary) = expr
+            && is_assign_op(&binary.op)
+            && let Some((start, _)) = self.range(binary.span())
+        {
+            self.whole_assignments.insert(start);
         }
     }
 
@@ -927,6 +948,11 @@ fn collect_pat_idents(pat: &syn::Pat, out: &mut Vec<String>) {
     PatIdents(out).visit_pat(pat);
 }
 
+/// Whether an assignment carries an attribute that may leave it out of the build.
+fn is_conditional_assignment(assign: &syn::ExprAssign) -> bool {
+    !assign.attrs.is_empty() || has_conditional_or_skip_attr(&assign.left)
+}
+
 /// The local variables an assignment writes: `x = ..`, `(a, b) = ..`, `[a, b] = ..`,
 /// `S { a, b } = ..`.
 fn assigned_names(left: &syn::Expr) -> Vec<String> {
@@ -1117,6 +1143,67 @@ fn is_plain_place(expr: &syn::Expr) -> bool {
         syn::Expr::Group(e) => is_plain_place(&e.expr),
         _ => false,
     }
+}
+
+/// The variable a place starts from: `x` of `x.a.b`, `*x` and `(*x).a`.
+fn place_root(expr: &syn::Expr) -> Option<String> {
+    match expr {
+        syn::Expr::Path(e) => e.path.get_ident().map(|ident| ident.to_string()),
+        syn::Expr::Field(e) => place_root(&e.base),
+        syn::Expr::Unary(e) => place_root(&e.expr),
+        syn::Expr::Paren(e) => place_root(&e.expr),
+        syn::Expr::Group(e) => place_root(&e.expr),
+        _ => None,
+    }
+}
+
+/// Whether evaluating `value` may change where `place` is: it assigns to the variable
+/// the place starts from or borrows that variable itself mutably (`p = &mut b`,
+/// `swap(&mut p, ..)`), or hands its name to a macro. In `*p += { p = &mut b; 1 }` a
+/// number is added to `b` and another type to what `p` pointed to before, so a probe,
+/// which evaluates the value first, would be right for one and wrong for the other.
+/// Calls of methods on the variable are not looked into: a method that changes where a
+/// reference points needs `&mut &mut T`, which is not assumed.
+fn writes_root(value: &syn::Expr, place: &syn::Expr) -> bool {
+    struct Writes<'a> {
+        root: &'a str,
+        found: bool,
+    }
+    impl<'ast> Visit<'ast> for Writes<'_> {
+        fn visit_expr_assign(&mut self, node: &'ast syn::ExprAssign) {
+            self.found |= place_root(&node.left).as_deref() == Some(self.root)
+                || assigned_names(&node.left)
+                    .iter()
+                    .any(|name| name == self.root);
+            visit::visit_expr_assign(self, node);
+        }
+        fn visit_expr_binary(&mut self, node: &'ast syn::ExprBinary) {
+            self.found |=
+                is_assign_op(&node.op) && place_root(&node.left).as_deref() == Some(self.root);
+            visit::visit_expr_binary(self, node);
+        }
+        fn visit_expr_reference(&mut self, node: &'ast syn::ExprReference) {
+            let mut inner = &*node.expr;
+            while let syn::Expr::Paren(e) = inner {
+                inner = &e.expr;
+            }
+            self.found |= node.mutability.is_some()
+                && matches!(inner, syn::Expr::Path(path) if path.path.is_ident(self.root));
+            visit::visit_expr_reference(self, node);
+        }
+        fn visit_macro(&mut self, node: &'ast syn::Macro) {
+            self.found |= has_ident(node.tokens.clone(), self.root);
+        }
+    }
+    let Some(root) = place_root(place) else {
+        return true;
+    };
+    let mut writes = Writes {
+        root: &root,
+        found: false,
+    };
+    writes.visit_expr(value);
+    writes.found
 }
 
 /// The value of an expression that is the word `true` or `false`, in parentheses or not.
@@ -1617,12 +1704,28 @@ pub(super) fn has_ident(tokens: TokenStream, name: &str) -> bool {
 impl<'ast> Visit<'ast> for Finder<'_> {
     fn visit_attribute(&mut self, _: &'ast syn::Attribute) {}
     fn visit_local(&mut self, node: &'ast syn::Local) {
-        if !is_test_only(&node.attrs) && !is_skipped(&node.attrs) {
-            visit::visit_local(self, node);
-            if has_cfg_attr(&node.attrs) {
+        // A `let` that may not be built leaves its names as they were, except that one
+        // without a value may be the declaration the later code sees (see `visit_block`).
+        let conditional =
+            has_cfg_attr(&node.attrs) || is_test_only(&node.attrs) || is_skipped(&node.attrs);
+        if conditional {
+            let mut names = Vec::new();
+            collect_pat_idents(&node.pat, &mut names);
+            let before: Vec<bool> = names
+                .iter()
+                .map(|name| self.may_be_uninitialized(name))
+                .collect();
+            if !is_test_only(&node.attrs) && !is_skipped(&node.attrs) {
+                visit::visit_local(self, node);
                 self.bind_pat_unknown(&node.pat);
-                return;
             }
+            for (name, was) in names.into_iter().zip(before) {
+                self.set_initialized(name, was || node.init.is_none());
+            }
+            return;
+        }
+        {
+            visit::visit_local(self, node);
             // Evaluate initializer float/non-negativity BEFORE binding `node.pat` so
             // same-name rebindings like `let x = x;` still see the outer binding.
             let init_float_kind = node.init.as_ref().map_or(StaticFloatKind::Other, |init| {
@@ -1957,8 +2060,13 @@ impl<'ast> Visit<'ast> for Finder<'_> {
     fn visit_expr_closure(&mut self, node: &'ast syn::ExprClosure) {
         if node.constness.is_none() {
             // The body of a closure runs when it is called, even one written in the value
-            // of a `static` (`LazyLock::new(|| ..)`).
-            let outer_const_depth = std::mem::take(&mut self.const_depth);
+            // of a `static` (`LazyLock::new(|| ..)`); but see `has_allocator`.
+            let outer_const_depth = if self.has_allocator {
+                self.const_depth
+            } else {
+                std::mem::take(&mut self.const_depth)
+            };
+            self.note_whole_assignment(&node.body);
             let prev_in_loop = self.in_loop;
             let prev_unit_break = self.loop_allows_unit_break;
             self.in_loop = false;
@@ -1981,7 +2089,11 @@ impl<'ast> Visit<'ast> for Finder<'_> {
 
     fn visit_expr_async(&mut self, node: &'ast syn::ExprAsync) {
         // An `async` block runs when its future is polled.
-        let outer_const_depth = std::mem::take(&mut self.const_depth);
+        let outer_const_depth = if self.has_allocator {
+            self.const_depth
+        } else {
+            std::mem::take(&mut self.const_depth)
+        };
         let prev_in_loop = self.in_loop;
         let prev_unit_break = self.loop_allows_unit_break;
         self.in_loop = false;
@@ -2004,7 +2116,9 @@ impl<'ast> Visit<'ast> for Finder<'_> {
             visit::visit_stmt(self, node);
             // Past an assignment written straight in a block, the variable has a value
             // for the rest of the block.
-            if let syn::Stmt::Expr(syn::Expr::Assign(assign), _) = node {
+            if let syn::Stmt::Expr(syn::Expr::Assign(assign), _) = node
+                && !is_conditional_assignment(assign)
+            {
                 for name in assigned_names(&assign.left) {
                     self.set_initialized(name, false);
                 }
@@ -2020,19 +2134,31 @@ impl<'ast> Visit<'ast> for Finder<'_> {
     }
 
     fn visit_block(&mut self, node: &'ast syn::Block) {
+        for stmt in &node.stmts {
+            if let syn::Stmt::Expr(expr, _) = stmt {
+                self.note_whole_assignment(expr);
+            }
+        }
         // Which variables declared without a value may still be without one, statement
         // by statement, as `visit_local` and `visit_stmt` will find them.
         let mut uninitialized: HashMap<String, bool> = HashMap::new();
         for stmt in &node.stmts {
             match stmt {
-                syn::Stmt::Local(local)
-                    if !is_test_only(&local.attrs) && !is_skipped(&local.attrs) =>
-                {
+                syn::Stmt::Local(local) => {
                     let mut names = Vec::new();
                     collect_pat_idents(&local.pat, &mut names);
-                    let deferred = local.init.is_none() && !has_cfg_attr(&local.attrs);
+                    // A `let` under `cfg` (or for tests only) may be the one that is
+                    // built: one without a value counts. One with a value only counts
+                    // when it is built for sure.
+                    let conditional = has_cfg_attr(&local.attrs)
+                        || is_test_only(&local.attrs)
+                        || is_skipped(&local.attrs);
                     for name in names {
-                        uninitialized.insert(name, deferred);
+                        if local.init.is_none() {
+                            uninitialized.insert(name, true);
+                        } else if !conditional {
+                            uninitialized.insert(name, false);
+                        }
                     }
                     continue;
                 }
@@ -2046,8 +2172,11 @@ impl<'ast> Visit<'ast> for Finder<'_> {
                             .copied()
                             .unwrap_or_else(|| self.may_be_uninitialized(name))
                     });
-                    for name in names {
-                        uninitialized.insert(name, false);
+                    // An assignment under `cfg` may be left out of the build.
+                    if !is_conditional_assignment(assign) {
+                        for name in names {
+                            uninitialized.insert(name, false);
+                        }
                     }
                     // Without the assignment that gives a variable its value, a later use
                     // does not compile: the compiler would blame an unrelated site.
@@ -2995,6 +3124,7 @@ impl<'ast> Visit<'ast> for Finder<'_> {
 
     fn visit_arm(&mut self, arm: &'ast syn::Arm) {
         if !is_test_only(&arm.attrs) && !is_skipped(&arm.attrs) {
+            self.note_whole_assignment(&arm.body);
             self.push_type_scope();
             self.bind_pat_unknown(&arm.pat);
             visit::visit_arm(self, arm);
@@ -3214,7 +3344,14 @@ impl<'ast> Visit<'ast> for Finder<'_> {
                     shadowed_prims,
                     cast_probes,
                 };
-                if !literals && (!assign || is_plain_place(&node.left)) {
+                // The probe of `place op= value` evaluates the value first (see `render`).
+                // That cannot be seen when the place is plain, the value does not move
+                // the reference the place goes through, and the temporaries of the value
+                // are dropped where they were.
+                let probed_assignment = is_plain_place(&node.left)
+                    && self.whole_assignments.contains(&start)
+                    && !writes_root(&node.right, &node.left);
+                if !literals && (!assign || probed_assignment) {
                     self.push(kind, start, end, node.left.span());
                 } else {
                     // Which of the place and the value is evaluated first depends on
@@ -3537,6 +3674,27 @@ impl Allocators {
     /// `unsafe impl GlobalAlloc for T`, by whatever path or name the trait is named, and
     /// any `unsafe impl` of a trait for the type of the `#[global_allocator]`: only an
     /// `unsafe impl` can be the allocator.
+    /// Whether the file has the `impl` of a global allocator, or its static, anywhere.
+    fn any_in(&self, file: &syn::File) -> bool {
+        struct Finds<'a>(&'a Allocators, bool);
+        impl<'ast> Visit<'ast> for Finds<'_> {
+            fn visit_item_impl(&mut self, node: &'ast syn::ItemImpl) {
+                self.1 |= self.0.is_allocator_impl(node);
+                visit::visit_item_impl(self, node);
+            }
+            fn visit_item_static(&mut self, node: &'ast syn::ItemStatic) {
+                self.1 |= node
+                    .attrs
+                    .iter()
+                    .any(|attr| attr.path().is_ident("global_allocator"));
+                visit::visit_item_static(self, node);
+            }
+        }
+        let mut finds = Finds(self, false);
+        finds.visit_file(file);
+        finds.1
+    }
+
     fn is_allocator_impl(&self, node: &syn::ItemImpl) -> bool {
         let Some((None, path, _)) = &node.trait_ else {
             return false;

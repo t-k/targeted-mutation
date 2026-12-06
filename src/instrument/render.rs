@@ -138,7 +138,13 @@ pub fn render(source: &str, sites: &[Site], enabled: &dyn Fn(u32) -> bool) -> Re
                     // as they do around the operator), then the place is borrowed. Only
                     // plain places are probed (`is_plain_place`), whose evaluation has no
                     // effect, so on other types, which evaluate the place first, the
-                    // order cannot be seen either.
+                    // order cannot be seen either (`writes_root` keeps out a value that
+                    // moves the reference the place goes through). The value is taken as
+                    // tokens, not as an `expr` fragment, which before edition 2024 does
+                    // not match `const { .. }`. Its temporaries are dropped where the
+                    // block ends, which is where the statement, arm or closure body ends:
+                    // a compound assignment elsewhere is not probed (`whole_assignments`).
+                    // Names that start with `__tmt_` are the tool's own.
                     edits.push(Edit {
                         pos: gap.0,
                         end: gap.1,
@@ -149,8 +155,8 @@ pub fn render(source: &str, sites: &[Site], enabled: &dyn Fn(u32) -> bool) -> Re
                     });
                     (
                         format!(
-                            "{{ macro_rules! __tmt_assign {{ ($__tmt_place:expr, $__tmt_value:expr) => {{ \
-                             match $__tmt_value {{ __tmt_b => match &mut ($__tmt_place) {{ __tmt_a => {{ #[allow(unused_imports)] use {rt}::{{{any} as _, {prim} as _}}; \
+                            "{{ macro_rules! __tmt_assign {{ ($__tmt_place:expr, $($__tmt_value:tt)+) => {{ \
+                             match ($($__tmt_value)+) {{ __tmt_b => match &mut ($__tmt_place) {{ __tmt_a => {{ #[allow(unused_imports)] use {rt}::{{{any} as _, {prim} as _}}; \
                              (&{rt}::Aa::new(__tmt_a, __tmt_b)).{method}({id}u32) }} }} }} }} }} __tmt_assign!(",
                             any = op.fallback_trait(true),
                             prim = op.prim_trait(true),
