@@ -11,9 +11,32 @@ use crate::git_index;
 
 use super::*;
 
+/// Prepares a command run in the working copy (a build, a listing, a test, a wrapper):
+/// git stays inside the copy, and cargo-tmt's own protocol variables
+/// (`campaign_identity::PROTOCOL_ENV`) reach it only where it is given them: never with
+/// the values of the user's environment, which a campaign's identity leaves out.
 pub(super) fn isolate_copy_command(command: &mut Command, work: &Path) {
     git_index::remove_git_overrides(command);
     command.env("GIT_CEILING_DIRECTORIES", work);
+    remove_protocol(command, std::env::vars_os().map(|(name, _)| name));
+}
+
+/// Removes from `command` those of the variables `present` that are cargo-tmt's protocol
+/// variables, except the ones the command is given values of.
+pub(super) fn remove_protocol(
+    command: &mut Command,
+    present: impl IntoIterator<Item = std::ffi::OsString>,
+) {
+    let given: HashSet<std::ffi::OsString> = command
+        .get_envs()
+        .filter(|(_, value)| value.is_some())
+        .map(|(name, _)| name.to_owned())
+        .collect();
+    for name in present {
+        if crate::campaign_identity::is_protocol(&name) && !given.contains(&name) {
+            command.env_remove(name);
+        }
+    }
 }
 
 /// Name of the log of written files, beside the working copy.
@@ -148,7 +171,9 @@ impl WorkCopy {
     /// Writes a file of the working copy. Refuses to write anywhere else, and never
     /// through a symbolic link. The log names the file before it changes.
     pub(super) fn write(&self, path: &Path, content: &str) -> Result<()> {
-        if fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink()) {
+        // Nor through another name of the same file: a hard link to the user's file
+        // (left by a tool that restores a cache with links) would carry the write there.
+        if fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink() || linked(&m)) {
             fs::remove_file(path)?;
         }
         let parent = path.parent().and_then(|p| p.canonicalize().ok());
@@ -165,6 +190,10 @@ impl WorkCopy {
         self.record(path)?;
         if fs::read_to_string(path).is_ok_and(|existing| existing == content) {
             return Ok(()); // keep the modification time: nothing to rebuild
+        }
+        // A copy of a read-only file is read-only too; the run writes it all the same.
+        if fs::symlink_metadata(path).is_ok() {
+            owner_writable(path)?;
         }
         fs::write(path, content).with_context(|| format!("writing {}", path.display()))?;
         // Newer than every build so far, also where timestamps are coarse.
@@ -293,6 +322,12 @@ impl WorkCopy {
                     Some(bytes) => {
                         fs::write(path, bytes)
                             .with_context(|| format!("writing {}", path.display()))?;
+                        // A plain copy again, permissions included.
+                        if let Ok(user) = fs::metadata(workspace.join(relative)) {
+                            fs::set_permissions(path, user.permissions()).with_context(|| {
+                                format!("setting the permissions of {}", path.display())
+                            })?;
+                        }
                         super::cargo::written_after_builds(path);
                     }
                     None => {
@@ -339,7 +374,10 @@ pub(super) fn sync_file(src: &Path, dst: &Path, state: &WorkCopy) -> Result<()> 
     // Times say nothing certain: a file put back from an archive is older than the copy
     // of what it replaces. A copy is what holds the same bytes.
     // A link is not a copy, whatever it points to.
-    let up_to_date = fs::symlink_metadata(dst).is_ok_and(|to| to.is_file()) && same_bytes(src, dst);
+    // Nor is another name of the source (a hard link): what is written to the copy would
+    // be written to it.
+    let up_to_date = fs::symlink_metadata(dst).is_ok_and(|to| to.is_file() && !linked(&to))
+        && same_bytes(src, dst);
     if up_to_date {
         return Ok(());
     }
@@ -389,12 +427,60 @@ pub(super) fn real_dir(dir: &Path, state: &WorkCopy) -> Result<()> {
 /// Copies a file and gives the copy the current time. Some systems copy the modification
 /// time along, and a file that changed in the working copy but looks older than the last
 /// build would not be rebuilt.
+///
+/// The copy keeps the permissions of the user's file: a test may look at them. The run
+/// makes a copy writable only when it writes it (`WorkCopy::write`).
 pub(super) fn copy_as_new(src: &Path, dst: &Path) -> Result<()> {
     fs::copy(src, dst).with_context(|| format!("copying {}", src.display()))?;
-    // Opened for reading: the copy of a read-only file is read-only too.
+    // Opened for reading: the owner may set the time of a read-only file.
     fs::File::open(dst)
         .and_then(|file| file.set_modified(std::time::SystemTime::now()))
         .with_context(|| format!("touching {}", dst.display()))
+}
+
+/// Whether the file has other names than this one (hard links).
+fn linked(metadata: &fs::Metadata) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        metadata.is_file() && metadata.nlink() > 1
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = metadata;
+        false
+    }
+}
+
+/// Lets the owner of the file `path` of the working copy write it, keeping the rest of
+/// its permissions (an executable stays executable). Never through a link: the copy
+/// holds none, and `fs::set_permissions` would follow one.
+pub(super) fn owner_writable(path: &Path) -> Result<()> {
+    let metadata =
+        fs::symlink_metadata(path).with_context(|| format!("inspecting {}", path.display()))?;
+    if !metadata.is_file() {
+        return Ok(());
+    }
+    let mut permissions = metadata.permissions();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = permissions.mode();
+        if mode & 0o200 != 0 {
+            return Ok(());
+        }
+        permissions.set_mode(mode | 0o200);
+    }
+    #[cfg(not(unix))]
+    {
+        if !permissions.readonly() {
+            return Ok(());
+        }
+        #[allow(clippy::permissions_set_readonly_false)]
+        permissions.set_readonly(false);
+    }
+    fs::set_permissions(path, permissions)
+        .with_context(|| format!("making {} writable", path.display()))
 }
 
 /// Removes from the working copy whatever the current run did not put there.

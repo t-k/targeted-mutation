@@ -2468,3 +2468,173 @@ fn a_mutant_refused_in_a_file_included_by_absolute_path_is_unviable() {
         "{report:#}\n{stderr}"
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn a_read_only_workspace_is_instrumented_and_mutated_in_the_copy() {
+    use std::os::unix::fs::PermissionsExt;
+    let path = package("read-only-sources");
+    let read_only = |mode: u32| {
+        for file in ["Cargo.toml", "src/lib.rs"] {
+            fs::set_permissions(path.join(file), fs::Permissions::from_mode(mode)).unwrap();
+        }
+    };
+    read_only(0o444);
+    for mode in [&[][..], &["--source-only"][..]] {
+        let run = command(&path, &["--lines", "src/lib.rs:1", "--quiet", "--json"])
+            .args(mode)
+            .output()
+            .unwrap();
+        let report = json(&run, 0);
+        assert_eq!(report["mutants_killed"], 2, "{mode:?}");
+    }
+    assert_eq!(
+        fs::metadata(path.join("src/lib.rs"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o444
+    );
+    read_only(0o644);
+}
+
+/// A container whose user does not own the mounted repository gives git its
+/// `safe.directory` by `GIT_CONFIG_COUNT`; git's own test switch makes every repository
+/// look owned by someone else, as it does there.
+#[test]
+fn git_index_reads_a_repository_that_injected_configuration_declares_safe() {
+    let path = package("git-index-injected-config");
+    let git = |args: &[&str]| {
+        let mut command = Command::new("git");
+        for name in [
+            "GIT_DIR",
+            "GIT_WORK_TREE",
+            "GIT_INDEX_FILE",
+            "GIT_CONFIG_COUNT",
+        ] {
+            command.env_remove(name);
+        }
+        let output = command.current_dir(&path).args(args).output().unwrap();
+        assert!(output.status.success(), "git {args:?}");
+    };
+    git(&["init", "-q"]);
+    git(&["add", "-A"]);
+    let run = |safe: bool| {
+        let mut command = command(
+            &path,
+            &[
+                "--source-only",
+                "--lines",
+                "src/lib.rs:1",
+                "--git-index",
+                "--quiet",
+                "--json",
+            ],
+        );
+        command.env("GIT_TEST_ASSUME_DIFFERENT_OWNER", "1");
+        if safe {
+            command
+                .env("GIT_CONFIG_COUNT", "1")
+                .env("GIT_CONFIG_KEY_0", "safe.directory")
+                .env("GIT_CONFIG_VALUE_0", "*");
+        } else {
+            command.env_remove("GIT_CONFIG_COUNT");
+        }
+        command.output().unwrap()
+    };
+    // Without the declaration git refuses the repository, which shows that the switch
+    // works with this git.
+    let refused = run(false);
+    assert_ne!(refused.status.code(), Some(0));
+    let report = json(&run(true), 0);
+    assert_eq!(report["mutants_killed"], 2);
+}
+
+#[test]
+fn a_checkpoint_not_reused_names_the_variables_that_changed() {
+    let path = package("checkpoint-environment");
+    let args = [
+        "--source-only",
+        "--lines",
+        "src/lib.rs:1",
+        "--checkpoint",
+        "--json",
+    ];
+    let run = |env: &[(&str, &str)]| {
+        let mut command = command(&path, &args);
+        command.env_remove("TMT_CHECK_SETTING");
+        for (name, value) in env {
+            command.env(name, value);
+        }
+        command.output().unwrap()
+    };
+    let reused = |run: &Output| json(run, 0)["checkpoint_reused"].as_u64().unwrap_or(0);
+    let first = run(&[("SHLVL", "1"), ("TMT_TRACE", "/nowhere")]);
+    assert_eq!(reused(&first), 0);
+    // What cargo-tmt sets for its tests itself is not the campaign's.
+    let again = run(&[("SHLVL", "1"), ("TMT_TRACE", "/elsewhere")]);
+    assert_eq!(reused(&again), 2);
+    let stderr = String::from_utf8_lossy(&again.stderr);
+    assert!(!stderr.contains("other inputs"), "{stderr}");
+    // A variable that a build or a test could read: not the same campaign, and the
+    // run says why, without the values.
+    let changed = run(&[("SHLVL", "2"), ("TMT_CHECK_SETTING", "secret-value")]);
+    assert_eq!(reused(&changed), 0);
+    let stderr = String::from_utf8_lossy(&changed.stderr);
+    assert!(
+        stderr.contains(
+            "tmt: checkpoint: the last run it records was of other inputs, whose results are not reused (changed: the environment variables SHLVL, TMT_CHECK_SETTING)"
+        ),
+        "{stderr}"
+    );
+    let checkpoint = json(&changed, 0)["analysis"]["checkpoint"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(
+        !fs::read_to_string(&checkpoint)
+            .unwrap()
+            .contains("secret-value")
+    );
+}
+
+/// On Unix a backslash is a character of a file name: `src/a\b.rs` (which `#[path]`
+/// can name) is not `src/a/b.rs`, and the scope of one does not take in the other.
+#[cfg(unix)]
+#[test]
+fn a_backslash_in_a_unix_file_name_does_not_select_another_file() {
+    let path = package("backslash-file-name");
+    write(
+        &path,
+        "src/lib.rs",
+        "#[path = \"a\\\\b.rs\"]\npub mod odd;\npub mod a;\n",
+    );
+    write(
+        &path,
+        "src/a\\b.rs",
+        "pub fn odd(x: u32) -> bool {\n    x > 3\n}\n#[test]\nfn odd_edges() {\n    assert!(odd(4) && !odd(3));\n}\n",
+    );
+    write(&path, "src/a/mod.rs", "pub mod b;\n");
+    write(
+        &path,
+        "src/a/b.rs",
+        "pub fn plain(x: u32) -> bool {\n    x > 3\n}\n",
+    );
+    let run = command(
+        &path,
+        &[
+            "--source-only",
+            "--lines",
+            "src/a\\b.rs",
+            "--quiet",
+            "--json",
+        ],
+    )
+    .output()
+    .unwrap();
+    let report = json(&run, 0);
+    let text = report.to_string();
+    assert!(!text.contains("src/a/b.rs"), "{text}");
+    assert!(report["mutants_killed"].as_u64().unwrap() > 0, "{text}");
+}

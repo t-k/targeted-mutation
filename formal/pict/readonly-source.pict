@@ -1,0 +1,14 @@
+# A source file of the user's that the working copy holds, and what a run does to the copy
+# (src/driver/workcopy.rs: copy_as_new, WorkCopy::write, WorkCopy::settle; OnDisk::set_modified).
+# Mode: the permissions of the user's file. 0400 and 0444 are read-only trees (a Perforce
+#   workspace, `chmod -R a-w`, a vendored snapshot).
+# History: what the copy held before. fresh = nothing; kept = a plain copy with the user's
+#   mode (left read-only by an earlier version); logged = an earlier run instrumented it and
+#   the log names it, with the user's mode.
+# Action: instrument = the run writes instrumented text; restore = the run does not
+#   instrument it and settles it back to the user's text; touch = its modification time is
+#   moved past the last build.
+
+Mode: 0644, 0444, 0400
+History: fresh, kept, logged
+Action: instrument, restore, touch
