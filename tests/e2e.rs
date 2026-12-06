@@ -2615,6 +2615,100 @@ fn what_changed_tests_no_longer_find_out_is_theirs() {
 }
 
 #[test]
+fn a_weakened_finding_the_baseline_suppresses_is_in_no_output() {
+    let dir = fixture("weakening", "weakening-suppressed");
+    fs::write(
+        dir.join(".gitignore"),
+        "target/\nCargo.lock\ntmt-baseline.json\n",
+    )
+    .unwrap();
+    git_output(&dir, &["init", "-q"]);
+    git_output(&dir, &["add", "-A"]);
+    let base = git_output(&dir, &["write-tree"]);
+    let path = dir.join("src/lib.rs");
+    let edit = |from: &str, to: &str| {
+        let source = fs::read_to_string(&path).unwrap();
+        assert!(source.contains(from), "{from}");
+        fs::write(&path, source.replace(from, to)).unwrap();
+    };
+    // Two weakened findings (lines 19 and 27), as in the test above.
+    edit(
+        "        assert_eq!(settle(10, true), Status::Cancelled);\n",
+        "        assert!(settle(10, true).is_terminal());\n",
+    );
+    edit("        assert!(is_eligible(18));\n", "");
+    let baseline = dir.join("tmt-baseline.json");
+    let baseline_arg = baseline.to_str().unwrap();
+    let run = tmt(
+        &dir,
+        &[
+            "--json",
+            "--quiet",
+            "--since",
+            &base,
+            "--write-baseline",
+            baseline_arg,
+        ],
+    );
+    assert_eq!(run.code, 2, "{}{}", run.stdout, run.stderr);
+    // Keep only the entry of `age >= 18`: that weakened finding is known, the other is not.
+    let mut written: Value = serde_json::from_str(&fs::read_to_string(&baseline).unwrap()).unwrap();
+    let entries = written["findings"].as_array_mut().unwrap();
+    assert_eq!(entries.len(), 2, "{written:#}");
+    entries.retain(|entry| entry.to_string().contains("age >= 18"));
+    assert_eq!(entries.len(), 1, "{written:#}");
+    fs::write(&baseline, written.to_string()).unwrap();
+
+    let args = |format: &'static str| -> Vec<&str> {
+        vec![
+            "--format",
+            format,
+            "--quiet",
+            "--since",
+            &base,
+            "--baseline",
+            baseline_arg,
+        ]
+    };
+    let run = tmt(&dir, &args("json"));
+    assert_eq!(run.code, 2, "{}{}", run.stdout, run.stderr);
+    let report: Value = serde_json::from_str(&run.stdout).unwrap();
+    let lines_of = |list: &Value| -> Vec<u64> {
+        list.as_array()
+            .map(|all| all.iter().map(|at| at["line"].as_u64().unwrap()).collect())
+            .unwrap_or_default()
+    };
+    assert_eq!(lines_of(&report["findings"]), [19], "{report:#}");
+    assert_eq!(lines_of(&report["weakened"]), [19], "{report:#}");
+    assert_eq!(report["weakened_checks"]["weakened"], 1, "{report:#}");
+    assert_eq!(report["weakened_checks"]["suppressed"], 1, "{report:#}");
+    assert_eq!(report["suppressed"], 1, "{report:#}");
+
+    let run = tmt(&dir, &args("sarif"));
+    assert_eq!(run.code, 2, "{}{}", run.stdout, run.stderr);
+    let sarif: Value = serde_json::from_str(&run.stdout).unwrap();
+    let weakened_results: Vec<u64> = sarif["runs"][0]["results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|result| result["ruleId"] == "weakened-test")
+        .map(|result| {
+            result["locations"][0]["physicalLocation"]["region"]["startLine"]
+                .as_u64()
+                .unwrap()
+        })
+        .collect();
+    assert_eq!(weakened_results, [19], "{sarif:#}");
+
+    let run = tmt(&dir, &args("text"));
+    let said = format!(
+        "  the tests as they were at {} found this out: a change to the tests lets it through\n",
+        &base[..12]
+    );
+    assert_eq!(run.stdout.matches(&said).count(), 1, "{}", run.stdout);
+}
+
+#[test]
 fn known_findings_can_be_suppressed() {
     let dir = fixture("eligibility", "suppress");
     let baseline = dir.join("tmt-baseline.json");

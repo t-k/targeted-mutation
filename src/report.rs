@@ -848,6 +848,14 @@ pub struct Report {
     pub weakened_checks: Option<WeakenedChecks>,
 }
 
+/// Whether a weakened-test location names the finding at `at`: the same place, and the
+/// same code and id where both are known.
+fn weakened_location_matches(before: &Location, at: &Location) -> bool {
+    (before.file.as_str(), before.line, before.column) == (at.file.as_str(), at.line, at.column)
+        && (before.code.is_empty() || at.code.is_empty() || before.code == at.code)
+        && (before.id.is_empty() || at.id.is_empty() || before.id == at.id)
+}
+
 impl Default for Report {
     fn default() -> Self {
         Self {
@@ -956,6 +964,7 @@ impl Report {
     /// - `mutants_timed_out <= mutants_killed`
     /// - `mutants_survived == survivor_breakdown.checked_total()`
     /// - `weakened_checks` sub-counts reconcile with scoped and surviving mutant counts
+    /// - `weakened` has one entry per unsuppressed weakened finding (`weakened_checks.weakened`)
     pub fn counts_reconcile(&self) -> bool {
         let wc_ok = self.weakened_checks.as_ref().is_none_or(|wc| {
             let Some(scoped_run) = self.mutants_run.checked_sub(wc.evaluated) else {
@@ -1004,6 +1013,14 @@ impl Report {
                 && accounted_beyond_survived <= beyond_survived
                 && wc.weakened <= self.findings.len()
                 && wc.suppressed <= self.suppressed
+                // `weakened` lists the weakened findings that are still reported: one entry
+                // per finding, none for a finding that was suppressed.
+                && self.weakened.len() == wc.weakened
+                && self.weakened.iter().all(|before| {
+                    self.findings
+                        .iter()
+                        .any(|finding| weakened_location_matches(before, finding.at()))
+                })
         });
         self.mutants_killed.checked_add(self.mutants_survived) == Some(self.mutants_run)
             && self.mutants_timed_out <= self.mutants_killed
@@ -1022,12 +1039,9 @@ impl Report {
 
     /// Whether `at` matches a weakened-test location from `--since`.
     pub fn is_weakened(&self, at: &Location) -> bool {
-        self.weakened.iter().any(|before| {
-            (before.file.as_str(), before.line, before.column)
-                == (at.file.as_str(), at.line, at.column)
-                && (before.code.is_empty() || at.code.is_empty() || before.code == at.code)
-                && (before.id.is_empty() || at.id.is_empty() || before.id == at.id)
-        })
+        self.weakened
+            .iter()
+            .any(|before| weakened_location_matches(before, at))
     }
 
     /// Number of findings annotated as statically `likely_equivalent`.
@@ -7232,6 +7246,65 @@ fn g(s: &str) -> Option<&str> {
     }
 
     #[test]
+    fn counts_reconcile_requires_one_weakened_entry_per_reported_weakened_finding() {
+        let at = Location {
+            file: "src/lib.rs".into(),
+            line: 4,
+            column: 8,
+            code: "age >= 18".into(),
+            id: "input_gap|src/lib.rs|f|age >= 18|0".into(),
+            ..Location::default()
+        };
+        let finding = Finding::Survivor {
+            at: at.clone(),
+            survivors: vec!["`age > 18`".into()],
+            witness: None,
+            change_since: None,
+            advice: None,
+            likely_equivalent: None,
+        };
+        let base = Report {
+            sites: 1,
+            mutants_run: 2,
+            mutants_killed: 0,
+            mutants_survived: 2,
+            suppressed: 1,
+            survivor_breakdown: SurvivorBreakdown {
+                reported: 1,
+                suppressed: 1,
+                ..SurvivorBreakdown::default()
+            },
+            findings: vec![finding],
+            weakened: vec![at.clone()],
+            weakened_checks: Some(WeakenedChecks {
+                sites: 1,
+                evaluated: 2,
+                weakened: 1,
+                suppressed: 1,
+                ..WeakenedChecks::default()
+            }),
+            ..Report::default()
+        };
+        assert!(base.counts_reconcile());
+        // A suppressed weakened finding left in `weakened` (what SARIF and JSON print).
+        let mut stale = base.clone();
+        stale.weakened.push(Location {
+            line: 9,
+            code: "x < 3".into(),
+            id: "input_gap|src/lib.rs|f|x < 3|0".into(),
+            ..at.clone()
+        });
+        assert!(!stale.counts_reconcile());
+        // The entry of a weakened finding that is gone, even with the counts right.
+        let mut gone = base.clone();
+        gone.weakened[0].line = 9;
+        assert!(!gone.counts_reconcile());
+        let mut missing = base;
+        missing.weakened.clear();
+        assert!(!missing.counts_reconcile());
+    }
+
+    #[test]
     fn sarif_emits_weakened_and_audit_disagreements_and_has_gaps() {
         let loc = Location {
             file: "src/lib.rs".into(),
@@ -7822,6 +7895,7 @@ fn g(s: &str) -> Option<&str> {
                 suppressed: 1,
                 ..WeakenedChecks::default()
             }),
+            weakened: vec![Location::default()],
             ..Report::default()
         };
         assert!(valid.counts_reconcile());
@@ -7920,6 +7994,7 @@ fn g(s: &str) -> Option<&str> {
             ..Location::default()
         };
         let mut skipped_rep = valid;
+        skipped_rep.weakened.clear();
         skipped_rep.findings.push(Finding::Survivor {
             at: Location {
                 file: "src/lib.rs".into(),
