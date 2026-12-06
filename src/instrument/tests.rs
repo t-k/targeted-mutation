@@ -954,8 +954,9 @@ fn compound_assignment_negation_and_bit_operators() {
     let out = render(src, &sites, &all).text;
     syn::parse_file(&out).expect("instrumented source parses");
     for expected in [
-        "(match (&mut (*total), n) { (__tmt_a, __tmt_b) => { #[allow(unused_imports)] use crate::__tmt_rt::{AnyAddAssign as _, ArithAssignPrim as _}; (&crate::__tmt_rt::Aa::new(__tmt_a, __tmt_b)).tmt_add_assign(2u32) } });",
-        "use crate::__tmt_rt::{AnyShlAssign as _, BitAssignPrim as _}; (&crate::__tmt_rt::Aa::new(__tmt_a, __tmt_b)).tmt_shl_assign(3u32) } });",
+        // The value is evaluated before the place is borrowed, as on numbers.
+        "{ macro_rules! __tmt_assign { ($__tmt_place:expr, $__tmt_value:expr) => { match $__tmt_value { __tmt_b => match &mut ($__tmt_place) { __tmt_a => { #[allow(unused_imports)] use crate::__tmt_rt::{AnyAddAssign as _, ArithAssignPrim as _}; (&crate::__tmt_rt::Aa::new(__tmt_a, __tmt_b)).tmt_add_assign(2u32) } } } } } __tmt_assign!(*total, n) };",
+        "use crate::__tmt_rt::{AnyShlAssign as _, BitAssignPrim as _}; (&crate::__tmt_rt::Aa::new(__tmt_a, __tmt_b)).tmt_shl_assign(3u32) } } } } } __tmt_assign!(*total, 1) };",
         "if (match (ok) { __tmt_a => { #[allow(unused_imports)] use crate::__tmt_rt::{AnyNot as _, NotPrim as _}; (&crate::__tmt_rt::Un::new(__tmt_a)).tmt_not(4u32) } }) {",
         "(match (n, 7) { (__tmt_a, __tmt_b) => { #[allow(unused_imports)] use crate::__tmt_rt::{AnyBitAnd as _, BitPrim as _}; (&crate::__tmt_rt::Ar::new(__tmt_a, __tmt_b)).tmt_bitand(7u32) } })",
     ] {
@@ -4752,4 +4753,97 @@ fn a_guard_of_unequal_operands_counts_for_primitive_operands_only() {
         );
     }
     assert!(guarded_rows >= 10, "{guarded_rows}");
+}
+
+#[test]
+fn statements_and_expressions_marked_test_only_or_skipped_have_no_sites() {
+    let src = r#"
+        fn work(a: u32, log: &mut Vec<u32>) -> u32 {
+            #[cfg(test)]
+            {
+                if a > 10 { log.push(a - 10); }
+            }
+            #[cfg(test)]
+            if a > 20 { log.push(a); }
+            #[cfg(test)]
+            log.push(a * 2);
+            #[mutants::skip]
+            log.push(a * 3);
+            #[cfg_attr(test, mutants::skip)]
+            log.push(a * 4);
+            #[cfg(test)]
+            log[0] += a * 5;
+            #[cfg(all(test, feature = "trace"))]
+            std::println!("{}", a * 6);
+            #[cfg(not(test))]
+            log.push(a * 7);
+            a + 1
+        }
+    "#;
+    let found = discover(src, 0).unwrap();
+    let texts: Vec<&str> = found
+        .sites
+        .iter()
+        .chain(&found.rebuild_sites)
+        .filter(|site| !matches!(site.kind, SiteKind::Body { .. } | SiteKind::Return { .. }))
+        .map(|site| site.text.as_str())
+        .collect();
+    // Only the code that a build without `test` has, and that is not marked to be left
+    // alone, has sites.
+    assert_eq!(texts, ["a * 7", "a + 1"], "{texts:#?}");
+}
+
+#[test]
+fn assignments_that_initialise_a_deferred_let_are_not_deleted() {
+    let src = r#"
+        fn pick(fast: bool, a: u32, b: u32, out: &mut u32) -> u32 {
+            let total;
+            if fast {
+                total = a;
+            } else {
+                total = b;
+            }
+            let mut acc;
+            acc = total;
+            for step in 0..a {
+                acc = acc + step;
+            }
+            acc = acc * 2;
+            let (lo, hi);
+            (lo, hi) = (a, b);
+            let shadowed;
+            {
+                let shadowed = 3;
+                *out = shadowed;
+            }
+            shadowed = lo + hi;
+            let later = 0;
+            {
+                let later;
+                later = 5;
+                *out += later;
+            }
+            *out = later;
+            acc + shadowed
+        }
+    "#;
+    let found = discover(src, 0).unwrap();
+    let deleted: Vec<&str> = found
+        .sites
+        .iter()
+        .filter(|site| matches!(site.kind, SiteKind::Stmt))
+        .map(|site| site.text.as_str())
+        .collect();
+    assert_eq!(
+        deleted,
+        [
+            // After `acc = total;` on the way to it, `acc` holds a value.
+            "acc = acc * 2;",
+            "*out = later;",
+            "acc = acc + step;",
+            "*out = shadowed;",
+            "*out += later;",
+        ],
+        "{deleted:#?}"
+    );
 }

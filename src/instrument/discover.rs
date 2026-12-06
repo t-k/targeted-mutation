@@ -68,6 +68,7 @@ pub(crate) fn discover_parsed(
         found: Discovery::default(),
         local_macros,
         const_depth: 0,
+        allocator_depth: 0,
         in_loop: false,
         loop_allows_unit_break: false,
         error_values,
@@ -76,6 +77,7 @@ pub(crate) fn discover_parsed(
         probed_cast_spans: std::collections::HashSet::new(),
         type_scopes: vec![HashMap::new()],
         non_negative_scopes: vec![HashMap::new()],
+        deferred_scopes: vec![HashMap::new()],
         shadowed_prims,
         allocators,
         ne_guards: Vec::new(),
@@ -98,9 +100,14 @@ struct Finder<'s> {
     source: &'s str,
     next_id: u32,
     found: Discovery,
-    /// How many `const fn` (or other code that cannot ask at run time which mutant is
-    /// on: a constant, the `impl` of a global allocator) the visitor is inside of.
+    /// How many `const fn`, constants or other code the compiler runs (and so cannot ask at
+    /// run time which mutant is on) the visitor is inside of. A closure, an `async` block or
+    /// a function written inside such code runs when it is called, at run time: there it
+    /// starts again from zero.
     const_depth: usize,
+    /// How many `impl` blocks of a global allocator the visitor is inside of. Everything
+    /// in one, closures and nested functions too, may run while the runtime allocates.
+    allocator_depth: usize,
     /// Whether the visitor is directly inside a loop body (reset across functions/closures).
     in_loop: bool,
     /// Whether the innermost enclosing loop is a `for` or `while` (always unit-typed, so
@@ -120,6 +127,10 @@ struct Finder<'s> {
     /// Lexical stack of static float / non-negative value bindings for rounding-gap hints
     /// and `likely_equivalent` annotations. `Other` explicitly shadows outer bindings.
     non_negative_scopes: Vec<HashMap<String, StaticFloatKind>>,
+    /// Lexical stack of the local variables declared without a value (`let total;`): `true`
+    /// while the variable may still be without one where the visitor is. Deleting the
+    /// assignment that gives it its value would make a later use of it fail to compile.
+    deferred_scopes: Vec<HashMap<String, bool>>,
     /// Primitive type names (integers, floats, `bool`, `char`) shadowed anywhere in this
     /// file by type aliases, structs, enums, unions, traits, explicit `use` imports, or
     /// type parameters.
@@ -424,8 +435,14 @@ impl Finder<'_> {
         self.found.rebuild_sites.push(site);
     }
 
+    /// Whether a site here can only be mutated by building it: the code cannot ask at run
+    /// time which mutant is on, or must not.
+    fn builds_only(&self) -> bool {
+        self.const_depth > 0 || self.allocator_depth > 0
+    }
+
     fn add(&mut self, mut site: Site) {
-        if self.const_depth > 0 {
+        if self.builds_only() {
             self.add_rebuild(site);
         } else {
             site.id = self.next_id;
@@ -437,6 +454,7 @@ impl Finder<'_> {
     fn push_type_scope(&mut self) {
         self.type_scopes.push(HashMap::new());
         self.non_negative_scopes.push(HashMap::new());
+        self.deferred_scopes.push(HashMap::new());
     }
 
     fn pop_type_scope(&mut self) {
@@ -446,9 +464,28 @@ impl Finder<'_> {
         if self.non_negative_scopes.len() > 1 {
             self.non_negative_scopes.pop();
         }
+        if self.deferred_scopes.len() > 1 {
+            self.deferred_scopes.pop();
+        }
+    }
+
+    /// Whether the variable of this name may still be without a value here.
+    fn may_be_uninitialized(&self, name: &str) -> bool {
+        self.deferred_scopes
+            .iter()
+            .rev()
+            .find_map(|scope| scope.get(name).copied())
+            .unwrap_or(false)
+    }
+
+    fn set_initialized(&mut self, name: String, uninitialized: bool) {
+        if let Some(scope) = self.deferred_scopes.last_mut() {
+            scope.insert(name, uninitialized);
+        }
     }
 
     fn bind_type(&mut self, name: String, ty: Option<LocalBitType>) {
+        self.set_initialized(name.clone(), false);
         if let Some(scope) = self.non_negative_scopes.last_mut() {
             scope.insert(name.clone(), StaticFloatKind::Other);
         }
@@ -889,6 +926,30 @@ fn collect_pat_idents(pat: &syn::Pat, out: &mut Vec<String>) {
     PatIdents(out).visit_pat(pat);
 }
 
+/// The local variables an assignment writes: `x = ..`, `(a, b) = ..`, `[a, b] = ..`,
+/// `S { a, b } = ..`.
+fn assigned_names(left: &syn::Expr) -> Vec<String> {
+    fn collect(expr: &syn::Expr, out: &mut Vec<String>) {
+        match expr {
+            syn::Expr::Path(e) if e.qself.is_none() => {
+                if let Some(ident) = e.path.get_ident() {
+                    out.push(ident.to_string());
+                }
+            }
+            syn::Expr::Paren(e) => collect(&e.expr, out),
+            syn::Expr::Group(e) => collect(&e.expr, out),
+            syn::Expr::Tuple(e) => e.elems.iter().for_each(|elem| collect(elem, out)),
+            syn::Expr::Array(e) => e.elems.iter().for_each(|elem| collect(elem, out)),
+            syn::Expr::Call(e) => e.args.iter().for_each(|arg| collect(arg, out)),
+            syn::Expr::Struct(e) => e.fields.iter().for_each(|field| collect(&field.expr, out)),
+            _ => {}
+        }
+    }
+    let mut out = Vec::new();
+    collect(left, &mut out);
+    out
+}
+
 fn collect_expr_idents(expr: &syn::Expr, out: &mut BTreeSet<String>) {
     struct ExprIdents<'a>(&'a mut BTreeSet<String>);
     impl<'ast> Visit<'ast> for ExprIdents<'_> {
@@ -1259,6 +1320,33 @@ fn has_conditional_or_skip_attr(expr: &syn::Expr) -> bool {
     }
 }
 
+/// Whether an expression, or the statement it starts, is marked `#[cfg(test)]` (or
+/// otherwise only built for tests) or `#[mutants::skip]`. The parser hands the attributes
+/// of an expression statement to the expression at its left end (`#[cfg(test)] x += 1;`
+/// marks `x`), so the left end is looked at too; an attribute in any of these places is
+/// one of the statement's, as attributes on expressions are not stable Rust.
+fn marked_test_only_or_skipped(expr: &syn::Expr) -> bool {
+    let attrs = expr_attrs(expr);
+    if is_test_only(attrs) || is_skipped(attrs) {
+        return true;
+    }
+    match expr {
+        syn::Expr::Binary(e) => marked_test_only_or_skipped(&e.left),
+        syn::Expr::Assign(e) => marked_test_only_or_skipped(&e.left),
+        syn::Expr::Field(e) => marked_test_only_or_skipped(&e.base),
+        syn::Expr::Index(e) => marked_test_only_or_skipped(&e.expr),
+        syn::Expr::Call(e) => marked_test_only_or_skipped(&e.func),
+        syn::Expr::MethodCall(e) => marked_test_only_or_skipped(&e.receiver),
+        syn::Expr::Cast(e) => marked_test_only_or_skipped(&e.expr),
+        syn::Expr::Try(e) => marked_test_only_or_skipped(&e.expr),
+        syn::Expr::Await(e) => marked_test_only_or_skipped(&e.base),
+        syn::Expr::Range(syn::ExprRange {
+            start: Some(start), ..
+        }) => marked_test_only_or_skipped(start),
+        _ => false,
+    }
+}
+
 /// Statements whose removal is a plausible bug: a forgotten call, check or update.
 fn deletable(expr: &syn::Expr) -> bool {
     match expr {
@@ -1615,6 +1703,13 @@ impl<'ast> Visit<'ast> for Finder<'_> {
             {
                 self.bind_float_kind(name, init_float_kind);
             }
+            if node.init.is_none() {
+                let mut names = Vec::new();
+                collect_pat_idents(&node.pat, &mut names);
+                for name in names {
+                    self.set_initialized(name, true);
+                }
+            }
         }
     }
     fn visit_pat(&mut self, node: &'ast syn::Pat) {
@@ -1798,13 +1893,13 @@ impl<'ast> Visit<'ast> for Finder<'_> {
             let prev_unit_break = self.loop_allows_unit_break;
             self.in_loop = false;
             self.loop_allows_unit_break = false;
-            self.const_depth += constant;
+            let outer_const_depth = std::mem::replace(&mut self.const_depth, constant);
             self.function_sites(&node.attrs, &node.sig, &node.block);
             self.push_type_scope();
             self.bind_sig_inputs(&node.sig);
             visit::visit_item_fn(self, node);
             self.pop_type_scope();
-            self.const_depth -= constant;
+            self.const_depth = outer_const_depth;
             self.in_loop = prev_in_loop;
             self.loop_allows_unit_break = prev_unit_break;
         }
@@ -1818,13 +1913,13 @@ impl<'ast> Visit<'ast> for Finder<'_> {
             let prev_unit_break = self.loop_allows_unit_break;
             self.in_loop = false;
             self.loop_allows_unit_break = false;
-            self.const_depth += constant;
+            let outer_const_depth = std::mem::replace(&mut self.const_depth, constant);
             self.function_sites(&node.attrs, &node.sig, &node.block);
             self.push_type_scope();
             self.bind_sig_inputs(&node.sig);
             visit::visit_impl_item_fn(self, node);
             self.pop_type_scope();
-            self.const_depth -= constant;
+            self.const_depth = outer_const_depth;
             self.in_loop = prev_in_loop;
             self.loop_allows_unit_break = prev_unit_break;
         }
@@ -1837,7 +1932,7 @@ impl<'ast> Visit<'ast> for Finder<'_> {
             let prev_unit_break = self.loop_allows_unit_break;
             self.in_loop = false;
             self.loop_allows_unit_break = false;
-            self.const_depth += constant;
+            let outer_const_depth = std::mem::replace(&mut self.const_depth, constant);
             if let Some(body) = &node.default {
                 self.function_sites(&node.attrs, &node.sig, body);
             }
@@ -1845,7 +1940,7 @@ impl<'ast> Visit<'ast> for Finder<'_> {
             self.bind_sig_inputs(&node.sig);
             visit::visit_trait_item_fn(self, node);
             self.pop_type_scope();
-            self.const_depth -= constant;
+            self.const_depth = outer_const_depth;
             self.in_loop = prev_in_loop;
             self.loop_allows_unit_break = prev_unit_break;
         }
@@ -1858,14 +1953,17 @@ impl<'ast> Visit<'ast> for Finder<'_> {
             // tests show of the site would depend on who allocated). Like the code of a
             // `const fn`, the code of a global allocator is mutated by building.
             let allocator = self.allocators.is_allocator_impl(node) as usize;
-            self.const_depth += allocator;
+            self.allocator_depth += allocator;
             visit::visit_item_impl(self, node);
-            self.const_depth -= allocator;
+            self.allocator_depth -= allocator;
         }
     }
 
     fn visit_expr_closure(&mut self, node: &'ast syn::ExprClosure) {
         if node.constness.is_none() {
+            // The body of a closure runs when it is called, even one written in the value
+            // of a `static` (`LazyLock::new(|| ..)`).
+            let outer_const_depth = std::mem::take(&mut self.const_depth);
             let prev_in_loop = self.in_loop;
             let prev_unit_break = self.loop_allows_unit_break;
             self.in_loop = false;
@@ -1882,10 +1980,13 @@ impl<'ast> Visit<'ast> for Finder<'_> {
             self.pop_type_scope();
             self.in_loop = prev_in_loop;
             self.loop_allows_unit_break = prev_unit_break;
+            self.const_depth = outer_const_depth;
         }
     }
 
     fn visit_expr_async(&mut self, node: &'ast syn::ExprAsync) {
+        // An `async` block runs when its future is polled.
+        let outer_const_depth = std::mem::take(&mut self.const_depth);
         let prev_in_loop = self.in_loop;
         let prev_unit_break = self.loop_allows_unit_break;
         self.in_loop = false;
@@ -1893,11 +1994,76 @@ impl<'ast> Visit<'ast> for Finder<'_> {
         visit::visit_expr_async(self, node);
         self.in_loop = prev_in_loop;
         self.loop_allows_unit_break = prev_unit_break;
+        self.const_depth = outer_const_depth;
+    }
+
+    fn visit_stmt(&mut self, node: &'ast syn::Stmt) {
+        // A statement only a test build has, or one marked to be left alone, is left alone
+        // as a whole: a block, an `if`, a call.
+        let marked = match node {
+            syn::Stmt::Expr(expr, _) => marked_test_only_or_skipped(expr),
+            syn::Stmt::Macro(mac) => is_test_only(&mac.attrs) || is_skipped(&mac.attrs),
+            syn::Stmt::Local(_) | syn::Stmt::Item(_) => false,
+        };
+        if !marked {
+            visit::visit_stmt(self, node);
+            // Past an assignment written straight in a block, the variable has a value
+            // for the rest of the block.
+            if let syn::Stmt::Expr(syn::Expr::Assign(assign), _) = node {
+                for name in assigned_names(&assign.left) {
+                    self.set_initialized(name, false);
+                }
+            }
+        }
+    }
+
+    fn visit_expr(&mut self, node: &'ast syn::Expr) {
+        let attrs = expr_attrs(node);
+        if !is_test_only(attrs) && !is_skipped(attrs) {
+            visit::visit_expr(self, node);
+        }
     }
 
     fn visit_block(&mut self, node: &'ast syn::Block) {
+        // Which variables declared without a value may still be without one, statement
+        // by statement, as `visit_local` and `visit_stmt` will find them.
+        let mut uninitialized: HashMap<String, bool> = HashMap::new();
         for stmt in &node.stmts {
+            match stmt {
+                syn::Stmt::Local(local)
+                    if !is_test_only(&local.attrs) && !is_skipped(&local.attrs) =>
+                {
+                    let mut names = Vec::new();
+                    collect_pat_idents(&local.pat, &mut names);
+                    let deferred = local.init.is_none() && !has_cfg_attr(&local.attrs);
+                    for name in names {
+                        uninitialized.insert(name, deferred);
+                    }
+                    continue;
+                }
+                syn::Stmt::Expr(syn::Expr::Assign(assign), _)
+                    if !marked_test_only_or_skipped(&assign.left) =>
+                {
+                    let names = assigned_names(&assign.left);
+                    let initializes = names.iter().any(|name| {
+                        uninitialized
+                            .get(name)
+                            .copied()
+                            .unwrap_or_else(|| self.may_be_uninitialized(name))
+                    });
+                    for name in names {
+                        uninitialized.insert(name, false);
+                    }
+                    // Without the assignment that gives a variable its value, a later use
+                    // does not compile: the compiler would blame an unrelated site.
+                    if initializes {
+                        continue;
+                    }
+                }
+                _ => {}
+            }
             if let syn::Stmt::Expr(expr, Some(semi)) = stmt
+                && !marked_test_only_or_skipped(expr)
                 && deletable(expr)
                 && let (Some((start, _)), Some((_, end))) =
                     (self.range(expr.span()), self.range(semi.span()))
@@ -2401,7 +2567,7 @@ impl<'ast> Visit<'ast> for Finder<'_> {
             }
         }
         if name == "contains"
-            && self.const_depth == 0
+            && !self.builds_only()
             && node.args.len() == 1
             && node.turbofish.is_none()
             && node.attrs.is_empty()
@@ -2445,7 +2611,7 @@ impl<'ast> Visit<'ast> for Finder<'_> {
             self.push(kind, start, end, node.receiver.span());
         }
         if (name == "get" || name == "get_mut")
-            && self.const_depth == 0
+            && !self.builds_only()
             && node.args.len() == 1
             && node.turbofish.is_none()
             && node.attrs.is_empty()
@@ -3038,7 +3204,7 @@ impl<'ast> Visit<'ast> for Finder<'_> {
                 } else {
                     (Vec::new(), Vec::new())
                 };
-                let cast_probes = if is_disjoint_candidate && !literals && self.const_depth == 0 {
+                let cast_probes = if is_disjoint_candidate && !literals && !self.builds_only() {
                     self.collect_cast_probes(&node.left, &node.right)
                 } else {
                     Vec::new()
@@ -3562,7 +3728,7 @@ impl Finder<'_> {
         outer_span: Span,
         idx: &syn::ExprIndex,
     ) {
-        if self.const_depth > 0 || !idx.attrs.is_empty() || !is_simple_place(&idx.expr) {
+        if self.builds_only() || !idx.attrs.is_empty() || !is_simple_place(&idx.expr) {
             return;
         }
         let syn::Expr::Range(range) = strip_parens_ref(&idx.index) else {

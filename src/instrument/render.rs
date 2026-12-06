@@ -128,54 +128,81 @@ pub fn render(source: &str, sites: &[Site], enabled: &dyn Fn(u32) -> bool) -> Re
                 cast_probes,
                 ..
             } => {
-                // A compound assignment hands the probe the place to update.
-                let (holder, lhs_open, lhs_close) = if *assign {
-                    ("Aa", "&mut (", ")")
-                } else {
-                    ("Ar", "", "")
-                };
-                for &(slot, start, end) in cast_probes {
-                    let wider = 2 * (end - start) as i64 + 1;
+                if *assign {
+                    // `place op= value`: on numbers the value is evaluated first and the
+                    // place after it, so `x ^= x >> 33` and `self.pos += self.peek_len()`
+                    // read the place before it is borrowed to be updated. The probe keeps
+                    // that order, which an inserted text can only do by handing both
+                    // operands to a macro that writes them the other way round: the value
+                    // is matched first (its temporaries live to the end of the statement,
+                    // as they do around the operator), then the place is borrowed. Only
+                    // plain places are probed (`is_plain_place`), whose evaluation has no
+                    // effect, so on other types, which evaluate the place first, the
+                    // order cannot be seen either.
                     edits.push(Edit {
-                        pos: start,
-                        end: start,
-                        phase: 2,
-                        order: -wider,
-                        text: "(match (".into(),
+                        pos: gap.0,
+                        end: gap.1,
+                        phase: 1,
+                        order: 0,
+                        text: ", ".into(),
                         site: site.id,
                     });
-                    edits.push(Edit {
-                        pos: end,
-                        end,
-                        phase: 0,
-                        order: wider,
-                        text: format!(
-                            ") {{ __tmt_v => {{ #[allow(unused_imports)] use {rt}::{{CastAny as _, CastPrim as _}}; \
-                             {rt}::record_cast({id}u32, {slot}u32, (&{rt}::W(&__tmt_v)).tmt_cast_bounds()); __tmt_v }} }})",
+                    (
+                        format!(
+                            "{{ macro_rules! __tmt_assign {{ ($__tmt_place:expr, $__tmt_value:expr) => {{ \
+                             match $__tmt_value {{ __tmt_b => match &mut ($__tmt_place) {{ __tmt_a => {{ #[allow(unused_imports)] use {rt}::{{{any} as _, {prim} as _}}; \
+                             (&{rt}::Aa::new(__tmt_a, __tmt_b)).{method}({id}u32) }} }} }} }} }} __tmt_assign!(",
+                            any = op.fallback_trait(true),
+                            prim = op.prim_trait(true),
+                            method = op.method(true),
                             id = site.id,
                         ),
+                        ") }".to_string(),
+                    )
+                } else {
+                    for &(slot, start, end) in cast_probes {
+                        let wider = 2 * (end - start) as i64 + 1;
+                        edits.push(Edit {
+                            pos: start,
+                            end: start,
+                            phase: 2,
+                            order: -wider,
+                            text: "(match (".into(),
+                            site: site.id,
+                        });
+                        edits.push(Edit {
+                            pos: end,
+                            end,
+                            phase: 0,
+                            order: wider,
+                            text: format!(
+                                ") {{ __tmt_v => {{ #[allow(unused_imports)] use {rt}::{{CastAny as _, CastPrim as _}}; \
+                                 {rt}::record_cast({id}u32, {slot}u32, (&{rt}::W(&__tmt_v)).tmt_cast_bounds()); __tmt_v }} }})",
+                                id = site.id,
+                            ),
+                            site: site.id,
+                        });
+                    }
+                    edits.push(Edit {
+                        pos: gap.0,
+                        end: gap.1,
+                        phase: 1,
+                        order: 0,
+                        text: ", ".into(),
                         site: site.id,
                     });
+                    (
+                        "(match (".to_string(),
+                        format!(
+                            ") {{ (__tmt_a, __tmt_b) => {{ #[allow(unused_imports)] use {rt}::{{{any} as _, {prim} as _}}; \
+                             (&{rt}::Ar::new(__tmt_a, __tmt_b)).{method}({id}u32) }} }})",
+                            any = op.fallback_trait(false),
+                            prim = op.prim_trait(false),
+                            method = op.method(false),
+                            id = site.id,
+                        ),
+                    )
                 }
-                edits.push(Edit {
-                    pos: gap.0,
-                    end: gap.1,
-                    phase: 1,
-                    order: 0,
-                    text: format!("{lhs_close}, "),
-                    site: site.id,
-                });
-                (
-                    format!("(match ({lhs_open}"),
-                    format!(
-                        ") {{ (__tmt_a, __tmt_b) => {{ #[allow(unused_imports)] use {rt}::{{{any} as _, {prim} as _}}; \
-                         (&{rt}::{holder}::new(__tmt_a, __tmt_b)).{method}({id}u32) }} }})",
-                        any = op.fallback_trait(*assign),
-                        prim = op.prim_trait(*assign),
-                        method = op.method(*assign),
-                        id = site.id,
-                    ),
-                )
             }
             SiteKind::Not { bang, .. } => {
                 // Drop the `!`; the probe applies it (or not).
@@ -515,18 +542,19 @@ pub fn render(source: &str, sites: &[Site], enabled: &dyn Fn(u32) -> bool) -> Re
                     end: call.1,
                     phase: 1,
                     order: 0,
+                    // The receiver is the scrutinee of a `match`, like the receivers of
+                    // the other method probes: a temporary one (`s.to_lowercase().trim()`)
+                    // lives to the end of the statement, as it does around the call. At
+                    // the end of a block it would be dropped there in edition 2024, before
+                    // the `&str` borrowed from it is used.
                     text: format!(
-                        "))).tmt_str_trim({}u32, {op_code}u8, |__tmt_a| (*__tmt_a).{same}()) }})",
+                        ")) {{ __tmt_a => {{ #[allow(unused_imports)] use {rt}::{{AnyStrTrim as _, StrTrimPrim as _}}; \
+                         (&{rt}::Trm(__tmt_a)).tmt_str_trim({}u32, {op_code}u8, |__tmt_a| (*__tmt_a).{same}()) }} }})",
                         site.id
                     ),
                     site: site.id,
                 });
-                (
-                    format!(
-                        "({{ #[allow(unused_imports)] use {rt}::{{AnyStrTrim as _, StrTrimPrim as _}}; (&{rt}::Trm(&("
-                    ),
-                    String::new(),
-                )
+                ("(match (&(".to_string(), String::new())
             }
             SiteKind::StrCaseEq { call, close, .. } => {
                 edits.push(Edit {

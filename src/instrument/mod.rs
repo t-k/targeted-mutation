@@ -39,4 +39,6 @@ pub(crate) use source_mutants::{literal_operator_mutants, source_boundary_mutant
 pub(crate) use tokens::{LEFT_OUT, same_built_tokens, same_tokens};
 
 #[cfg(test)]
+mod compile_corpus;
+#[cfg(test)]
 mod tests;
