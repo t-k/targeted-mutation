@@ -98,14 +98,18 @@ fn checkpoint_reuses_only_the_same_campaign_context() {
         && row["phase"] == "source"
         && row["reused"].as_u64().unwrap() == 2));
 
-    let before = events().len();
     write(
         &path,
         "src/lib.rs",
         "pub fn value() -> u32 { 8 }\n#[test] fn exact_value() { assert_eq!(value(), 8); }\n",
     );
     assert_eq!(json(&run(), 0)["mutants_killed"], 2);
+    // The log is compacted when it is opened: what this run wrote follows its start.
     let changed = events();
+    let before = changed
+        .iter()
+        .rposition(|row| row["event"] == "campaign_started")
+        .unwrap();
     assert!(
         changed[before..]
             .iter()
