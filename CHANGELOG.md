@@ -57,7 +57,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A build in which a macro reported a failure of the system (`(os error ..)`) beside ordinary errors of the code it did not generate counted the mutant as unviable; it is a failed build (exit 3).
 - With `--rebuild`, a site built from the source could be given the mutants kept for another site's probes when their numbers met (a module shared by several targets).
 - An interrupted `--rebuild` run did not count the mutants of a probe that did not compile as not evaluated.
-- `--json-out`, `--emit-todos` and `--write-baseline` are refused when they name `checkpoint.jsonl` or `checkpoint.key` of the `--work-dir` in use.
+- `--json-out`, `--emit-todos` and `--write-baseline` are refused with `--checkpoint` when they name `checkpoint.jsonl` or `checkpoint.key` of the work directory.
 - A baseline trace whose last line was cut short is refused like a mutant's.
 
 - **Source mutants judged by an earlier build**:
