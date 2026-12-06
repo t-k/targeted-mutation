@@ -2609,7 +2609,13 @@ fn a_backslash_in_a_unix_file_name_does_not_select_another_file() {
     );
     let run = command(
         &path,
-        &["--source-only", "--lines", "src/a\\b.rs", "--quiet", "--json"],
+        &[
+            "--source-only",
+            "--lines",
+            "src/a\\b.rs",
+            "--quiet",
+            "--json",
+        ],
     )
     .output()
     .unwrap();

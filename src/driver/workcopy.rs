@@ -171,7 +171,9 @@ impl WorkCopy {
     /// Writes a file of the working copy. Refuses to write anywhere else, and never
     /// through a symbolic link. The log names the file before it changes.
     pub(super) fn write(&self, path: &Path, content: &str) -> Result<()> {
-        if fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink()) {
+        // Nor through another name of the same file: a hard link to the user's file
+        // (left by a tool that restores a cache with links) would carry the write there.
+        if fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink() || linked(&m)) {
             fs::remove_file(path)?;
         }
         let parent = path.parent().and_then(|p| p.canonicalize().ok());
@@ -189,6 +191,7 @@ impl WorkCopy {
         if fs::read_to_string(path).is_ok_and(|existing| existing == content) {
             return Ok(()); // keep the modification time: nothing to rebuild
         }
+        // A copy of a read-only file is read-only too; the run writes it all the same.
         if fs::symlink_metadata(path).is_ok() {
             owner_writable(path)?;
         }
@@ -319,6 +322,12 @@ impl WorkCopy {
                     Some(bytes) => {
                         fs::write(path, bytes)
                             .with_context(|| format!("writing {}", path.display()))?;
+                        // A plain copy again, permissions included.
+                        if let Ok(user) = fs::metadata(workspace.join(relative)) {
+                            fs::set_permissions(path, user.permissions()).with_context(|| {
+                                format!("setting the permissions of {}", path.display())
+                            })?;
+                        }
                         super::cargo::written_after_builds(path);
                     }
                     None => {
@@ -359,16 +368,18 @@ pub(super) fn sync_file(src: &Path, dst: &Path, state: &WorkCopy) -> Result<()> 
         state.visited.borrow_mut().insert(dst.to_path_buf());
         if fs::symlink_metadata(dst).is_ok_and(|m| m.is_file()) {
             // Written by an earlier run: this one decides what becomes of it.
-            return owner_writable(dst);
+            return Ok(());
         }
     }
     // Times say nothing certain: a file put back from an archive is older than the copy
     // of what it replaces. A copy is what holds the same bytes.
     // A link is not a copy, whatever it points to.
-    let up_to_date = fs::symlink_metadata(dst).is_ok_and(|to| to.is_file()) && same_bytes(src, dst);
+    // Nor is another name of the source (a hard link): what is written to the copy would
+    // be written to it.
+    let up_to_date = fs::symlink_metadata(dst).is_ok_and(|to| to.is_file() && !linked(&to))
+        && same_bytes(src, dst);
     if up_to_date {
-        // A copy an earlier version of this tool left as read-only as the user's file.
-        return owner_writable(dst);
+        return Ok(());
     }
     if let Ok(existing) = fs::symlink_metadata(dst) {
         if existing.is_dir() {
@@ -417,15 +428,28 @@ pub(super) fn real_dir(dir: &Path, state: &WorkCopy) -> Result<()> {
 /// time along, and a file that changed in the working copy but looks older than the last
 /// build would not be rebuilt.
 ///
-/// The copy is the run's to write (instrumented text, a mutant) even where the user's
-/// file is read-only (a Perforce workspace, a tree made read-only, a vendored snapshot):
-/// its owner may write it whatever the user's file allows.
+/// The copy keeps the permissions of the user's file: a test may look at them. The run
+/// makes a copy writable only when it writes it (`WorkCopy::write`).
 pub(super) fn copy_as_new(src: &Path, dst: &Path) -> Result<()> {
     fs::copy(src, dst).with_context(|| format!("copying {}", src.display()))?;
-    owner_writable(dst)?;
+    // Opened for reading: the owner may set the time of a read-only file.
     fs::File::open(dst)
         .and_then(|file| file.set_modified(std::time::SystemTime::now()))
         .with_context(|| format!("touching {}", dst.display()))
+}
+
+/// Whether the file has other names than this one (hard links).
+fn linked(metadata: &fs::Metadata) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        metadata.is_file() && metadata.nlink() > 1
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = metadata;
+        false
+    }
 }
 
 /// Lets the owner of the file `path` of the working copy write it, keeping the rest of

@@ -5970,8 +5970,14 @@ fn a_read_only_source_is_instrumented_restored_and_touched_in_the_copy() {
             }
             _ => panic!("{line}"),
         }
-        // Whatever the run does to the copy next, its owner can write it.
-        assert_eq!(mode_of(&copied) & 0o200, 0o200, "{line}");
+        // The copy has the user's permissions (a test may look at them), and the write
+        // bit for its owner where the run wrote it.
+        let expected = if action == "instrument" {
+            mode | 0o200
+        } else {
+            mode
+        };
+        assert_eq!(mode_of(&copied), expected, "{line}");
         state.write(&copied, "written later\n").unwrap();
         // The user's file is left as it was.
         assert_eq!(mode_of(&user), mode, "{line}");
@@ -6011,4 +6017,41 @@ fn a_command_in_the_copy_runs_without_what_the_campaign_identity_leaves_out() {
     // What results may depend on is left as the user has it.
     assert_eq!(envs.get("PATH"), None);
     assert_eq!(envs.get("TMT_LEAVE_PROCESSES"), None);
+}
+
+/// A copy that is another name of the user's file (a hard link, as a cache restored with
+/// links leaves it) is never written through.
+#[cfg(unix)]
+#[test]
+fn a_hard_link_to_the_users_file_is_replaced_before_the_copy_is_written() {
+    use std::os::unix::fs::PermissionsExt;
+    for earlier in [false, true] {
+        let dir = scratch(&format!("hard-linked-copy-{earlier}"));
+        let (workspace, work) = (dir.join("ws"), dir.join("work"));
+        let root = work.join("src");
+        let (user, copied) = (workspace.join("src/a.rs"), root.join("src/a.rs"));
+        fs::write(&user, "user\n").unwrap();
+        fs::set_permissions(&user, fs::Permissions::from_mode(0o444)).unwrap();
+        fs::create_dir_all(copied.parent().unwrap()).unwrap();
+        fs::hard_link(&user, &copied).unwrap();
+        if earlier {
+            fs::write(work.join(WRITTEN_LOG), "src/a.rs\n").unwrap();
+        }
+        let state = WorkCopy::open(&work, &root);
+        sync_file(&user, &copied, &state).unwrap();
+        state.write(&copied, "instrumented\n").unwrap();
+        assert_eq!(fs::read_to_string(&copied).unwrap(), "instrumented\n");
+        assert_eq!(
+            fs::read_to_string(&user).unwrap(),
+            "user\n",
+            "earlier={earlier}"
+        );
+        assert_eq!(
+            fs::metadata(&user).unwrap().permissions().mode() & 0o777,
+            0o444,
+            "earlier={earlier}"
+        );
+        fs::set_permissions(&user, fs::Permissions::from_mode(0o644)).unwrap();
+        fs::remove_dir_all(&dir).unwrap();
+    }
 }
