@@ -877,7 +877,9 @@ fn a_workspace_run_with_a_failed_member_writes_no_todo_stubs() {
                 .collect(),
         };
         assert!(
-            documents.iter().any(|document| has_findings_of(document, "a")),
+            documents
+                .iter()
+                .any(|document| has_findings_of(document, "a")),
             "{format}: the completed member's findings are reported: {stdout}"
         );
         assert!(

@@ -878,8 +878,12 @@ fn a_workspace_run_gives_the_resume_hint_when_a_member_checkpoint_is_in_use() {
             false,
         ),
     ] {
-        let (code, stderr) =
-            sigterm_ending(name, &["--workspace", "--format", format], Some(config), false);
+        let (code, stderr) = sigterm_ending(
+            name,
+            &["--workspace", "--format", format],
+            Some(config),
+            false,
+        );
         assert_eq!(code, Some(143), "{name}: stderr: {stderr}");
         assert_eq!(
             stderr.contains("rerun with the same --checkpoint"),

@@ -261,10 +261,9 @@ mod tests {
                     let text = std::fs::read_to_string(&path).unwrap();
                     for (number, line) in text.lines().enumerate() {
                         let line = line.trim_start();
-                        if ["const O_NONBLOCK", "const O_NOFOLLOW"]
-                            .iter()
-                            .any(|name| line.starts_with(name) || line.contains(&format!(" {name}")))
-                        {
+                        if ["const O_NONBLOCK", "const O_NOFOLLOW"].iter().any(|name| {
+                            line.starts_with(name) || line.contains(&format!(" {name}"))
+                        }) {
                             found.push(format!("{}:{}", path.display(), number + 1));
                         }
                     }
@@ -272,8 +271,14 @@ mod tests {
             }
         }
         let mut found = Vec::new();
-        visit(&std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src"), &mut found);
-        assert!(found.is_empty(), "open(2) flags defined outside open_flags.rs: {found:?}");
+        visit(
+            &std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src"),
+            &mut found,
+        );
+        assert!(
+            found.is_empty(),
+            "open(2) flags defined outside open_flags.rs: {found:?}"
+        );
     }
 
     /// Every Linux and Android target the installed `rustc` knows has an entry. Runs
