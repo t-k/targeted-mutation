@@ -182,29 +182,16 @@ impl Baseline {
                 if at.id.is_empty() {
                     return BaselineMatch::NotFound;
                 }
-                let mut mismatch: Option<String> = None;
+                // The package's own entries decide where it has any: an entry without a
+                // package, kept for the other packages of a shared file, must not accept a
+                // survivor the package's entry (written by its own run) does not.
                 if !package.is_empty()
                     && let Some(guards) = scoped.get(package).and_then(|ids| ids.get(&at.id))
                 {
-                    match check_guards(guards, finding) {
-                        BaselineMatch::Suppressed => return BaselineMatch::Suppressed,
-                        BaselineMatch::Mismatched { reason } => mismatch = Some(reason),
-                        BaselineMatch::NotFound => {}
-                    }
+                    return check_guards(guards, finding);
                 }
-                if let Some(guards) = unscoped.get(&at.id) {
-                    match check_guards(guards, finding) {
-                        BaselineMatch::Suppressed => return BaselineMatch::Suppressed,
-                        BaselineMatch::Mismatched { reason } => {
-                            if mismatch.is_none() {
-                                mismatch = Some(reason);
-                            }
-                        }
-                        BaselineMatch::NotFound => {}
-                    }
-                }
-                match mismatch {
-                    Some(reason) => BaselineMatch::Mismatched { reason },
+                match unscoped.get(&at.id) {
+                    Some(guards) => check_guards(guards, finding),
                     None => BaselineMatch::NotFound,
                 }
             }
@@ -706,15 +693,15 @@ fn entry_in_evaluated_scope(
         return false;
     }
     if let Some(scope) = partial.scope {
-        let ws_file = if !entry.workspace_file.is_empty() {
-            entry.workspace_file.clone()
-        } else {
-            // A file outside the workspace is in no line scope.
-            let Some(ws_file) = workspace_file(workspace_package_prefix, &entry.file) else {
-                return false;
-            };
-            ws_file
+        // A file outside the workspace is in no line scope. The package-relative file
+        // decides: a stored workspace path that disagrees with it (as an older version
+        // wrote for a path leaving the root) is not trusted to prune.
+        let Some(ws_file) = workspace_file(workspace_package_prefix, &entry.file) else {
+            return false;
         };
+        if !entry.workspace_file.is_empty() && entry.workspace_file != ws_file {
+            return false;
+        }
         // Only prune existing entries when the entire file was in scope; a narrow line
         // range may miss an entry whose line number shifted after earlier edits.
         if !scope.covers_whole_file(&ws_file) {
@@ -840,8 +827,9 @@ fn write_scoped_unless(
         .cloned()
         .collect();
 
-    let mut by_key: BTreeMap<(String, String), BaselineEntry> = BTreeMap::new();
-    let mut preserved_keys: BTreeSet<(String, String)> = BTreeSet::new();
+    // Entries kept as they were, every one of them: entries that share a package and an
+    // ID are distinct guards (accepting different survivors) with their own reasons.
+    let mut kept: BTreeMap<(String, String), Vec<BaselineEntry>> = BTreeMap::new();
     let mut in_scope_keys: BTreeSet<(String, String)> = BTreeSet::new();
     for entry in existing_entries {
         let key = (entry.package.clone(), entry.id.clone());
@@ -853,28 +841,49 @@ fn write_scoped_unless(
             unscoped_is_ours,
         ) {
             in_scope_keys.insert(key);
-        } else {
-            preserved_keys.insert(key.clone());
-            by_key.entry(key).or_insert(entry);
+        } else if !kept.get(&key).is_some_and(|same| same.contains(&entry)) {
+            kept.entry(key).or_default().push(entry);
         }
     }
 
-    let mut new_keys = BTreeSet::new();
+    // Whether `entry` recorded `finding` at the same place, so that the survivors it
+    // accepted are the finding's too.
+    let same_site = |entry: &BaselineEntry, finding: &Finding| {
+        let at = finding.at();
+        entry.kind == finding.kind()
+            && entry.file == at.file
+            && entry.item == at.item
+            && entry.code == at.code
+    };
+    let mut written_entries: BTreeMap<(String, String), BaselineEntry> = BTreeMap::new();
+    // Entries without a package found again and moved to this package.
+    let mut moved: BTreeSet<String> = BTreeSet::new();
     for finding in findings {
         let at = finding.at();
         let pkg = package.to_string();
         let key = (pkg.clone(), at.id.clone());
-        if can_migrate_unscoped
-            && by_key
-                .get(&(String::new(), at.id.clone()))
-                .is_some_and(|e| BaselineGuard::from_entry(e).verify(finding).is_ok())
-        {
+        // What this finding replaces: the package's own entries kept under its name and,
+        // where entries without a package are this package's, those that accept it.
+        let mut replaced = kept.remove(&key).unwrap_or_default();
+        if can_migrate_unscoped {
             let unscoped_key = (String::new(), at.id.clone());
-            by_key.remove(&unscoped_key);
-            preserved_keys.remove(&unscoped_key);
+            if let Some(entries) = kept.get_mut(&unscoped_key) {
+                let (matching, others): (Vec<_>, Vec<_>) = std::mem::take(entries)
+                    .into_iter()
+                    .partition(|e| BaselineGuard::from_entry(e).verify(finding).is_ok());
+                *entries = others;
+                if entries.is_empty() {
+                    kept.remove(&unscoped_key);
+                }
+                if !matching.is_empty() {
+                    moved.insert(at.id.clone());
+                }
+                replaced.extend(matching);
+            }
+            if in_scope_keys.contains(&unscoped_key) {
+                moved.insert(at.id.clone());
+            }
         }
-        preserved_keys.remove(&key);
-        new_keys.insert(key.clone());
         let workspace_file = workspace_file(workspace_package_prefix, &at.file).unwrap_or_default();
         // Inherit legacy unscoped reason only from an entry whose metadata matches this finding.
         let matching_unscoped_reason = unscoped_entries.iter().find_map(|entry| {
@@ -892,22 +901,25 @@ fn write_scoped_unless(
         // (when its static metadata still matches) so a shard or filtered run does not drop
         // already-accepted variants that were not evaluated in this run.
         let mut survivors = finding.survivors().to_vec();
-        if partial.is_some()
-            && let Some(prev) = by_key.get(&key)
-            && prev.kind == finding.kind()
-            && prev.file == at.file
-            && prev.item == at.item
-            && prev.code == at.code
-        {
-            let mut merged = prev.survivors.clone();
-            for s in survivors {
-                if !merged.contains(&s) {
-                    merged.push(s);
+        if partial.is_some() {
+            let mut merged: Vec<String> = vec![];
+            for prev in replaced.iter().filter(|prev| same_site(prev, finding)) {
+                for s in &prev.survivors {
+                    if !merged.contains(s) {
+                        merged.push(s.clone());
+                    }
                 }
             }
-            survivors = merged;
+            if !merged.is_empty() {
+                for s in survivors {
+                    if !merged.contains(&s) {
+                        merged.push(s);
+                    }
+                }
+                survivors = merged;
+            }
         }
-        by_key.insert(
+        written_entries.insert(
             key,
             BaselineEntry {
                 id: at.id.clone(),
@@ -924,9 +936,18 @@ fn write_scoped_unless(
         );
     }
 
-    let preserved = preserved_keys.len();
-    let removed = in_scope_keys.difference(&new_keys).count();
-    let entries: Vec<BaselineEntry> = by_key.into_values().collect();
+    let preserved = kept.len();
+    // An entry without a package that was found again was moved, not removed.
+    let removed = in_scope_keys
+        .iter()
+        .filter(|key| !written_entries.contains_key(*key))
+        .filter(|(pkg, id)| !(pkg.is_empty() && moved.contains(id)))
+        .count();
+    let mut by_key = kept;
+    for (key, entry) in written_entries {
+        by_key.entry(key).or_default().push(entry);
+    }
+    let entries: Vec<BaselineEntry> = by_key.into_values().flatten().collect();
     let written = entries.len();
 
     let top_level_package = single_package.and_then(|pkg| {
@@ -970,10 +991,15 @@ fn write_scoped_unless(
         .map(|metadata| metadata.permissions());
     let staged = (|| -> std::io::Result<()> {
         use std::io::Write as _;
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&tmp)?;
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        // Replacing a baseline: readable by its owner alone until it has the baseline's
+        // permissions. A new one is created as any file is.
+        #[cfg(unix)]
+        if permissions.is_some() {
+            std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+        }
+        let mut file = options.open(&tmp)?;
         file.write_all(text.as_bytes())?;
         if let Some(permissions) = permissions {
             file.set_permissions(permissions)?;
@@ -2407,7 +2433,8 @@ fn f() {
                 single_package: (selection == "Package").then_some("pkg_a"),
                 sole_member: members == "Sole",
             };
-            write_scoped_for(&path, "pkg_a", "", &findings, partial.as_ref(), target).unwrap();
+            let summary =
+                write_scoped_for(&path, "pkg_a", "", &findings, partial.as_ref(), target).unwrap();
 
             // What must be there afterwards, worked out from the rules alone.
             let s = |text: &str| text.to_string();
@@ -2447,6 +2474,19 @@ fn f() {
             assert_eq!(
                 entries_of(&path),
                 (expected.clone(), pinned.clone()),
+                "{ctx}"
+            );
+            // The existing entry is counted once: preserved where it stays as it was,
+            // removed where it is gone without being found again (a finding found again
+            // is written anew, moved to this package where it had none).
+            let stays = expected
+                .iter()
+                .any(|(package, id, _)| id == "e" && package != "pkg_a")
+                || (entry == "OwnScoped" && detected == "No" && scope_kind == "PartialAll");
+            let gone = detected == "No" && !stays;
+            assert_eq!(
+                (summary.preserved, summary.removed, summary.written),
+                (usize::from(stays), usize::from(gone), expected.len()),
                 "{ctx}"
             );
 
@@ -2525,6 +2565,11 @@ fn f() {
         let dir = fresh_dir("mode");
         let path = dir.join("baseline.json");
         write_scoped(&path, "pkg", "", &[], None, Some("pkg")).unwrap();
+        // A new baseline has the mode any new file has.
+        let plain = dir.join("plain");
+        std::fs::write(&plain, "").unwrap();
+        let mode_of = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o7777;
+        assert_eq!(mode_of(&path), mode_of(&plain));
         for mode in [0o600, 0o640, 0o444] {
             std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
             write_scoped(&path, "pkg", "", &[finding_with_id("x")], None, Some("pkg")).unwrap();
@@ -2532,6 +2577,180 @@ fn f() {
             assert_eq!(after, mode, "{mode:o}");
             assert!(std::fs::read_to_string(&path).unwrap().contains("\"x\""));
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn whole_file_scope(file: &str) -> crate::scope::Scope {
+        let mut scope = crate::scope::Scope::default();
+        scope.add_whole_file(file);
+        scope
+    }
+
+    /// Entries that share a package and an ID but accept different survivors are each
+    /// kept, with their own reasons, when they are preserved.
+    #[test]
+    fn preserved_entries_with_one_id_keep_each_guard_and_reason() {
+        let dir = fresh_dir("same-id");
+        let path = dir.join("baseline.json");
+        let entries = r#"{"version": 3, "findings": [
+            {"id": "e", "survivors": ["`x >= 0`"], "reason": "first"},
+            {"id": "e", "survivors": ["`x > 1`"], "reason": "second"},
+            {"id": "o", "package": "pkg_b", "survivors": ["`x >= 0`"], "reason": "b first"},
+            {"id": "o", "package": "pkg_b", "survivors": ["`x > 1`"], "reason": "b second"}
+        ]}"#;
+        std::fs::write(&path, entries).unwrap();
+        let summary = write_scoped(
+            &path,
+            "pkg_a",
+            "",
+            &[finding_with_id("f")],
+            None,
+            Some("pkg_a"),
+        )
+        .unwrap();
+        assert_eq!((summary.preserved, summary.removed), (2, 0));
+        let (kept, _) = entries_of(&path);
+        for (package, id, reason) in [
+            ("", "e", "first"),
+            ("", "e", "second"),
+            ("pkg_b", "o", "b first"),
+            ("pkg_b", "o", "b second"),
+        ] {
+            assert!(
+                kept.contains(&(package.into(), id.into(), reason.into())),
+                "{kept:?}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// In a workspace of one, a partial run that moves an entry without a package to the
+    /// package keeps the survivors the entry accepted, as it does for the package's own.
+    #[test]
+    fn a_partial_run_moving_an_entry_to_its_package_keeps_its_survivors() {
+        let dir = fresh_dir("migrate-partial");
+        let path = dir.join("baseline.json");
+        std::fs::write(
+            &path,
+            r#"{"version": 3, "findings": [{"id": "e", "kind": "assertion_gap", "file": "src/lib.rs", "code": "x > 0", "survivors": ["`x >= 0`", "`x > 1`"], "reason": "kept"}]}"#,
+        )
+        .unwrap();
+        let partial = PartialScope {
+            scope: None,
+            exclude_files: &[],
+            exclude_base_dir: None,
+            exclude_allowed_root: None,
+            preserve_all_existing: true,
+        };
+        let target = WriteTarget {
+            single_package: Some("pkg_a"),
+            sole_member: true,
+        };
+        write_scoped_for(
+            &path,
+            "pkg_a",
+            "",
+            &[finding_with_id("e")],
+            Some(&partial),
+            target,
+        )
+        .unwrap();
+        let raw: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        let findings = raw["findings"].as_array().unwrap();
+        assert_eq!(findings.len(), 1, "{raw:#}");
+        assert_eq!(findings[0]["package"], "pkg_a");
+        assert_eq!(findings[0]["reason"], "kept");
+        assert_eq!(
+            findings[0]["survivors"],
+            serde_json::json!(["`x >= 0`", "`x > 1`"])
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The entry a package's own run recorded decides for that package: an entry without
+    /// a package (kept for the others) does not hide a survivor the package's entry does
+    /// not accept.
+    #[test]
+    fn a_packages_own_entry_takes_precedence_over_one_without_a_package() {
+        let baseline = parse(
+            r#"{"version": 3, "findings": [
+                "e",
+                {"id": "e", "package": "pkg_a", "survivors": ["`x >= 0`"]}
+            ]}"#,
+        )
+        .unwrap();
+        let mut grown = finding_with_id("e");
+        let Finding::AssertionGap { survivors, .. } = &mut grown else {
+            unreachable!()
+        };
+        survivors.push("`x > 1`".into());
+        assert!(matches!(
+            baseline.check_in_package("pkg_a", &grown),
+            BaselineMatch::Mismatched { ref reason } if reason.contains("`x > 1`")
+        ));
+        assert!(baseline.knows_in_package("pkg_a", &finding_with_id("e")));
+        assert!(baseline.knows_in_package("pkg_b", &grown));
+    }
+
+    /// An entry written before paths leaving the root were refused can carry a workspace
+    /// path that cancelled the `..`: the package-relative file decides.
+    #[test]
+    fn a_stored_workspace_path_does_not_bring_an_outside_file_into_scope() {
+        let dir = fresh_dir("stored-outside");
+        let path = dir.join("baseline.json");
+        std::fs::write(
+            &path,
+            r#"{"version": 3, "findings": [
+                {"id": "outside", "package": "pkg", "file": "../../x.rs", "workspace_file": "x.rs", "reason": "kept"},
+                {"id": "inside", "package": "pkg", "file": "x.rs", "workspace_file": "x.rs"}
+            ]}"#,
+        )
+        .unwrap();
+        let scope = whole_file_scope("x.rs");
+        let partial = PartialScope {
+            scope: Some(&scope),
+            exclude_files: &[],
+            exclude_base_dir: None,
+            exclude_allowed_root: None,
+            preserve_all_existing: false,
+        };
+        let summary = write_scoped(&path, "pkg", "", &[], Some(&partial), Some("pkg")).unwrap();
+        assert_eq!((summary.preserved, summary.removed), (1, 1));
+        let (kept, _) = entries_of(&path);
+        assert_eq!(
+            kept,
+            BTreeSet::from([("pkg".into(), "outside".into(), "kept".into())])
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A workspace of one whose baseline records another package as well is shared: its
+    /// entries without a package are kept.
+    #[test]
+    fn entries_without_a_package_stay_where_the_file_names_another_package() {
+        let dir = fresh_dir("sole-shared");
+        let path = dir.join("baseline.json");
+        std::fs::write(
+            &path,
+            r#"{"version": 3, "findings": [{"id": "b", "package": "pkg_b"}, {"id": "e", "reason": "R"}]}"#,
+        )
+        .unwrap();
+        let target = WriteTarget {
+            single_package: Some("pkg_a"),
+            sole_member: true,
+        };
+        write_scoped_for(&path, "pkg_a", "", &[finding_with_id("f")], None, target).unwrap();
+        let (kept, package) = entries_of(&path);
+        assert_eq!(package, None);
+        assert!(
+            kept.contains(&("".into(), "e".into(), "R".into())),
+            "{kept:?}"
+        );
+        assert!(
+            kept.contains(&("pkg_b".into(), "b".into(), "".into())),
+            "{kept:?}"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

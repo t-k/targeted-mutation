@@ -6,3 +6,5 @@ Full	UnscopedV2	Package	Sole	No
 Full	OtherScoped	Package	Many	No
 Full	OwnScoped	Package	Sole	Yes
 PartialLines	UnscopedV3Reason	Package	Sole	Yes
+Full	UnscopedV3Reason	Package	Sole	Yes
+Full	UnscopedV2	Workspace	Sole	Yes

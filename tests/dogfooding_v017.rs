@@ -925,13 +925,17 @@ fn a_full_rewrite_for_one_member_keeps_a_shared_baseline_for_the_others() {
             "{id} lost its entry without a package: {rewritten:#}"
         );
     }
-    assert!(
-        entries
-            .iter()
-            .filter(|e| e["package"] == "pricing")
-            .all(|e| e["reason"] == "reviewed"),
-        "{rewritten:#}"
-    );
+    // Each finding of the package has an entry of its own, with the reason it matched.
+    let mut written: Vec<&str> = entries
+        .iter()
+        .filter(|e| e["package"] == "pricing")
+        .map(|e| {
+            assert_eq!(e["reason"], "reviewed", "{rewritten:#}");
+            e["id"].as_str().unwrap()
+        })
+        .collect();
+    written.sort_unstable();
+    assert_eq!(written, ids, "{rewritten:#}");
     // The other member still uses the file, and its findings are still known.
     let (code, text, stderr) = tmt(
         &ws,
@@ -968,12 +972,16 @@ fn a_full_rewrite_for_one_member_keeps_a_shared_baseline_for_the_others() {
     let migrated: Value = serde_json::from_str(&fs::read_to_string(&shared).unwrap()).unwrap();
     assert_eq!(migrated["package"], "pricing", "{migrated:#}");
     let entries = migrated["findings"].as_array().unwrap();
-    assert!(
-        entries
-            .iter()
-            .all(|e| e["package"] == "pricing" && e["reason"] == "reviewed"),
-        "{migrated:#}"
-    );
+    let mut moved: Vec<&str> = entries
+        .iter()
+        .map(|e| {
+            assert_eq!(e["package"], "pricing", "{migrated:#}");
+            assert_eq!(e["reason"], "reviewed", "{migrated:#}");
+            e["id"].as_str().unwrap()
+        })
+        .collect();
+    moved.sort_unstable();
+    assert_eq!(moved, ids, "{migrated:#}");
     assert!(
         !entries.iter().any(|e| e["id"] == "resolved"),
         "{migrated:#}"
