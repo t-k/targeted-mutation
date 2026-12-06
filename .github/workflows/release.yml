@@ -25,7 +25,7 @@ jobs:
     outputs:
       crate-sha256: ${{ steps.package.outputs.sha256 }}
     steps:
-      - uses: actions/checkout@v6.1.0
+      - uses: actions/checkout@v7.0.1
         with:
           persist-credentials: false
           fetch-depth: 0
@@ -95,7 +95,7 @@ jobs:
     # This job can mint a crates.io token: its actions are pinned to a commit, not to a tag
     # that could be moved (actions.lock pins them as well).
     steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - name: Install Rust
