@@ -528,6 +528,25 @@ impl<T: Copy> Pages<T> {
         Some(&mut self.pages.get_mut(index / PAGE)?.as_mut()?[index % PAGE])
     }
 
+    /// The entry, or `None` where its page has not been made and `may_make` says no.
+    pub fn entry_if(
+        &mut self,
+        index: usize,
+        empty: T,
+        may_make: impl FnOnce() -> bool,
+    ) -> Option<&mut T> {
+        let page = index / PAGE;
+        if !matches!(self.pages.get(page), Some(Some(_))) {
+            if !may_make() {
+                return None;
+            }
+            return Some(self.entry(index, empty));
+        }
+        self.pages[page]
+            .as_mut()
+            .map(|page| &mut page[index % PAGE])
+    }
+
     /// The entry, its page made with every entry `empty` where there was none: this
     /// allocates, the others do not.
     pub fn entry(&mut self, index: usize, empty: T) -> &mut T {
@@ -640,30 +659,41 @@ thread_local! {
     /// may run instrumented code of its own. A probe entered then would wait for what its
     /// own thread holds (`formal/tla/ProbeReentrancy.tla`).
     ///
-    /// A plain flag: it needs no initialisation and has no destructor, so reading it
-    /// allocates nothing and it is there for as long as the thread is.
-    static INSIDE: Cell<bool> = const { Cell::new(false) };
+    /// The same cell keeps the tables of the thread that it has opened (`TABLE_*`): the
+    /// runtime reads both at once.
+    ///
+    /// Plain flags: they need no initialisation and have no destructor, so reading them
+    /// allocates nothing and they are there for as long as the thread is.
+    static INSIDE: Cell<u8> = const { Cell::new(0) };
 }
+
+const INSIDE_BIT: u8 = 1;
 
 /// Marks this thread as at work inside the runtime, until it is dropped. Work inside of
 /// work keeps the mark: each puts back what it found.
-pub struct Inside(bool);
+pub struct Inside(u8);
 
 impl Inside {
     #[inline]
     pub fn enter() -> Inside {
         Inside(
             INSIDE
-                .try_with(|inside| inside.replace(true))
-                .unwrap_or(true),
+                .try_with(|flags| flags.replace(flags.get() | INSIDE_BIT))
+                .unwrap_or(INSIDE_BIT),
         )
+    }
+
+    /// Whether this thread had opened `table` when it entered.
+    #[inline]
+    fn had_open(&self, table: u8) -> bool {
+        self.0 & table != 0
     }
 }
 
 impl Drop for Inside {
     #[inline]
     fn drop(&mut self) {
-        let _ = INSIDE.try_with(|inside| inside.set(self.0));
+        let _ = INSIDE.try_with(|flags| flags.set(flags.get() & !INSIDE_BIT | self.0 & INSIDE_BIT));
     }
 }
 
@@ -671,7 +701,9 @@ impl Drop for Inside {
 /// be read nothing says that it was not: such a probe stands aside too.
 #[inline]
 pub fn inside() -> bool {
-    INSIDE.try_with(|inside| inside.get()).unwrap_or(true)
+    INSIDE
+        .try_with(|flags| flags.get() & INSIDE_BIT != 0)
+        .unwrap_or(true)
 }
 
 /// Whether the probe at `site` has nothing to do but what the code it stands for does.
@@ -840,35 +872,42 @@ pub fn test_name() -> String {
     }
 }
 
-thread_local! {
-    /// The tables of this thread (`SEEN_*`) that it has looked at: they are registered with
-    /// the thread then, and another look allocates nothing. A plain flag, as `INSIDE`.
-    static TABLES_OPEN: Cell<u8> = const { Cell::new(0) };
-}
-
-const TABLE_BITS: u8 = 1;
-const TABLE_CMP: u8 = 2;
-const TABLE_CAST: u8 = 4;
-
-fn table_open(table: u8) -> bool {
-    TABLES_OPEN
-        .try_with(|open| open.get() & table != 0)
-        .unwrap_or(false)
-}
+/// The tables of a thread (`SEEN_*`) that it has looked at, kept with `INSIDE`: they are
+/// registered with the thread then, and another look allocates nothing.
+const TABLE_BITS: u8 = 2;
+const TABLE_CMP: u8 = 4;
+const TABLE_CAST: u8 = 8;
 
 fn mark_table_open(table: u8) {
-    let _ = TABLES_OPEN.try_with(|open| open.set(open.get() | table));
+    let _ = INSIDE.try_with(|flags| flags.set(flags.get() | table));
 }
 
-/// Whether this thread may use the entry of `table` that `has_entry` looks for.
+/// Whether this thread may use its `table`.
 ///
-/// The first look at a table, and an entry that is not there yet, may allocate: that is
-/// done only in the process that records. A child made by `fork` may run code before its
-/// `exec` (a `pre_exec` hook), and there an allocator may wait for ever for a lock held by
-/// a thread the child does not have. An entry that is there costs no question about the
-/// process (a system call on some systems), so that a probe in a loop stays cheap.
-fn may_use_entry(table: u8, has_entry: impl FnOnce() -> bool) -> bool {
-    (table_open(table) && has_entry()) || tracer().is_some()
+/// The first look at a table, and an entry that is not there yet (`may_grow`), may
+/// allocate: that is done only in the process that records. A child made by `fork` may run
+/// code before its `exec` (a `pre_exec` hook), and there an allocator may wait for ever
+/// for a lock held by a thread the child does not have. A table that is open and an entry
+/// that is there cost no question about the process (a system call on some systems), so
+/// that a probe in a loop stays cheap.
+#[inline(always)]
+fn open_table(inside: &Inside, table: u8) -> bool {
+    inside.had_open(table) || open_table_first(table)
+}
+
+#[cold]
+#[inline(never)]
+fn open_table_first(table: u8) -> bool {
+    if !may_grow() {
+        return false;
+    }
+    mark_table_open(table);
+    true
+}
+
+/// Whether an entry that a table does not have may be made.
+fn may_grow() -> bool {
+    tracer().is_some()
 }
 
 thread_local! {
@@ -906,17 +945,14 @@ pub fn record_cast(site: u32, slot: u32, bounds: Option<(i128, i128)>) {
 fn record_cast_busy(site: u32, slot: u32, bounds: Option<(i128, i128)>) {
     let _inside = Inside::enter();
     let key = (site, slot, bounds);
-    let known = || {
-        SEEN_CAST
-            .try_with(|seen| seen.borrow().contains(&key))
-            .unwrap_or(false)
-    };
-    if !may_use_entry(TABLE_CAST, known) {
+    if !open_table(&_inside, TABLE_CAST) {
         return;
     }
-    mark_table_open(TABLE_CAST);
     let fresh = SEEN_CAST
-        .try_with(|seen| seen.borrow_mut().insert(key))
+        .try_with(|seen| {
+            let mut seen = seen.borrow_mut();
+            !seen.contains(&key) && may_grow() && seen.insert(key)
+        })
         .unwrap_or(true);
     if !fresh {
         return;
@@ -951,7 +987,7 @@ pub fn bits_known(kind: u8, site: u32, bits: u8) -> bool {
 fn bits_known_u16(kind: u8, site: u32, bits: u16) -> bool {
     // The first look at the table of a thread may allocate (its end is registered).
     let _inside = Inside::enter();
-    if !table_open(TABLE_BITS) && tracer().is_none() {
+    if !_inside.had_open(TABLE_BITS) && tracer().is_none() {
         return false;
     }
     mark_table_open(TABLE_BITS);
@@ -1092,19 +1128,21 @@ fn record_bits(kind: u8, site: u32, bits: u8) {
 /// Records up to 16 observation bits of a site (e.g. `S` literal-set sites).
 fn record_bits_u16(kind: u8, site: u32, bits: u16) {
     let _inside = Inside::enter();
+    if state().tracer.is_none() || !open_table(&_inside, TABLE_BITS) {
+        return;
+    }
     let slot = bits_slot(kind, site);
-    let has_entry = || {
-        SEEN_BITS
-            .try_with(|seen| seen.borrow().get(slot).is_some())
-            .unwrap_or(false)
-    };
-    // Whether the table may be used is asked first: in a child made by `fork` the table
-    // is not to grow.
-    if state().tracer.is_none()
-        || !may_use_entry(TABLE_BITS, has_entry)
-        || !bits_are_news_u16(kind, site, bits)
-        || tracer().is_none()
-    {
+    // In a child made by `fork` the table does not grow.
+    let news = SEEN_BITS
+        .try_with(|seen| {
+            let mut seen = seen.borrow_mut();
+            let entry = seen.entry_if(slot, 0, may_grow)?;
+            let had = *entry;
+            *entry |= bits;
+            Some(had | bits != had)
+        })
+        .unwrap_or(Some(true));
+    if news != Some(true) || tracer().is_none() {
         return;
     }
     // A thread that records has a keeper, so that its end writes every backlog.
@@ -1124,23 +1162,23 @@ fn record_bits_u16(kind: u8, site: u32, bits: u16) {
 
 fn record_cmp(site: u32, rel: u8, d: Diff, av: Val, bv: Val) {
     let _inside = Inside::enter();
-    let has_entry = || {
-        SEEN_CMP
-            .try_with(|seen| seen.borrow().get(site as usize).is_some())
-            .unwrap_or(false)
-    };
-    if !may_use_entry(TABLE_CMP, has_entry) {
+    if !open_table(&_inside, TABLE_CMP) {
         return;
     }
-    mark_table_open(TABLE_CMP);
-    // The summary this thread has built so far says whether the observation is news.
+    // The summary this thread has built so far says whether the observation is news. In a
+    // child made by `fork` the table does not grow.
     let seen = SEEN_CMP.try_with(|seen| {
         let mut seen = seen.borrow_mut();
         let summary = seen
-            .entry(site as usize, None)
+            .entry_if(site as usize, None, may_grow)?
             .get_or_insert_with(Summary::default);
-        (summary.news(rel, d), *summary)
+        Some((summary.news(rel, d), *summary))
     });
+    let seen = match seen {
+        Ok(None) => return,
+        Ok(Some(seen)) => Ok(seen),
+        Err(err) => Err(err),
+    };
     let summary = match seen {
         Ok((News::Nothing, _)) => return,
         // Before any lock, that of this thread's backlog included.
