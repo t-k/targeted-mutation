@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [0.26.0] - 2026-12-06
 
+### Added
+
+- **SARIF `tmtFindingId/v3` fingerprint**:
+  - Tells apart findings of one kind at one site (the two bounds of a `clamp`, the other roundings, the elements of a literal set), which share their finding id, and is unique within a run. `tmtFindingId/v2`, the id baselines use, is unchanged.
+- **A run that does not reuse a checkpoint says why**:
+  - With `--checkpoint`, when the last run recorded was of other inputs, a note names the parts that changed (source, selection, tools) and the environment variables that were added, removed or changed. Values are not recorded: the checkpoint keeps a 16-bit digest of each variable, keyed with a random key stored beside it (mode 0600).
+
 ### Changed
 
 - **`--since REV` must name one commit (or tree)**:
@@ -32,6 +39,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Supported platforms are stated**:
   - Linux and macOS are supported and tested in CI. Windows is not supported: the code compiles there, but process-tree handling, leftover sweeping and `cargo nextest` runs are Unix only.
 
+- **`explain --format json` always prints one object**:
+  - The output is `{"schema_version": 1, "findings": [...]}` whether one or several findings match; before, one finding was printed as an object and several as an array.
+- **`--emit-todos` is written only by a run that completed**:
+  - When the run, or any member of a workspace run, fails or is interrupted, no stub file is written and stderr says why (`the run failed; skipped writing FILE` / `the run was interrupted; skipped writing FILE`). A workspace in which one member failed used to get stubs for the other members; the file is never overwritten, so a partial one made the same command refuse to start on the rerun.
+- **A report or stubs written over a baseline are refused before the run**:
+  - `--json-out`, `--emit-todos`, `--write-baseline` and the baseline in effect (from the command line, `tmt.toml`, or the `[package.<name>]` sections of the members that run) must name different files, hard links included; the run exits `1` before it starts otherwise. `--baseline FILE --write-baseline FILE`, the way a baseline is updated, is still allowed. `--write-baseline b.json --json-out b.json` used to replace the new baseline with the report.
+- **A refusal without a compiler error code is confirmed**:
+  - A proc macro that reports a failure of what it depends on (an online `sqlx::query!` that cannot get a database connection) does so as a compile error at its call, and every mutant built meanwhile was counted as unviable, so the run could exit `0`. A mutant refused only by errors without a code is now unviable only after the code without the change has built and the mutant has been refused again with the same errors; otherwise the build is a failed build, the mutant is not evaluated and the run exits `3`. An error that the unchanged code gives too is remembered for the run, so later builds that meet it cost no extra build. Errors with a code (a type error, a constant that no longer fits) are taken as before, without extra builds.
+- **`checkpoint.jsonl` is compacted when it is opened**:
+  - The log was only ever appended to, so a work directory reused across changing settings grew and was replayed whole on each run. Opening it now keeps the last record of every phase, the last run and its completion, written to a staged file and renamed into place; the log keeps its permissions.
+- **Mutants of a compound assignment, and code in closures of a `static`, are evaluated without `--rebuild` more often**:
+  - `x ^= x >> 33`, `self.pos += self.peek_len()` and other compound assignments whose value reads the place assigned to are probed (the value is evaluated first, as the language does for primitives). Closures, `async` blocks and nested functions inside a `const` or `static` initializer (`LazyLock::new(|| ..)`) are probed like other code, except in a file that defines a global allocator. A compound assignment that is part of a larger expression, or whose value could re-point the place, is built from source with `--rebuild`.
 ### Fixed
 
 - **Source mutants judged by an earlier build**:
@@ -77,8 +96,56 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - The unit tests read tables under `tests/data`, which the package left out. They are now packaged, and `cargo test --lib` passes on the crate as published.
 - **`cargo tmt explain --help`** no longer states the default format twice.
 
+- **A full `--write-baseline` for one package kept only that package's entries**:
+  - Rewriting a baseline shared by several packages with `-p pkg_a` and no line scope removed entries without a package (version 2 files, or version 3 entries written without one) together with their hand-written reasons, and stamped the file as `pkg_a`'s, so the next `-p pkg_b --baseline` run was refused. Such entries are now kept unless the package is the only member of its workspace and the file holds no other package's entries. Several entries with one id (different guards or reasons) are all kept, a package's own entry takes precedence over one without a package, and an entry moved to the package is no longer counted as removed.
+- **The baseline is replaced durably and keeps its permissions**:
+  - The new file is written and synced before it is renamed over the old one, its directory is synced, and the mode of the existing file is kept (it became the default mode).
+- **Suppressed weakened findings leave SARIF and JSON**:
+  - A weakened-test finding suppressed by `// tmt:ignore` or `--baseline` no longer stays as a `weakened-test` SARIF warning or an entry of the JSON `weakened` array; `weakened` now has exactly `weakened_checks.weakened` entries.
+- **Markdown shows what the audit found**:
+  - The Audit section lists where the all-tests re-run disagreed and what each source rebuild disagreement was, the notes give the surviving mutants not reported as findings, and the Suppressed line names the baseline, as the text output does. Skip reasons are spelled as in JSON (`requires_source_rebuild`, not `RequiresSourceRebuild`).
+- **`explain` names the test a witness was found in**:
+  - The witness and the suggested assertion say which test makes the call, at which line and column, and that the result is to be compared there.
+- **Read-only source trees**:
+  - A source file without write permission (a Perforce workspace, a snapshot made read-only, a vendored tree) ended the campaign with `Permission denied` when its copy was instrumented. The copy the run writes is now writable by its owner; copies it does not write keep the user's permissions. A copy that is a hard link to the user's file is replaced before it is written.
+- **Probes that did not compile on common code**:
+  - A compound assignment whose value reads the assigned place gave a borrow error, and an unrelated inner site was disabled for it. A `trim`, `trim_start` or `trim_end` on a temporary (`f(s.to_lowercase().trim())`) did not compile in edition 2024 and lost its mutants. An assignment that initialises a `let` declared without a value was offered for deletion, and the resulting error disabled another site. None of these needs a repair round now.
+- **Source mutants after a cast**:
+  - Replacing an operator by `<` or `<<` right after a cast (`i as usize >= n`, `x as u64 >> 8`) gave code the compiler reads as generic arguments, so the mutant was unviable and the gap was never reported. The cast is now put in parentheses.
+- **Statements and blocks marked `#[cfg(test)]` or `#[mutants::skip]`**:
+  - Only items, arms, fields and `let`s were left out; a marked statement, block or expression inside a production function was mutated and reported.
+- **`--rebuild` counted and reported a site twice**:
+  - When one probe of a site could not be evaluated (a timeout under `-j` with `--timeout-recheck none`), all of the site's mutants were built from source on top of the probes that had run. Only the mutants standing for the probes that were not evaluated are built now.
+- **A failed build after the weakened-test check lost the whole report**:
+  - When the crate could not be rebuilt with its current tests, the package ended with an error. It now gives a partial report: the build is counted in `failed_builds`, the phases that follow are not evaluated, and the run exits `3`.
+- **A compound witness with a component that times out alone** was dropped without being counted; the timeout now counts as that component being found out.
+- **A refused build quoting `(os error ` in its source**:
+  - The failure of the machine was looked for in the compiler's rendered output, which quotes source lines, so a type error on a line containing that text was counted as a failed build (exit `3`) instead of an unviable mutant. Only the compiler's messages and notes are read.
+- **A panicking worker stops the campaign at once**:
+  - A panic in one worker was only reported after the other workers had run every remaining job. It now stops the pool and ends the run with an error.
+- **A mutant's effect trace that could not be read whole**:
+  - A trace that was missing, empty, cut off or held a malformed line was compared all the same, and every site the baseline had reached was reported as no longer running. Such a trace is not compared.
+- **`--git-index` in a repository declared safe through injected configuration**:
+  - Reading the user's repository dropped `GIT_CONFIG_COUNT`/`GIT_CONFIG_PARAMETERS`, so a container that passes `safe.directory` this way failed with `dubious ownership`. The disposable repository in the working copy is still run without the injected configuration.
+- **A backslash in a file name on Unix**:
+  - `src/a\b.rs` and `src/a/b.rs` were taken for one file when scoping lines; a backslash is a path separator only on Windows.
+- **A `TMT_MUTANT` value the runtime cannot read** ends the test run as not evaluated instead of running the original code and counting a survivor.
+- **A child made by `fork` records nothing and allocates nothing before `exec`**:
+  - A probe reached in `pre_exec` could grow the thread's tables, or wait for ever for the parent's initialisation, in a child whose allocator is not made for `fork`.
+- **Memory of traced test threads**:
+  - A thread's tables were as long as the highest site id it recorded (about 11 MB at site 100 000, allocated and zeroed by every test thread); they are kept in pages of 64 sites.
+- **Rounding witnesses**:
+  - A suggested input whose product overflows the type it is computed in is no longer suggested (the original would panic on it), and the inputs are taken only from calls in `#[test]` functions, not from calls in other code. `debug_assert!` and `debug_assert_ne!` count as assertions everywhere.
+- **The exit code of an interrupted run is the signal's on every output path**:
+  - A single-package run stopped by a signal while its report could not be written (`cargo tmt | head` and Ctrl-C) exited `1` instead of `130`/`143`; a signal that arrives while the report is being written now also decides the exit code in workspace and JSONL runs.
+- **JSONL runs**:
+  - A failed run no longer says `no findings` for `--emit-todos`; a workspace run gives the resume hint when only a `[package.<name>]` section turns `checkpoint` on; a record that cannot be written is reported on stderr also when the run was interrupted.
+- **A FIFO in place of `tmt.toml`, a `--from` file or a work-directory lock file no longer blocks on Linux on arm, riscv64, powerpc64, s390x, loongarch64, mips, sparc and other architectures**:
+  - The `open(2)` flags that refuse FIFOs and symlinks were only known for x86, x86_64 and aarch64 there. The same table now gives the interrupt wake pipe its flag, so waits are woken by a signal on those architectures instead of polling.
+- **`--help` lists the exit codes 129, 130, 131 and 143** and the order in which the exit codes apply.
 ### Documentation
 
+- The README lists every interrupting signal (`SIGINT`, `SIGTERM`, `SIGHUP`, `SIGQUIT`) with its exit code, and the trace format notes describe the `S` and `C` records. CONTRIBUTING's release steps include `cargo test --locked --test docs` and `formal/check.sh`.
 - The README option reference now lists `--lib`, `--bins`, `--test`, `--test-filter`, `--json-out`, `--stage-external` and `explain --format`, and the examples show the `reached by:` and `id:` lines. `CHANGELOG.md` has the missing sections for 0.25.0 to 0.25.2.
 - `domain_equivalent` in the planner is proved in Lean but not used by the planner; the 0.13.0 entry listed it among applied optimizations.
 

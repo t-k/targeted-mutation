@@ -57,6 +57,14 @@ Combinatorial covering arrays generated from PICT models (with mandatory seed ro
 | `prim_shadowing.pict` | 2-way | Primitive type names that a file gives to its own types, seen by a `!=` guard (`instrument::tests`) |
 | `outliving_output.pict` | 2-way | A command whose output a helper in its own group outlives: build or whole-output command, how it ends (exits, build limit), which pipe the helper holds, stderr beyond a pipe's capacity (`driver::tests`) |
 | `source_rebuild.pict` | 2-way | Whether a source mutant's build compiled it: timestamp granularity, clock steps, previous file content and cargo's fresh flag (`driver::tests`) |
+| `report_consistency.pict` | 2-way | Suppression, weakened findings, variants at one site, audit and unreported survivors in every output format (`tests/report_consistency.rs::report_consistency_pict_table`) |
+| `cli-finish.pict` | 3-way | How a run ends on each output path: interrupted, write failure, run/member failure, `--emit-todos`, checkpoint (`tests::cli_finish_pict_table` in `main.rs`) |
+| `output-overlap.pict` | 2-way | Pairs of `--json-out`, `--emit-todos`, `--write-baseline` and baselines that name one file (`tests::output_overlap_pict_table` in `main.rs`) |
+| `baseline-write.pict` | 3-way | Rewriting a baseline for one package: full or partial scope, whose entry (own, another package's, without a package, with a reason), `-p` or `--workspace`, sole member or not, found again or not (`baseline::tests`) |
+| `readonly-source.pict` | 3-way | A read-only source file in the working copy by mode, what an earlier run left, and what the run does to it: instrument, restore, touch (`driver::tests`) |
+| `mutated-trace.pict` | 3-way | A surviving mutant's effect trace by how it was read, what it holds and how the run ended: compared only when read whole (`driver::tests`) |
+| `refusal_confirm.pict` | 2-way | A refused build whose errors carry no code: where they point, what the unchanged code and a second build of the mutant do, and what is remembered (`driver::tests`) |
+| `fork-child-probes.pict` | 3-way | A probe in a child made by fork: which table, used before the fork or not, a new site or not (`fixtures/fork-allocator`, `tests/e2e.rs`) |
 
 ```sh
 pict formal/pict/planner.pict /o:3 /e:formal/pict/planner.seed.tsv > tests/data/planner.pict.tsv
@@ -69,9 +77,9 @@ Each table under `tests/data` is exactly what its model generates at the order g
 | Model | What it verifies |
 |---|---|
 | `RepairLoop.tla` | Instrument → build → drop-failing-probe loop terminates and ships no uncompilable probe |
-| `JobPool.tla` | Parallel runner executes every mutant exactly once and collects all results |
+| `JobPool.tla` | Parallel runner executes every mutant exactly once and collects all results; a failing or panicking job stops the pool, and no more than workers-1 jobs begin after it |
 | `CampaignPhases.tla` | Baseline and mutant worker bounds, and provisional parallel timeout resolution order |
-| `CampaignCheckpoint.tla` | Safe outcome reuse only on exact context/inventory match, including partial completion on `Unable` |
+| `CampaignCheckpoint.tla` | Safe outcome reuse only on exact context/inventory match, including partial completion on `Unable`; compacting the log on open (staged file, rename, a crash in between) keeps every phase's last record, the last campaign and its completion |
 | `TraceBacklog.tla` | Per-thread observation batching never loses nearest distances |
 | `WorkCopy.tla` | Crash-safe working copy synchronization across interrupted runs |
 | `TargetCoverage.tla` | Uncompiled source targets remain unevaluated and mutated files are restored before recording verdicts |
@@ -82,11 +90,14 @@ Each table under `tests/data` is exactly what its model generates at the order g
 | `NextestStop.tla` | Process-group reaping before publishing test verdicts |
 | `WorkspaceRun.tla` | Multi-package workspace scheduling and isolated member error handling |
 | `TestPoll.tla` | Incremental test output polling and timeout termination |
-| `PositionWitness.tla`, `CompoundWitness.tla`, `SharedWitness.tla` | Witness discovery, verification ordering, and shared-build binary preservation |
-| `WeakenedPrecheck.tla` | Lazy earlier-test precheck, `SavedExecutable` preservation, build-count bound (`<=` baseline builds), pure-test-failure exit gating, and SIGINT survivor accounting |
+| `PositionWitness.tla`, `CompoundWitness.tla`, `SharedWitness.tla` | Witness discovery, verification ordering, and shared-build binary preservation; a compound candidate is dropped only if one of its components survives alone (a timeout counts as found out) |
+| `WeakenedPrecheck.tla` | Lazy earlier-test precheck, `SavedExecutable` preservation, build-count bound (`<=` baseline builds), pure-test-failure exit gating, SIGINT survivor accounting, and a partial report (later phases not evaluated) when the build that puts the tests back fails |
 | `SinceDiff.tla` | `--since`: REV resolved to one commit once; the changes, with the text of untracked files, read once for every package; each package's copy (a file an earlier run wrote read once) checked to be the text they were read from before any of its lines are scoped, undone or put back as earlier tests; and no changed or new file left silently unevaluated; a changed file deleted during the run, and the package's tests outside its directory, are checked too |
 | `SourceRebuild.tla` | A verdict is recorded only for a binary built from this mutant's source, under coarse timestamps and clock steps; otherwise the mutant is not evaluated |
 | `ProbeReentrancy.tla` | A probe entered while the runtime is already working on the same thread (a global allocator, initialisation, recording) takes the original path, records nothing, and never deadlocks |
+| `RefusalConfirm.tla` | A refusal whose errors carry no code counts only once the unchanged code builds and the mutant is refused again with the same error; an error the unchanged code gives too is remembered as the environment's, one confirmed as the change's is not; at most two extra builds per confirmation |
+| `ForkedProbe.tla` | A child made by fork records nothing and neither allocates nor waits for the parent's initialisation: the process that reads the settings claims them with its id first |
+| `BoundedWait.tla` | The test harness's bounded wait: a process past its limit is stopped (SIGTERM, then SIGKILL) with what was seen running under it, reaped, and its output returned whole or shown in the failure |
 
 ```sh
 # -metadir keeps TLC's states/ directory out of the repository.
