@@ -1183,7 +1183,11 @@ impl ChangedSources<'_> {
         {
             // Refused by an error with a code this time: a judgement of the change.
             None => Ok((SourceBuild::Refused, again_output)),
-            Some(again_said) if again_said == said => Ok((SourceBuild::Refused, again_output)),
+            // One error in common is enough: cargo stops the other targets when one
+            // fails, and which of them got to say theirs differs from build to build.
+            Some(again_said) if !again_said.is_disjoint(&said) => {
+                Ok((SourceBuild::Refused, again_output))
+            }
             Some(_) => Ok((
                 SourceBuild::Failed(format!(
                     "the compiler gave {words}, and other errors when the change was built again: not a judgement of the change"

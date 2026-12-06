@@ -1669,8 +1669,9 @@ fn check_run_files(
 /// Refuses a report, stubs or a new baseline written over the checkpoint that a run with
 /// `--checkpoint` keeps in its work directory (`checkpoint.jsonl` and its key, in the
 /// directory itself or a member's directly below it): the report is written last and
-/// would cut the log short. Without `--work-dir` the directory is `tmt` in cargo's
-/// target directory, which is not known yet: a directory of that name is taken for it.
+/// would cut the log short. Without `--work-dir` the directory is `tmt` (for a
+/// workspace, `tmt-workspace`) in cargo's target directory, which is not known yet: a
+/// directory of that name is taken for it.
 fn check_not_checkpoint_files(
     files: &[NamedFile<'_>],
     work: Option<&std::path::Path>,
@@ -1696,7 +1697,9 @@ fn check_not_checkpoint_files(
             .take(2)
             .any(|dir| match &work {
                 Some(work) => dir == work,
-                None => dir.file_name().is_some_and(|name| name == "tmt"),
+                None => dir
+                    .file_name()
+                    .is_some_and(|name| name == "tmt" || name == "tmt-workspace"),
             });
         if reserved && in_work {
             bail!(
@@ -1788,15 +1791,17 @@ fn differ_in_case_only(first: &std::path::Path, second: &std::path::Path) -> boo
 /// letter in its own name (another volume may be mounted there and differ). `None` where
 /// nothing tells.
 fn directory_ignores_case(dir: &std::path::Path) -> Option<bool> {
+    // Only names of ASCII letters are asked about: what the other case of another
+    // letter is differs between file systems (`ı`, `ß`).
     let swapped = |name: &std::ffi::OsStr| {
-        let name = name.to_string_lossy();
+        let name = name.to_str().filter(|name| name.is_ascii())?;
         let swapped: String = name
             .chars()
-            .flat_map(|c| {
-                if c.is_lowercase() {
-                    c.to_uppercase().collect::<Vec<_>>()
+            .map(|c| {
+                if c.is_ascii_lowercase() {
+                    c.to_ascii_uppercase()
                 } else {
-                    c.to_lowercase().collect::<Vec<_>>()
+                    c.to_ascii_lowercase()
                 }
             })
             .collect();
@@ -3278,6 +3283,8 @@ mod tests {
         let shared = fs::canonicalize(cwd.join("Shared")).unwrap();
         // Asked of the empty directory's own name, then of an entry in it.
         assert_eq!(directory_ignores_case(&shared), Some(ignores));
+        // A name with other letters says nothing: the next entry is asked.
+        fs::write(shared.join("0-s\u{131}n\u{131}f"), "").unwrap();
         fs::write(shared.join("Entry"), "").unwrap();
         // A link to the directory under its name in the other case is another entry.
         #[cfg(unix)]
@@ -3286,6 +3293,7 @@ mod tests {
         }
         assert_eq!(directory_ignores_case(&shared), Some(ignores));
         fs::remove_file(shared.join("Entry")).unwrap();
+        fs::remove_file(shared.join("0-s\u{131}n\u{131}f")).unwrap();
         let pair = |first: &str, second: &str| {
             check_overlapping_files(
                 &[
@@ -3371,6 +3379,8 @@ mod tests {
             )
         };
         assert!(default("target/tmt/checkpoint.jsonl").is_err());
+        fs::create_dir_all(cwd.join("target/tmt-workspace/member")).unwrap();
+        assert!(default("target/tmt-workspace/member/checkpoint.jsonl").is_err());
         assert!(default("target/tmt/report.json").is_ok());
         assert!(default("work/checkpoint.jsonl").is_ok());
         let _ = fs::remove_dir_all(&cwd);

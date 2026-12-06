@@ -806,7 +806,7 @@ fn blocks_under_mutant_only() {{
         "sending SIGTERM to cargo-tmt"
     );
     let started = Instant::now();
-    let output = child.wait_with_output().unwrap();
+    let output = common::wait_within_limit(child).unwrap();
     assert!(
         started.elapsed() < Duration::from_secs(30),
         "SIGTERM should stop the run"

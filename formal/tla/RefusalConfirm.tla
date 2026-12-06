@@ -6,7 +6,7 @@
 (* no rustc error code, as if the code were wrong. src/driver/cargo.rs         *)
 (* (`ChangedSources::build_confirming`, `uncoded_refusal`).                    *)
 (*                                                                            *)
-(* A refusal that rests only on errors without a code is confirmed: the code   *)
+(* A refusal with an error without a code is confirmed: the code              *)
 (* without the change is built, and it must build; the change is built again, *)
 (* and it must be refused with the same errors. If the code without the change *)
 (* gives the same errors, they are the environment's: the mutant is not        *)

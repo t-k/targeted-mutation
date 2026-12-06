@@ -6457,7 +6457,9 @@ fn run_package_inner(
         &finding_run_survivors,
         &killed_by_loc,
         &witness_evaluated_lines,
-        checkpoint.as_ref(),
+        // A run that gave up when the tests could not be put back has phases it never
+        // began: the campaign is not complete, whatever the phases begun say.
+        checkpoint.as_ref().filter(|_| !tests_not_put_back.get()),
         &write_ctx,
     )?;
     report.checkpoint_reused = checkpoint.as_ref().map_or(0, Checkpoint::applied);

@@ -993,7 +993,7 @@ fn write_scoped_unless(
         );
     }
 
-    let preserved = kept.len();
+    let preserved = kept.values().map(Vec::len).sum();
     // An entry without a package that was found again was moved, not removed.
     let removed = in_scope_keys
         .iter()
@@ -2665,7 +2665,8 @@ fn f() {
             Some("pkg_a"),
         )
         .unwrap();
-        assert_eq!((summary.preserved, summary.removed), (2, 0));
+        // Counted by entry, as the summary says them: two IDs with two entries each.
+        assert_eq!((summary.preserved, summary.removed), (4, 0));
         let (kept, _) = entries_of(&path);
         for (package, id, reason) in [
             ("", "e", "first"),

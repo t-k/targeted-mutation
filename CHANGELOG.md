@@ -59,6 +59,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - An interrupted `--rebuild` run did not count the mutants of a probe that did not compile as not evaluated.
 - `--json-out`, `--emit-todos` and `--write-baseline` are refused with `--checkpoint` when they name `checkpoint.jsonl` or `checkpoint.key` of the work directory.
 - A baseline trace whose last line was cut short is refused like a mutant's.
+- A refusal without an error code is confirmed when the mutant's second build shares one such error with the first (cargo stops the other targets when one fails, so the sets differed from build to build and the mutant counted as a failed build).
+- A run with `--checkpoint` that gave up because the tests could not be put back no longer marks its campaign complete.
+- The summary of `--write-baseline` counts preserved entries, not IDs.
 
 - **Source mutants judged by an earlier build**:
   - With `--rebuild` or `--source-only`, cargo decides by modification times whether to recompile and succeeds either way. On a file system that keeps whole seconds (HFS+) or after the clock was set back, a written mutant could be left uncompiled and judged by the previous mutant's binary, and with `--checkpoint` the wrong verdict was stored. Every write is now made newer than every build seen so far, cargo's report of reused units is checked after each build, and a mutant that is still not rebuilt after one retry is reported as not evaluated. The same check now covers the changes that `--since` undoes (alone and together) and the build of the tests as they were. It also covers every target that compiles the changed file, including another package's that includes it through `#[path]` under `--also-test`. A change undone that could not be shown rebuilt is reported as not evaluated instead of as an `UNTESTED CHANGE`.
