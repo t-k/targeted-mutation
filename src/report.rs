@@ -2866,7 +2866,8 @@ fn sarif_uri_for(prefix: &str, file: &str, backslash_is_separator: bool) -> Opti
 
 /// The fingerprints of a finding's SARIF result: its [`finding_id`] (`tmtFindingId/v2`,
 /// the name baselines know it by) and what tells it apart from the other findings of
-/// the run (`tmtFindingId/v3`).
+/// the run (`tmtFindingId/v3`). A `weakened-test` result has the v3 fingerprint of the
+/// finding it is about, so v3 is unique among the results of one rule, not across rules.
 struct SarifFingerprints<'a> {
     id: &'a str,
     variant: String,

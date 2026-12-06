@@ -10,7 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 
 - **SARIF `tmtFindingId/v3` fingerprint**:
-  - Tells apart findings of one kind at one site (the two bounds of a `clamp`, the other roundings, the elements of a literal set), which share their finding id, and is unique within a run. `tmtFindingId/v2`, the id baselines use, is unchanged.
+  - Tells apart findings of one kind at one site (the two bounds of a `clamp`, the other roundings, the elements of a literal set), which share their finding id, and is unique among the results of one rule within a run (a `weakened-test` result carries the fingerprint of the finding it is about). `tmtFindingId/v2`, the id baselines use, is unchanged.
 - **A run that does not reuse a checkpoint says why**:
   - With `--checkpoint`, when the last run recorded was of other inputs, a note names the parts that changed (source, selection, tools) and the environment variables that were added, removed or changed. Values are not recorded: the checkpoint keeps a 16-bit digest of each variable, keyed with a random key stored beside it (mode 0600).
 
@@ -41,12 +41,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **`explain --format json` always prints one object**:
   - The output is `{"schema_version": 1, "findings": [...]}` whether one or several findings match; before, one finding was printed as an object and several as an array.
-- **`--emit-todos` is written only by a run that completed**:
-  - When the run, or any member of a workspace run, fails or is interrupted, no stub file is written and stderr says why (`the run failed; skipped writing FILE` / `the run was interrupted; skipped writing FILE`). A workspace in which one member failed used to get stubs for the other members; the file is never overwritten, so a partial one made the same command refuse to start on the rerun.
+- **`--emit-todos` is not written by a run that failed or was interrupted**:
+  - When the run, or any member of a workspace run, fails (exit `1`) or is interrupted, no stub file is written and stderr says why (`the run failed; skipped writing FILE` / `the run was interrupted; skipped writing FILE`). A workspace in which one member failed used to get stubs for the other members; the file is never overwritten, so a partial one made the same command refuse to start on the rerun.
 - **A report or stubs written over a baseline are refused before the run**:
-  - `--json-out`, `--emit-todos`, `--write-baseline` and the baseline in effect (from the command line, `tmt.toml`, or the `[package.<name>]` sections of the members that run) must name different files, hard links included; the run exits `1` before it starts otherwise. `--baseline FILE --write-baseline FILE`, the way a baseline is updated, is still allowed. `--write-baseline b.json --json-out b.json` used to replace the new baseline with the report.
+  - `--json-out`, `--emit-todos`, `--write-baseline` and the baseline in effect (from the command line, `tmt.toml`, or the `[package.<name>]` sections of the members that run) must name different files, hard links included; the run exits `1` before it starts otherwise. Two names that differ only in letter case on a volume that ignores case are noticed only when the file already exists. `--baseline FILE --write-baseline FILE`, the way a baseline is updated, is still allowed. `--write-baseline b.json --json-out b.json` used to replace the new baseline with the report.
 - **A refusal without a compiler error code is confirmed**:
-  - A proc macro that reports a failure of what it depends on (an online `sqlx::query!` that cannot get a database connection) does so as a compile error at its call, and every mutant built meanwhile was counted as unviable, so the run could exit `0`. A mutant refused only by errors without a code is now unviable only after the code without the change has built and the mutant has been refused again with the same errors; otherwise the build is a failed build, the mutant is not evaluated and the run exits `3`. An error that the unchanged code gives too is remembered for the run, so later builds that meet it cost no extra build. Errors with a code (a type error, a constant that no longer fits) are taken as before, without extra builds.
+  - A proc macro that reports a failure of what it depends on (an online `sqlx::query!` that cannot get a database connection) does so as a compile error at its call, and every mutant built meanwhile was counted as unviable, so the run could exit `0`. A mutant whose refusal includes an error without a code is now unviable only after the code without the change has built and the mutant has been refused again with the same errors; otherwise the build is a failed build, the mutant is not evaluated and the run exits `3`. An error that the unchanged code gives too is remembered for the run, so later builds that meet it cost no extra build. A refusal whose errors all have a code (a type error, a constant that no longer fits) is taken as before, without extra builds.
 - **`checkpoint.jsonl` is compacted when it is opened**:
   - The log was only ever appended to, so a work directory reused across changing settings grew and was replayed whole on each run. Opening it now keeps the last record of every phase, the last run and its completion, written to a staged file and renamed into place; the log keeps its permissions.
 - **Mutants of a compound assignment, and code in closures of a `static`, are evaluated without `--rebuild` more often**:
@@ -97,7 +97,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **`cargo tmt explain --help`** no longer states the default format twice.
 
 - **A full `--write-baseline` for one package kept only that package's entries**:
-  - Rewriting a baseline shared by several packages with `-p pkg_a` and no line scope removed entries without a package (version 2 files, or version 3 entries written without one) together with their hand-written reasons, and stamped the file as `pkg_a`'s, so the next `-p pkg_b --baseline` run was refused. Such entries are now kept unless the package is the only member of its workspace and the file holds no other package's entries. Several entries with one id (different guards or reasons) are all kept, a package's own entry takes precedence over one without a package, and an entry moved to the package is no longer counted as removed.
+  - Rewriting a baseline shared by several packages with `-p pkg_a` and no line scope removed entries without a package (version 2 files, or version 3 entries written without one) together with their hand-written reasons, and stamped the file as `pkg_a`'s, so the next `-p pkg_b --baseline` run was refused. Such entries are now kept unless the package is the only member of its workspace and the file holds no other package's entries. Several entries with one id (different guards or reasons) are all kept, also when one of them is found again; a package's own entry takes precedence over one without a package; a partial run that moves an entry to the package keeps the survivors it accepted; and an entry moved to the package is no longer counted as removed.
 - **The baseline is replaced durably and keeps its permissions**:
   - The new file is written and synced before it is renamed over the old one, its directory is synced, and the mode of the existing file is kept (it became the default mode).
 - **Suppressed weakened findings leave SARIF and JSON**:
@@ -124,14 +124,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **A panicking worker stops the campaign at once**:
   - A panic in one worker was only reported after the other workers had run every remaining job. It now stops the pool and ends the run with an error.
 - **A mutant's effect trace that could not be read whole**:
-  - A trace that was missing, empty, cut off or held a malformed line was compared all the same, and every site the baseline had reached was reported as no longer running. Such a trace is not compared.
+  - A trace that was missing, empty, cut off or held a malformed line was compared all the same, and every site the baseline had reached was reported as no longer running. Such a trace is not compared, and the finding then says nothing about the mutant's effects.
 - **`--git-index` in a repository declared safe through injected configuration**:
   - Reading the user's repository dropped `GIT_CONFIG_COUNT`/`GIT_CONFIG_PARAMETERS`, so a container that passes `safe.directory` this way failed with `dubious ownership`. The disposable repository in the working copy is still run without the injected configuration.
 - **A backslash in a file name on Unix**:
   - `src/a\b.rs` and `src/a/b.rs` were taken for one file when scoping lines; a backslash is a path separator only on Windows.
 - **A `TMT_MUTANT` value the runtime cannot read** ends the test run as not evaluated instead of running the original code and counting a survivor.
 - **A child made by `fork` records nothing and allocates nothing before `exec`**:
-  - A probe reached in `pre_exec` could grow the thread's tables, or wait for ever for the parent's initialisation, in a child whose allocator is not made for `fork`.
+  - A probe reached in `pre_exec` could grow the thread's tables, or wait for ever for the parent's initialisation, in a child whose allocator is not made for `fork`. A child of a process that had not yet reached any probe still initialises the runtime as a process of its own.
 - **Memory of traced test threads**:
   - A thread's tables were as long as the highest site id it recorded (about 11 MB at site 100 000, allocated and zeroed by every test thread); they are kept in pages of 64 sites.
 - **Rounding witnesses**:
