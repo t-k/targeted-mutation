@@ -239,17 +239,7 @@ impl<'a> Visit<'a> for TestCalls<'_> {
     }
 
     fn visit_macro(&mut self, mac: &'a syn::Macro) {
-        let is_assertion = [
-            "assert",
-            "assert_eq",
-            "assert_ne",
-            "debug_assert",
-            "debug_assert_eq",
-            "debug_assert_ne",
-        ]
-        .iter()
-        .any(|name| mac.path.is_ident(name));
-        if !is_assertion {
+        if !super::common::is_assertion_macro(mac) {
             return;
         }
         if let Some(args) = super::common::parse_macro_exprs(mac) {
@@ -343,19 +333,11 @@ pub(super) fn discover(source: &str, file: &syn::File, out: &mut Vec<Candidate>)
     for item in &file.items {
         let Item::Fn(function) = item else { continue };
         let signature = &function.sig;
-        if function.attrs.iter().any(|attr| {
-            !["doc", "inline", "must_use"]
-                .iter()
-                .any(|name| attr.path().is_ident(name))
-        }) || !signature
-            .generics
-            .params
-            .iter()
-            .all(|param| matches!(param, syn::GenericParam::Lifetime(_)))
-            || signature.asyncness.is_some()
-            || signature.unsafety.is_some()
-            || signature.constness.is_some()
-            || signature.abi.is_some()
+        let allow = super::common::Allow {
+            lifetimes: true,
+            ..super::common::Allow::NOTHING
+        };
+        if !super::common::is_plain_fn(function, allow)
             || !returns_one_value_of_parts(&signature.output)
         {
             continue;

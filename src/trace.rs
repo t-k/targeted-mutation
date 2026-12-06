@@ -1,13 +1,21 @@
 //! Reads the trace written by the injected runtime (`src/runtime/tmt_rt.rs`).
 //!
-//! Lines are tab separated:
+//! Lines are tab separated. `<test>` is the name the runtime gives the observing thread
+//! (see `test_name` there): `?` stands for any test of the binary. `<bits>` are decimal.
 //! - `O <site> <test> <rels> <unvalued> <max_neg|-> <min_pos|-> <unfloat> <f_max_neg|-> <f_min_pos|->`:
 //!   cumulative summary of a comparison
-//! - `R <site> <test> <bits>`: a statement site was executed
+//! - `R <site> <test> <bits>`: a statement site was executed (bit 1); bit 2 marks a range
+//!   `a..b` run with `b` at the largest value of its type
 //! - `L <site> <test> <bits>`: observations at `&&` / `||` (cumulative)
 //! - `A <site> <test> <bits>`: observations at an arithmetic operator (cumulative)
 //! - `B <site> <test> <bits>`: values a `-> bool` function returned (cumulative)
+//! - `S <site> <test> <bits>`: observations at a literal set `[a, b, ..].contains(&x)`
+//!   (cumulative): `1 << i` for `i` in `0..8` says that element `i` matched, 256 that the
+//!   site ran, 512 that the value could not be compared element by element
 //! - `T <site> <lhs_min> <lhs_max> <rhs_min> <rhs_max>`: integer type bounds of the operands
+//! - `C <site> <slot> <min|-> <max|->`: source type bounds of the operand in `slot` of a cast
+//!   or `T::from` inside `|` / `^`; `- -` when it is not a primitive integer. Different
+//!   bounds seen at the same operand read as `- -`.
 //!
 //! A process killed mid-write can leave a truncated last line; malformed lines are skipped
 //! and counted rather than trusted.
@@ -617,6 +625,154 @@ mod tests {
             "", "x:neg", "1:", "1:op9", "1:shx", "1:zzz", "neg", "1:shfnan", "1:shfinf", "1:shf",
         ] {
             assert_eq!(tmt_rt::parse_mutant(bad), None, "{bad:?}");
+        }
+    }
+
+    /// The runtime's reading of a mutation, and its place in `Mutation`. A match without a
+    /// catch-all arm: a new variant does not compile until it has a reading here, and the
+    /// round trip below fails until a sample of it is listed.
+    fn runtime_reading(m: Mutation) -> (usize, tmt_rt::Mutant) {
+        use tmt_rt::Mutant as M;
+        match m {
+            Mutation::Const(c) => (0, M::Const(c)),
+            Mutation::Negate => (1, M::Negate),
+            Mutation::Op(op) => (2, M::Op(op.code())),
+            Mutation::Shift(d) => (3, M::Shift(d)),
+            Mutation::ShiftF(d) => (4, M::ShiftF(d)),
+            Mutation::Delete => (5, M::Delete),
+            Mutation::LogicSwap => (6, M::LogicSwap),
+            Mutation::LogicDropRhs => (7, M::LogicDropRhs),
+            Mutation::LogicDropLhs => (8, M::LogicDropLhs),
+            Mutation::ArithSwap => (9, M::ArithSwap),
+            Mutation::ArithSwap2 => (10, M::ArithSwap2),
+            Mutation::DropNot => (11, M::DropNot),
+            Mutation::RangeEnd => (12, M::RangeEnd),
+            Mutation::MinMax => (13, M::MinMax),
+            Mutation::OtherEnd => (14, M::OtherEnd),
+            Mutation::StrContains => (15, M::StrContains),
+            Mutation::StrReplaceMultiplicity => (16, M::StrReplaceMultiplicity),
+            Mutation::ClampDropLower => (17, M::ClampDropLower),
+            Mutation::ClampDropUpper => (18, M::ClampDropUpper),
+            Mutation::RoundAlt1 => (19, M::RoundAlt1),
+            Mutation::RoundAlt2 => (20, M::RoundAlt2),
+            Mutation::QuantifierSwap => (21, M::QuantifierSwap),
+            Mutation::SaturatingSwap => (22, M::SaturatingSwap),
+            Mutation::TrimAlt1 => (23, M::TrimAlt1),
+            Mutation::TrimAlt2 => (24, M::TrimAlt2),
+            Mutation::StrExactEq => (25, M::StrExactEq),
+            Mutation::DropAbs => (26, M::DropAbs),
+            Mutation::IterLimitDrop => (27, M::IterLimitDrop),
+            Mutation::EndianSwap => (28, M::EndianSwap),
+            Mutation::BitCountSwap => (29, M::BitCountSwap),
+            Mutation::LoopCtrlSwap => (30, M::LoopCtrlSwap),
+            Mutation::DropLiteralElem(idx) => (31, M::DropLiteralElem(idx)),
+            Mutation::PositionSwap => (32, M::PositionSwap),
+        }
+    }
+
+    /// How many variants `runtime_reading` numbers.
+    const MUTATION_VARIANTS: usize = 33;
+
+    /// Every mutation the planner can send reaches the runtime as itself: one that the
+    /// runtime could not read would run as the original code and pass as a survivor.
+    #[test]
+    fn every_mutation_survives_the_trip_to_the_runtime() {
+        let mut samples = vec![
+            Mutation::Const(true),
+            Mutation::Const(false),
+            Mutation::Negate,
+            Mutation::Delete,
+            Mutation::LogicSwap,
+            Mutation::LogicDropRhs,
+            Mutation::LogicDropLhs,
+            Mutation::ArithSwap,
+            Mutation::ArithSwap2,
+            Mutation::DropNot,
+            Mutation::RangeEnd,
+            Mutation::MinMax,
+            Mutation::OtherEnd,
+            Mutation::StrContains,
+            Mutation::StrReplaceMultiplicity,
+            Mutation::ClampDropLower,
+            Mutation::ClampDropUpper,
+            Mutation::RoundAlt1,
+            Mutation::RoundAlt2,
+            Mutation::QuantifierSwap,
+            Mutation::SaturatingSwap,
+            Mutation::TrimAlt1,
+            Mutation::TrimAlt2,
+            Mutation::StrExactEq,
+            Mutation::DropAbs,
+            Mutation::IterLimitDrop,
+            Mutation::EndianSwap,
+            Mutation::BitCountSwap,
+            Mutation::LoopCtrlSwap,
+            Mutation::PositionSwap,
+        ];
+        samples.extend(CmpOp::ALL.into_iter().map(Mutation::Op));
+        samples.extend([i128::MIN, -4, -1, 1, 4, i128::MAX].map(Mutation::Shift));
+        samples
+            .extend([-10.25, -1.0, 1e-7, 0.5, 3.0, 1e300, f64::MIN_POSITIVE].map(Mutation::ShiftF));
+        samples.extend((0..8).map(Mutation::DropLiteralElem));
+        let mut covered = [false; MUTATION_VARIANTS];
+        for m in samples {
+            let (variant, expected) = runtime_reading(m);
+            covered[variant] = true;
+            for site in [0, 7, u32::MAX] {
+                let spec = format!("{site}:{}", m.encode());
+                assert_eq!(
+                    tmt_rt::parse_mutant(&spec),
+                    Some((site, expected)),
+                    "{spec}"
+                );
+            }
+        }
+        let missing: Vec<usize> = (0..MUTATION_VARIANTS).filter(|v| !covered[*v]).collect();
+        assert!(missing.is_empty(), "no sample of variants {missing:?}");
+    }
+
+    /// A setting of `TMT_MUTANT` that the runtime cannot read is not "no mutant": the run
+    /// would pass as the original code does and the mutant would count as a survivor.
+    #[test]
+    fn an_unreadable_mutant_setting_is_not_the_absence_of_one() {
+        use std::ffi::OsStr;
+        use tmt_rt::{Mutant, mutant_setting};
+        assert_eq!(mutant_setting(None), Ok(None));
+        assert_eq!(
+            mutant_setting(Some(OsStr::new("12:del"))),
+            Ok(Some((12, Mutant::Delete)))
+        );
+        for unreadable in [
+            "", "12", "12:", "12:zzz", "x:del", "12:op9", "12:dle8", " 12:del",
+        ] {
+            assert!(
+                mutant_setting(Some(OsStr::new(unreadable))).is_err(),
+                "{unreadable:?}"
+            );
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            assert!(mutant_setting(Some(OsStr::from_bytes(b"12:de\xff"))).is_err());
+        }
+    }
+
+    /// A thread's name stands in the trace as it is, or as `?` where it cannot be one field
+    /// of a line.
+    #[test]
+    fn a_thread_is_named_in_the_trace_by_a_name_that_fits_a_line() {
+        let named = |name: Option<&str>| {
+            let mut builder = std::thread::Builder::new();
+            if let Some(name) = name {
+                builder = builder.name(name.to_owned());
+            }
+            builder.spawn(tmt_rt::test_name).unwrap().join().unwrap()
+        };
+        if std::env::var_os("TMT_TEST").is_none() {
+            assert_eq!(named(Some("tests::a")), "tests::a");
+            for unfit in [None, Some("main"), Some("a\tb"), Some("a\nb"), Some("a\rb")] {
+                assert_eq!(named(unfit), "?", "{unfit:?}");
+            }
         }
     }
 
@@ -1284,6 +1440,48 @@ mod tests {
         assert_eq!((summary.max_neg, summary.min_pos), (Some(-1), Some(1)));
         assert_eq!(summary.f_max_neg, Some(-f64::MIN_POSITIVE));
         assert_eq!(summary.f_min_pos, Some(f64::MIN_POSITIVE));
+    }
+
+    /// The first process to read the settings is their home; a child made by `fork` after
+    /// that has another process id and does not read them (nor wait for them).
+    #[test]
+    fn a_forked_child_does_not_take_its_parents_settings_for_its_own() {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        let home = AtomicU32::new(0);
+        assert!(tmt_rt::claims_home(&home, 41));
+        assert_eq!(home.load(Ordering::Relaxed), 41);
+        // Another thread of the same process waits for the settings instead.
+        assert!(tmt_rt::claims_home(&home, 41));
+        // A child: the claim stays with the parent.
+        assert!(!tmt_rt::claims_home(&home, 42));
+        assert_eq!(home.load(Ordering::Relaxed), 41);
+    }
+
+    /// A thread's table makes the pages of the sites it records and no others.
+    #[test]
+    fn a_paged_table_holds_what_was_put_in_and_nothing_else() {
+        let mut pages = tmt_rt::Pages::<u16>::new();
+        assert_eq!(pages.get(0), None);
+        *pages.entry(100_000, 0) |= 3;
+        assert_eq!(pages.get(100_000), Some(&3));
+        // The rest of that page (99 968..100 032) reads as empty, other pages as not made.
+        assert_eq!(
+            (pages.get(99_968), pages.get(100_031)),
+            (Some(&0), Some(&0))
+        );
+        assert_eq!((pages.get(99_967), pages.get(100_032)), (None, None));
+        assert_eq!(pages.get(0), None);
+        assert_eq!(pages.get(200_000), None);
+        assert_eq!(pages.get_mut(5), None);
+        for index in [0, 63, 64, 127, 128] {
+            *pages.entry(index, 0) = index as u16 + 1;
+        }
+        for index in [0, 63, 64, 127, 128] {
+            assert_eq!(pages.get(index), Some(&(index as u16 + 1)));
+        }
+        *pages.get_mut(64).unwrap() = 9;
+        assert_eq!((pages.get(63), pages.get(64)), (Some(&64), Some(&9)));
+        assert_eq!(*pages.entry(64, 0), 9);
     }
 
     #[test]

@@ -3,9 +3,7 @@
 use std::collections::BTreeMap;
 use std::ops::{Range, RangeInclusive};
 
-use syn::parse::Parser;
 use syn::spanned::Spanned;
-use syn::visit::Visit;
 use syn::{Expr, FnArg, Item, ItemFn, Pat, Type};
 
 use crate::report::VerifiedWitness;
@@ -549,12 +547,7 @@ fn position_searches(source: &str, file: &syn::File) -> Vec<PositionSearch> {
             }
             let function_name = &function.sig.ident;
             let needle = seeds
-                .get_or_insert_with(|| {
-                    let mut seeds = SearchValues::default();
-                    seeds.visit_file(file);
-                    seeds
-                })
-                .values
+                .get_or_insert_with(|| search_values(file))
                 .get(&function_name.to_string())
                 .copied()
                 .unwrap_or(0);
@@ -577,7 +570,7 @@ fn path_ident(expr: &Expr) -> Option<&syn::Ident> {
 }
 
 fn position_method(function: &ItemFn) -> Option<&syn::ExprMethodCall> {
-    if !common::is_plain_fn(function, false) {
+    if !common::is_plain_fn(function, common::Allow::NOTHING) {
         return None;
     }
     let signature = &function.sig;
@@ -655,44 +648,19 @@ fn position_method(function: &ItemFn) -> Option<&syn::ExprMethodCall> {
     .then_some(search)
 }
 
-#[derive(Default)]
-struct SearchValues {
-    values: BTreeMap<String, u8>,
-}
-
-impl<'ast> Visit<'ast> for SearchValues {
-    fn visit_item_fn(&mut self, function: &'ast ItemFn) {
-        if function
-            .attrs
-            .iter()
-            .any(|attr| attr.path().is_ident("test"))
-        {
-            self.visit_block(&function.block);
-        }
-    }
-
-    fn visit_expr_call(&mut self, call: &'ast syn::ExprCall) {
-        if let Some(name) = path_ident(&call.func)
-            && let [_, Expr::Lit(literal)] = call.args.iter().collect::<Vec<_>>()[..]
-            && let syn::Lit::Int(integer) = &literal.lit
-            // This range fits all primitive integer types supported by the rule.
-            && let Ok(value) = integer.base10_parse::<i8>()
-        {
-            self.values.entry(name.to_string()).or_insert(value as u8);
-        }
-        syn::visit::visit_expr_call(self, call);
-    }
-
-    fn visit_macro(&mut self, mac: &'ast syn::Macro) {
-        if (mac.path.is_ident("assert_eq") || mac.path.is_ident("assert_ne"))
-            && let Ok(args) = syn::punctuated::Punctuated::<Expr, syn::Token![,]>::parse_terminated
-                .parse2(mac.tokens.clone())
-        {
-            for arg in &args {
-                self.visit_expr(arg);
-            }
-        }
-    }
+/// The value each function of the file is first called with by the tests as the second of
+/// two arguments, where that is an integer literal every supported integer type can hold.
+fn search_values(file: &syn::File) -> BTreeMap<String, u8> {
+    common::test_calls(file)
+        .into_iter()
+        .filter_map(|(name, calls)| {
+            let value = calls.iter().find_map(|args| match &args[..] {
+                [_, value] => common::unsigned_literal(value).filter(|value| *value <= 127),
+                _ => None,
+            })?;
+            Some((name, value as u8))
+        })
+        .collect()
 }
 
 /// Exactly one complete line, produced by one successful invocation of the test.
@@ -892,6 +860,42 @@ mod tests {
         assert_eq!(&source[searches[0].method.clone()], "position");
         assert_eq!(searches[0].lines, 3..=3);
         assert_eq!(searches[0].signature_line, 3);
+    }
+
+    /// The value searched for is one a test asks for: a call in a test, by the name of the
+    /// function or through `super::` / `crate::`, and in any assertion macro.
+    #[test]
+    fn position_seeds_come_from_calls_in_the_tests_only() {
+        let needle = |extra: &str| {
+            let source = format!(
+                "fn search(xs: &[u8], key: u8) -> Option<usize> {{ xs.iter().position(|x| *x == key) }}\n{extra}"
+            );
+            let searches = position_searches(&source, &syn::parse_file(&source).unwrap());
+            assert_eq!(searches.len(), 1, "{extra}");
+            searches[0].call.clone()
+        };
+        for in_test in [
+            "#[test] fn t() { search(&[1], 7); }",
+            "#[test] fn t() { assert_eq!(search(&[1], 7), None); }",
+            "#[test] fn t() { debug_assert_eq!(search(&[1], 7), None); }",
+            "#[test] fn t() { debug_assert!(search(&[1], 7).is_none()); }",
+            "#[test] fn t() { assert!(search(&[1], (7)).is_none()); }",
+            "mod tests { #[test] fn t() { super::search(&[1], 7); } }",
+            "#[test] fn t() { crate::search(&[1], 7); }",
+        ] {
+            assert_eq!(needle(in_test), "search(&[7, 7], 7)", "{in_test}");
+        }
+        for outside in [
+            "struct S; impl S { fn m(&self) -> Option<usize> { search(&[1], 7) } }",
+            "const C: Option<usize> = search(&[1], 7);",
+            "static S: Option<usize> = search(&[1], 7);",
+            "fn user() -> Option<usize> { search(&[1], 7) }",
+            "#[test] fn t() { other::search(&[1], 7); }",
+            "#[test] fn t() { Finder::search(&[1], 7); }",
+            "#[test] fn t() { search(&[1], 200); }",
+        ] {
+            assert_eq!(needle(outside), "search(&[0, 0], 0)", "{outside}");
+        }
     }
 
     #[test]

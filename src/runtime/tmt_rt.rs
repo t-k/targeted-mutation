@@ -278,6 +278,26 @@ pub enum Mutant {
     PositionSwap,
 }
 
+/// A setting of `TMT_MUTANT` that names no mutant this runtime knows.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct Unreadable;
+
+/// The mutant that `TMT_MUTANT` switches on. A setting that cannot be read is not taken for
+/// the absence of one: the run would pass as the original code does, and the mutant would
+/// count as one the tests let through.
+pub fn mutant_setting(
+    value: Option<&std::ffi::OsStr>,
+) -> Result<Option<(u32, Mutant)>, Unreadable> {
+    match value {
+        None => Ok(None),
+        Some(value) => value
+            .to_str()
+            .and_then(parse_mutant)
+            .map(Some)
+            .ok_or(Unreadable),
+    }
+}
+
 pub fn parse_mutant(spec: &str) -> Option<(u32, Mutant)> {
     let (site, m) = spec.split_once(':')?;
     let site = site.parse().ok()?;
@@ -483,23 +503,85 @@ fn update_distance<T: Copy>(
     }
 }
 
+/// Entries of a table that a thread fills, by site, in pages of `PAGE` entries. Each test
+/// thread has tables of its own and records some of the sites of a crate that may have
+/// tens of thousands: it pays for the pages of the sites it records, not for every site
+/// below the highest one (measured: a run of 3000 test threads that each record one site
+/// near 100 000 took 1.46 s with one entry per site, 0.41 s at a site near 10).
+pub struct Pages<T> {
+    pages: Vec<Option<Box<[T; PAGE]>>>,
+}
+
+const PAGE: usize = 64;
+
+impl<T: Copy> Pages<T> {
+    pub const fn new() -> Pages<T> {
+        Pages { pages: Vec::new() }
+    }
+
+    /// The entry, where its page has been made.
+    pub fn get(&self, index: usize) -> Option<&T> {
+        Some(&self.pages.get(index / PAGE)?.as_ref()?[index % PAGE])
+    }
+
+    pub fn get_mut(&mut self, index: usize) -> Option<&mut T> {
+        Some(&mut self.pages.get_mut(index / PAGE)?.as_mut()?[index % PAGE])
+    }
+
+    /// The entry, or `None` where its page has not been made and `may_make` says no.
+    pub fn entry_if(
+        &mut self,
+        index: usize,
+        empty: T,
+        may_make: impl FnOnce() -> bool,
+    ) -> Option<&mut T> {
+        let page = index / PAGE;
+        if !matches!(self.pages.get(page), Some(Some(_))) {
+            if !may_make() {
+                return None;
+            }
+            return Some(self.entry(index, empty));
+        }
+        self.pages[page]
+            .as_mut()
+            .map(|page| &mut page[index % PAGE])
+    }
+
+    /// The entry, its page made with every entry `empty` where there was none: this
+    /// allocates, the others do not.
+    pub fn entry(&mut self, index: usize, empty: T) -> &mut T {
+        let page = index / PAGE;
+        if self.pages.len() <= page {
+            self.pages.resize_with(page + 1, || None);
+        }
+        &mut self.pages[page].get_or_insert_with(|| Box::new([empty; PAGE]))[index % PAGE]
+    }
+}
+
+impl<T: Copy> Default for Pages<T> {
+    fn default() -> Pages<T> {
+        Pages::new()
+    }
+}
+
 /// Summaries of one thread that are closer to zero than the trace says: written when
 /// the thread ends, when any other does, and by the flusher. A thread shares its backlog
 /// with the tracer, so that it is not lost with a thread that never ends.
 #[derive(Default)]
 pub struct Backlog {
-    latest: Vec<Option<Summary>>,
+    latest: Pages<Option<Summary>>,
     stale: Vec<u32>,
 }
 
 impl Backlog {
     /// Keeps `summary` as the latest of `site`, to be written later.
     pub fn keep(&mut self, site: u32, summary: Summary) {
-        let slot = site as usize;
-        if self.latest.len() <= slot {
-            self.latest.resize(slot + 1, None);
-        }
-        if self.latest[slot].replace(summary).is_none() {
+        if self
+            .latest
+            .entry(site as usize, None)
+            .replace(summary)
+            .is_none()
+        {
             self.stale.push(site);
         }
     }
@@ -518,7 +600,7 @@ impl Backlog {
         let stale = std::mem::take(&mut self.stale);
         stale
             .into_iter()
-            .filter_map(|site| Some((site, self.latest[site as usize].take()?)))
+            .filter_map(|site| Some((site, self.latest.get_mut(site as usize)?.take()?)))
             .collect()
     }
 }
@@ -577,30 +659,41 @@ thread_local! {
     /// may run instrumented code of its own. A probe entered then would wait for what its
     /// own thread holds (`formal/tla/ProbeReentrancy.tla`).
     ///
-    /// A plain flag: it needs no initialisation and has no destructor, so reading it
-    /// allocates nothing and it is there for as long as the thread is.
-    static INSIDE: Cell<bool> = const { Cell::new(false) };
+    /// The same cell keeps the tables of the thread that it has opened (`TABLE_*`): the
+    /// runtime reads both at once.
+    ///
+    /// Plain flags: they need no initialisation and have no destructor, so reading them
+    /// allocates nothing and they are there for as long as the thread is.
+    static INSIDE: Cell<u8> = const { Cell::new(0) };
 }
+
+const INSIDE_BIT: u8 = 1;
 
 /// Marks this thread as at work inside the runtime, until it is dropped. Work inside of
 /// work keeps the mark: each puts back what it found.
-pub struct Inside(bool);
+pub struct Inside(u8);
 
 impl Inside {
     #[inline]
     pub fn enter() -> Inside {
         Inside(
             INSIDE
-                .try_with(|inside| inside.replace(true))
-                .unwrap_or(true),
+                .try_with(|flags| flags.replace(flags.get() | INSIDE_BIT))
+                .unwrap_or(INSIDE_BIT),
         )
+    }
+
+    /// Whether this thread had opened `table` when it entered.
+    #[inline]
+    fn had_open(&self, table: u8) -> bool {
+        self.0 & table != 0
     }
 }
 
 impl Drop for Inside {
     #[inline]
     fn drop(&mut self) {
-        let _ = INSIDE.try_with(|inside| inside.set(self.0));
+        let _ = INSIDE.try_with(|flags| flags.set(flags.get() & !INSIDE_BIT | self.0 & INSIDE_BIT));
     }
 }
 
@@ -608,7 +701,9 @@ impl Drop for Inside {
 /// be read nothing says that it was not: such a probe stands aside too.
 #[inline]
 pub fn inside() -> bool {
-    INSIDE.try_with(|inside| inside.get()).unwrap_or(true)
+    INSIDE
+        .try_with(|flags| flags.get() & INSIDE_BIT != 0)
+        .unwrap_or(true)
 }
 
 /// Whether the probe at `site` has nothing to do but what the code it stands for does.
@@ -634,8 +729,11 @@ fn first_look(site: u32) -> bool {
     if inside() {
         return true;
     }
-    state(); // sets `MODE`
-    idle(site)
+    state(); // sets `MODE`, except in a child that has nothing to do
+    match MODE.load(Atomic::Acquire) {
+        MODE_UNKNOWN => true,
+        _ => idle(site),
+    }
 }
 
 fn mode_of(state: &State) -> u8 {
@@ -646,18 +744,53 @@ fn mode_of(state: &State) -> u8 {
     }
 }
 
+/// The process that reads the settings, set before it starts to: a child made by `fork`
+/// while they are being read must not wait for them, as the thread that reads them is not
+/// in the child.
+static HOME: AtomicU32 = AtomicU32::new(0);
+
+/// What a child made by `fork` while the settings were being read has to do: nothing.
+static FORKED: State = State {
+    mutant: None,
+    tracer: None,
+    home: 0,
+};
+
+/// Whether the process `me` is the one that reads the settings (or may be the first to):
+/// not a child made by `fork` from a process that had started to read them.
+pub fn claims_home(home: &AtomicU32, me: u32) -> bool {
+    match home.compare_exchange(0, me, Atomic::AcqRel, Atomic::Acquire) {
+        Ok(_) => true,
+        Err(claimed) => claimed == me,
+    }
+}
+
+/// The settings of the process.
+///
+/// A child made by `fork` from a process that has read them has them as they were; one
+/// made while they were being read has `FORKED`. A child of a process that had not
+/// started to read them cannot tell that it is one, and reads them as a process of its
+/// own: telling it would take code that runs at the start of every process, which only
+/// `unsafe` attributes can register and a crate may forbid.
 fn state() -> &'static State {
     static STATE: OnceLock<State> = OnceLock::new();
     if let Some(state) = STATE.get() {
         return state;
     }
+    if !claims_home(&HOME, std::process::id()) {
+        return &FORKED;
+    }
     // Inside the runtime for the thread that reads the settings and for one that waits
     // for them: both may allocate.
     let _inside = Inside::enter();
     STATE.get_or_init(|| {
-        let mutant = std::env::var("TMT_MUTANT")
-            .ok()
-            .and_then(|s| parse_mutant(&s));
+        let mutant = match mutant_setting(std::env::var_os("TMT_MUTANT").as_deref()) {
+            Ok(mutant) => mutant,
+            Err(Unreadable) => {
+                std::eprintln!("targeted-mutation: cannot read the mutant to run (TMT_MUTANT)");
+                cannot_evaluate()
+            }
+        };
         let tracer = std::env::var_os("TMT_TRACE").map(|path| {
             let out = match std::fs::OpenOptions::new()
                 .create(true)
@@ -722,20 +855,59 @@ fn mutant_at(site: u32) -> Option<Mutant> {
     }
 }
 
-/// libtest names each test thread after the test. Anything else is reported as `?`,
-/// which the driver treats as "any test of this binary".
-fn test_name() -> String {
+/// The name the trace gives what a thread observes. `TMT_TEST`, set when the driver runs
+/// one test per process, comes first. Otherwise libtest names each test thread after the
+/// test, and any other named thread gives its own name. A thread without a name, the main
+/// thread, and a name that cannot stand in a trace line (with a tab or a line break) are
+/// reported as `?`, which the driver treats as "any test of this binary".
+pub fn test_name() -> String {
     if let Ok(name) = std::env::var("TMT_TEST") {
         if !name.is_empty() && !name.contains(['\t', '\n', '\r']) {
             return name;
         }
     }
     match std::thread::current().name() {
-        Some(name) if name != "main" && !name.contains('\t') && !name.contains('\n') => {
-            name.to_string()
-        }
+        Some(name) if name != "main" && !name.contains(['\t', '\n', '\r']) => name.to_string(),
         _ => "?".to_string(),
     }
+}
+
+/// The tables of a thread (`SEEN_*`) that it has looked at, kept with `INSIDE`: they are
+/// registered with the thread then, and another look allocates nothing.
+const TABLE_BITS: u8 = 2;
+const TABLE_CMP: u8 = 4;
+const TABLE_CAST: u8 = 8;
+
+fn mark_table_open(table: u8) {
+    let _ = INSIDE.try_with(|flags| flags.set(flags.get() | table));
+}
+
+/// Whether this thread may use its `table`.
+///
+/// The first look at a table, and an entry that is not there yet (`may_grow`), may
+/// allocate: that is done only in the process that records. A child made by `fork` may run
+/// code before its `exec` (a `pre_exec` hook), and there an allocator may wait for ever
+/// for a lock held by a thread the child does not have. A table that is open and an entry
+/// that is there cost no question about the process (a system call on some systems), so
+/// that a probe in a loop stays cheap.
+#[inline(always)]
+fn open_table(inside: &Inside, table: u8) -> bool {
+    inside.had_open(table) || open_table_first(table)
+}
+
+#[cold]
+#[inline(never)]
+fn open_table_first(table: u8) -> bool {
+    if !may_grow() {
+        return false;
+    }
+    mark_table_open(table);
+    true
+}
+
+/// Whether an entry that a table does not have may be made.
+fn may_grow() -> bool {
+    tracer().is_some()
 }
 
 thread_local! {
@@ -743,8 +915,8 @@ thread_local! {
     // What this thread has already handed to the tracer. A test runs on a thread of
     // its own, so a probe in a loop takes the tracer's lock once and then only when it
     // sees something new.
-    static SEEN_BITS: RefCell<Vec<u16>> = const { RefCell::new(Vec::new()) };
-    static SEEN_CMP: RefCell<Vec<Option<Summary>>> = const { RefCell::new(Vec::new()) };
+    static SEEN_BITS: RefCell<Pages<u16>> = const { RefCell::new(Pages::new()) };
+    static SEEN_CMP: RefCell<Pages<Option<Summary>>> = const { RefCell::new(Pages::new()) };
     static SEEN_CAST: RefCell<HashSet<(u32, u32, Option<(i128, i128)>)>> = RefCell::new(HashSet::new());
 }
 
@@ -773,8 +945,14 @@ pub fn record_cast(site: u32, slot: u32, bounds: Option<(i128, i128)>) {
 fn record_cast_busy(site: u32, slot: u32, bounds: Option<(i128, i128)>) {
     let _inside = Inside::enter();
     let key = (site, slot, bounds);
+    if !open_table(&_inside, TABLE_CAST) {
+        return;
+    }
     let fresh = SEEN_CAST
-        .try_with(|seen| seen.borrow_mut().insert(key))
+        .try_with(|seen| {
+            let mut seen = seen.borrow_mut();
+            !seen.contains(&key) && may_grow() && seen.insert(key)
+        })
         .unwrap_or(true);
     if !fresh {
         return;
@@ -809,6 +987,10 @@ pub fn bits_known(kind: u8, site: u32, bits: u8) -> bool {
 fn bits_known_u16(kind: u8, site: u32, bits: u16) -> bool {
     // The first look at the table of a thread may allocate (its end is registered).
     let _inside = Inside::enter();
+    if !_inside.had_open(TABLE_BITS) && tracer().is_none() {
+        return false;
+    }
+    mark_table_open(TABLE_BITS);
     let slot = bits_slot(kind, site);
     SEEN_BITS
         .try_with(|seen| {
@@ -826,14 +1008,13 @@ pub fn bits_are_news(kind: u8, site: u32, bits: u8) -> bool {
 
 fn bits_are_news_u16(kind: u8, site: u32, bits: u16) -> bool {
     let slot = bits_slot(kind, site);
+    mark_table_open(TABLE_BITS);
     SEEN_BITS
         .try_with(|seen| {
             let mut seen = seen.borrow_mut();
-            if seen.len() <= slot {
-                seen.resize(slot + 1, 0);
-            }
-            let had = seen[slot];
-            seen[slot] |= bits;
+            let entry = seen.entry(slot, 0);
+            let had = *entry;
+            *entry |= bits;
             had | bits != had
         })
         .unwrap_or(true)
@@ -947,7 +1128,21 @@ fn record_bits(kind: u8, site: u32, bits: u8) {
 /// Records up to 16 observation bits of a site (e.g. `S` literal-set sites).
 fn record_bits_u16(kind: u8, site: u32, bits: u16) {
     let _inside = Inside::enter();
-    if state().tracer.is_none() || !bits_are_news_u16(kind, site, bits) || tracer().is_none() {
+    if state().tracer.is_none() || !open_table(&_inside, TABLE_BITS) {
+        return;
+    }
+    let slot = bits_slot(kind, site);
+    // In a child made by `fork` the table does not grow.
+    let news = SEEN_BITS
+        .try_with(|seen| {
+            let mut seen = seen.borrow_mut();
+            let entry = seen.entry_if(slot, 0, may_grow)?;
+            let had = *entry;
+            *entry |= bits;
+            Some(had | bits != had)
+        })
+        .unwrap_or(Some(true));
+    if news != Some(true) || tracer().is_none() {
         return;
     }
     // A thread that records has a keeper, so that its end writes every backlog.
@@ -967,16 +1162,23 @@ fn record_bits_u16(kind: u8, site: u32, bits: u16) {
 
 fn record_cmp(site: u32, rel: u8, d: Diff, av: Val, bv: Val) {
     let _inside = Inside::enter();
-    // The summary this thread has built so far says whether the observation is news.
+    if !open_table(&_inside, TABLE_CMP) {
+        return;
+    }
+    // The summary this thread has built so far says whether the observation is news. In a
+    // child made by `fork` the table does not grow.
     let seen = SEEN_CMP.try_with(|seen| {
         let mut seen = seen.borrow_mut();
-        let slot = site as usize;
-        if seen.len() <= slot {
-            seen.resize(slot + 1, None);
-        }
-        let summary = seen[slot].get_or_insert_with(Summary::default);
-        (summary.news(rel, d), *summary)
+        let summary = seen
+            .entry_if(site as usize, None, may_grow)?
+            .get_or_insert_with(Summary::default);
+        Some((summary.news(rel, d), *summary))
     });
+    let seen = match seen {
+        Ok(None) => return,
+        Ok(Some(seen)) => Ok(seen),
+        Err(err) => Err(err),
+    };
     let summary = match seen {
         Ok((News::Nothing, _)) => return,
         // Before any lock, that of this thread's backlog included.

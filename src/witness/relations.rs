@@ -144,7 +144,7 @@ pub(super) fn discover(source: &str, file: &syn::File, out: &mut Vec<Candidate>)
 }
 
 fn is_direct_function(function: &ItemFn) -> bool {
-    super::common::is_plain_fn(function, false)
+    super::common::is_plain_fn(function, super::common::Allow::NOTHING)
 }
 
 fn type_name(ty: &Type) -> Option<&Ident> {
@@ -238,22 +238,7 @@ fn place<'a>(expression: &'a Expr, params: &[Parameter<'_>]) -> Option<(Value, &
 }
 
 fn integer_literal(expression: &Expr) -> Option<i128> {
-    let (expression, negative) = match unparen(expression) {
-        Expr::Unary(unary) if matches!(unary.op, syn::UnOp::Neg(_)) => (unparen(&unary.expr), true),
-        expression => (expression, false),
-    };
-    let Expr::Lit(literal) = expression else {
-        return None;
-    };
-    let syn::Lit::Int(integer) = &literal.lit else {
-        return None;
-    };
-    let value = integer.base10_parse::<u128>().ok()?;
-    if negative && value == 1_u128 << 127 {
-        return Some(i128::MIN);
-    }
-    let value = i128::try_from(value).ok()?;
-    Some(if negative { -value } else { value })
+    super::common::signed_literal(expression)
 }
 
 fn operand(expression: &Expr, params: &[Parameter<'_>]) -> Option<Operand> {

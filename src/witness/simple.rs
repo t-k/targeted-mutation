@@ -2,7 +2,6 @@
 
 use std::collections::BTreeMap;
 
-use syn::parse::Parser;
 use syn::spanned::Spanned;
 use syn::visit::Visit;
 use syn::{BinOp, Expr, FnArg, Item, ItemFn, Pat, ReturnType, Stmt, Type};
@@ -42,7 +41,7 @@ pub(super) fn discover(
 }
 
 pub(super) fn supports(function: &ItemFn) -> bool {
-    is_plain_fn(function, true)
+    is_plain_fn(function, super::common::Allow::CONST)
 }
 
 fn parameter(item: &FnArg) -> Option<(&syn::Ident, &Type)> {
@@ -64,13 +63,7 @@ fn tail(function: &ItemFn) -> Option<&Expr> {
 }
 
 fn integer_literal(expr: &Expr) -> Option<&syn::LitInt> {
-    let Expr::Lit(lit) = unparen(expr) else {
-        return None;
-    };
-    let syn::Lit::Int(value) = &lit.lit else {
-        return None;
-    };
-    Some(value)
+    super::common::int_literal(expr)
 }
 
 fn decimal_value(expr: &Expr) -> Option<String> {
@@ -394,9 +387,8 @@ impl<'ast> Visit<'ast> for RangeFixtures<'_> {
     }
 
     fn visit_macro(&mut self, mac: &'ast syn::Macro) {
-        if mac.path.is_ident("assert_eq")
-            && let Ok(args) = syn::punctuated::Punctuated::<Expr, syn::Token![,]>::parse_terminated
-                .parse2(mac.tokens.clone())
+        if super::common::is_equality_assertion(mac)
+            && let Some(args) = super::common::parse_macro_exprs(mac)
             && let Some((left, right)) = args.first().zip(args.iter().nth(1))
         {
             self.seed(left, right);

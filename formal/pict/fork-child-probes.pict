@@ -1,0 +1,4 @@
+Table: Compare, Bits, Cast
+UsedBeforeFork: Yes, No
+NewSite: Yes, No
+IF [UsedBeforeFork] = "No" THEN [NewSite] = "Yes";
