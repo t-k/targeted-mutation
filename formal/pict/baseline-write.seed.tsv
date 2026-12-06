@@ -1,0 +1,8 @@
+Scope	Entry	Selection	Members	Detected
+Full	UnscopedV2	Package	Many	No
+Full	UnscopedV3Reason	Package	Many	Yes
+Full	UnscopedV3Reason	Workspace	Many	No
+Full	UnscopedV2	Package	Sole	No
+Full	OtherScoped	Package	Many	No
+Full	OwnScoped	Package	Sole	Yes
+PartialLines	UnscopedV3Reason	Package	Sole	Yes
