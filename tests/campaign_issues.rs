@@ -2640,3 +2640,59 @@ fn a_failed_build_putting_the_tests_back_still_gives_a_partial_report() {
     assert_ne!(report["interrupted"], true, "{report:#}\n{stderr}");
     assert_eq!(run.status.code(), Some(3), "{report:#}\n{stderr}");
 }
+
+/// With `--rebuild`, a site of which one probe could not be evaluated is evaluated from
+/// the source, all of it: the probes of that site that did run are not counted as well,
+/// and the same survivor is not reported twice (as a gap and as a survivor).
+#[test]
+fn a_site_evaluated_again_from_the_source_is_counted_once() {
+    let path = package("rebuild-partly-unable");
+    // The tests of `limit` leave its boundary open; a negated comparison cannot be
+    // evaluated as a probe (the run says so through `TMT_UNABLE`).
+    write(
+        &path,
+        "src/lib.rs",
+        "pub fn limit(n: u32) -> bool {\n    n > 3\n}\n\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn far_from_the_edge() {\n        if std::env::var(\"TMT_MUTANT\").is_ok_and(|mutant| mutant.ends_with(\":neg\")) {\n            if let Some(mark) = std::env::var_os(\"TMT_UNABLE\") {\n                let _ = std::fs::remove_file(mark);\n            }\n        }\n        assert!(super::limit(10));\n        assert!(!super::limit(0));\n    }\n}\n",
+    );
+    let run = command(&path, &["--rebuild", "-j", "1", "--json"])
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&run.stderr);
+    let report: Value =
+        serde_json::from_slice(&run.stdout).unwrap_or_else(|err| panic!("{err}\n{stderr}"));
+    let count = |name: &str| report[name].as_u64().unwrap_or(0);
+    // What the progress said: probes run, probes not evaluated, source mutants built.
+    let said = |before: &str, after: &str| -> u64 {
+        let line = stderr
+            .lines()
+            .find(|line| line.starts_with(before) && line.contains(after))
+            .unwrap_or_else(|| panic!("no `{before}`\n{stderr}"));
+        let end = line.find(after).unwrap();
+        let number = line[..end].rsplit([' ', '(']).next().unwrap();
+        number.parse().unwrap_or_else(|_| panic!("{line}"))
+    };
+    let probes = said("tmt: evaluating ", " mutant(s)");
+    let unable = said("tmt: mutants: ", " unevaluated");
+    let built = said("tmt: evaluating ", " source mutant(s)");
+    assert!(unable >= 1 && built >= 1, "{stderr}");
+    let counted = count("mutants_run") + count("mutants_not_evaluated") + count("unviable_mutants");
+    // Counted once: the site's probes that ran are taken back, not added to its source
+    // mutants (which would make `probes - unable + built`).
+    assert!(
+        counted >= built && counted < probes - unable + built,
+        "{counted} of {probes} probes ({unable} unable) and {built} built\n{report:#}\n{stderr}"
+    );
+    assert_eq!(
+        count("mutants_run"),
+        count("mutants_killed") + count("mutants_survived"),
+        "{report:#}"
+    );
+    // The boundary survives once, from the source; no gap of the probes beside it.
+    let findings = report["findings"].as_array().unwrap();
+    let kinds: Vec<&str> = findings
+        .iter()
+        .map(|finding| finding["kind"].as_str().unwrap_or_default())
+        .collect();
+    assert_eq!(kinds, ["survivor"], "{report:#}");
+    assert_eq!(count("mutants_survived"), 1, "{report:#}");
+}

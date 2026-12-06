@@ -4260,6 +4260,29 @@ fn run_package_inner(
         }
     }
 
+    // With `--rebuild`, a site of which a probe could not be evaluated is evaluated from
+    // the source, all of its mutants (7b): its probes that did run are no longer the
+    // site's verdict, and are taken as not evaluated, so that the site is neither counted
+    // nor reported twice. Without a source evaluation to come (no `--rebuild`, or an
+    // interrupted run), they stay.
+    let unable_sites: BTreeSet<_> = jobs
+        .iter()
+        .enumerate()
+        .zip(&results)
+        .filter(|((j, job), result)| {
+            !beyond.contains(&job.site)
+                && !skipped_beyond_jobs.contains(j)
+                && (result.unable || result.unconfirmed_timeout)
+        })
+        .map(|((_, job), _)| job.site)
+        .collect();
+    if options.rebuild && !report.interrupted {
+        for (job, result) in jobs.iter().zip(results.iter_mut()) {
+            if unable_sites.contains(&job.site) {
+                *result = JobResult::not_evaluated();
+            }
+        }
+    }
     let scoped_pre_job_not_evaluated = not_evaluated
         .iter()
         .filter(|id| !beyond.contains(id))
