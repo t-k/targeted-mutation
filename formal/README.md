@@ -70,7 +70,7 @@ Combinatorial covering arrays generated from PICT models (with mandatory seed ro
 pict formal/pict/planner.pict /o:3 /e:formal/pict/planner.seed.tsv > tests/data/planner.pict.tsv
 ```
 
-Each table under `tests/data` is exactly what its model generates at the order given above, with the seed rows passed by `/e:`. A few later models are kept beside their tables as `tests/data/<name>.pict` with `<name>.seed.tsv` (pairwise). `tests/data/probe-lowering.pict.tsv` and `tests/data/probe-v14.pict.tsv` are maintained by hand: their models were not kept.
+Each table under `tests/data` was generated from its model at the order given above, with the seed rows passed by `/e:`. Which rows PICT picks differs between its builds (macOS and Linux), so `formal/check.sh` does not compare a table with a fresh one: it generates with the table itself as the seed and expects the table's rows back, no more (the table covers the model) and no fewer (no row is one a constraint excludes), and it looks for every seed row in the table. A few later models are kept beside their tables as `tests/data/<name>.pict` with `<name>.seed.tsv` (pairwise). `tests/data/probe-lowering.pict.tsv` and `tests/data/probe-v14.pict.tsv` are maintained by hand: their models were not kept.
 
 ## TLA+ models (`formal/tla/`)
 

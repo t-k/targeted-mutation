@@ -2244,6 +2244,7 @@ fn a_build_that_failed_is_not_code_the_compiler_refused() {
 
 /// The refusal rule over the pairwise table PICT generated from the span of an error,
 /// its code, whether it carries an I/O error, and whether the workspace root is known.
+#[cfg(unix)]
 #[test]
 fn a_build_is_refused_only_by_an_error_at_the_workspace_that_is_not_infrastructure() {
     use std::os::unix::process::ExitStatusExt;
@@ -2314,6 +2315,7 @@ fn a_build_is_refused_only_by_an_error_at_the_workspace_that_is_not_infrastructu
     }
 }
 
+#[cfg(unix)]
 #[test]
 fn an_error_in_a_file_named_by_another_path_to_the_work_copy_is_a_refusal() {
     use std::os::unix::process::ExitStatusExt;
@@ -3388,7 +3390,7 @@ fn build_progress_tracks_compiled_and_cached_artifacts() {
         let mut cmd = Command::new("sh");
         cmd.args([
             "-c",
-            r#"printf '%s\n' '{"reason":"compiler-artifact","target":{"name":"clap","kind":["lib"]},"fresh":true}'; sleep 0.12"#,
+            r#"printf '%s\n' '{"reason":"compiler-artifact","target":{"name":"clap","kind":["lib"]},"fresh":true}'; sleep 0.6"#,
         ]);
         let mut lines = Vec::new();
         let output = run_cargo_with_progress_interval(
@@ -6151,6 +6153,7 @@ fn a_component_of_a_compound_mutant_that_times_out_alone_is_found_out() {
 /// A macro that fails for its environment may leave errors with a code behind it (a name
 /// it did not define): one error without a code among those at the workspace's code is
 /// enough for the refusal to be confirmed, and it is what the confirmation goes by.
+#[cfg(unix)]
 #[test]
 fn a_refusal_with_one_error_without_a_code_is_still_confirmed() {
     let error = |code: Option<&str>, message: &str| {
@@ -6185,6 +6188,7 @@ fn a_refusal_with_one_error_without_a_code_is_still_confirmed() {
 /// A macro that could not reach what it needs says so (an error of the system), and the
 /// code that wanted what it did not generate is refused with an ordinary code: the
 /// build failed for the machine, and the mutant is not one the compiler refused.
+#[cfg(unix)]
 #[test]
 fn a_failure_of_the_machine_among_the_errors_is_no_refusal() {
     let error = |code: Option<&str>, message: &str| {

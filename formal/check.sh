@@ -48,25 +48,28 @@ for lean in formal/lean/*.lean; do
   else echo "Lean $lean: FAILED" >&2; failed=1; fi
 done
 
-# PICT: a table under tests/data is exactly what its model generates, seed rows included.
+# PICT: a table under tests/data covers its model. Which rows PICT picks differs between
+# builds of the same version (macOS and Linux), so the table is not compared with a fresh
+# one: the model is generated with the table as its seed, and PICT must give back the
+# table's rows and no other (it drops a row that a constraint excludes, and adds rows for
+# combinations the table leaves out).
 # The order of a model under formal/pict is the one formal/README.md lists; the models
 # kept beside their tables under tests/data are pairwise.
 check_table() { # model seed order table
-  local out seed=()
+  local out
   out="$tmp/$(basename "$4").new"
-  [ -f "$2" ] && seed=("/e:$2")
   # A model that pict cannot generate from is named with pict's own message, and the other
   # models are still checked.
-  if ! pict "$1" "/o:$3" ${seed[@]+"${seed[@]}"} > "$out" 2> "$out.err"; then
+  if ! pict "$1" "/o:$3" "/e:$4" > "$out" 2> "$out.err"; then
     failed=1
     echo "PICT $(basename "$1"): FAILED (pict exited with an error)" >&2
     cat "$out.err" >&2 || true
     return 0
   fi
-  if cmp -s "$out" "$4"; then
+  if [ "$(tr -d '\r' < "$out" | LC_ALL=C sort)" = "$(tr -d '\r' < "$4" | LC_ALL=C sort)" ]; then
     echo "PICT $(basename "$1"): ok (order $3, $(($(wc -l < "$4") - 1)) rows)"
   else
-    echo "PICT $(basename "$1"): $4 is not what the model generates" >&2; failed=1
+    echo "PICT $(basename "$1"): $4 does not cover the model, or has a row the model excludes" >&2; failed=1
   fi
   # PICT leaves out a seed row that a constraint excludes, without a word: every
   # mandatory combination must be in the table.

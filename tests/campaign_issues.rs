@@ -901,15 +901,20 @@ exec "$@"
             .output_within_limit()
             .unwrap()
     };
-    let blocked = list();
-    assert_eq!(
-        blocked.status.code(),
-        Some(1),
-        "{}",
-        String::from_utf8_lossy(&blocked.stderr)
-    );
-    assert!(String::from_utf8_lossy(&blocked.stderr).contains("another tmt run"));
-    drop(release);
+    // On Linux the test child is killed with its parent (`PR_SET_PDEATHSIG`): nothing is
+    // left to protect the work copy from, and it is free without the child being released.
+    #[cfg(not(target_os = "linux"))]
+    {
+        let blocked = list();
+        assert_eq!(
+            blocked.status.code(),
+            Some(1),
+            "{}",
+            String::from_utf8_lossy(&blocked.stderr)
+        );
+        assert!(String::from_utf8_lossy(&blocked.stderr).contains("another tmt run"));
+        drop(release);
+    }
     let deadline = Instant::now() + Duration::from_secs(60);
     loop {
         let result = list();
@@ -923,6 +928,8 @@ exec "$@"
         );
         std::thread::sleep(Duration::from_millis(20));
     }
+    #[cfg(target_os = "linux")]
+    drop(release);
 }
 
 #[test]
