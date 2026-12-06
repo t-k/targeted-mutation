@@ -7,6 +7,38 @@ use crate::plan::CmpOp;
 use super::discover::written_bool;
 use super::model::{ArmGuard, Site, SiteKind};
 
+/// Whether the operand written to the left of an operator ends in a cast (`i as usize`,
+/// `a + i as usize`). After a cast the parser reads a `<` or `<<` as the start of the
+/// type's generic arguments, so an operator put there that starts with `<` needs the
+/// operand in parentheses.
+fn ends_in_cast(left: &str) -> bool {
+    fn ends(expr: &syn::Expr) -> bool {
+        match expr {
+            syn::Expr::Cast(_) => true,
+            syn::Expr::Binary(e) => ends(&e.right),
+            syn::Expr::Unary(e) => ends(&e.expr),
+            syn::Expr::Reference(e) => ends(&e.expr),
+            syn::Expr::Range(e) => e.end.as_deref().is_some_and(ends),
+            _ => false,
+        }
+    }
+    syn::parse_str::<syn::Expr>(left).is_ok_and(|expr| ends(&expr))
+}
+
+/// Whether `to` put right after `left` would be read as something else than an operator.
+fn needs_parenthesised_left(left: &str, to: &str) -> bool {
+    to.starts_with('<') && ends_in_cast(left)
+}
+
+/// The left operand as it is to be written before `to`.
+fn left_of(left: &str, to: &str) -> String {
+    if needs_parenthesised_left(left, to) {
+        format!("({left})")
+    } else {
+        left.to_string()
+    }
+}
+
 /// A mutant as a change of the source text: `replacement` in place of `start..end`.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct SourceMutant {
@@ -33,10 +65,19 @@ pub(crate) fn source_boundary_mutant(site: &Site) -> Option<SourceMutant> {
         CmpOp::Ge => ">",
         _ => return None,
     };
+    let left = gap
+        .0
+        .checked_sub(site.start)
+        .and_then(|len| site.text.get(..len))
+        .filter(|left| needs_parenthesised_left(left, replacement));
+    let (start, replacement_text) = match left {
+        Some(left) => (site.start, format!("({left}) {replacement} ")),
+        None => (gap.0, format!(" {replacement} ")),
+    };
     Some(SourceMutant {
-        start: gap.0,
+        start,
         end: gap.1,
-        replacement: format!(" {replacement} "),
+        replacement: replacement_text,
         what: op.symbol().to_string(),
         into: replacement.to_string(),
     })
@@ -87,7 +128,7 @@ pub fn source_mutants(site: &Site) -> Vec<SourceMutant> {
             (std::cmp::Ordering::Less, Some((left, right, lines))) => change(
                 site.start,
                 site.end,
-                format!("({left} {to} {lines}{right})"),
+                format!("({} {to} {lines}{right})", left_of(left, &to)),
                 &from,
                 &to,
             ),
@@ -98,6 +139,12 @@ pub fn source_mutants(site: &Site) -> Vec<SourceMutant> {
                 &from,
                 &to,
             ),
+            // After a cast a `<` would open generic arguments: the left operand, as it is
+            // written, goes in parentheses.
+            (_, Some((left, _, _))) if needs_parenthesised_left(left, &to) => {
+                let written = &site.text[..gap.0 - site.start];
+                change(site.start, gap.1, format!("({written}) {to} "), &from, &to)
+            }
             _ => change(gap.0, gap.1, format!(" {to} "), &from, &to),
         }
     };
@@ -475,10 +522,22 @@ pub(crate) fn literal_operator_mutants(source: &str, site: &Site, mutants: &mut 
     };
     if let Ok(operator) = syn::parse_str::<syn::BinOp>(&source[gap.0..gap.1]) {
         let span = operator.span().byte_range();
+        let left = source.get(site.start..gap.0).unwrap_or_default();
         for mutant in mutants {
-            mutant.start = gap.0 + span.start;
             mutant.end = gap.0 + span.end;
-            mutant.replacement.clone_from(&mutant.into);
+            if needs_parenthesised_left(left, &mutant.into) {
+                // After a cast a `<` would open generic arguments: the left operand,
+                // as it is written, goes in parentheses.
+                mutant.start = site.start;
+                mutant.replacement = format!(
+                    "({left}){}{}",
+                    &source[gap.0..gap.0 + span.start],
+                    mutant.into
+                );
+            } else {
+                mutant.start = gap.0 + span.start;
+                mutant.replacement.clone_from(&mutant.into);
+            }
         }
     }
 }

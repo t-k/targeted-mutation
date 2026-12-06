@@ -4847,3 +4847,53 @@ fn assignments_that_initialise_a_deferred_let_are_not_deleted() {
         "{deleted:#?}"
     );
 }
+
+#[test]
+fn code_that_runs_when_called_is_probed_even_inside_a_constant() {
+    let src = r#"
+        pub static RE: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| limit() > 3);
+        pub const CHECK: fn(u32) -> bool = |n| n > 4;
+        pub const LATER: () = { let _ = async { tick() > 5 }; };
+        pub const fn checker() -> fn(u32) -> bool { |n| n > 6 }
+        const _: () = { impl Gauge { pub fn full(&self, level: u32) -> bool { level > 7 } } };
+        pub const fn twice(n: u32) -> u32 { fn helper(m: u32) -> bool { m > 8 } n * 2 }
+        pub const SIZE: usize = 1 + 9;
+        pub const fn plain(n: u32) -> bool { n > 10 }
+        unsafe impl std::alloc::GlobalAlloc for Counting {
+            unsafe fn alloc(&self, layout: std::alloc::Layout) -> *mut u8 {
+                let big = |size: usize| size > 11;
+                fn huge(size: usize) -> bool { size > 12 }
+                let _ = (big(layout.size()), huge(layout.size()));
+                unsafe { std::alloc::System.alloc(layout) }
+            }
+            unsafe fn dealloc(&self, ptr: *mut u8, layout: std::alloc::Layout) {
+                unsafe { std::alloc::System.dealloc(ptr, layout) }
+            }
+        }
+    "#;
+    let found = discover(src, 0).unwrap();
+    let probed: Vec<&str> = found.sites.iter().map(|site| site.text.as_str()).collect();
+    let built: Vec<&str> = found
+        .rebuild_sites
+        .iter()
+        .map(|site| site.text.as_str())
+        .collect();
+    for text in [
+        "limit() > 3",
+        "n > 4",
+        "tick() > 5",
+        "n > 6",
+        "level > 7",
+        "m > 8",
+    ] {
+        assert!(
+            probed.contains(&text),
+            "`{text}` runs when called: {probed:?}"
+        );
+    }
+    // What the compiler computes, and everything an allocator runs, is built.
+    for text in ["1 + 9", "n * 2", "n > 10", "size > 11", "size > 12"] {
+        assert!(built.contains(&text), "`{text}` is built: {built:?}");
+        assert!(!probed.contains(&text), "`{text}` is built: {probed:?}");
+    }
+}
