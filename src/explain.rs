@@ -514,17 +514,50 @@ pub fn render_explanation_text(finding: &ExplainedFinding) -> String {
             .get("assertion")
             .and_then(Value::as_str)
             .unwrap_or("");
+        // The test the call was found in: the values are those the call gives there,
+        // after what that test does before it, so the assertion belongs in that test.
+        let in_test = witness
+            .get("in_test")
+            .and_then(Value::as_str)
+            .filter(|test| !test.is_empty());
+        let place = witness
+            .get("in_test_line")
+            .and_then(Value::as_u64)
+            .zip(witness.get("in_test_column").and_then(Value::as_u64))
+            .map(|(line, column)| format!("line {line}, column {column}"));
+        let in_test_words = in_test.map(|test| {
+            let test = report::code_span(&report::sanitize_inline(test));
+            let at = place
+                .as_ref()
+                .map(|place| format!(" at {place}"))
+                .unwrap_or_default();
+            format!(" in test {test}{at}")
+        });
         out.push_str(&format!(
-            "  witness: {} (original: {}, mutant: {})\n",
+            "  witness: {}{} (original: {}, mutant: {})\n",
             report::code_span(&report::sanitize_inline(call)),
+            in_test_words.unwrap_or_default(),
             report::sanitize_inline(orig),
             report::sanitize_inline(mutant)
         ));
         if !assertion.is_empty() {
-            out.push_str(&format!(
-                "  assert:  {}\n",
-                report::sanitize_inline(assertion)
-            ));
+            match in_test {
+                Some(test) => {
+                    let of = place.as_ref().map_or_else(
+                        || "that call".to_string(),
+                        |place| format!("the call at {place}"),
+                    );
+                    out.push_str(&format!(
+                        "  assert:  in {}, compare the result of {of} with this value: {}\n",
+                        report::code_span(&report::sanitize_inline(test)),
+                        report::sanitize_inline(assertion)
+                    ));
+                }
+                None => out.push_str(&format!(
+                    "  assert:  {}\n",
+                    report::sanitize_inline(assertion)
+                )),
+            }
         }
     }
     if let Some(eq) = finding
@@ -784,6 +817,63 @@ mod tests {
         assert!(
             message.contains("no finding matching ``no`such``"),
             "{message}"
+        );
+    }
+
+    #[test]
+    fn a_witness_found_in_a_test_is_explained_in_that_test() {
+        let finding = |witness: Value| ExplainedFinding {
+            package: Arc::from("p"),
+            raw: serde_json::json!({
+                "kind": "assertion_gap",
+                "file": "src/lib.rs",
+                "line": 3,
+                "column": 5,
+                "code": "self.n + 1",
+                "id": "assertion_gap|src/lib.rs|next|self.n + 1|0",
+                "witness": witness,
+            }),
+        };
+        let text = render_explanation_text(&finding(serde_json::json!({
+            "call": "c.next()",
+            "original": "2",
+            "mutant": "0",
+            "assertion": "assert_eq!(c.next(), 2)",
+            "in_test": "tests::counts",
+            "in_test_line": 40,
+            "in_test_column": 17,
+        })));
+        assert!(
+            text.contains(
+                "  witness: `c.next()` in test `tests::counts` at line 40, column 17 (original: 2, mutant: 0)\n"
+            ),
+            "{text}"
+        );
+        assert!(
+            text.contains(
+                "  assert:  in `tests::counts`, compare the result of the call at line 40, column 17 with this value: assert_eq!(c.next(), 2)\n"
+            ),
+            "{text}"
+        );
+        // Without the place in the test, the call is still that test's.
+        let text = render_explanation_text(&finding(serde_json::json!({
+            "call": "c.next()",
+            "original": "2",
+            "mutant": "0",
+            "assertion": "assert_eq!(c.next(), 2)",
+            "in_test": "tests::counts",
+        })));
+        assert!(
+            text.contains(
+                "  witness: `c.next()` in test `tests::counts` (original: 2, mutant: 0)\n"
+            ),
+            "{text}"
+        );
+        assert!(
+            text.contains(
+                "  assert:  in `tests::counts`, compare the result of that call with this value: assert_eq!(c.next(), 2)\n"
+            ),
+            "{text}"
         );
     }
 
