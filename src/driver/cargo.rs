@@ -602,9 +602,10 @@ fn refuses(error: &CompileError, root: Option<&Path>) -> bool {
 /// and what it says.
 pub(super) type RefusalKey = (String, String);
 
-/// What a refusal rests on when none of the errors at the workspace's code has a rustc
-/// error code; `None` for a build that was not refused or that one of them has a code
-/// for.
+/// The errors without a rustc error code that a refusal rests on; `None` for a build that
+/// was not refused, or whose errors at the workspace's code all have a code. One error
+/// without a code is enough to ask: a macro that fails for its environment may leave
+/// errors with a code behind it (a derive that gave no `impl`, a name it did not define).
 ///
 /// rustc gives a code to nearly every judgement of the code; a proc macro cannot give
 /// one (it reports through `compile_error!`), and neither can a `macro_rules!` macro. A
@@ -627,12 +628,13 @@ pub(super) fn uncoded_refusal(
         .iter()
         .filter(|error| refuses(error, root))
         .collect();
-    if refusing.is_empty() || refusing.iter().any(|error| error.code.is_some()) {
+    if refusing.iter().all(|error| error.code.is_some()) {
         return None;
     }
     Some(
         refusing
             .iter()
+            .filter(|error| error.code.is_none())
             .filter_map(|error| {
                 let span = error
                     .primary

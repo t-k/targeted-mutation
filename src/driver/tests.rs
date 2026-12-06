@@ -6148,6 +6148,40 @@ fn a_component_of_a_compound_mutant_that_times_out_alone_is_found_out() {
 /// through `compile_error!`, a failure of a database it reaches included) is taken only
 /// when the code without the change builds and the change is refused the same way once
 /// more. Over the pairwise table PICT generated (formal/pict/refusal_confirm.pict).
+/// A macro that fails for its environment may leave errors with a code behind it (a name
+/// it did not define): one error without a code among those at the workspace's code is
+/// enough for the refusal to be confirmed, and it is what the confirmation goes by.
+#[test]
+fn a_refusal_with_one_error_without_a_code_is_still_confirmed() {
+    let error = |code: Option<&str>, message: &str| {
+        serde_json::json!({
+            "reason": "compiler-message",
+            "message": {
+                "level": "error",
+                "code": code.map(|code| serde_json::json!({"code": code, "explanation": null})),
+                "message": message,
+                "rendered": format!("error: {message}"),
+                "spans": [{"file_name": "src/lib.rs", "byte_start": 4, "line_start": 1, "is_primary": true, "expansion": null}],
+                "children": [],
+            }
+        })
+        .to_string()
+    };
+    let outage = error(None, "error communicating with database");
+    let follows = error(Some("E0425"), "cannot find value `row` in this scope");
+    let key = |message: &str| ("src/lib.rs".to_string(), message.to_string());
+    assert_eq!(
+        uncoded_refusal(&build_output(101, format!("{outage}\n{follows}")), None),
+        Some(BTreeSet::from([key("error communicating with database")]))
+    );
+    assert_eq!(
+        uncoded_refusal(&build_output(101, outage), None),
+        Some(BTreeSet::from([key("error communicating with database")]))
+    );
+    assert_eq!(uncoded_refusal(&build_output(101, follows), None), None);
+    assert_eq!(uncoded_refusal(&build_output(0, String::new()), None), None);
+}
+
 #[cfg(unix)]
 #[test]
 fn a_refusal_without_a_code_counts_only_when_the_code_without_the_change_builds() {
