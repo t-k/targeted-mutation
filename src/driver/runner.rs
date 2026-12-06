@@ -602,7 +602,9 @@ impl PipeReader {
     }
 }
 
-/// What makes cargo build the tests (and what they depend on) at an optimisation level.
+/// The names of the tests a libtest binary has (`--list --format terse`), the ignored
+/// ones with `ignored`. With `strict`, a listing that fails is an error; otherwise it is
+/// no tests.
 pub(super) fn list_tests(
     exe: &Path,
     cwd: &Path,
@@ -681,6 +683,7 @@ pub(super) fn list_nextest_tests(
         .collect())
 }
 
+/// What makes cargo build the tests (and what they depend on) at an optimisation level.
 /// Overflow checks and debug assertions stay as the profile has them.
 pub(super) fn profile_env(opt_level: Option<u8>) -> Vec<(&'static str, String)> {
     opt_level.map_or(vec![], |level| {
