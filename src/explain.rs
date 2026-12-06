@@ -578,8 +578,28 @@ pub fn render_explanation_text(finding: &ExplainedFinding) -> String {
     report::sanitize_terminal(&out)
 }
 
+/// Renders the findings `explain` found as one JSON document:
+/// `{"schema_version": 1, "findings": [...]}`, each finding as
+/// [`render_explanation_json`] gives it. The shape does not depend on how many there are.
+pub fn render_explanations_json(found: &[&ExplainedFinding]) -> String {
+    let findings: Vec<Value> = found
+        .iter()
+        .map(|finding| explanation_value(finding))
+        .collect();
+    serde_json::to_string_pretty(&serde_json::json!({
+        "schema_version": report::SCHEMA_VERSION,
+        "findings": findings,
+    }))
+    .expect("finding explanations serialise")
+}
+
 /// Renders a single finding explanation as JSON (augmented with `package` and `ignore_comment`).
 pub fn render_explanation_json(finding: &ExplainedFinding) -> String {
+    serde_json::to_string_pretty(&explanation_value(finding))
+        .expect("finding explanation serialises")
+}
+
+fn explanation_value(finding: &ExplainedFinding) -> Value {
     let mut obj = finding.raw.clone();
     if let Some(map) = obj.as_object_mut() {
         if !finding.package.is_empty() {
@@ -593,7 +613,7 @@ pub fn render_explanation_json(finding: &ExplainedFinding) -> String {
             Value::String(finding.ignore_comment()),
         );
     }
-    serde_json::to_string_pretty(&obj).expect("finding explanation serialises")
+    obj
 }
 
 /// Generates syntactically valid Rust `#[test] #[ignore]` stubs for all findings across `reports`.
@@ -875,6 +895,34 @@ mod tests {
             ),
             "{text}"
         );
+    }
+
+    #[test]
+    fn explanations_as_json_are_one_object_whatever_their_number() {
+        let finding = |column: u64| ExplainedFinding {
+            package: Arc::from("p"),
+            raw: serde_json::json!({
+                "kind": "input_gap",
+                "file": "src/lib.rs",
+                "line": 3,
+                "column": column,
+                "code": "x.clamp(0, 9)",
+                "id": "input_gap|src/lib.rs|f|x.clamp(0, 9)|0",
+                "survivors": ["`x.max(0)`"],
+            }),
+        };
+        let (one, two) = (finding(5), finding(5));
+        for found in [vec![&one], vec![&one, &two]] {
+            let value: Value = serde_json::from_str(&render_explanations_json(&found)).unwrap();
+            assert_eq!(value["schema_version"], report::SCHEMA_VERSION, "{value:#}");
+            let findings = value["findings"].as_array().unwrap();
+            assert_eq!(findings.len(), found.len(), "{value:#}");
+            for item in findings {
+                assert_eq!(item["package"], "p", "{value:#}");
+                assert_eq!(item["survivors"][0], "`x.max(0)`", "{value:#}");
+                assert!(item["ignore_comment"].is_string(), "{value:#}");
+            }
+        }
     }
 
     #[test]
