@@ -2464,3 +2464,109 @@ fn a_mutant_refused_in_a_file_included_by_absolute_path_is_unviable() {
         "{report:#}\n{stderr}"
     );
 }
+
+/// Writes a workspace whose crate calls a proc macro that reports a failure of what it
+/// depends on (a database out of connections, here a file that exists) through
+/// `compile_error!` at its call, as an online `sqlx::query!` does. Returns the file.
+fn with_an_outside_service(path: &Path, lib: &str) -> PathBuf {
+    let down = path.with_extension("service-down");
+    let _ = fs::remove_file(&down);
+    write(
+        path,
+        "Cargo.toml",
+        "[package]\nname = \"campaign-example\"\nversion = \"0.0.0\"\nedition = \"2021\"\n\n[dependencies]\nservice = { path = \"service\" }\n\n[workspace]\nmembers = [\"service\"]\n",
+    );
+    write(
+        path,
+        "service/Cargo.toml",
+        "[package]\nname = \"service\"\nversion = \"0.0.0\"\nedition = \"2021\"\n\n[lib]\nproc-macro = true\n",
+    );
+    write(
+        path,
+        "service/src/lib.rs",
+        &format!(
+            "use proc_macro::TokenStream;\n\n/// The number of the port, or the failure to reach the service, said at the call. A\n/// service that is down for one call only is up again after it (`.once`).\n#[proc_macro]\npub fn port(_: TokenStream) -> TokenStream {{\n    if std::path::Path::new({down:?}).exists() {{\n        if std::path::Path::new(&format!(\"{{}}.once\", {down:?})).exists() {{\n            let _ = std::fs::remove_file({down:?});\n        }}\n        return \"compile_error!(\\\"error communicating with database: too many clients already\\\")\".parse().unwrap();\n    }}\n    \"5432u16\".parse().unwrap()\n}}\n"
+        ),
+    );
+    write(
+        path,
+        "src/lib.rs",
+        &lib.replace("DOWN", &format!("{down:?}")),
+    );
+    down
+}
+
+/// A proc macro that reports a failure of its service at its call makes a build of a
+/// mutant fail with an error at the workspace's code that has no rustc code. With the
+/// service still down for the code without the change, that is no refusal of the
+/// mutant: the mutants are not evaluated and the run is incomplete (exit 3), never
+/// counted as unviable.
+#[test]
+fn a_proc_macro_that_cannot_reach_its_service_does_not_make_mutants_unviable() {
+    let path = package("refusal-outside-service");
+    // The service goes down once the tests of the code as it is have run.
+    let down = with_an_outside_service(
+        &path,
+        "pub fn port() -> u16 {\n    service::port!()\n}\n\npub fn double(n: u32) -> u32 {\n    n * 2\n}\n\n#[test]\nfn two_doubled_is_four() {\n    assert_eq!(double(2), 4);\n    assert_eq!(port(), 5432);\n    std::fs::write(DOWN, \"\").unwrap();\n}\n",
+    );
+    let run = command(&path, &["--source-only", "--json"])
+        .output()
+        .unwrap();
+    let _ = fs::remove_file(&down);
+    let stderr = String::from_utf8_lossy(&run.stderr);
+    let report: Value =
+        serde_json::from_slice(&run.stdout).unwrap_or_else(|err| panic!("{err}\n{stderr}"));
+    assert_eq!(run.status.code(), Some(3), "{report:#}\n{stderr}");
+    assert_eq!(
+        report["unviable_mutants"].as_u64().unwrap_or(0),
+        0,
+        "{report:#}\n{stderr}"
+    );
+    assert!(
+        report["failed_builds"].as_u64().unwrap_or(0) >= 1
+            && report["mutants_not_evaluated"].as_u64().unwrap_or(0) >= 1,
+        "{report:#}\n{stderr}"
+    );
+    assert!(
+        stderr.contains("too many clients already") && stderr.contains("without the change"),
+        "{stderr}"
+    );
+}
+
+/// A service that a proc macro reaches and that is down for one build only: the build of
+/// the code without the change goes through, and so does the second build of the mutant,
+/// which is then evaluated as any other.
+#[test]
+fn a_mutant_whose_build_met_a_service_down_for_a_moment_is_evaluated() {
+    let path = package("refusal-service-down-once");
+    // Each run of the tests takes the service down for the next build.
+    let down = with_an_outside_service(
+        &path,
+        "pub fn port() -> u16 {\n    service::port!()\n}\n\npub fn double(n: u32) -> u32 {\n    n * 2\n}\n\n#[test]\nfn two_doubled_is_four() {\n    assert_eq!(double(2), 4);\n    assert_eq!(port(), 5432);\n    std::fs::write(DOWN, \"\").unwrap();\n}\n",
+    );
+    let once = PathBuf::from(format!("{}.once", down.display()));
+    fs::write(&once, "").unwrap();
+    let run = command(&path, &["--source-only", "--json"])
+        .output()
+        .unwrap();
+    let _ = fs::remove_file(&down);
+    let _ = fs::remove_file(&once);
+    let stderr = String::from_utf8_lossy(&run.stderr);
+    let report: Value =
+        serde_json::from_slice(&run.stdout).unwrap_or_else(|err| panic!("{err}\n{stderr}"));
+    let count = |name: &str| report[name].as_u64().unwrap_or(0);
+    assert_eq!(
+        (
+            count("unviable_mutants"),
+            count("failed_builds"),
+            count("mutants_not_evaluated")
+        ),
+        (0, 0, 0),
+        "{report:#}\n{stderr}"
+    );
+    assert!(
+        report["mutants_run"].as_u64().unwrap_or(0) >= 1,
+        "{report:#}\n{stderr}"
+    );
+    assert_ne!(run.status.code(), Some(3), "{report:#}\n{stderr}");
+}
