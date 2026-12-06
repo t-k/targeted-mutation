@@ -2434,3 +2434,33 @@ fn a_mutant_refused_in_another_module_is_unviable_not_a_failed_build() {
         "{report:#}\n{stderr}"
     );
 }
+
+/// A mutant that the compiler refuses in a file the crate includes by an absolute path
+/// (`CARGO_MANIFEST_DIR`, which names the work copy) is refused, not a failed build.
+#[test]
+fn a_mutant_refused_in_a_file_included_by_absolute_path_is_unviable() {
+    let path = package("refused-included");
+    write(
+        &path,
+        "src/lib.rs",
+        "include!(concat!(env!(\"CARGO_MANIFEST_DIR\"), \"/src/rules.rs\"));\n\npub fn double(n: usize) -> usize {\n    n * 2\n}\n\n#[test]\nfn the_header_has_eight_bytes() {\n    assert_eq!(HEADER.len(), 8);\n    assert_eq!(double(3), 6);\n}\n",
+    );
+    write(
+        &path,
+        "src/rules.rs",
+        "pub const HEADER: [u8; 8] = [0; 2 * 4];\n",
+    );
+    let run = command(&path, &["--rebuild", "--json"]).output().unwrap();
+    let stderr = String::from_utf8_lossy(&run.stderr);
+    let report: Value =
+        serde_json::from_slice(&run.stdout).unwrap_or_else(|err| panic!("{err}\n{stderr}"));
+    assert_ne!(run.status.code(), Some(3), "{report:#}\n{stderr}");
+    assert!(
+        report["failed_builds"].as_u64().unwrap_or(0) == 0,
+        "{report:#}\n{stderr}"
+    );
+    assert!(
+        report["unviable_mutants"].as_u64().unwrap_or(0) >= 1,
+        "{report:#}\n{stderr}"
+    );
+}
