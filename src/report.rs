@@ -544,6 +544,30 @@ pub enum SkipReason {
     ChangeNotEvaluated,
 }
 
+impl SkipReason {
+    /// Every reason, in declaration order.
+    pub const ALL: [SkipReason; 6] = [
+        SkipReason::ProbeCompileError,
+        SkipReason::ProbeReplacedBySourceRebuild,
+        SkipReason::RequiresSourceRebuild,
+        SkipReason::SourceNotBuilt,
+        SkipReason::UnparseableSource,
+        SkipReason::ChangeNotEvaluated,
+    ];
+
+    /// The reason as JSON spells it (`requires_source_rebuild`), for the other formats.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            SkipReason::ProbeCompileError => "probe_compile_error",
+            SkipReason::ProbeReplacedBySourceRebuild => "probe_replaced_by_source_rebuild",
+            SkipReason::RequiresSourceRebuild => "requires_source_rebuild",
+            SkipReason::SourceNotBuilt => "source_not_built",
+            SkipReason::UnparseableSource => "unparseable_source",
+            SkipReason::ChangeNotEvaluated => "change_not_evaluated",
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct SkippedSite {
     #[serde(flatten)]
@@ -4326,9 +4350,9 @@ fn render_markdown_impl(report: &Report, show_unreached: bool, compact: bool) ->
                     .map(|d| format!(" ({})", md_text(d)))
                     .unwrap_or_default();
                 out.push_str(&format!(
-                    "- {} — `{:?}`{detail}\n",
+                    "- {} — {}{detail}\n",
                     md_code(&loc),
-                    skip.reason
+                    md_code(skip.reason.as_str())
                 ));
             }
             out.push('\n');
@@ -7295,6 +7319,46 @@ fn g(s: &str) -> Option<&str> {
         assert_eq!(
             results[0]["locations"][0]["physicalLocation"]["artifactLocation"]["uri"],
             "src/lib.rs"
+        );
+    }
+
+    #[test]
+    fn skip_reasons_are_spelled_as_in_json_everywhere() {
+        for reason in SkipReason::ALL {
+            // A new reason must be added to `ALL`: this match does not compile without it.
+            match reason {
+                SkipReason::ProbeCompileError
+                | SkipReason::ProbeReplacedBySourceRebuild
+                | SkipReason::RequiresSourceRebuild
+                | SkipReason::SourceNotBuilt
+                | SkipReason::UnparseableSource
+                | SkipReason::ChangeNotEvaluated => {}
+            }
+            assert_eq!(
+                serde_json::to_value(reason).unwrap(),
+                serde_json::json!(reason.as_str())
+            );
+        }
+        let report = Report {
+            mutants: Some(vec![]),
+            skipped: vec![SkippedSite::new(
+                Location {
+                    file: "src/lib.rs".into(),
+                    line: 2,
+                    column: 5,
+                    code: "a < b".into(),
+                    ..Location::default()
+                },
+                (2, 10),
+                SkipReason::RequiresSourceRebuild,
+                None,
+            )],
+            ..Report::default()
+        };
+        let md = render_markdown(&report, false);
+        assert!(
+            md.contains("- `src/lib.rs:2:5` — `requires_source_rebuild`\n"),
+            "{md}"
         );
     }
 
