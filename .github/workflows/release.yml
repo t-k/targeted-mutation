@@ -8,6 +8,12 @@ on:
 permissions:
   contents: read
 
+# Both jobs package the crate with this toolchain: the same cargo writes the same bytes
+# from the same commit, which is what lets the publish job check that it uploads the
+# package the validation job verified. Raise it with each Rust release.
+env:
+  RELEASE_TOOLCHAIN: '1.100.0'
+
 jobs:
   validate:
     name: Verify release package
@@ -16,6 +22,8 @@ jobs:
     permissions:
       contents: read
       actions: read
+    outputs:
+      crate-sha256: ${{ steps.package.outputs.sha256 }}
     steps:
       - uses: actions/checkout@v6.1.0
         with:
@@ -45,43 +53,91 @@ jobs:
         run: |
           gh extension install github/gh-actions-lock --pin v0.4.1
           gh actions-lock --verify
-      - name: Install stable Rust
-        run: rustup toolchain install stable --profile minimal
+      - name: Install Rust
+        run: rustup toolchain install "$RELEASE_TOOLCHAIN" --profile minimal
       - name: Check tag version
         if: github.ref_type == 'tag'
         env:
           TAG: ${{ github.ref_name }}
         run: |
-          version="$(cargo +stable metadata --locked --no-deps --format-version 1 |
+          version="$(cargo +"$RELEASE_TOOLCHAIN" metadata --locked --no-deps --format-version 1 |
             jq -er '.packages[] | select(.name == "targeted-mutation") | .version')"
           if [[ "$TAG" != "v$version" ]]; then
             printf 'Tag %s does not match Cargo.toml version %s\n' "$TAG" "$version" >&2
             exit 1
           fi
       - name: Build and verify the package
-        run: cargo +stable publish --locked --dry-run
+        id: package
+        run: |
+          cargo +"$RELEASE_TOOLCHAIN" publish --locked --dry-run
+          # Where cargo leaves the .crate depends on its version (a dry run keeps it under
+          # tmp-crate/); every copy it left must be the same file.
+          sha256="$(find target/package -name 'targeted-mutation-*.crate' -exec sha256sum {} + |
+            cut -d' ' -f1 | sort -u)"
+          test -n "$sha256" && test "$(wc -l <<< "$sha256")" -eq 1
+          printf 'Verified the package, sha256 %s\n' "$sha256"
+          echo "sha256=$sha256" >> "$GITHUB_OUTPUT"
 
   publish:
     name: Publish to crates.io
     if: github.event_name == 'push' && github.ref_type == 'tag'
     needs: validate
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    timeout-minutes: 20
     environment: crates-io
     permissions:
       contents: read
       id-token: write
+    # This job can mint a crates.io token: its actions are pinned to a commit, not to a tag
+    # that could be moved (actions.lock pins them as well).
     steps:
-      - uses: actions/checkout@v6.1.0
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           persist-credentials: false
-      - name: Install stable Rust
-        run: rustup toolchain install stable --profile minimal
+      - name: Install Rust
+        run: rustup toolchain install "$RELEASE_TOOLCHAIN" --profile minimal
+      # The validation job built and tested the package without access to the OIDC token;
+      # this job neither compiles nor tests it again, but packages the same commit with the same
+      # toolchain, which gives the same bytes. Anything else is not published.
+      - name: Package, and check that it is the verified package
+        env:
+          VERIFIED: ${{ needs.validate.outputs.crate-sha256 }}
+        run: |
+          test -n "$VERIFIED"
+          cargo +"$RELEASE_TOOLCHAIN" package --locked --no-verify
+          sha256="$(find target/package -name 'targeted-mutation-*.crate' -exec sha256sum {} + |
+            cut -d' ' -f1 | sort -u)"
+          if [[ "$sha256" != "$VERIFIED" ]]; then
+            printf 'The package is %s, not the verified %s\n' "$sha256" "$VERIFIED" >&2
+            exit 1
+          fi
       - name: Authenticate with crates.io
         id: crates-io-auth
-        uses: rust-lang/crates-io-auth-action@v1.0.6
-      # The package was built in the validation job without access to the OIDC token.
+        uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
+      # `cargo publish` packages once more, as the step above did, and uploads that.
       - name: Publish the verified package
-        run: cargo +stable publish --locked --no-verify
+        run: cargo +"$RELEASE_TOOLCHAIN" publish --locked --no-verify
         env:
           CARGO_REGISTRY_TOKEN: ${{ steps.crates-io-auth.outputs.token }}
+      # The checksum crates.io records for the version is that of the file it received.
+      - name: Check that crates.io has the verified package
+        env:
+          VERIFIED: ${{ needs.validate.outputs.crate-sha256 }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          version="${TAG#v}"
+          for _ in $(seq 1 30); do
+            cksum="$(curl --proto '=https' --tlsv1.2 -fsSL https://index.crates.io/ta/rg/targeted-mutation |
+              jq -r --arg v "$version" 'select(.vers == $v) | .cksum')" || cksum=""
+            if [[ -n "$cksum" ]]; then
+              if [[ "$cksum" == "$VERIFIED" ]]; then
+                printf 'crates.io has %s with sha256 %s\n' "$version" "$cksum"
+                exit 0
+              fi
+              printf 'crates.io has %s with sha256 %s, not the verified %s\n' "$version" "$cksum" "$VERIFIED" >&2
+              exit 1
+            fi
+            sleep 10
+          done
+          printf '%s is not in the crates.io index after 5 minutes\n' "$version" >&2
+          exit 1
