@@ -5,6 +5,21 @@ All notable changes to `targeted-mutation` (`cargo tmt`) are documented in this 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.27.0] - 2026-12-07
+
+### Added
+
+- **`--weakened-tests <MODE>` and `--max-weakened-mutants <N>` for `--since` runs**:
+  - Control unchanged-line weakened-test auditing with `--weakened-tests` (`auto` default, `changed-fns`, `all`, or `off`; `--no-weakened-tests` remains as an alias for `off`) and `--max-weakened-mutants <N>` (`>= 1`). Both keys are also supported in `tmt.toml` (`weakened_tests` accepts either a boolean or mode string, and `max_weakened_mutants` sets the integer cap).
+  - `--weakened-tests=changed-fns` narrows unchanged-line weakened-test checks to sites reached in the current trace by the edited `#[test]` functions (plus unattributed worker threads) when every token-changing test hunk lies strictly inside a test function body in both the current and undone versions (without touching `#[macro_export]` definitions), falling back with a warning when edits touch shared helpers, attributes, or module-level code.
+  - JSON reports now record `weakened_checks.skipped_reason = "capped"` when a mutant cap is reached, `weakened_checks.narrowed_to_changed_fns` when narrowing is active, and `analysis.weakened_tests_mode` / `analysis.max_weakened_mutants` when non-default.
+
+### Changed
+
+- **Default `--weakened-tests=auto` protects oversized diffs from runaway unchanged-line audits**:
+  - Small diffs continue to audit every unchanged line as before. When unchanged-line weakened-test candidates reach at least 100 mutants and either dwarf scoped source mutants (`>= 10x`), exceed the cap, or estimate at 5+ minutes, `cargo tmt` now warns before running, automatically narrows to sites reached by the changed test functions when safe, and caps remaining candidates at 200 mutants (or `--max-weakened-mutants`).
+  - Both capping and narrowing mark `evaluation: "partial"` (preventing `--write-baseline` from pruning unresolved entries) while keeping the normal exit-code gate (`0` or `2`, not `3`), and retain any weakened findings already proven before the cap even when sibling confirmation mutants are dropped. Pass `--weakened-tests=all` to disable auto-narrowing and the default cap.
+
 ## [0.26.0] - 2026-12-06
 
 ### Added
