@@ -240,6 +240,7 @@ fn pict_weakened_audit_summary_reconciles_across_all_formats() {
             pending_comparison: beyond_pending,
             not_evaluated: beyond_not_eval,
             skipped_reason,
+            narrowed_to_changed_fns: false,
         };
 
         let mut report = Report {
@@ -317,6 +318,7 @@ fn pict_weakened_audit_summary_reconciles_across_all_formats() {
                         WeakenedSkipReason::PreviousTestsFailed => "previous_tests_failed",
                         WeakenedSkipReason::PreviousTestsTimedOut => "previous_tests_timed_out",
                         WeakenedSkipReason::PreviousTestsUnable => "previous_tests_unable",
+                        WeakenedSkipReason::Capped => "capped",
                     };
                     assert_eq!(
                         json["weakened_checks"]["skipped_reason"], expected_str,
@@ -3103,4 +3105,431 @@ mod tests {
         j_fmt["weakened_checks"]["skipped_reason"], "incompatible_previous_tests",
         "{j_fmt:#}"
     );
+}
+
+#[test]
+fn weakened_tests_changed_fns_narrows_to_changed_test_and_falls_back_on_helper_edit() {
+    let dir = temp_crate(
+        "weakened-changed-fns",
+        r#"pub fn alpha(x: i32) -> bool {
+    x >= 10
+}
+
+pub fn beta(x: i32) -> bool {
+    x >= 20
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn helper_bias() -> i32 {
+        0
+    }
+
+    #[test]
+    fn test_alpha() {
+        assert!(alpha(10 + helper_bias()));
+        assert!(!alpha(9));
+    }
+
+    #[test]
+    fn test_beta() {
+        assert!(beta(20 + helper_bias()));
+        assert!(!beta(19));
+    }
+}
+"#,
+    );
+    let base = git(&dir, &["rev-parse", "HEAD"]);
+
+    // Edit only `test_alpha`'s body: weaken `alpha(10)` -> `alpha(15)`.
+    fs::write(
+        dir.join("src/lib.rs"),
+        r#"pub fn alpha(x: i32) -> bool {
+    x >= 10
+}
+
+pub fn beta(x: i32) -> bool {
+    x >= 20
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn helper_bias() -> i32 {
+        0
+    }
+
+    #[test]
+    fn test_alpha() {
+        assert!(alpha(15 + helper_bias()));
+        assert!(!alpha(9));
+    }
+
+    #[test]
+    fn test_beta() {
+        assert!(beta(20 + helper_bias()));
+        assert!(!beta(19));
+    }
+}
+"#,
+    )
+    .unwrap();
+
+    let narrowed = tmt(
+        &dir,
+        &[
+            "--since",
+            &base,
+            "--weakened-tests=changed-fns",
+            "--json",
+            "--no-effects",
+        ],
+    );
+    assert_eq!(
+        narrowed.code, 2,
+        "stderr: {}\nstdout: {}",
+        narrowed.stderr, narrowed.stdout
+    );
+    let j_narrow: Value = serde_json::from_str(&narrowed.stdout).unwrap();
+    assert_eq!(
+        j_narrow["weakened_checks"]["narrowed_to_changed_fns"], true,
+        "{j_narrow:#}"
+    );
+    assert_eq!(j_narrow["weakened_checks"]["weakened"], 1, "{j_narrow:#}");
+    assert_eq!(
+        j_narrow["analysis"]["weakened_tests_mode"], "changed-fns",
+        "{j_narrow:#}"
+    );
+
+    let all = tmt(
+        &dir,
+        &[
+            "--since",
+            &base,
+            "--weakened-tests=all",
+            "--json",
+            "--no-effects",
+        ],
+    );
+    assert_eq!(
+        all.code, 2,
+        "stderr: {}\nstdout: {}",
+        all.stderr, all.stdout
+    );
+    let j_all: Value = serde_json::from_str(&all.stdout).unwrap();
+    assert!(
+        j_narrow["weakened_checks"]["sites"].as_u64().unwrap()
+            < j_all["weakened_checks"]["sites"].as_u64().unwrap(),
+        "narrowed should check fewer unchanged sites than all:\nnarrow={j_narrow:#}\nall={j_all:#}"
+    );
+    assert!(
+        j_narrow["weakened_checks"]["evaluated"].as_u64().unwrap()
+            < j_all["weakened_checks"]["evaluated"].as_u64().unwrap(),
+        "narrowed should evaluate fewer mutants than all:\nnarrow={j_narrow:#}\nall={j_all:#}"
+    );
+
+    // Now also touch `helper_bias` (outside test fn bodies): `--weakened-tests=changed-fns`
+    // must warn and fall back safely to checking all unchanged-line sites.
+    fs::write(
+        dir.join("src/lib.rs"),
+        r#"pub fn alpha(x: i32) -> bool {
+    x >= 10
+}
+
+pub fn beta(x: i32) -> bool {
+    x >= 20
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn helper_bias() -> i32 {
+        5
+    }
+
+    #[test]
+    fn test_alpha() {
+        assert!(alpha(10 + helper_bias()));
+        assert!(!alpha(9));
+    }
+
+    #[test]
+    fn test_beta() {
+        assert!(beta(20 + helper_bias()));
+        assert!(!beta(19));
+    }
+}
+"#,
+    )
+    .unwrap();
+
+    let fallback = tmt(
+        &dir,
+        &[
+            "--since",
+            &base,
+            "--weakened-tests=changed-fns",
+            "--json",
+            "--no-effects",
+        ],
+    );
+    assert_eq!(
+        fallback.code, 2,
+        "stderr: {}\nstdout: {}",
+        fallback.stderr, fallback.stdout
+    );
+    assert!(
+        fallback.stderr.contains("could not narrow"),
+        "expected fallback warning in stderr, got:\n{}",
+        fallback.stderr
+    );
+    let j_fb: Value = serde_json::from_str(&fallback.stdout).unwrap();
+    assert!(
+        j_fb["weakened_checks"]["narrowed_to_changed_fns"].is_null(),
+        "{j_fb:#}"
+    );
+    assert_eq!(j_fb["weakened_checks"]["weakened"], 2, "{j_fb:#}");
+}
+
+#[test]
+fn weakened_tests_max_weakened_mutants_caps_and_warns_without_exit_3() {
+    let dir = temp_crate(
+        "weakened-capped",
+        r#"pub fn f1(x: i32) -> bool { x >= 10 }
+pub fn f2(x: i32) -> bool { x >= 20 }
+pub fn f3(x: i32) -> bool { x >= 30 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn all_pass() {
+        assert!(f1(10) && !f1(9));
+        assert!(f2(20) && !f2(19));
+        assert!(f3(30) && !f3(29));
+    }
+}
+"#,
+    );
+    let base = git(&dir, &["rev-parse", "HEAD"]);
+    fs::write(
+        dir.join("src/lib.rs"),
+        r#"pub fn f1(x: i32) -> bool { x >= 10 }
+pub fn f2(x: i32) -> bool { x >= 20 }
+pub fn f3(x: i32) -> bool { x >= 30 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn all_pass() {
+        let _note = 1;
+        assert!(f1(10) && !f1(9));
+        assert!(f2(20) && !f2(19));
+        assert!(f3(30) && !f3(29));
+    }
+}
+"#,
+    )
+    .unwrap();
+
+    let capped = tmt(
+        &dir,
+        &[
+            "--since",
+            &base,
+            "--max-weakened-mutants",
+            "1",
+            "--json",
+            "--no-effects",
+        ],
+    );
+    assert_eq!(
+        capped.code, 0,
+        "capped run with no gaps must exit 0 (not 3), stderr:\n{}\nstdout:\n{}",
+        capped.stderr, capped.stdout
+    );
+    assert!(
+        capped.stderr.contains("capping at 1"),
+        "expected cap warning in stderr, got:\n{}",
+        capped.stderr
+    );
+    let j: Value = serde_json::from_str(&capped.stdout).unwrap();
+    assert_eq!(j["weakened_checks"]["skipped_reason"], "capped", "{j:#}");
+    assert_eq!(j["weakened_checks"]["evaluated"], 1, "{j:#}");
+    assert!(
+        j["weakened_checks"]["not_evaluated"].as_u64().unwrap() >= 1,
+        "{j:#}"
+    );
+    assert_eq!(j["evaluation"], "partial", "{j:#}");
+    assert_eq!(j["analysis"]["max_weakened_mutants"], 1, "{j:#}");
+}
+
+#[cfg(unix)]
+#[test]
+fn weakened_tests_sigterm_mid_beyond_writes_partial_json_with_scoped_results() {
+    use std::io::{BufRead, BufReader};
+    use std::process::Stdio;
+    use std::time::{Duration, Instant};
+
+    let dir = temp_crate(
+        "weakened-sigterm-partial",
+        r#"pub fn changed_fn(x: i32) -> bool {
+    x >= 10
+}
+
+pub fn slow_unchanged_1(x: i32) -> bool {
+    x >= 20
+}
+
+pub fn slow_unchanged_2(x: i32) -> bool {
+    x >= 30
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_changed() {
+        assert!(changed_fn(10));
+        assert!(!changed_fn(0));
+    }
+
+    #[test]
+    fn test_slow_unchanged() {
+        std::thread::sleep(std::time::Duration::from_millis(350));
+        assert!(slow_unchanged_1(20) && !slow_unchanged_1(19));
+        assert!(slow_unchanged_2(30) && !slow_unchanged_2(29));
+    }
+}
+"#,
+    );
+    let base = git(&dir, &["rev-parse", "HEAD"]);
+    // Introduce a scoped gap in `changed_fn` (now `x >= 5`, tested only at 10 and 9)
+    // and touch `test_slow_unchanged` so unchanged-line weakened checks run after scoped.
+    fs::write(
+        dir.join("src/lib.rs"),
+        r#"pub fn changed_fn(x: i32) -> bool {
+    x >= 5
+}
+
+pub fn slow_unchanged_1(x: i32) -> bool {
+    x >= 20
+}
+
+pub fn slow_unchanged_2(x: i32) -> bool {
+    x >= 30
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_changed() {
+        assert!(changed_fn(10));
+        assert!(!changed_fn(0));
+    }
+
+    #[test]
+    fn test_slow_unchanged() {
+        let _touched = 1;
+        std::thread::sleep(std::time::Duration::from_millis(350));
+        assert!(slow_unchanged_1(20) && !slow_unchanged_1(19));
+        assert!(slow_unchanged_2(30) && !slow_unchanged_2(29));
+    }
+}
+"#,
+    )
+    .unwrap();
+
+    let json_out = dir.join("partial-out.json");
+    let mut child = fixture_command(env!("CARGO_BIN_EXE_cargo-tmt"))
+        .arg(&dir)
+        .args([
+            "--since",
+            &base,
+            "--json",
+            "--no-effects",
+            "--json-out",
+            json_out.to_str().unwrap(),
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    let pid = child.id();
+    let stderr = child.stderr.take().unwrap();
+    let reader = BufReader::new(stderr);
+    let mut stderr_lines = Vec::new();
+    let mut signaled = false;
+    let deadline = Instant::now() + Duration::from_secs(120);
+    for line in reader.lines() {
+        let line = line.unwrap();
+        let should_signal = !signaled
+            && (line.contains("unchanged mutant(s) against current tests")
+                || line.contains("weakened-test checks:"));
+        stderr_lines.push(line);
+        if should_signal {
+            let status = Command::new("/bin/kill")
+                .args(["-TERM", &pid.to_string()])
+                .status()
+                .unwrap();
+            assert!(status.success(), "kill -TERM failed");
+            signaled = true;
+            continue;
+        }
+        if !signaled {
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for weakened-test phase; stderr:\n{}",
+                stderr_lines.join("\n")
+            );
+        }
+    }
+    assert!(
+        signaled,
+        "never saw weakened-test phase start; stderr:\n{}",
+        stderr_lines.join("\n")
+    );
+
+    let output = child.wait_with_output().unwrap();
+    let code = output.status.code().unwrap();
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert_eq!(
+        code,
+        143,
+        "expected SIGTERM exit 143, got {code}; stderr:\n{}\nstdout:\n{stdout}",
+        stderr_lines.join("\n")
+    );
+    assert!(
+        !stdout.trim().is_empty(),
+        "stdout JSON must not be empty after SIGTERM during weakened-test checks"
+    );
+    let j: Value = serde_json::from_str(&stdout).expect("valid partial JSON on stdout");
+    assert_eq!(j["interrupted"], true, "{j:#}");
+    assert!(
+        j["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|f| f["item"] == "changed_fn"),
+        "scoped finding from `changed_fn` must be preserved in partial JSON:\n{j:#}"
+    );
+    let file_json = fs::read_to_string(&json_out).expect("--json-out file written");
+    assert!(
+        !file_json.trim().is_empty(),
+        "--json-out must not be 0 bytes"
+    );
+    let j_file: Value = serde_json::from_str(&file_json).expect("valid partial JSON in --json-out");
+    assert_eq!(j_file["interrupted"], true, "{j_file:#}");
+    assert_eq!(j_file["findings"], j["findings"], "{j_file:#}");
 }

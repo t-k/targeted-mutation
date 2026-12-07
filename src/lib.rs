@@ -46,6 +46,8 @@ mod reverts;
 pub mod scope;
 #[doc(hidden)]
 pub mod trace;
+#[doc(hidden)]
+pub mod weakened_scope;
 mod witness;
 mod work_lock;
 

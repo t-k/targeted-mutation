@@ -292,6 +292,12 @@ pub struct Analysis {
     /// Skip unchanged-line weakened-test auditing under `--since`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub no_weakened_tests: bool,
+    /// Configured weakened-test auditing mode when non-default (`changed-fns`, `all`, `off`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub weakened_tests_mode: Option<&'static str>,
+    /// Explicit `--max-weakened-mutants` cap, if configured.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_weakened_mutants: Option<usize>,
     /// Only these lines.
     pub lines: Vec<String>,
     /// Package-relative file glob patterns excluded from mutation.
@@ -722,6 +728,8 @@ pub enum WeakenedSkipReason {
     PreviousTestsTimedOut,
     /// Earlier tests could not be judged (`Unable`) on current unmutated code.
     PreviousTestsUnable,
+    /// Unchanged-line weakened-test checks were capped at a mutant limit (`auto` default or `--max-weakened-mutants`).
+    Capped,
 }
 
 impl WeakenedSkipReason {
@@ -761,6 +769,9 @@ pub struct WeakenedChecks {
     /// Reason comparison against earlier tests was skipped or failed baseline, if applicable.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub skipped_reason: Option<WeakenedSkipReason>,
+    /// True when unchanged-line weakened-test checks were narrowed to sites reached by changed test functions.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub narrowed_to_changed_fns: bool,
 }
 
 impl WeakenedChecks {
@@ -782,6 +793,7 @@ impl WeakenedChecks {
                         | WeakenedSkipReason::PreviousTestsFailed
                         | WeakenedSkipReason::PreviousTestsTimedOut
                         | WeakenedSkipReason::PreviousTestsUnable
+                        | WeakenedSkipReason::Capped
                 )
             )
     }
@@ -4080,6 +4092,14 @@ fn format_weakened_checks_summary(wc: &WeakenedChecks) -> String {
                 "incomplete (earlier tests could not be run",
                 "not evaluated",
             ),
+            WeakenedSkipReason::Capped => (
+                if wc.narrowed_to_changed_fns {
+                    "capped (narrowed to changed test functions, weakened-test limit reached"
+                } else {
+                    "capped (weakened-test limit reached"
+                },
+                "skipped",
+            ),
         };
         let mut details = Vec::new();
         if wc.evaluated > 0 {
@@ -4088,6 +4108,12 @@ fn format_weakened_checks_summary(wc: &WeakenedChecks) -> String {
             } else {
                 details.push(format!("{} evaluated", wc.evaluated));
             }
+        }
+        if wc.weakened > 0 {
+            details.push(format!("{} weakened", wc.weakened));
+        }
+        if wc.suppressed > 0 {
+            details.push(format!("{} suppressed", wc.suppressed));
         }
         if wc.incomplete > 0 {
             details.push(format!("{} incomplete", wc.incomplete));
@@ -4119,6 +4145,9 @@ fn format_weakened_checks_summary(wc: &WeakenedChecks) -> String {
     }
     if wc.not_evaluated > 0 {
         parts.push(format!("{} not evaluated", wc.not_evaluated));
+    }
+    if wc.narrowed_to_changed_fns {
+        parts.push("narrowed to changed test functions".to_string());
     }
     format!(
         "{} sites, {} evaluated ({})",
@@ -8860,6 +8889,80 @@ fn g(s: &str) -> Option<&str> {
                 assert_text_stays_text(field, "` `", compact, field == "package_error");
             }
         }
+    }
+
+    #[test]
+    fn weakened_capped_reconciles_marks_partial_and_renders_across_formats() {
+        let mut r = Report {
+            package: "demo".into(),
+            sites: 5,
+            mutants_run: 4,
+            mutants_killed: 3,
+            mutants_survived: 1,
+            survivor_breakdown: SurvivorBreakdown {
+                reported: 1,
+                ..Default::default()
+            },
+            findings: vec![Finding::AssertionGap {
+                at: Location {
+                    file: "src/lib.rs".into(),
+                    line: 10,
+                    column: 5,
+                    code: "x >= 10".into(),
+                    item: "alpha".into(),
+                    id: "assertion_gap|src/lib.rs|alpha|x >= 10|0".into(),
+                },
+                survivors: vec!["`>=` -> `>`".into()],
+                tests: vec!["tests::alpha".into()],
+                effects: vec![],
+                effects_of: None,
+                witness: None,
+                likely_equivalent: None,
+            }],
+            weakened: vec![Location {
+                file: "src/lib.rs".into(),
+                line: 10,
+                column: 5,
+                code: "x >= 10".into(),
+                item: "alpha".into(),
+                id: "assertion_gap|src/lib.rs|alpha|x >= 10|0".into(),
+            }],
+            weakened_checks: Some(WeakenedChecks {
+                sites: 3,
+                evaluated: 2,
+                killed: 1,
+                weakened: 1,
+                suppressed: 0,
+                incomplete: 0,
+                pending_comparison: 0,
+                not_evaluated: 5,
+                skipped_reason: Some(WeakenedSkipReason::Capped),
+                narrowed_to_changed_fns: true,
+            }),
+            ..Report::default()
+        };
+        r.record_evaluation();
+        assert!(r.counts_reconcile());
+        assert_eq!(r.evaluation, Some(Evaluation::Partial));
+        assert!(!WeakenedSkipReason::Capped.is_baseline_failure());
+        assert!(r.weakened_checks.as_ref().unwrap().is_incomplete());
+
+        let text = render_text(&r, false);
+        assert!(text.contains("capped"), "{text}");
+        assert!(
+            text.contains("narrowed to changed test functions"),
+            "{text}"
+        );
+        assert!(text.contains("1 weakened"), "{text}");
+        assert!(text.contains("5 skipped"), "{text}");
+
+        let md = render_markdown(&r, false);
+        assert!(md.contains("capped"), "{md}");
+        let mds = render_markdown_summary(&r, false);
+        assert!(mds.contains("capped"), "{mds}");
+        let json: serde_json::Value = serde_json::to_value(&r).unwrap();
+        assert_eq!(json["weakened_checks"]["skipped_reason"], "capped");
+        assert_eq!(json["weakened_checks"]["narrowed_to_changed_fns"], true);
     }
 
     proptest::proptest! {

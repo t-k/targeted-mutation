@@ -1,0 +1,661 @@
+//! Scoping, automatic narrowing, and mutant-count capping for `--since` weakened-test checks.
+
+use std::collections::BTreeSet;
+use std::time::Duration;
+
+use clap::ValueEnum;
+use serde::{Deserialize, Deserializer, Serialize, de};
+use syn::spanned::Spanned;
+
+use crate::instrument;
+use crate::progress;
+use crate::scope::{self, Hunk};
+use crate::trace;
+
+/// Default mutant cap applied in `auto` mode when unchanged-line weakened-test checks
+/// dwarf scoped source mutants or exceed a reasonable runtime budget.
+pub(crate) const DEFAULT_MAX_WEAKENED_MUTANTS: usize = 200;
+
+/// Minimum unchanged-line mutant count before `auto` mode triggers large-run protection
+/// (auto-narrowing to changed test functions and/or capping).
+pub(crate) const AUTO_LARGE_MIN_MUTANTS: usize = 100;
+
+/// Ratio of unchanged-line mutants to scoped mutants that triggers `auto` large-run
+/// protection (when `all_beyond_mutants >= AUTO_LARGE_MIN_MUTANTS`).
+pub(crate) const AUTO_LARGE_RATIO: usize = 10;
+
+/// Estimated duration of unchanged-line checks that triggers `auto` large-run protection
+/// (when `all_beyond_mutants >= AUTO_LARGE_MIN_MUTANTS`).
+pub(crate) const AUTO_LARGE_EST: Duration = Duration::from_secs(300);
+
+/// Strategy for unchanged-line weakened-test checks under `--since`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ValueEnum, Serialize)]
+#[serde(rename_all = "kebab-case")]
+#[value(rename_all = "kebab-case")]
+pub enum WeakenedTestsMode {
+    /// Run all unchanged-line checks on small diffs; automatically narrow to changed test
+    /// functions and cap at `--max-weakened-mutants` (default 200) on oversized diffs.
+    #[default]
+    Auto,
+    /// Only check unchanged-line sites reached by the changed `#[test]` functions (falls back
+    /// to all unchanged-line sites when test edits touch shared helpers or attributes).
+    ChangedFns,
+    /// Check every unchanged-line site without automatic narrowing or default capping.
+    All,
+    /// Skip unchanged-line weakened-test checks (same as `--no-weakened-tests`).
+    Off,
+}
+
+impl WeakenedTestsMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::ChangedFns => "changed-fns",
+            Self::All => "all",
+            Self::Off => "off",
+        }
+    }
+
+    pub fn is_enabled(self) -> bool {
+        self != Self::Off
+    }
+}
+
+impl<'de> Deserialize<'de> for WeakenedTestsMode {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct Visitor;
+
+        impl<'de> de::Visitor<'de> for Visitor {
+            type Value = WeakenedTestsMode;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a boolean or one of \"auto\", \"changed-fns\", \"all\", \"off\"")
+            }
+
+            fn visit_bool<E>(self, v: bool) -> Result<Self::Value, E>
+            where
+                E: de::Error,
+            {
+                Ok(if v {
+                    WeakenedTestsMode::Auto
+                } else {
+                    WeakenedTestsMode::Off
+                })
+            }
+
+            fn visit_str<E>(self, v: &str) -> Result<Self::Value, E>
+            where
+                E: de::Error,
+            {
+                match v {
+                    "auto" => Ok(WeakenedTestsMode::Auto),
+                    "changed-fns" => Ok(WeakenedTestsMode::ChangedFns),
+                    "all" => Ok(WeakenedTestsMode::All),
+                    "off" => Ok(WeakenedTestsMode::Off),
+                    other => Err(E::unknown_variant(
+                        other,
+                        &["auto", "changed-fns", "all", "off"],
+                    )),
+                }
+            }
+        }
+
+        deserializer.deserialize_any(Visitor)
+    }
+}
+
+/// Whether `attrs` marks a Rust test function (`#[test]`, `#[tokio::test]`, `#[rstest]`, etc.).
+fn is_test_fn_attr(attrs: &[syn::Attribute]) -> bool {
+    attrs.iter().any(|attr| {
+        attr.path().segments.last().is_some_and(|seg| {
+            let ident = &seg.ident;
+            ident == "test" || ident == "rstest" || ident == "test_case"
+        })
+    })
+}
+
+struct TestFnBody {
+    /// Strict interior of the function body `{ ... }` (`open_brace_end..close_brace_start`).
+    body_start: usize,
+    body_end: usize,
+    /// Module-qualified suffix within the file (e.g. `tests::my_test` or `my_test`).
+    suffix: String,
+}
+
+fn collect_test_fn_bodies(
+    items: &[syn::Item],
+    prefix: &mut Vec<String>,
+    out: &mut Vec<TestFnBody>,
+) {
+    for item in items {
+        match item {
+            syn::Item::Fn(item_fn) if is_test_fn_attr(&item_fn.attrs) => {
+                let body = item_fn.block.span().byte_range();
+                // Strict interior inside `{` and `}` so edits to attributes (`#[ignore]`),
+                // signatures, or renaming the function are treated as outside the body.
+                if body.end > body.start + 1 {
+                    let mut suffix = String::new();
+                    for seg in prefix.iter() {
+                        suffix.push_str(seg);
+                        suffix.push_str("::");
+                    }
+                    suffix.push_str(&item_fn.sig.ident.to_string());
+                    out.push(TestFnBody {
+                        body_start: body.start + 1,
+                        body_end: body.end - 1,
+                        suffix,
+                    });
+                }
+            }
+            syn::Item::Mod(item_mod) => {
+                if let Some((_, content)) = &item_mod.content {
+                    prefix.push(item_mod.ident.to_string());
+                    collect_test_fn_bodies(content, prefix, out);
+                    prefix.pop();
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Extracts the module-qualified suffixes of changed test functions in `current` if and only if
+/// every token-changing hunk in `hunks` lies strictly inside a test function body `{ ... }`.
+///
+/// Returns `None` when the file cannot be parsed or any token-changing hunk touches code outside
+/// test function bodies (e.g. shared helpers, constants, attributes like `#[ignore]`, test
+/// function renames/deletions, or module declarations), so callers fall back safely to full
+/// unchanged-line checking.
+pub(crate) fn changed_test_fn_suffixes(current: &str, hunks: &[Hunk]) -> Option<BTreeSet<String>> {
+    let parsed = instrument::parse_source(current).ok()?;
+    let mut test_fns = Vec::new();
+    let mut prefix = Vec::new();
+    collect_test_fn_bodies(&parsed.items, &mut prefix, &mut test_fns);
+
+    let mut matched = BTreeSet::new();
+    for hunk in hunks {
+        let undone = scope::undo(current, &[hunk])?;
+        if instrument::same_tokens(current, &undone) == Some(true) {
+            continue;
+        }
+        let (from, to) = scope::range_of(current, hunk);
+        let owner = if hunk.count == 0 {
+            // Pure deletion: must sit strictly inside a test function body.
+            test_fns
+                .iter()
+                .find(|tf| tf.body_start <= from && from <= tf.body_end)
+        } else {
+            let slice = current.get(from..to)?;
+            let leading = slice.len() - slice.trim_start().len();
+            let trailing = slice.trim_end().len();
+            if leading >= trailing {
+                // Only whitespace added/changed in the new side; check deletion point.
+                test_fns
+                    .iter()
+                    .find(|tf| tf.body_start <= from && to <= tf.body_end)
+            } else {
+                let new_from = from + leading;
+                let new_to = from + trailing;
+                test_fns
+                    .iter()
+                    .find(|tf| tf.body_start <= new_from && new_to <= tf.body_end)
+            }
+        };
+        let owner = owner?;
+        matched.insert(owner.suffix.clone());
+    }
+    Some(matched)
+}
+
+/// Returns true if `trace_test` (a libtest test name or `trace::UNKNOWN_TEST`) matches any
+/// changed test function suffix.
+///
+/// `UNKNOWN_TEST` (`"?"`) always matches conservatively because the observing thread could not
+/// be attributed to a specific test function.
+pub(crate) fn test_name_matches_changed(
+    trace_test: &str,
+    changed_suffixes: &BTreeSet<String>,
+) -> bool {
+    if trace_test == trace::UNKNOWN_TEST {
+        return true;
+    }
+    changed_suffixes.iter().any(|suffix| {
+        if trace_test == suffix {
+            return true;
+        }
+        if let Some(rest) = trace_test.strip_suffix(suffix.as_str())
+            && rest.ends_with("::")
+        {
+            return true;
+        }
+        if let Some(rest) = trace_test.strip_prefix(suffix.as_str())
+            && rest.starts_with("::")
+        {
+            return true;
+        }
+        // Parameterized tests (`rstest`, `test_case`) inside a module: `mod::fn_name::case_1`.
+        let mut search = trace_test;
+        while let Some(pos) = search.find(suffix.as_str()) {
+            let before_ok = pos >= 2 && search.as_bytes()[pos - 2..pos] == *b"::";
+            let after = &search[pos + suffix.len()..];
+            let after_ok = after.starts_with("::");
+            if before_ok && after_ok {
+                return true;
+            }
+            search = &search[pos + 1..];
+        }
+        false
+    })
+}
+
+/// Inputs to [`decide_weakened_plan`].
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct WeakenedPlanInput {
+    pub mode: WeakenedTestsMode,
+    pub explicit_cap: Option<usize>,
+    pub scoped_mutants: usize,
+    pub all_beyond_mutants: usize,
+    /// Count of unchanged-line mutants after narrowing to changed test functions, or `None`
+    /// when test edits touched code outside test function bodies.
+    pub narrowed_beyond_mutants: Option<usize>,
+    /// Initial wall-clock estimate for running all unchanged-line mutants.
+    pub all_beyond_est: Duration,
+}
+
+/// Decision returned by [`decide_weakened_plan`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct WeakenedPlanDecision {
+    pub narrow_to_changed_fns: bool,
+    /// Mutant cap to apply after narrowing (if any).
+    pub cap: Option<usize>,
+    /// Pre-run warning/notice to emit to stderr, if any.
+    pub warning: Option<String>,
+}
+
+/// Decides whether to narrow unchanged-line weakened-test checks to changed test functions,
+/// whether to cap the scheduled mutant count, and what pre-run warning to emit.
+pub(crate) fn decide_weakened_plan(input: WeakenedPlanInput) -> WeakenedPlanDecision {
+    if !input.mode.is_enabled() || input.all_beyond_mutants == 0 {
+        return WeakenedPlanDecision {
+            narrow_to_changed_fns: false,
+            cap: None,
+            warning: None,
+        };
+    }
+
+    let auto_cap = input.explicit_cap.unwrap_or(DEFAULT_MAX_WEAKENED_MUTANTS);
+    let ratio_exceeded =
+        input.all_beyond_mutants >= input.scoped_mutants.max(1).saturating_mul(AUTO_LARGE_RATIO);
+    let is_large = input.all_beyond_mutants >= AUTO_LARGE_MIN_MUTANTS
+        && (ratio_exceeded
+            || input.all_beyond_mutants > auto_cap
+            || input.all_beyond_est >= AUTO_LARGE_EST);
+
+    match input.mode {
+        WeakenedTestsMode::Off => unreachable!(),
+        WeakenedTestsMode::All => {
+            let cap = input.explicit_cap.filter(|&c| input.all_beyond_mutants > c);
+            let warning = if let Some(c) = cap {
+                Some(format!(
+                    "warning: {} unchanged-line mutants planned for weakened-test checks (scoped: {}, est. ~{}); capping at {c} (--max-weakened-mutants={c})",
+                    input.all_beyond_mutants,
+                    input.scoped_mutants,
+                    progress::format_approx_duration(input.all_beyond_est),
+                ))
+            } else if is_large {
+                Some(format!(
+                    "warning: {} unchanged-line mutants planned for weakened-test checks (scoped: {}, est. ~{}); pass --weakened-tests=changed-fns, --max-weakened-mutants=N, or --no-weakened-tests to bound runtime",
+                    input.all_beyond_mutants,
+                    input.scoped_mutants,
+                    progress::format_approx_duration(input.all_beyond_est),
+                ))
+            } else {
+                None
+            };
+            WeakenedPlanDecision {
+                narrow_to_changed_fns: false,
+                cap,
+                warning,
+            }
+        }
+        WeakenedTestsMode::ChangedFns => {
+            if let Some(narrowed) = input.narrowed_beyond_mutants {
+                let cap = input.explicit_cap.filter(|&c| narrowed > c);
+                let warning = cap.map(|c| {
+                    format!(
+                        "warning: {narrowed} unchanged-line mutants reached by changed test functions; capping at {c} (--max-weakened-mutants={c})",
+                    )
+                });
+                WeakenedPlanDecision {
+                    narrow_to_changed_fns: true,
+                    cap,
+                    warning,
+                }
+            } else {
+                let cap = input.explicit_cap.filter(|&c| input.all_beyond_mutants > c);
+                let cap_note = cap
+                    .map(|c| format!("; capping at {c} (--max-weakened-mutants={c})"))
+                    .unwrap_or_default();
+                WeakenedPlanDecision {
+                    narrow_to_changed_fns: false,
+                    cap,
+                    warning: Some(format!(
+                        "warning: --weakened-tests=changed-fns could not narrow because test changes touched code outside test function bodies; checking {} unchanged-line mutants{cap_note}",
+                        input.all_beyond_mutants,
+                    )),
+                }
+            }
+        }
+        WeakenedTestsMode::Auto => {
+            if is_large {
+                if let Some(narrowed) = input.narrowed_beyond_mutants {
+                    let cap = (narrowed > auto_cap).then_some(auto_cap);
+                    let warning = if let Some(c) = cap {
+                        format!(
+                            "warning: {} unchanged-line mutants planned for weakened-test checks (scoped: {}, est. ~{}); narrowed to {narrowed} mutants reached by changed test functions and capped at {c} (pass --weakened-tests=all to check all, --max-weakened-mutants=N to adjust, or --no-weakened-tests to skip)",
+                            input.all_beyond_mutants,
+                            input.scoped_mutants,
+                            progress::format_approx_duration(input.all_beyond_est),
+                        )
+                    } else {
+                        format!(
+                            "warning: {} unchanged-line mutants planned for weakened-test checks (scoped: {}, est. ~{}); narrowed to {narrowed} mutants reached by changed test functions (pass --weakened-tests=all to check all, or --no-weakened-tests to skip)",
+                            input.all_beyond_mutants,
+                            input.scoped_mutants,
+                            progress::format_approx_duration(input.all_beyond_est),
+                        )
+                    };
+                    WeakenedPlanDecision {
+                        narrow_to_changed_fns: true,
+                        cap,
+                        warning: Some(warning),
+                    }
+                } else {
+                    let cap = (input.all_beyond_mutants > auto_cap).then_some(auto_cap);
+                    let warning = if let Some(c) = cap {
+                        format!(
+                            "warning: {} unchanged-line mutants planned for weakened-test checks (scoped: {}, est. ~{}); test changes touched code outside test function bodies, so capping at {c} (pass --weakened-tests=all to check all, --max-weakened-mutants=N to adjust, or --no-weakened-tests to skip)",
+                            input.all_beyond_mutants,
+                            input.scoped_mutants,
+                            progress::format_approx_duration(input.all_beyond_est),
+                        )
+                    } else {
+                        format!(
+                            "warning: {} unchanged-line mutants planned for weakened-test checks (scoped: {}, est. ~{}); pass --max-weakened-mutants=N or --no-weakened-tests to bound runtime",
+                            input.all_beyond_mutants,
+                            input.scoped_mutants,
+                            progress::format_approx_duration(input.all_beyond_est),
+                        )
+                    };
+                    WeakenedPlanDecision {
+                        narrow_to_changed_fns: false,
+                        cap,
+                        warning: Some(warning),
+                    }
+                }
+            } else {
+                let cap = input.explicit_cap.filter(|&c| input.all_beyond_mutants > c);
+                let warning = cap.map(|c| {
+                    format!(
+                        "warning: {} unchanged-line mutants planned for weakened-test checks; capping at {c} (--max-weakened-mutants={c})",
+                        input.all_beyond_mutants,
+                    )
+                });
+                WeakenedPlanDecision {
+                    narrow_to_changed_fns: false,
+                    cap,
+                    warning,
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn hunk_at(start: usize, count: usize, old: &str, new: &str) -> Hunk {
+        Hunk {
+            file: "src/lib.rs".into(),
+            start,
+            count,
+            old: old.into(),
+            new: new.into(),
+        }
+    }
+
+    #[test]
+    fn extracts_changed_test_fn_inside_body_only() {
+        let src = "\
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn alpha() {
+        assert_eq!(1 + 1, 2);
+    }
+
+    #[tokio::test]
+    async fn beta() {
+        assert!(true);
+    }
+}
+";
+        let h = hunk_at(
+            5,
+            1,
+            "        assert_eq!(1 + 1, 3);\n",
+            "        assert_eq!(1 + 1, 2);\n",
+        );
+        let fns = changed_test_fn_suffixes(src, &[h]).expect("inside test fn body");
+        assert_eq!(fns, BTreeSet::from(["tests::alpha".to_string()]));
+
+        let h2 = hunk_at(
+            10,
+            1,
+            "        assert!(false);\n",
+            "        assert!(true);\n",
+        );
+        let fns2 = changed_test_fn_suffixes(src, &[h2]).expect("inside async test fn body");
+        assert_eq!(fns2, BTreeSet::from(["tests::beta".to_string()]));
+    }
+
+    #[test]
+    fn returns_none_when_helper_or_attribute_changes() {
+        let src = "\
+#[cfg(test)]
+mod tests {
+    fn helper() -> i32 { 42 }
+
+    #[test]
+    #[ignore]
+    fn alpha() {
+        assert_eq!(helper(), 42);
+    }
+}
+";
+        // Shared helper changed -> cannot narrow safely.
+        let helper_hunk = hunk_at(
+            3,
+            1,
+            "    fn helper() -> i32 { 1 }\n",
+            "    fn helper() -> i32 { 42 }\n",
+        );
+        assert_eq!(changed_test_fn_suffixes(src, &[helper_hunk]), None);
+
+        // Attribute `#[ignore]` added -> cannot narrow safely.
+        let attr_hunk = hunk_at(6, 1, "", "    #[ignore]\n");
+        assert_eq!(changed_test_fn_suffixes(src, &[attr_hunk]), None);
+    }
+
+    #[test]
+    fn deletion_inside_body_matches_but_outside_body_returns_none() {
+        let src = "\
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn alpha() {
+        let x = 1;
+    }
+}
+";
+        // Pure deletion inside body (after line 5) -> matches tests::alpha.
+        let inner_del = hunk_at(5, 0, "        assert_eq!(x, 1);\n", "");
+        assert_eq!(
+            changed_test_fn_suffixes(src, &[inner_del]),
+            Some(BTreeSet::from(["tests::alpha".to_string()]))
+        );
+
+        // Pure deletion at module level (after line 6) -> deleted another test fn -> None.
+        let outer_del = hunk_at(6, 0, "    #[test] fn deleted() {}\n", "");
+        assert_eq!(changed_test_fn_suffixes(src, &[outer_del]), None);
+    }
+
+    #[test]
+    fn ignores_comment_only_hunks_outside_test_fns() {
+        let src = "\
+// top comment
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn alpha() {
+        assert!(true);
+    }
+}
+";
+        let comment = hunk_at(1, 1, "// old comment\n", "// top comment\n");
+        let body = hunk_at(
+            6,
+            1,
+            "        assert!(false);\n",
+            "        assert!(true);\n",
+        );
+        assert_eq!(
+            changed_test_fn_suffixes(src, &[comment, body]),
+            Some(BTreeSet::from(["tests::alpha".to_string()]))
+        );
+    }
+
+    #[test]
+    fn trace_name_matching_handles_modules_params_unknown_and_avoids_false_substring() {
+        let changed = BTreeSet::from(["tests::alpha".to_string(), "beta".to_string()]);
+        assert!(test_name_matches_changed("tests::alpha", &changed));
+        assert!(test_name_matches_changed("service::tests::alpha", &changed));
+        assert!(test_name_matches_changed(
+            "service::tests::alpha::case_1",
+            &changed
+        ));
+        assert!(test_name_matches_changed("beta", &changed));
+        assert!(test_name_matches_changed("beta::case_2", &changed));
+        assert!(test_name_matches_changed("mod_a::beta", &changed));
+        assert!(test_name_matches_changed(trace::UNKNOWN_TEST, &changed));
+
+        // Must NOT match partial identifier substrings.
+        assert!(!test_name_matches_changed("tests::alpha_two", &changed));
+        assert!(!test_name_matches_changed(
+            "my_tests::alpha_extra",
+            &changed
+        ));
+        assert!(!test_name_matches_changed("other_beta", &changed));
+        assert!(!test_name_matches_changed("beta_two", &changed));
+    }
+
+    #[test]
+    fn pict_weakened_scope_cap_decision_matrix() {
+        let table = include_str!("../tests/data/weakened_scope_cap.pict.tsv");
+        let mut lines = table.lines().filter(|l| !l.trim().is_empty());
+        let header: Vec<&str> = lines.next().expect("header").split('\t').collect();
+        assert_eq!(header, ["Mode", "Scale", "Narrowing", "ExplicitCap"]);
+
+        let mut rows = 0usize;
+        for line in lines {
+            rows += 1;
+            let cols: Vec<&str> = line.split('\t').collect();
+            let (mode_s, scale_s, narrow_s, cap_s) = (cols[0], cols[1], cols[2], cols[3]);
+
+            let mode = match mode_s {
+                "auto" => WeakenedTestsMode::Auto,
+                "changed_fns" => WeakenedTestsMode::ChangedFns,
+                "all" => WeakenedTestsMode::All,
+                "off" => WeakenedTestsMode::Off,
+                other => panic!("unknown mode: {other}"),
+            };
+            let (scoped, all_beyond, est) = match scale_s {
+                "small" => (20, 40, Duration::from_secs(10)),
+                "large_ratio" => (5, 120, Duration::from_secs(30)),
+                "large_count" => (100, 500, Duration::from_secs(60)),
+                "large_est" => (50, 150, Duration::from_secs(600)),
+                other => panic!("unknown scale: {other}"),
+            };
+            let narrowed = match narrow_s {
+                "available_small" => Some(25),
+                "available_still_over_cap" => Some(300),
+                "unavailable" => None,
+                other => panic!("unknown narrowing: {other}"),
+            };
+            let explicit_cap = match cap_s {
+                "none" => None,
+                "below_count" => Some(10),
+                "above_count" => Some(1000),
+                other => panic!("unknown cap: {other}"),
+            };
+
+            let d = decide_weakened_plan(WeakenedPlanInput {
+                mode,
+                explicit_cap,
+                scoped_mutants: scoped,
+                all_beyond_mutants: all_beyond,
+                narrowed_beyond_mutants: narrowed,
+                all_beyond_est: est,
+            });
+
+            // Universal invariants
+            if narrowed.is_none() {
+                assert!(
+                    !d.narrow_to_changed_fns,
+                    "row {rows}: cannot narrow when unavailable"
+                );
+            }
+            match mode {
+                WeakenedTestsMode::Off => {
+                    assert!(!d.narrow_to_changed_fns);
+                    assert_eq!(d.cap, None);
+                    assert_eq!(d.warning, None);
+                }
+                WeakenedTestsMode::All => {
+                    assert!(!d.narrow_to_changed_fns);
+                    assert_eq!(d.cap, explicit_cap.filter(|&c| all_beyond > c));
+                    if scale_s != "small" || d.cap.is_some() {
+                        assert!(d.warning.is_some(), "row {rows}: expected warning");
+                    } else {
+                        assert!(d.warning.is_none(), "row {rows}: unexpected warning");
+                    }
+                }
+                WeakenedTestsMode::ChangedFns => {
+                    assert_eq!(d.narrow_to_changed_fns, narrowed.is_some());
+                    let eff = narrowed.unwrap_or(all_beyond);
+                    assert_eq!(d.cap, explicit_cap.filter(|&c| eff > c));
+                    if narrowed.is_none() || d.cap.is_some() {
+                        assert!(d.warning.is_some(), "row {rows}: expected warning");
+                    }
+                }
+                WeakenedTestsMode::Auto => {
+                    if scale_s == "small" {
+                        assert!(!d.narrow_to_changed_fns);
+                        assert_eq!(d.cap, explicit_cap.filter(|&c| all_beyond > c));
+                    } else {
+                        assert!(d.warning.is_some(), "row {rows}: auto large must warn");
+                        assert_eq!(d.narrow_to_changed_fns, narrowed.is_some());
+                        let eff = narrowed.unwrap_or(all_beyond);
+                        let target_cap = explicit_cap.unwrap_or(DEFAULT_MAX_WEAKENED_MUTANTS);
+                        assert_eq!(d.cap, (eff > target_cap).then_some(target_cap));
+                    }
+                }
+            }
+        }
+        assert!(rows >= 10);
+    }
+}

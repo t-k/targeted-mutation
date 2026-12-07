@@ -29,6 +29,7 @@ Combinatorial covering arrays generated from PICT models (with mandatory seed ro
 | `dogfooding.pict` | 2-way | Suppression and exclusion matrix (`tests/dogfooding_improvements.rs`) |
 | `report_evaluation.pict` | 2-way | Report evaluation and exit code matrix (`report::tests`, `tests`) |
 | `weakened_audit.pict` | 2-way | `--since` weakened-test precheck, production-diff boundary, interruption, and summary formatting (`tests/weakened_audit.rs`) |
+| `weakened_scope_cap.pict` | 2-way | `--since` weakened-test scoping mode (`auto` / `changed-fns` / `all` / `off`), auto-narrowing to changed test functions, and mutant-count capping (`weakened_scope::tests::pict_weakened_scope_cap_decision_matrix`) |
 | `return-probe.pict` | 3-way | Return-value probes by result type, callable kind, and return path (`tests/return_probe.rs`) |
 | `campaign-phases.pict` | 3-way | Baseline and mutant worker counts, recheck mode, and the resulting phase plan (`driver::tests`) |
 | `timeout-baseline.pict` | 3-way | Timeout diagnostics by explicit limit, baseline state, and test selection (`driver::tests`) |
@@ -92,6 +93,7 @@ Each table under `tests/data` was generated from its model at the order given ab
 | `TestPoll.tla` | Incremental test output polling and timeout termination |
 | `PositionWitness.tla`, `CompoundWitness.tla`, `SharedWitness.tla` | Witness discovery, verification ordering, and shared-build binary preservation; a compound candidate is dropped only if one of its components survives alone (a timeout counts as found out) |
 | `WeakenedPrecheck.tla` | Lazy earlier-test precheck, `SavedExecutable` preservation, build-count bound (`<=` baseline builds), pure-test-failure exit gating, SIGINT survivor accounting, and a partial report (later phases not evaluated) when the build that puts the tests back fails |
+| `WeakenedScopeCap.tla` | Scoped-before-beyond ordering, safe narrowing to changed test functions, cap enforcement (`Capped` marks `Partial` without exit `3`), and scoped result preservation on interruption |
 | `SinceDiff.tla` | `--since`: REV resolved to one commit once; the changes, with the text of untracked files, read once for every package; each package's copy (a file an earlier run wrote read once) checked to be the text they were read from before any of its lines are scoped, undone or put back as earlier tests; and no changed or new file left silently unevaluated; a changed file deleted during the run, and the package's tests outside its directory, are checked too |
 | `SourceRebuild.tla` | A verdict is recorded only for a binary built from this mutant's source, under coarse timestamps and clock steps; otherwise the mutant is not evaluated |
 | `ProbeReentrancy.tla` | A probe entered while the runtime is already working on the same thread (a global allocator, initialisation, recording) takes the original path, records nothing, and never deadlocks |

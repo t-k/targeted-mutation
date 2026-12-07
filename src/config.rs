@@ -60,7 +60,8 @@ pub struct Settings {
     pub literal_operators: Option<bool>,
     pub verify: Option<bool>,
     pub effects: Option<bool>,
-    pub weakened_tests: Option<bool>,
+    pub weakened_tests: Option<crate::weakened_scope::WeakenedTestsMode>,
+    pub max_weakened_mutants: Option<usize>,
     pub audit: Option<usize>,
 
     // ── Test Execution & Selection ────────────────────────────────────────────
@@ -690,6 +691,9 @@ impl Settings {
         {
             bail!("{context}: `opt_level` must be between 0 and 3 (got {opt})");
         }
+        if let Some(0) = self.max_weakened_mutants {
+            bail!("{context}: `max_weakened_mutants` must be at least 1");
+        }
         if let Some(fixtures) = &self.copy_output_fixture {
             for spec in fixtures {
                 Fixture::from_str(spec).with_context(|| {
@@ -751,6 +755,7 @@ impl Settings {
             verify: upper.verify.or(self.verify),
             effects: upper.effects.or(self.effects),
             weakened_tests: upper.weakened_tests.or(self.weakened_tests),
+            max_weakened_mutants: upper.max_weakened_mutants.or(self.max_weakened_mutants),
             audit: upper.audit.or(self.audit),
             also_test: upper.also_test.clone().or_else(|| self.also_test.clone()),
             dependents: upper.dependents.or(self.dependents),
@@ -1729,12 +1734,18 @@ exclude_file = []
 
     #[test]
     fn weakened_tests_layers_across_defaults_package_and_cli() {
+        use crate::weakened_scope::WeakenedTestsMode as Mode;
         let cfg = parse_config(
             r#"
 weakened_tests = false
+max_weakened_mutants = 50
 
 [package.strict]
 weakened_tests = true
+
+[package.narrow]
+weakened_tests = "changed-fns"
+max_weakened_mutants = 120
 "#,
             "tmt.toml",
         )
@@ -1744,32 +1755,38 @@ weakened_tests = true
             base_dir: PathBuf::from("."),
             file: cfg,
         };
-        assert_eq!(
-            loaded
-                .resolve(None, &Settings::default())
-                .unwrap()
-                .weakened_tests,
-            Some(false)
-        );
-        assert_eq!(
-            loaded
-                .resolve(Some("strict"), &Settings::default())
-                .unwrap()
-                .weakened_tests,
-            Some(true)
-        );
+        let root = loaded.resolve(None, &Settings::default()).unwrap();
+        assert_eq!(root.weakened_tests, Some(Mode::Off));
+        assert_eq!(root.max_weakened_mutants, Some(50));
+
+        let strict = loaded
+            .resolve(Some("strict"), &Settings::default())
+            .unwrap();
+        assert_eq!(strict.weakened_tests, Some(Mode::Auto));
+        assert_eq!(strict.max_weakened_mutants, Some(50));
+
+        let narrow = loaded
+            .resolve(Some("narrow"), &Settings::default())
+            .unwrap();
+        assert_eq!(narrow.weakened_tests, Some(Mode::ChangedFns));
+        assert_eq!(narrow.max_weakened_mutants, Some(120));
+
         assert_eq!(
             loaded
                 .resolve(
                     Some("strict"),
                     &Settings {
-                        weakened_tests: Some(false),
+                        weakened_tests: Some(Mode::All),
+                        max_weakened_mutants: Some(300),
                         ..Settings::default()
                     },
                 )
                 .unwrap()
                 .weakened_tests,
-            Some(false)
+            Some(Mode::All)
         );
+
+        assert!(parse_config("max_weakened_mutants = 0\n", "tmt.toml").is_err());
+        assert!(parse_config("weakened_tests = \"bogus\"\n", "tmt.toml").is_err());
     }
 }

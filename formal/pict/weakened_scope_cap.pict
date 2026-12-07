@@ -1,0 +1,8 @@
+# Weakened-test scoping, auto-narrowing, and mutant cap decision matrix
+Mode: auto, changed_fns, all, off
+Scale: small, large_ratio, large_count, large_est
+Narrowing: available_small, available_still_over_cap, unavailable
+ExplicitCap: none, below_count, above_count
+
+IF [Mode] = "off" THEN [Scale] = "small" AND [Narrowing] = "unavailable" AND [ExplicitCap] = "none";
+IF [Scale] = "small" THEN [Narrowing] <> "available_still_over_cap";

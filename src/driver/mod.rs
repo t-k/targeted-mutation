@@ -155,8 +155,10 @@ pub struct Options {
     pub progress: bool,
     /// Analyse only code changed since this git revision (plus untracked files).
     pub since: Option<String>,
-    /// Check unchanged lines of files whose inline unit tests changed since `--since`.
-    pub weakened_tests: bool,
+    /// Strategy for unchanged-line weakened-test checks under `--since`.
+    pub weakened_tests: crate::weakened_scope::WeakenedTestsMode,
+    /// Maximum number of unchanged-line weakened-test mutants to evaluate (`--max-weakened-mutants`).
+    pub max_weakened_mutants: Option<usize>,
     /// Analyse only these lines: `FILE:FROM-TO`, with `FILE` relative to the package.
     pub lines: Vec<String>,
     /// Package-relative glob patterns of files to exclude from mutation.
@@ -1047,6 +1049,8 @@ fn run_package_inner(
     let mut earlier_test_modules: Vec<(PathBuf, Option<String>, Option<String>)> = Vec::new();
     let mut earlier_test_modules_valid = true;
     let mut external_unit_tests_changed = false;
+    let mut changed_test_fns_possible = true;
+    let mut changed_test_fns: BTreeSet<String> = BTreeSet::new();
     let mut curr_ws_graph_has_unresolvable = false;
     let mut rev_diff_info: Option<(PathBuf, BTreeMap<String, char>, BTreeSet<String>)> = None;
 
@@ -1345,6 +1349,13 @@ fn run_package_inner(
                         }
                         let ok = ok && instrument::parse_source(&restored).is_ok();
                         external_unit_tests_changed = true;
+                        if let Some(fns) =
+                            crate::weakened_scope::changed_test_fn_suffixes(&orig, &of_tests)
+                        {
+                            changed_test_fns.extend(fns);
+                        } else {
+                            changed_test_fns_possible = false;
+                        }
                         if ok {
                             earlier_test_modules.push((path.clone(), Some(orig), Some(restored)));
                         } else {
@@ -1425,6 +1436,15 @@ fn run_package_inner(
                 };
                 if meaningful_change {
                     external_unit_tests_changed = true;
+                    if let (Some(curr), Some(_)) = (&curr_text, &rev_text)
+                        && !of_file.is_empty()
+                        && let Some(fns) =
+                            crate::weakened_scope::changed_test_fn_suffixes(curr, &of_file)
+                    {
+                        changed_test_fns.extend(fns);
+                    } else {
+                        changed_test_fns_possible = false;
+                    }
                 }
                 earlier_test_modules.push((path, curr_text, rev_text));
             }
@@ -1616,7 +1636,7 @@ fn run_package_inner(
                 || (external_unit_tests_changed && file.owners.contains(&root_file));
             if !file_tests_changed {
                 file.sites.retain(in_scope);
-            } else if !options.weakened_tests || options.source_only {
+            } else if !options.weakened_tests.is_enabled() || options.source_only {
                 if file
                     .sites
                     .iter()
@@ -1634,6 +1654,13 @@ fn run_package_inner(
                         .map(|site| (file.path.clone(), site.start, site.end)),
                 );
                 if !of_tests.is_empty() {
+                    if let Some(fns) =
+                        crate::weakened_scope::changed_test_fn_suffixes(&file.original, &of_tests)
+                    {
+                        changed_test_fns.extend(fns);
+                    } else {
+                        changed_test_fns_possible = false;
+                    }
                     tests_changed.push((file.path.clone(), of_tests));
                 }
             }
@@ -1913,7 +1940,11 @@ fn run_package_inner(
         analysis: report::Analysis {
             package_path: report_path,
             since: options.since.clone(),
-            no_weakened_tests: !options.weakened_tests,
+            no_weakened_tests: !options.weakened_tests.is_enabled(),
+            weakened_tests_mode: (options.weakened_tests
+                != crate::weakened_scope::WeakenedTestsMode::Auto)
+                .then_some(options.weakened_tests.as_str()),
+            max_weakened_mutants: options.max_weakened_mutants,
             lines: options.lines.clone(),
             exclude_files: options.exclude_files.clone(),
             tests_of: test_packages.iter().map(|p| p.name.clone()).collect(),
@@ -1968,7 +1999,7 @@ fn run_package_inner(
         unassessed_test_changes,
         weakened_checks: (!options.list && saw_skipped_test_hunks).then(|| {
             report::WeakenedChecks {
-                skipped_reason: Some(if !options.weakened_tests {
+                skipped_reason: Some(if !options.weakened_tests.is_enabled() {
                     report::WeakenedSkipReason::Disabled
                 } else {
                     report::WeakenedSkipReason::SourceOnly
@@ -3479,9 +3510,82 @@ fn run_package_inner(
             }
         }
     }
-    let has_predicted_beyond_gap = site_work
-        .iter()
-        .any(|w| beyond.contains(&w.site.id) && w.gaps.iter().any(|(_, c, _)| !c.is_empty()));
+    let changed_test_fns: Option<BTreeSet<String>> =
+        (changed_test_fns_possible && !changed_test_fns.is_empty()).then_some(changed_test_fns);
+    let mut weakened_narrowed = false;
+    let mut weakened_capped = false;
+    let mut capped_beyond_count = 0usize;
+    let mut effective_beyond_sites: usize = beyond.len();
+    if !beyond_order.is_empty() {
+        let all_beyond_mutants = beyond_order.len();
+        let all_beyond_work = beyond_order.iter().fold(Duration::ZERO, |sum, &j| {
+            let job_time = jobs[j].tests.iter().fold(Duration::ZERO, |s, (bin, _)| {
+                s.saturating_add(
+                    session
+                        .binaries
+                        .get(*bin)
+                        .map_or(Duration::ZERO, |b| b.baseline),
+                )
+            });
+            sum.saturating_add(job_time)
+        });
+        let eff_workers = options.jobs.max(1).min(all_beyond_mutants);
+        let all_beyond_est = all_beyond_work / u32::try_from(eff_workers).unwrap_or(u32::MAX);
+        let narrowed_order: Option<Vec<usize>> = changed_test_fns.as_ref().map(|fns| {
+            beyond_order
+                .iter()
+                .copied()
+                .filter(|&j| {
+                    session.binaries.iter().any(|b| {
+                        b.trace.site_reached_by(jobs[j].site, |t| {
+                            crate::weakened_scope::test_name_matches_changed(t, fns)
+                        })
+                    })
+                })
+                .collect()
+        });
+        let decision =
+            crate::weakened_scope::decide_weakened_plan(crate::weakened_scope::WeakenedPlanInput {
+                mode: options.weakened_tests,
+                explicit_cap: options.max_weakened_mutants,
+                scoped_mutants: scoped_indices.len(),
+                all_beyond_mutants,
+                narrowed_beyond_mutants: narrowed_order.as_ref().map(Vec::len),
+                all_beyond_est,
+            });
+        if let Some(warning) = &decision.warning {
+            eprintln!("tmt: {}", report::sanitize_inline(warning));
+        }
+        if decision.narrow_to_changed_fns
+            && let Some(narrowed) = narrowed_order
+        {
+            let kept: HashSet<usize> = narrowed.iter().copied().collect();
+            for &j in &beyond_order {
+                if !kept.contains(&j) {
+                    skipped_beyond_jobs.insert(j);
+                }
+            }
+            beyond_order = narrowed;
+            weakened_narrowed = true;
+            effective_beyond_sites = beyond_order
+                .iter()
+                .map(|&j| jobs[j].site)
+                .collect::<HashSet<_>>()
+                .len();
+        }
+        if let Some(cap) = decision.cap
+            && beyond_order.len() > cap
+        {
+            let dropped = beyond_order.split_off(cap);
+            capped_beyond_count = dropped.len();
+            skipped_beyond_jobs.extend(dropped);
+            weakened_capped = true;
+        }
+    }
+    let active_beyond_sites: HashSet<u32> = beyond_order.iter().map(|&j| jobs[j].site).collect();
+    let has_predicted_beyond_gap = site_work.iter().any(|w| {
+        active_beyond_sites.contains(&w.site.id) && w.gaps.iter().any(|(_, c, _)| !c.is_empty())
+    });
 
     let suffix_for = |file: &SourceFile| {
         if file.path == root_file {
@@ -4343,6 +4447,10 @@ fn run_package_inner(
         .filter(|id| !beyond.contains(id))
         .count();
     let beyond_pre_job_not_evaluated = not_evaluated.len() - scoped_pre_job_not_evaluated;
+    let active_beyond_pre_job_not_evaluated = not_evaluated
+        .iter()
+        .filter(|id| active_beyond_sites.contains(id))
+        .count();
     let executed_jobs = jobs.len().saturating_sub(skipped_beyond_jobs.len());
     let unable = results
         .iter()
@@ -4403,9 +4511,13 @@ fn run_package_inner(
     if !beyond.is_empty() {
         let mut beyond_evaluated = 0usize;
         let mut beyond_killed = 0usize;
-        let mut beyond_incomplete = beyond_pre_job_not_evaluated;
+        let mut beyond_incomplete = if weakened_narrowed {
+            active_beyond_pre_job_not_evaluated
+        } else {
+            beyond_pre_job_not_evaluated
+        };
         let mut beyond_pending_cmp = 0usize;
-        let mut beyond_not_eval = 0usize;
+        let mut beyond_not_eval = capped_beyond_count;
         for (pos, slot) in beyond_slots.iter().enumerate() {
             let orig = beyond_order[pos];
             if slot.is_none() {
@@ -4427,8 +4539,11 @@ fn run_package_inner(
                 }
             }
         }
+        if weakened_capped && weakened_skip_reason.is_none() {
+            weakened_skip_reason = Some(report::WeakenedSkipReason::Capped);
+        }
         report.weakened_checks = Some(report::WeakenedChecks {
-            sites: beyond.len(),
+            sites: effective_beyond_sites,
             evaluated: beyond_evaluated,
             killed: beyond_killed,
             weakened: 0,
@@ -4437,6 +4552,7 @@ fn run_package_inner(
             pending_comparison: beyond_pending_cmp,
             not_evaluated: beyond_not_eval,
             skipped_reason: weakened_skip_reason,
+            narrowed_to_changed_fns: weakened_narrowed,
         });
     }
 

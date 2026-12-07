@@ -193,6 +193,33 @@ fn reached_records(
 }
 
 impl Trace {
+    /// Returns true if any test matching `pred` recorded an observation at `site`.
+    pub fn site_reached_by(&self, site: u32, mut pred: impl FnMut(&str) -> bool) -> bool {
+        self.cmp
+            .get(&site)
+            .is_some_and(|m| m.keys().any(|t| pred(t)))
+            || self
+                .logic
+                .get(&site)
+                .is_some_and(|m| m.keys().any(|t| pred(t)))
+            || self
+                .arith
+                .get(&site)
+                .is_some_and(|m| m.keys().any(|t| pred(t)))
+            || self
+                .returns
+                .get(&site)
+                .is_some_and(|m| m.keys().any(|t| pred(t)))
+            || self
+                .lit_set
+                .get(&site)
+                .is_some_and(|m| m.keys().any(|t| pred(t)))
+            || self
+                .reach
+                .get(&site)
+                .is_some_and(|s| s.iter().any(|t| pred(t)))
+    }
+
     /// How many records (what one test saw at one site) are not the same in two traces
     /// of the same tests. Tests that always do the same give none.
     pub fn differences(&self, other: &Trace) -> usize {

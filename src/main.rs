@@ -235,8 +235,30 @@ struct Cli {
     since: Option<String>,
 
     /// Skip weakened-test checks in unchanged lines of files whose unit tests changed (`--since`).
-    #[arg(long, help_heading = HEADING_TARGET)]
+    #[arg(long, conflicts_with = "weakened_tests", help_heading = HEADING_TARGET)]
     no_weakened_tests: bool,
+
+    /// Strategy for unchanged-line weakened-test checks under `--since` (default: auto).
+    ///
+    /// `auto` checks all unchanged lines on small diffs and narrows to changed test functions
+    /// (and/or caps at `--max-weakened-mutants`, default 200) on oversized diffs.
+    #[arg(
+        long,
+        value_enum,
+        value_name = "MODE",
+        conflicts_with = "no_weakened_tests",
+        help_heading = HEADING_TARGET
+    )]
+    weakened_tests: Option<targeted_mutation::weakened_scope::WeakenedTestsMode>,
+
+    /// Maximum number of unchanged-line weakened-test mutants to evaluate under `--since`.
+    #[arg(
+        long,
+        value_name = "N",
+        value_parser = parse_positive_usize,
+        help_heading = HEADING_TARGET
+    )]
+    max_weakened_mutants: Option<usize>,
 
     /// Analyse only these lines: FILE:FROM-TO, FILE:LINE, or FILE (repeatable).
     ///
@@ -707,7 +729,12 @@ impl Cli {
             literal_operators: self.literal_operators.then_some(true),
             verify: self.no_verify.then_some(false),
             effects: self.no_effects.then_some(false),
-            weakened_tests: self.no_weakened_tests.then_some(false),
+            weakened_tests: if self.no_weakened_tests {
+                Some(targeted_mutation::weakened_scope::WeakenedTestsMode::Off)
+            } else {
+                self.weakened_tests
+            },
+            max_weakened_mutants: self.max_weakened_mutants,
             audit: self.audit,
             also_test: non_empty_vec(&self.also_test),
             dependents: self.dependents.then_some(true),
@@ -819,7 +846,8 @@ fn build_driver_options(
         work_dir: effective.work_dir.clone(),
         progress: !effective.quiet.unwrap_or(false),
         since: cli.since.clone(),
-        weakened_tests: effective.weakened_tests.unwrap_or(true),
+        weakened_tests: effective.weakened_tests.unwrap_or_default(),
+        max_weakened_mutants: effective.max_weakened_mutants,
         lines: cli.lines.clone(),
         exclude_files: effective.exclude_file.clone().unwrap_or_default(),
         baseline: if cli.list {
@@ -913,6 +941,16 @@ fn resolve_workspace_base_settings(
 /// All argument parse and validation errors print to stderr and return
 /// `Err(ExitCode::FAILURE)` (exit code 1) so they are never confused with exit code 2
 /// (test gaps found).
+fn parse_positive_usize(s: &str) -> std::result::Result<usize, String> {
+    let n: usize = s
+        .parse()
+        .map_err(|_| format!("invalid integer `{s}` (expected >= 1)"))?;
+    if n == 0 {
+        return Err("must be at least 1".to_string());
+    }
+    Ok(n)
+}
+
 fn parse_cli(given: impl IntoIterator<Item = std::ffi::OsString>) -> Result<Cli, ExitCode> {
     let cli = match Cli::try_parse_from(arguments(given)) {
         Ok(cli) => cli,
