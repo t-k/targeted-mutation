@@ -3591,6 +3591,8 @@ fn run_package_inner(
                 .filter(|&site_id| site_matches_changed(site_id, fns))
                 .collect();
             effective_beyond_sites = active_beyond_sites.len();
+            let dropped_beyond_sites = beyond.len().saturating_sub(effective_beyond_sites);
+            report.sites = report.sites.saturating_sub(dropped_beyond_sites);
         }
         if let Some(cap) = decision.cap
             && beyond_order.len() > cap

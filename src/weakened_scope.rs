@@ -117,11 +117,22 @@ fn is_test_fn_attr(attrs: &[syn::Attribute]) -> bool {
     })
 }
 
+fn token_stream_contains_ident(stream: proc_macro2::TokenStream, target: &str) -> bool {
+    stream.into_iter().any(|tree| match tree {
+        proc_macro2::TokenTree::Ident(ident) => ident == target,
+        proc_macro2::TokenTree::Group(group) => token_stream_contains_ident(group.stream(), target),
+        _ => false,
+    })
+}
+
 fn contains_macro_export(block: &syn::Block) -> bool {
     struct Visitor(bool);
     impl<'ast> syn::visit::Visit<'ast> for Visitor {
         fn visit_attribute(&mut self, attr: &'ast syn::Attribute) {
-            if attr.path().is_ident("macro_export") {
+            if attr.path().is_ident("macro_export")
+                || (attr.path().is_ident("cfg_attr")
+                    && matches!(&attr.meta, syn::Meta::List(list) if token_stream_contains_ident(list.tokens.clone(), "macro_export")))
+            {
                 self.0 = true;
             }
         }
@@ -605,7 +616,7 @@ mod tests {
             };
             let (scoped, all_beyond, est) = match scale_s {
                 "small" => (20, 40, Duration::from_secs(10)),
-                "large_ratio" => (5, 120, Duration::from_secs(30)),
+                "large_ratio" => (25, 350, Duration::from_secs(30)),
                 "large_count" => (100, 500, Duration::from_secs(60)),
                 "large_est" => (50, 350, Duration::from_secs(600)),
                 other => panic!("unknown scale: {other}"),
@@ -945,5 +956,30 @@ mod tests {
             "            ($x:expr) => { assert!($x >= 1); };\n",
         );
         assert_eq!(changed_test_fn_suffixes(macro_src, &[macro_hunk]), None);
+
+        // `#[cfg_attr(..., macro_export)]` inside a test fn body must also return None.
+        let cfg_macro_src = "\
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn alpha() {
+        #[cfg_attr(test, macro_export)]
+        macro_rules! shared_check {
+            ($x:expr) => { assert!($x >= 1); };
+        }
+        shared_check!(1);
+    }
+}
+";
+        let cfg_macro_hunk = hunk_at(
+            7,
+            1,
+            "            ($x:expr) => { assert!($x >= 2); };\n",
+            "            ($x:expr) => { assert!($x >= 1); };\n",
+        );
+        assert_eq!(
+            changed_test_fn_suffixes(cfg_macro_src, &[cfg_macro_hunk]),
+            None
+        );
     }
 }

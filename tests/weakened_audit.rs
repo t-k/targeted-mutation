@@ -3600,6 +3600,10 @@ mod tests {
         j["mutants_run"], 0,
         "dropped beyond mutants must not run:\n{j:#}"
     );
+    assert_eq!(
+        j["sites"], 0,
+        "dropped unchanged sites must not count as scoped sites:\n{j:#}"
+    );
     assert_eq!(j["weakened_checks"]["sites"], 0, "{j:#}");
     assert_eq!(j["weakened_checks"]["evaluated"], 0, "{j:#}");
     assert_eq!(
