@@ -658,4 +658,223 @@ mod tests {
         }
         assert!(rows >= 10);
     }
+
+    #[test]
+    fn boundary_values_and_nested_mods_for_weakened_scope() {
+        // Nested modules, rstest/test_case attributes, empty test body, and whitespace-only hunk.
+        let src = "\
+#[test]
+fn empty() {}
+
+#[rstest]
+fn with_rstest() {
+    assert!(true);
+}
+
+#[test_case(1)]
+fn with_case(x: i32) {
+    assert_eq!(x, 1);
+}
+
+mod outer {
+    mod inner {
+        #[test]
+        fn deep() {
+            let v = 1;
+            assert_eq!(v, 1);
+        }
+    }
+}
+";
+        let h_rs = hunk_at(6, 1, "    assert!(false);\n", "    assert!(true);\n");
+        assert_eq!(
+            changed_test_fn_suffixes(src, &[h_rs]),
+            Some(BTreeSet::from(["with_rstest".to_string()]))
+        );
+        let h_tc = hunk_at(11, 1, "    assert_eq!(x, 2);\n", "    assert_eq!(x, 1);\n");
+        assert_eq!(
+            changed_test_fn_suffixes(src, &[h_tc]),
+            Some(BTreeSet::from(["with_case".to_string()]))
+        );
+        let h_deep = hunk_at(
+            18,
+            1,
+            "            let v = 2;\n",
+            "            let v = 1;\n",
+        );
+        assert_eq!(
+            changed_test_fn_suffixes(src, &[h_deep]),
+            Some(BTreeSet::from(["outer::inner::deep".to_string()]))
+        );
+        // Replacing a body line with blank lines inside a test fn body.
+        let ws_src = "\
+#[test]
+fn ws_test() {
+    
+    assert!(true);
+}
+";
+        let h_ws = hunk_at(3, 1, "    assert!(false);\n", "    \n");
+        assert_eq!(
+            changed_test_fn_suffixes(ws_src, &[h_ws]),
+            Some(BTreeSet::from(["ws_test".to_string()]))
+        );
+
+        // `test_name_matches_changed`: parameterized inner match with `::suffix::` and non-match.
+        let s = BTreeSet::from(["fn_a".to_string()]);
+        assert!(test_name_matches_changed("m::fn_a::case_0", &s));
+        assert!(!test_name_matches_changed("x_fn_a::case_0", &s));
+        assert!(!test_name_matches_changed("m::fn_a_x::case_0", &s));
+
+        // Zero beyond mutants always produces no-op decision.
+        let zero = decide_weakened_plan(WeakenedPlanInput {
+            mode: WeakenedTestsMode::Auto,
+            explicit_cap: Some(1),
+            scoped_mutants: 0,
+            all_beyond_mutants: 0,
+            narrowed_beyond_mutants: Some(0),
+            all_beyond_est: Duration::from_secs(600),
+        });
+        assert_eq!(
+            zero,
+            WeakenedPlanDecision {
+                narrow_to_changed_fns: false,
+                cap: None,
+                warning: None,
+            }
+        );
+
+        // Threshold boundaries for `AUTO_LARGE_MIN_MUTANTS` (99 vs 100),
+        // `AUTO_LARGE_RATIO` (10x), and `AUTO_LARGE_EST` (299s vs 300s).
+        let below_min = decide_weakened_plan(WeakenedPlanInput {
+            mode: WeakenedTestsMode::Auto,
+            explicit_cap: None,
+            scoped_mutants: 1,
+            all_beyond_mutants: AUTO_LARGE_MIN_MUTANTS - 1,
+            narrowed_beyond_mutants: Some(10),
+            all_beyond_est: AUTO_LARGE_EST,
+        });
+        assert!(!below_min.narrow_to_changed_fns);
+        assert_eq!(below_min.cap, None);
+
+        let at_ratio = decide_weakened_plan(WeakenedPlanInput {
+            mode: WeakenedTestsMode::Auto,
+            explicit_cap: None,
+            scoped_mutants: 10,
+            all_beyond_mutants: 100,
+            narrowed_beyond_mutants: Some(10),
+            all_beyond_est: Duration::from_secs(10),
+        });
+        assert!(at_ratio.narrow_to_changed_fns);
+
+        let below_ratio = decide_weakened_plan(WeakenedPlanInput {
+            mode: WeakenedTestsMode::Auto,
+            explicit_cap: None,
+            scoped_mutants: 11,
+            all_beyond_mutants: 100,
+            narrowed_beyond_mutants: Some(10),
+            all_beyond_est: AUTO_LARGE_EST - Duration::from_secs(1),
+        });
+        assert!(!below_ratio.narrow_to_changed_fns);
+
+        let at_est = decide_weakened_plan(WeakenedPlanInput {
+            mode: WeakenedTestsMode::Auto,
+            explicit_cap: None,
+            scoped_mutants: 50,
+            all_beyond_mutants: 100,
+            narrowed_beyond_mutants: Some(10),
+            all_beyond_est: AUTO_LARGE_EST,
+        });
+        assert!(at_est.narrow_to_changed_fns);
+
+        // Exact cap equality (`== cap` does not cap; `cap + 1` caps) across all modes.
+        for mode in [
+            WeakenedTestsMode::All,
+            WeakenedTestsMode::ChangedFns,
+            WeakenedTestsMode::Auto,
+        ] {
+            let eq_cap = decide_weakened_plan(WeakenedPlanInput {
+                mode,
+                explicit_cap: Some(50),
+                scoped_mutants: 20,
+                all_beyond_mutants: 50,
+                narrowed_beyond_mutants: Some(50),
+                all_beyond_est: Duration::from_secs(10),
+            });
+            assert_eq!(eq_cap.cap, None, "mode={mode:?} at exact cap");
+
+            let over_cap = decide_weakened_plan(WeakenedPlanInput {
+                mode,
+                explicit_cap: Some(50),
+                scoped_mutants: 20,
+                all_beyond_mutants: 51,
+                narrowed_beyond_mutants: Some(51),
+                all_beyond_est: Duration::from_secs(10),
+            });
+            assert_eq!(over_cap.cap, Some(50), "mode={mode:?} at cap + 1");
+        }
+
+        // ChangedFns unavailable with exact cap vs over cap.
+        let cf_eq = decide_weakened_plan(WeakenedPlanInput {
+            mode: WeakenedTestsMode::ChangedFns,
+            explicit_cap: Some(50),
+            scoped_mutants: 20,
+            all_beyond_mutants: 50,
+            narrowed_beyond_mutants: None,
+            all_beyond_est: Duration::from_secs(10),
+        });
+        assert_eq!(cf_eq.cap, None);
+        let cf_over = decide_weakened_plan(WeakenedPlanInput {
+            mode: WeakenedTestsMode::ChangedFns,
+            explicit_cap: Some(50),
+            scoped_mutants: 20,
+            all_beyond_mutants: 51,
+            narrowed_beyond_mutants: None,
+            all_beyond_est: Duration::from_secs(10),
+        });
+        assert_eq!(cf_over.cap, Some(50));
+
+        // Auto large with narrowed == auto_cap vs auto_cap + 1, and unavailable == auto_cap vs auto_cap + 1.
+        let auto_n_eq = decide_weakened_plan(WeakenedPlanInput {
+            mode: WeakenedTestsMode::Auto,
+            explicit_cap: None,
+            scoped_mutants: 5,
+            all_beyond_mutants: 300,
+            narrowed_beyond_mutants: Some(DEFAULT_MAX_WEAKENED_MUTANTS),
+            all_beyond_est: Duration::from_secs(10),
+        });
+        assert!(auto_n_eq.narrow_to_changed_fns);
+        assert_eq!(auto_n_eq.cap, None);
+
+        let auto_n_over = decide_weakened_plan(WeakenedPlanInput {
+            mode: WeakenedTestsMode::Auto,
+            explicit_cap: None,
+            scoped_mutants: 5,
+            all_beyond_mutants: 300,
+            narrowed_beyond_mutants: Some(DEFAULT_MAX_WEAKENED_MUTANTS + 1),
+            all_beyond_est: Duration::from_secs(10),
+        });
+        assert!(auto_n_over.narrow_to_changed_fns);
+        assert_eq!(auto_n_over.cap, Some(DEFAULT_MAX_WEAKENED_MUTANTS));
+
+        let auto_u_eq = decide_weakened_plan(WeakenedPlanInput {
+            mode: WeakenedTestsMode::Auto,
+            explicit_cap: None,
+            scoped_mutants: 5,
+            all_beyond_mutants: DEFAULT_MAX_WEAKENED_MUTANTS,
+            narrowed_beyond_mutants: None,
+            all_beyond_est: Duration::from_secs(10),
+        });
+        assert_eq!(auto_u_eq.cap, None);
+
+        let auto_u_over = decide_weakened_plan(WeakenedPlanInput {
+            mode: WeakenedTestsMode::Auto,
+            explicit_cap: None,
+            scoped_mutants: 5,
+            all_beyond_mutants: DEFAULT_MAX_WEAKENED_MUTANTS + 1,
+            narrowed_beyond_mutants: None,
+            all_beyond_est: Duration::from_secs(10),
+        });
+        assert_eq!(auto_u_over.cap, Some(DEFAULT_MAX_WEAKENED_MUTANTS));
+    }
 }

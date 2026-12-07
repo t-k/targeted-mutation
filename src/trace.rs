@@ -1719,4 +1719,43 @@ mod tests {
         assert!(ended.is_err());
         assert!(!tmt_rt::inside());
     }
+
+    #[test]
+    fn site_reached_by_checks_all_trace_maps() {
+        let mut t = Trace::default();
+        t.cmp
+            .entry(1)
+            .or_default()
+            .insert("t_cmp".into(), Obs::default());
+        t.logic
+            .entry(2)
+            .or_default()
+            .insert("t_logic".into(), LogicObs::default());
+        t.arith
+            .entry(3)
+            .or_default()
+            .insert("t_arith".into(), ArithObs::default());
+        t.returns
+            .entry(4)
+            .or_default()
+            .insert("t_ret".into(), ReturnObs::default());
+        t.lit_set
+            .entry(5)
+            .or_default()
+            .insert("t_lit".into(), LitSetObs::default());
+        t.reach.entry(6).or_default().insert("t_reach".into());
+
+        for (site, name) in [
+            (1, "t_cmp"),
+            (2, "t_logic"),
+            (3, "t_arith"),
+            (4, "t_ret"),
+            (5, "t_lit"),
+            (6, "t_reach"),
+        ] {
+            assert!(t.site_reached_by(site, |n| n == name), "site {site}");
+            assert!(!t.site_reached_by(site, |n| n == "other"), "site {site}");
+        }
+        assert!(!t.site_reached_by(99, |_| true));
+    }
 }

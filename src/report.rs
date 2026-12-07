@@ -8963,6 +8963,21 @@ fn g(s: &str) -> Option<&str> {
         let json: serde_json::Value = serde_json::to_value(&r).unwrap();
         assert_eq!(json["weakened_checks"]["skipped_reason"], "capped");
         assert_eq!(json["weakened_checks"]["narrowed_to_changed_fns"], true);
+
+        let suppressed_summary = format_weakened_checks_summary(&WeakenedChecks {
+            sites: 2,
+            evaluated: 2,
+            killed: 1,
+            weakened: 0,
+            suppressed: 1,
+            not_evaluated: 3,
+            skipped_reason: Some(WeakenedSkipReason::Capped),
+            ..WeakenedChecks::default()
+        });
+        assert!(
+            suppressed_summary.contains("1 suppressed"),
+            "{suppressed_summary}"
+        );
     }
 
     proptest::proptest! {
