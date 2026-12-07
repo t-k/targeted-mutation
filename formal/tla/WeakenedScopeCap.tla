@@ -166,10 +166,26 @@ CountsReconcile ==
     /\ (phase = "done" /\ ~interrupted /\ mode /= "off") => (beyondEvaluated = effectiveTarget)
 
 \* Capped never triggers incomplete-baseline exit code 3; it marks Partial evaluation instead.
+ExitCode ==
+    IF interrupted THEN 143
+    ELSE IF scopedGap \/ beyondWeakened > 0 THEN 2
+    ELSE 0
+
+IsPartial ==
+    interrupted \/ skipReason = "capped" \/ narrowedApplied
+
 CappedIsPartialNotExit3 ==
     (phase = "done" /\ skipReason = "capped") =>
         /\ cappedDropped > 0
         /\ (~interrupted => beyondEvaluated = effectiveTarget)
+        /\ (~interrupted => ExitCode /= 3)
+        /\ IsPartial
+
+\* When narrowing leaves zero scheduled beyond mutants, none of the dropped beyond mutants execute.
+ZeroTargetRunsNoBeyond ==
+    (phase = "done" /\ effectiveTarget = 0) =>
+        /\ beyondEvaluated = 0
+        /\ scopedEvaluated = scopedCount
 
 \* Narrowing is never applied when narrowPossible is FALSE.
 SafeNarrowing ==

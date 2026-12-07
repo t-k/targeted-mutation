@@ -3512,10 +3512,23 @@ fn run_package_inner(
     }
     let changed_test_fns: Option<BTreeSet<String>> =
         (changed_test_fns_possible && !changed_test_fns.is_empty()).then_some(changed_test_fns);
+    let site_matches_changed = |site: u32, fns: &BTreeSet<String>| {
+        session.binaries.iter().any(|b| match &b.runner {
+            Runner::Doc { .. } | Runner::Nextest { .. } => b.trace.site_reached_by(site, |_| true),
+            Runner::Isolated { test, .. } => b.trace.site_reached_by(site, |t| {
+                t != test || crate::weakened_scope::test_name_matches_changed(t, fns)
+            }),
+            Runner::Exe(_) => b.trace.site_reached_by(site, |t| {
+                (!b.tests.is_empty() && !b.tests.contains(t))
+                    || crate::weakened_scope::test_name_matches_changed(t, fns)
+            }),
+        })
+    };
     let mut weakened_narrowed = false;
     let mut weakened_capped = false;
     let mut capped_beyond_count = 0usize;
     let mut effective_beyond_sites: usize = beyond.len();
+    let mut active_beyond_sites: HashSet<u32> = beyond.clone();
     if !beyond_order.is_empty() {
         let all_beyond_mutants = beyond_order.len();
         let all_beyond_work = beyond_order.iter().fold(Duration::ZERO, |sum, &j| {
@@ -3531,19 +3544,22 @@ fn run_package_inner(
         });
         let eff_workers = options.jobs.max(1).min(all_beyond_mutants);
         let all_beyond_est = all_beyond_work / u32::try_from(eff_workers).unwrap_or(u32::MAX);
-        let narrowed_order: Option<Vec<usize>> = changed_test_fns.as_ref().map(|fns| {
-            beyond_order
-                .iter()
-                .copied()
-                .filter(|&j| {
-                    session.binaries.iter().any(|b| {
-                        b.trace.site_reached_by(jobs[j].site, |t| {
-                            crate::weakened_scope::test_name_matches_changed(t, fns)
-                        })
-                    })
-                })
-                .collect()
-        });
+        let may_narrow = matches!(
+            options.weakened_tests,
+            crate::weakened_scope::WeakenedTestsMode::Auto
+                | crate::weakened_scope::WeakenedTestsMode::ChangedFns
+        );
+        let narrowed_order: Option<Vec<usize>> = if may_narrow {
+            changed_test_fns.as_ref().map(|fns| {
+                beyond_order
+                    .iter()
+                    .copied()
+                    .filter(|&j| site_matches_changed(jobs[j].site, fns))
+                    .collect()
+            })
+        } else {
+            None
+        };
         let decision =
             crate::weakened_scope::decide_weakened_plan(crate::weakened_scope::WeakenedPlanInput {
                 mode: options.weakened_tests,
@@ -3558,6 +3574,7 @@ fn run_package_inner(
         }
         if decision.narrow_to_changed_fns
             && let Some(narrowed) = narrowed_order
+            && let Some(fns) = changed_test_fns.as_ref()
         {
             let kept: HashSet<usize> = narrowed.iter().copied().collect();
             for &j in &beyond_order {
@@ -3567,11 +3584,13 @@ fn run_package_inner(
             }
             beyond_order = narrowed;
             weakened_narrowed = true;
-            effective_beyond_sites = beyond_order
+            // Include narrowed `NotEvaluated` beyond sites as well as sites with kept jobs.
+            active_beyond_sites = beyond
                 .iter()
-                .map(|&j| jobs[j].site)
-                .collect::<HashSet<_>>()
-                .len();
+                .copied()
+                .filter(|&site_id| site_matches_changed(site_id, fns))
+                .collect();
+            effective_beyond_sites = active_beyond_sites.len();
         }
         if let Some(cap) = decision.cap
             && beyond_order.len() > cap
@@ -3582,9 +3601,9 @@ fn run_package_inner(
             weakened_capped = true;
         }
     }
-    let active_beyond_sites: HashSet<u32> = beyond_order.iter().map(|&j| jobs[j].site).collect();
+    let scheduled_beyond_sites: HashSet<u32> = beyond_order.iter().map(|&j| jobs[j].site).collect();
     let has_predicted_beyond_gap = site_work.iter().any(|w| {
-        active_beyond_sites.contains(&w.site.id) && w.gaps.iter().any(|(_, c, _)| !c.is_empty())
+        scheduled_beyond_sites.contains(&w.site.id) && w.gaps.iter().any(|(_, c, _)| !c.is_empty())
     });
 
     let suffix_for = |file: &SourceFile| {
@@ -3982,7 +4001,7 @@ fn run_package_inner(
             Ok(())
         };
 
-    if beyond_order.is_empty() {
+    if beyond_order.is_empty() && skipped_beyond_jobs.is_empty() {
         let probe_checkpoint = probe_phase("probe", &jobs)?;
         emit_probe_estimate(&jobs, probe_checkpoint.as_ref(), "mutant(s)")?;
         results = session.run_jobs(&jobs, options.jobs, "mutants", probe_checkpoint.as_ref())?;
@@ -3994,11 +4013,13 @@ fn run_package_inner(
         }
     } else {
         let rev_short = report::short_revision(options.since.as_deref().unwrap_or_default());
-        session.note(&format!(
-            "checking {} scoped + {} unchanged mutants for weakened tests since {rev_short} (pass --no-weakened-tests to check changed lines only)",
-            scoped_indices.len(),
-            beyond_order.len(),
-        ));
+        if !beyond_order.is_empty() {
+            session.note(&format!(
+                "checking {} scoped + {} unchanged mutants for weakened tests since {rev_short} (pass --no-weakened-tests to check changed lines only)",
+                scoped_indices.len(),
+                beyond_order.len(),
+            ));
+        }
         if !scoped_indices.is_empty() {
             let scoped_jobs: Vec<Job> = scoped_indices
                 .iter()
@@ -4025,7 +4046,7 @@ fn run_package_inner(
             report.interrupted = true;
         }
 
-        if !report.interrupted {
+        if !report.interrupted && !beyond_order.is_empty() {
             let beyond_jobs: Vec<Job> = beyond_order
                 .iter()
                 .map(|&j| Job {
@@ -4603,13 +4624,22 @@ fn run_package_inner(
                 .filter(|j| !skipped_beyond_jobs.contains(j) && results[**j].survived.is_some())
                 .count();
             if beyond.contains(&item.site.id) {
-                if confirm.iter().any(|j| skipped_beyond_jobs.contains(j)) {
+                let evaluated_confirm: Vec<usize> = confirm
+                    .iter()
+                    .copied()
+                    .filter(|j| !skipped_beyond_jobs.contains(j))
+                    .collect();
+                if evaluated_confirm.is_empty() {
                     report.survivor_breakdown.unchanged_not_compared += survived_count;
                     continue;
                 }
                 // Said only when the tests found it out before their change.
-                let confirmed = confirm.iter().all(|j| results[*j].survived.is_some());
-                let killed_before = confirm
+                // When a cap dropped some sibling confirm mutants, still emit the weakened
+                // finding for any retained confirm mutant(s) already proven killed by earlier tests.
+                let confirmed = evaluated_confirm
+                    .iter()
+                    .all(|j| results[*j].survived.is_some());
+                let killed_before = evaluated_confirm
                     .iter()
                     .any(|j| earlier_verdict.get(j) == Some(&EarlierVerdict::Killed));
                 if confirmed && !repeats && killed_before {
@@ -4617,7 +4647,7 @@ fn run_package_inner(
                     let mut survived_old_count = 0usize;
                     let mut unknown_old_count = 0usize;
                     let mut killed_descriptions = Vec::new();
-                    for job in confirm {
+                    for job in &evaluated_confirm {
                         match earlier_verdict.get(job) {
                             Some(EarlierVerdict::Killed) => {
                                 killed_by_old_count += 1;
@@ -4652,7 +4682,7 @@ fn run_package_inner(
                 } else if repeats {
                     report.survivor_breakdown.redundant_constant += survived_count;
                 } else {
-                    for job in confirm {
+                    for job in &evaluated_confirm {
                         if results[*job].survived.is_some() {
                             if earlier_verdict.get(job) == Some(&EarlierVerdict::Survived) {
                                 report.survivor_breakdown.preexisting_unchanged += 1;
@@ -4857,9 +4887,9 @@ fn run_package_inner(
                 });
                 let candidates = jobs_for_site(&jobs, site.id);
                 let job_of = |mutation: Mutation| {
-                    candidates
-                        .clone()
-                        .find(|&index| jobs[index].mutation == mutation)
+                    candidates.clone().find(|&index| {
+                        !skipped_beyond_jobs.contains(&index) && jobs[index].mutation == mutation
+                    })
                 };
                 let mut compared = vec![];
                 let mut mutants = instrument::source_mutants(site);

@@ -3533,3 +3533,141 @@ mod tests {
     assert_eq!(j_file["interrupted"], true, "{j_file:#}");
     assert_eq!(j_file["findings"], j["findings"], "{j_file:#}");
 }
+
+#[test]
+fn weakened_tests_changed_fns_zero_targets_runs_no_dropped_beyond_mutants() {
+    let dir = temp_crate(
+        "weakened-changed-fns-zero",
+        r#"pub fn untouched_prod(x: i32) -> bool {
+    x >= 10
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_prod() {
+        assert!(untouched_prod(10));
+        assert!(!untouched_prod(9));
+    }
+
+    #[test]
+    fn test_pure_local() {
+        assert_eq!(1 + 1, 2);
+    }
+}
+"#,
+    );
+    let base = git(&dir, &["rev-parse", "HEAD"]);
+    fs::write(
+        dir.join("src/lib.rs"),
+        r#"pub fn untouched_prod(x: i32) -> bool {
+    x >= 10
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_prod() {
+        assert!(untouched_prod(10));
+        assert!(!untouched_prod(9));
+    }
+
+    #[test]
+    fn test_pure_local() {
+        assert_eq!(2 + 2, 4);
+    }
+}
+"#,
+    )
+    .unwrap();
+
+    let run = tmt(
+        &dir,
+        &[
+            "--since",
+            &base,
+            "--weakened-tests=changed-fns",
+            "--json",
+            "--no-effects",
+        ],
+    );
+    let j: Value = serde_json::from_str(&run.stdout).unwrap();
+    assert_eq!(
+        j["mutants_run"], 0,
+        "dropped beyond mutants must not run:\n{j:#}"
+    );
+    assert_eq!(j["weakened_checks"]["sites"], 0, "{j:#}");
+    assert_eq!(j["weakened_checks"]["evaluated"], 0, "{j:#}");
+    assert_eq!(
+        j["weakened_checks"]["narrowed_to_changed_fns"], true,
+        "{j:#}"
+    );
+}
+
+#[test]
+fn weakened_tests_capped_keeps_proven_weakened_input_gap_when_sibling_confirm_dropped() {
+    let dir = temp_crate(
+        "weakened-capped-sibling",
+        r#"pub fn gate(x: i32) -> bool {
+    x >= 10
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn checks_gate() {
+        assert!(gate(10));
+        assert!(!gate(9));
+    }
+}
+"#,
+    );
+    let base = git(&dir, &["rev-parse", "HEAD"]);
+    // Weaken `gate(10)` -> `gate(20)` so `x >= 10` has multiple confirm survivors (`>`, `>= 11`, ...).
+    fs::write(
+        dir.join("src/lib.rs"),
+        r#"pub fn gate(x: i32) -> bool {
+    x >= 10
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn checks_gate() {
+        assert!(gate(20));
+        assert!(!gate(9));
+    }
+}
+"#,
+    )
+    .unwrap();
+
+    let run = tmt(
+        &dir,
+        &[
+            "--since",
+            &base,
+            "--max-weakened-mutants",
+            "1",
+            "--json",
+            "--no-effects",
+        ],
+    );
+    assert_eq!(
+        run.code, 2,
+        "proven weakened finding must still exit 2 even when sibling confirm mutants were capped:\nstderr={}\nstdout={}",
+        run.stderr, run.stdout
+    );
+    let j: Value = serde_json::from_str(&run.stdout).unwrap();
+    assert_eq!(j["weakened_checks"]["skipped_reason"], "capped", "{j:#}");
+    assert_eq!(j["weakened_checks"]["weakened"], 1, "{j:#}");
+    assert_eq!(j["findings"].as_array().unwrap().len(), 1, "{j:#}");
+}

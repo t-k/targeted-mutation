@@ -117,12 +117,28 @@ fn is_test_fn_attr(attrs: &[syn::Attribute]) -> bool {
     })
 }
 
+fn contains_macro_export(block: &syn::Block) -> bool {
+    struct Visitor(bool);
+    impl<'ast> syn::visit::Visit<'ast> for Visitor {
+        fn visit_attribute(&mut self, attr: &'ast syn::Attribute) {
+            if attr.path().is_ident("macro_export") {
+                self.0 = true;
+            }
+        }
+    }
+    let mut v = Visitor(false);
+    syn::visit::visit_block(&mut v, block);
+    v.0
+}
+
 struct TestFnBody {
     /// Strict interior of the function body `{ ... }` (`open_brace_end..close_brace_start`).
     body_start: usize,
     body_end: usize,
     /// Module-qualified suffix within the file (e.g. `tests::my_test` or `my_test`).
     suffix: String,
+    /// Whether the body defines an exported macro (`#[macro_export]`), which can affect other tests.
+    has_macro_export: bool,
 }
 
 fn collect_test_fn_bodies(
@@ -147,6 +163,7 @@ fn collect_test_fn_bodies(
                         body_start: body.start + 1,
                         body_end: body.end - 1,
                         suffix,
+                        has_macro_export: contains_macro_export(&item_fn.block),
                     });
                 }
             }
@@ -162,8 +179,36 @@ fn collect_test_fn_bodies(
     }
 }
 
+fn find_enclosing_test_fn<'a>(
+    text: &str,
+    from: usize,
+    to: usize,
+    test_fns: &'a [TestFnBody],
+) -> Option<&'a TestFnBody> {
+    if from == to {
+        return test_fns
+            .iter()
+            .find(|tf| tf.body_start <= from && from <= tf.body_end);
+    }
+    let slice = text.get(from..to)?;
+    let leading = slice.len() - slice.trim_start().len();
+    let trailing = slice.trim_end().len();
+    if leading >= trailing {
+        test_fns
+            .iter()
+            .find(|tf| tf.body_start <= from && to <= tf.body_end)
+    } else {
+        let trim_from = from + leading;
+        let trim_to = from + trailing;
+        test_fns
+            .iter()
+            .find(|tf| tf.body_start <= trim_from && trim_to <= tf.body_end)
+    }
+}
+
 /// Extracts the module-qualified suffixes of changed test functions in `current` if and only if
-/// every token-changing hunk in `hunks` lies strictly inside a test function body `{ ... }`.
+/// every token-changing hunk in `hunks` lies strictly inside the same test function body `{ ... }`
+/// in both the current and undone versions (without touching `#[macro_export]` definitions).
 ///
 /// Returns `None` when the file cannot be parsed or any token-changing hunk touches code outside
 /// test function bodies (e.g. shared helpers, constants, attributes like `#[ignore]`, test
@@ -182,36 +227,30 @@ pub(crate) fn changed_test_fn_suffixes(current: &str, hunks: &[Hunk]) -> Option<
             continue;
         }
         let (from, to) = scope::range_of(current, hunk);
-        let owner = if hunk.count == 0 {
-            // Pure deletion: must sit strictly inside a test function body.
-            test_fns
-                .iter()
-                .find(|tf| tf.body_start <= from && from <= tf.body_end)
-        } else {
-            let slice = current.get(from..to)?;
-            let leading = slice.len() - slice.trim_start().len();
-            let trailing = slice.trim_end().len();
-            if leading >= trailing {
-                // Only whitespace added/changed in the new side; check deletion point.
-                test_fns
-                    .iter()
-                    .find(|tf| tf.body_start <= from && to <= tf.body_end)
-            } else {
-                let new_from = from + leading;
-                let new_to = from + trailing;
-                test_fns
-                    .iter()
-                    .find(|tf| tf.body_start <= new_from && new_to <= tf.body_end)
-            }
-        };
-        let owner = owner?;
-        matched.insert(owner.suffix.clone());
+        let owner_now = find_enclosing_test_fn(current, from, to, &test_fns)?;
+        if owner_now.has_macro_export {
+            return None;
+        }
+
+        // Also verify the old lines in `undone` lie strictly inside the same test function body,
+        // preventing a replacement hunk from swallowing a sibling helper or test function.
+        let undone_parsed = instrument::parse_source(&undone).ok()?;
+        let mut undone_fns = Vec::new();
+        let mut undone_prefix = Vec::new();
+        collect_test_fn_bodies(&undone_parsed.items, &mut undone_prefix, &mut undone_fns);
+        let old_to = from + hunk.old.len();
+        let owner_old = find_enclosing_test_fn(&undone, from, old_to, &undone_fns)?;
+        if owner_old.suffix != owner_now.suffix || owner_old.has_macro_export {
+            return None;
+        }
+
+        matched.insert(owner_now.suffix.clone());
     }
     Some(matched)
 }
 
 /// Returns true if `trace_test` (a libtest test name or `trace::UNKNOWN_TEST`) matches any
-/// changed test function suffix.
+/// changed test function suffix by `::`-delimited path segments.
 ///
 /// `UNKNOWN_TEST` (`"?"`) always matches conservatively because the observing thread could not
 /// be attributed to a specific test function.
@@ -222,32 +261,13 @@ pub(crate) fn test_name_matches_changed(
     if trace_test == trace::UNKNOWN_TEST {
         return true;
     }
+    let trace_segs: Vec<&str> = trace_test.split("::").collect();
     changed_suffixes.iter().any(|suffix| {
-        if trace_test == suffix {
-            return true;
-        }
-        if let Some(rest) = trace_test.strip_suffix(suffix.as_str())
-            && rest.ends_with("::")
-        {
-            return true;
-        }
-        if let Some(rest) = trace_test.strip_prefix(suffix.as_str())
-            && rest.starts_with("::")
-        {
-            return true;
-        }
-        // Parameterized tests (`rstest`, `test_case`) inside a module: `mod::fn_name::case_1`.
-        let mut search = trace_test;
-        while let Some(pos) = search.find(suffix.as_str()) {
-            let before_ok = pos >= 2 && search.as_bytes()[pos - 2..pos] == *b"::";
-            let after = &search[pos + suffix.len()..];
-            let after_ok = after.starts_with("::");
-            if before_ok && after_ok {
-                return true;
-            }
-            search = &search[pos + 1..];
-        }
-        false
+        let suffix_segs: Vec<&str> = suffix.split("::").collect();
+        !suffix_segs.is_empty()
+            && trace_segs
+                .windows(suffix_segs.len())
+                .any(|window| window == suffix_segs.as_slice())
     })
 }
 
@@ -587,7 +607,7 @@ mod tests {
                 "small" => (20, 40, Duration::from_secs(10)),
                 "large_ratio" => (5, 120, Duration::from_secs(30)),
                 "large_count" => (100, 500, Duration::from_secs(60)),
-                "large_est" => (50, 150, Duration::from_secs(600)),
+                "large_est" => (50, 350, Duration::from_secs(600)),
                 other => panic!("unknown scale: {other}"),
             };
             let narrowed = match narrow_s {
@@ -876,5 +896,54 @@ fn ws_test() {
             all_beyond_est: Duration::from_secs(10),
         });
         assert_eq!(auto_u_over.cap, Some(DEFAULT_MAX_WEAKENED_MUTANTS));
+    }
+
+    #[test]
+    fn regression_unicode_name_deleted_helper_and_macro_export() {
+        // Unicode test names must never panic when matching.
+        let unicode = BTreeSet::from(["é".to_string()]);
+        assert!(!test_name_matches_changed("tests::éclair", &unicode));
+        assert!(test_name_matches_changed("tests::é", &unicode));
+        assert!(test_name_matches_changed("tests::é::case_1", &unicode));
+
+        // Replacing the closing brace of `alpha` + a sibling `helper` must NOT qualify as inside `alpha`.
+        let after_swallow = "\
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn alpha() {
+        assert!(true);
+    }
+}
+";
+        let old_with_helper =
+            "        assert!(true);\n    }\n    fn helper() -> i32 {\n        1\n";
+        let swallow_hunk = hunk_at(5, 1, old_with_helper, "        assert!(true);\n");
+        assert_eq!(
+            changed_test_fn_suffixes(after_swallow, &[swallow_hunk]),
+            None
+        );
+
+        // `#[macro_export]` inside a test fn body can affect other tests -> must return None.
+        let macro_src = "\
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn alpha() {
+        #[macro_export]
+        macro_rules! shared_check {
+            ($x:expr) => { assert!($x >= 1); };
+        }
+        shared_check!(1);
+    }
+}
+";
+        let macro_hunk = hunk_at(
+            7,
+            1,
+            "            ($x:expr) => { assert!($x >= 2); };\n",
+            "            ($x:expr) => { assert!($x >= 1); };\n",
+        );
+        assert_eq!(changed_test_fn_suffixes(macro_src, &[macro_hunk]), None);
     }
 }

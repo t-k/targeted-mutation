@@ -784,6 +784,7 @@ impl WeakenedChecks {
         );
         self.incomplete > 0
             || self.pending_comparison > 0
+            || self.narrowed_to_changed_fns
             || (self.not_evaluated > 0 && !opted_out)
             || matches!(
                 self.skipped_reason,
