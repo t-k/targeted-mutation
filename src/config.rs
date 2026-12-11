@@ -352,7 +352,14 @@ pub fn discover(dir: &Path) -> Result<Option<LoadedConfig>> {
         }
         if let Some(path) = found.into_iter().next() {
             let canonical_dir = fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
-            return load_from_path(&path, canonical_dir.clone(), Some(&canonical_dir)).map(Some);
+            return load_from_path(&path, canonical_dir.clone(), Some(&canonical_dir))
+                .map(Some)
+                .with_context(|| {
+                    format!(
+                        "could not load auto-discovered config {} (pass --no-config to skip discovery or --config <FILE> to select a Rust configuration)",
+                        path.display()
+                    )
+                });
         }
         if dir == boundary {
             break;

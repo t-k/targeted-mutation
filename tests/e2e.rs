@@ -6442,6 +6442,53 @@ fn config_file_auto_discovery_explicit_and_cli_override() {
 }
 
 #[test]
+fn config_file_parent_parse_error_suggests_discovery_overrides() {
+    let dir = fixture("eligibility", "config-foreign/oracle");
+    let parent = dir.parent().unwrap();
+    fs::create_dir_all(parent.join(".git")).unwrap();
+    let foreign = parent.join("tmt.toml");
+    fs::write(
+        &foreign,
+        "include = \"native/core/*.c\"\ninclude = \"native/codec/*.c\"\n",
+    )
+    .unwrap();
+
+    let discovered = tmt(&dir, &["--list"]);
+    assert_eq!(discovered.code, 1, "{}", discovered.stderr);
+    for detail in [
+        foreign.to_str().unwrap(),
+        "duplicate key",
+        "--no-config",
+        "--config <FILE>",
+    ] {
+        assert!(discovered.stderr.contains(detail), "{}", discovered.stderr);
+    }
+
+    let disabled = tmt(&dir, &["--list", "--no-config"]);
+    assert_eq!(disabled.code, 0, "{}", disabled.stderr);
+    assert!(!disabled.stdout.trim().is_empty());
+
+    let custom = dir.join("rust-tmt.toml");
+    fs::write(&custom, "verify = false\n").unwrap();
+    let explicit = tmt(&dir, &["--list", "--config", custom.to_str().unwrap()]);
+    assert_eq!(explicit.code, 0, "{}", explicit.stderr);
+    assert_eq!(explicit.stdout, disabled.stdout);
+
+    let invalid = tmt(&dir, &["--list", "--config", foreign.to_str().unwrap()]);
+    assert_eq!(invalid.code, 1, "{}", invalid.stderr);
+    assert!(
+        invalid.stderr.contains("duplicate key"),
+        "{}",
+        invalid.stderr
+    );
+    assert!(
+        !invalid.stderr.contains("--no-config"),
+        "{}",
+        invalid.stderr
+    );
+}
+
+#[test]
 fn config_file_workspace_per_package_override() {
     let dir = fixture("multi", "config-workspace-pkg");
     let ws = dir.join("ws");

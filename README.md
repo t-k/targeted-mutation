@@ -418,7 +418,7 @@ Project- and workspace-wide defaults can be stored in TOML instead of repeating 
 - `.config/tmt.toml`
 - `.cargo/tmt.toml`
 
-If more than one candidate exists in the same directory, `cargo tmt` exits with an error so the active file is never ambiguous. Pass `--config <FILE>` to load an explicit file or `--no-config` to disable auto-discovery.
+If more than one candidate exists in the same directory, `cargo tmt` exits with an error so the active file is never ambiguous. Pass `--config <FILE>` to load an explicit file or `--no-config` to disable auto-discovery. If a nested Rust package discovers a configuration for another language and the file fails to load, the error identifies the file and suggests these two options.
 
 ```toml
 # Workspace-wide defaults
