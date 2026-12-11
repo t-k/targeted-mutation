@@ -6450,6 +6450,11 @@ fn config_file_parent_parse_error_suggests_discovery_overrides() {
     )
     .unwrap();
     let parent = dir.parent().unwrap();
+    fs::write(
+        parent.join("Cargo.toml"),
+        "[workspace]\nexclude = [\"oracle\"]\n",
+    )
+    .unwrap();
     fs::create_dir_all(parent.join(".git")).unwrap();
     let foreign = parent.join("tmt.toml");
     fs::write(
