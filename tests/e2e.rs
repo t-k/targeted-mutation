@@ -6443,7 +6443,7 @@ fn config_file_auto_discovery_explicit_and_cli_override() {
 
 #[test]
 fn config_file_parent_parse_error_suggests_discovery_overrides() {
-    let dir = fixture("eligibility", "config-foreign/oracle");
+    let dir = fixture("eligibility", "config-foreign/repo/oracle");
     fs::write(
         dir.join("Cargo.toml"),
         "[package]\nname = \"oracle\"\nversion = \"0.0.0\"\nedition = \"2021\"\n",
@@ -6451,8 +6451,8 @@ fn config_file_parent_parse_error_suggests_discovery_overrides() {
     .unwrap();
     let parent = dir.parent().unwrap();
     fs::write(
-        parent.join("Cargo.toml"),
-        "[workspace]\nexclude = [\"oracle\"]\n",
+        parent.join("../Cargo.toml"),
+        "[workspace]\nmembers = [\"repo/oracle\"]\nresolver = \"2\"\n",
     )
     .unwrap();
     fs::create_dir_all(parent.join(".git")).unwrap();
