@@ -1970,6 +1970,7 @@ pub(super) fn run_baseline(
     timeout: Duration,
     path: &Path,
     timing_only: bool,
+    sharing: usize,
 ) -> Result<BaselineRun> {
     let mut suffix = 0;
     let (path, mut log) = loop {
@@ -1993,8 +1994,8 @@ pub(super) fn run_baseline(
         }
     };
     let started = Instant::now();
-    let result =
-        run_binary(bin, None, env, timeout, RunOutput::Capture(&log), 1).with_context(|| {
+    let result = run_binary(bin, None, env, timeout, RunOutput::Capture(&log), sharing)
+        .with_context(|| {
             format!(
                 "running baseline for `{}`; output: {}",
                 bin.name,

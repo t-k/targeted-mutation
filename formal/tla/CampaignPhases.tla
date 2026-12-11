@@ -7,6 +7,7 @@ CONSTANT Baselines, Mutants, WorkerLimit, BaselineLimit
 VARIABLES base, jobs, phase, policy, recorded
 
 finalStates == {"pass", "fail", "timeout", "unconfirmed", "unable"}
+activeBaselines == {b \in Baselines : base[b] \in {"tracing", "remeasuring"}}
 vars == <<base, jobs, phase, policy, recorded>>
 
 Init ==
@@ -19,16 +20,23 @@ Init ==
 BaselineBegin ==
     /\ phase = "baseline"
     /\ \A b \in Baselines : base[b] # "fail"
-    /\ Cardinality({b \in Baselines : base[b] = "active"}) < BaselineLimit
+    /\ Cardinality(activeBaselines) < BaselineLimit
     /\ \E b \in Baselines :
         /\ base[b] = "waiting"
-        /\ base' = [base EXCEPT ![b] = "active"]
+        /\ base' = [base EXCEPT ![b] = "tracing"]
     /\ UNCHANGED <<jobs, phase, policy, recorded>>
 
-BaselineEnd ==
+BaselineTraceEnd ==
+    /\ phase = "baseline"
+    /\ \E b \in Baselines, verdict \in {"pass", "fail", "remeasuring"} :
+        /\ base[b] = "tracing"
+        /\ base' = [base EXCEPT ![b] = verdict]
+    /\ UNCHANGED <<jobs, phase, policy, recorded>>
+
+BaselineRemeasureEnd ==
     /\ phase = "baseline"
     /\ \E b \in Baselines, verdict \in {"pass", "fail"} :
-        /\ base[b] = "active"
+        /\ base[b] = "remeasuring"
         /\ base' = [base EXCEPT ![b] = verdict]
     /\ UNCHANGED <<jobs, phase, policy, recorded>>
 
@@ -36,7 +44,7 @@ StartMutants ==
     /\ phase = "baseline"
     /\ (\A b \in Baselines : base[b] = "pass")
         \/ ((\E b \in Baselines : base[b] = "fail")
-            /\ (\A b \in Baselines : base[b] # "active"))
+            /\ activeBaselines = {})
     /\ phase' = IF \A b \in Baselines : base[b] = "pass" THEN "first" ELSE "error"
     /\ UNCHANGED <<base, jobs, policy, recorded>>
 
@@ -88,7 +96,7 @@ Finish ==
 
 Stop == phase \in {"done", "error"} /\ UNCHANGED vars
 
-Next == BaselineBegin \/ BaselineEnd \/ StartMutants \/ FirstBegin \/ FirstEnd
+Next == BaselineBegin \/ BaselineTraceEnd \/ BaselineRemeasureEnd \/ StartMutants \/ FirstBegin \/ FirstEnd
         \/ StartRetries \/ RetryBegin \/ RetryEnd \/ Finish \/ Stop
 Spec == Init /\ [][Next]_vars /\ WF_vars(Next)
 
@@ -96,7 +104,7 @@ NoPrematureResults == recorded = {m \in Mutants : jobs[m] \in finalStates}
 BaselineRequired == phase \in {"first", "recheck", "done"} =>
                       \A b \in Baselines : base[b] = "pass"
 BoundedWorkers ==
-    /\ Cardinality({b \in Baselines : base[b] = "active"}) <= BaselineLimit
+    /\ Cardinality(activeBaselines) <= BaselineLimit
     /\ Cardinality({m \in Mutants : jobs[m] = "active"}) <=
            IF phase = "recheck" THEN 1 ELSE WorkerLimit
 Policy == policy = "serial" => \A m \in Mutants : jobs[m] # "unconfirmed"

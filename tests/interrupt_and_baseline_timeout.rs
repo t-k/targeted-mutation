@@ -432,6 +432,106 @@ fn slow_test() {
 }
 
 #[test]
+fn baseline_jobs_preserve_grouped_and_isolated_campaigns() {
+    let mut rows = include_str!("data/grouped-baseline-jobs.pict.tsv").lines();
+    assert_eq!(rows.next(), Some("runner\tworkers\toutcome"));
+    let mut passing = std::collections::BTreeMap::new();
+    for row in rows {
+        let [runner, workers, outcome]: [&str; 3] =
+            row.split('\t').collect::<Vec<_>>().try_into().unwrap();
+        let pkg = temp_crate(
+            "baseline-workers",
+            "pub fn positive(value: i32) -> bool { value > 0 }\n",
+        );
+        let first = match outcome {
+            "pass" => "",
+            "trace_failure" => "panic!(\"traced baseline failed\");",
+            "timing_failure" => {
+                r#"
+                assert!(std::env::var_os("TMT_TRACE").is_some(), "untraced baseline failed");
+                std::thread::sleep(std::time::Duration::from_millis(2200));
+            "#
+            }
+            _ => panic!("unexpected outcome: {outcome}"),
+        };
+        for (own, peer, extra) in [("first", "second", first), ("second", "first", "")] {
+            write(
+                &pkg,
+                &format!("tests/{own}.rs"),
+                &format!(
+                    r#"
+#[test]
+fn baseline() {{
+    assert!(!baseline_workers::positive(0));
+    assert!(baseline_workers::positive(1));
+    if std::env::var_os("CHECK_BASELINE_OVERLAP").is_some()
+        && std::env::var_os("TMT_TRACE").is_some()
+    {{
+        std::fs::write(".{own}-baseline-started", b"ready").unwrap();
+        let start = std::time::Instant::now();
+        while !std::path::Path::new(".{peer}-baseline-started").is_file() {{
+            assert!(start.elapsed().as_secs() < 5, "the other baseline did not start");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }}
+    }}
+    {extra}
+}}
+"#,
+                ),
+            );
+        }
+        let mut command = tmt_command(
+            &pkg,
+            &[
+                "--no-config",
+                "--no-effects",
+                "--baseline-jobs",
+                workers,
+                "--json",
+                "--quiet",
+            ],
+        );
+        if runner == "isolated" {
+            command.arg("--isolate-tests");
+        }
+        if workers == "2" && outcome == "pass" {
+            command.env("CHECK_BASELINE_OVERLAP", "1");
+        }
+        let out = command.output_within_limit().unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let mut report: Value = serde_json::from_slice(&out.stdout)
+            .unwrap_or_else(|err| panic!("{row}: {err}\n{stderr}"));
+        if outcome == "pass" {
+            let code = out.status.code().unwrap();
+            assert!(matches!(code, 0 | 2), "{row}: {stderr}\n{report}");
+            assert!(report["mutants_run"].as_u64().unwrap_or(0) > 0, "{row}");
+            report["analysis"]
+                .as_object_mut()
+                .unwrap()
+                .remove("baseline_jobs");
+            let result = (code, report);
+            if let Some(previous) = passing.insert(runner, result.clone()) {
+                assert_eq!(result, previous, "{row}");
+            }
+        } else {
+            assert_eq!(out.status.code(), Some(1), "{row}: {stderr}");
+            let stage = if outcome == "trace_failure" {
+                "baseline_trace"
+            } else {
+                "baseline_untraced"
+            };
+            assert_eq!(report["evaluation"], "baseline_failed", "{row}: {report}");
+            assert_eq!(
+                report["baseline_failure"]["stage"], stage,
+                "{row}: {report}"
+            );
+            assert!(report.get("findings").is_none(), "{row}: {report}");
+        }
+    }
+    assert_eq!(passing.len(), 2);
+}
+
+#[test]
 fn parallel_baseline_timeouts_keep_stderr_and_diagnostic_json_consistent() {
     let lib_rs = r#"
 pub fn check(x: i32) -> bool {

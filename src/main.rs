@@ -534,7 +534,7 @@ struct Cli {
     )]
     jobs: Option<u32>,
 
-    /// Concurrent isolated baseline tests (default: 1).
+    /// Concurrent baseline test binaries or isolated tests (default: 1).
     #[arg(
         long,
         value_name = "N",

@@ -519,7 +519,7 @@ Options are grouped into the same six workflow sections shown by `cargo tmt --he
 | Option | Description |
 |---|---|
 | `-j, --jobs <N>` | Mutants to run concurrently (default: `1`; raise only if tests use no fixed ports or shared files) |
-| `--baseline-jobs <N>` | Concurrent isolated baseline tests (default: `1`) |
+| `--baseline-jobs <N>` | Concurrent baseline test binaries or isolated tests (default: `1`). Concurrent libtest binaries share the available test threads. Increase only when the runners can share their working directory and external resources safely. |
 | `--baseline-timeout <SECONDS>` | Time budget per baseline trace invocation, in seconds (default: `3600`) |
 | `--timeout <SECONDS>` | Per-runner timeout under a mutant (default: `5s + 5x` measured baseline; warns on stderr if baseline meets/exceeds an explicit limit) |
 | `--timeout-recheck <serial\|none>` | Recheck parallel worker timeouts serially (`serial`, default) or leave unconfirmed (`none`, exits `3`) |

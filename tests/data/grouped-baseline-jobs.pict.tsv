@@ -1,0 +1,13 @@
+runner	workers	outcome
+grouped	1	pass
+grouped	2	pass
+grouped	2	trace_failure
+grouped	2	timing_failure
+grouped	1	trace_failure
+grouped	1	timing_failure
+isolated	2	timing_failure
+isolated	1	trace_failure
+isolated	2	pass
+isolated	1	pass
+isolated	2	trace_failure
+isolated	1	timing_failure

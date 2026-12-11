@@ -2701,11 +2701,7 @@ fn run_package_inner(
         fs::set_permissions(&marks, fs::Permissions::from_mode(0o700))
             .with_context(|| format!("making {} private", marks.display()))?;
     }
-    let baseline_jobs = if selection.enabled() {
-        options.baseline_jobs
-    } else {
-        1
-    };
+    let baseline_jobs = options.baseline_jobs.clamp(1, runners.len().max(1));
     if options.progress {
         eprintln!(
             "tmt: baselines: 0/{} completed ({} workers)",
@@ -2802,6 +2798,7 @@ fn run_package_inner(
                     baseline_budget,
                     &work.join(format!("baseline-{index}.log")),
                     false,
+                    baseline_jobs,
                 )? {
                     BaselineRun::Passed => {}
                     BaselineRun::TimedOut {
@@ -2888,6 +2885,7 @@ fn run_package_inner(
                         bin.traced,
                         &work.join(format!("baseline-{index}-untraced.log")),
                         true,
+                        baseline_jobs,
                     )? {
                         BaselineRun::Passed => {
                             let elapsed = started.elapsed();
@@ -6675,9 +6673,6 @@ fn validate_package_options(options: &Options) -> Result<Vec<&str>> {
                 conflicts.join(", ")
             );
         }
-    }
-    if options.baseline_jobs > 1 && !selection.enabled() {
-        bail!("--baseline-jobs requires isolated tests or a test wrapper or selection");
     }
     if options.doc && selection.enabled() {
         bail!("--doc cannot be combined with isolated test selection");

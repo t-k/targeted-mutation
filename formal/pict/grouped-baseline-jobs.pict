@@ -1,0 +1,3 @@
+runner: grouped, isolated
+workers: 1, 2
+outcome: pass, trace_failure, timing_failure
