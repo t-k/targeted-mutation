@@ -6444,6 +6444,11 @@ fn config_file_auto_discovery_explicit_and_cli_override() {
 #[test]
 fn config_file_parent_parse_error_suggests_discovery_overrides() {
     let dir = fixture("eligibility", "config-foreign/oracle");
+    fs::write(
+        dir.join("Cargo.toml"),
+        "[package]\nname = \"oracle\"\nversion = \"0.0.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
     let parent = dir.parent().unwrap();
     fs::create_dir_all(parent.join(".git")).unwrap();
     let foreign = parent.join("tmt.toml");
@@ -6455,8 +6460,9 @@ fn config_file_parent_parse_error_suggests_discovery_overrides() {
 
     let discovered = tmt(&dir, &["--list"]);
     assert_eq!(discovered.code, 1, "{}", discovered.stderr);
+    let resolved = foreign.canonicalize().unwrap();
     for detail in [
-        foreign.to_str().unwrap(),
+        resolved.to_str().unwrap(),
         "duplicate key",
         "--no-config",
         "--config <FILE>",
