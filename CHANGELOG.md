@@ -5,6 +5,12 @@ All notable changes to `targeted-mutation` (`cargo tmt`) are documented in this 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.27.1] - 2026-12-11
+
+### Fixed
+
+- **Actionable errors for auto-discovered configuration**: When a discovered `tmt.toml` cannot be loaded, `cargo tmt` reports the file and original error and suggests `--no-config` to skip discovery or `--config <FILE>` to choose a Rust configuration. This helps nested Rust packages in mixed-language repositories recover when discovery finds a parent configuration for another TMT tool.
+
 ## [0.27.0] - 2026-12-07
 
 ### Added
