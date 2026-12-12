@@ -519,7 +519,7 @@ Options are grouped into the same six workflow sections shown by `cargo tmt --he
 | Option | Description |
 |---|---|
 | `-j, --jobs <N>` | Mutants to run concurrently (default: `1`; raise only if tests use no fixed ports or shared files) |
-| `--baseline-jobs <N>` | Concurrent baseline test binaries or isolated tests (default: `1`). Concurrent libtest binaries share the available test threads. Increase only when the runners can share their working directory and external resources safely. |
+| `--baseline-jobs <N>` | Concurrent baseline test binaries or isolated tests (default: `1`). Concurrent libtest binaries share the available test threads and keep that thread count for subsequent mutant runs. Increase only when the runners can share their working directory and external resources safely. |
 | `--baseline-timeout <SECONDS>` | Time budget per baseline trace invocation, in seconds (default: `3600`) |
 | `--timeout <SECONDS>` | Per-runner timeout under a mutant (default: `5s + 5x` measured baseline; warns on stderr if baseline meets/exceeds an explicit limit) |
 | `--timeout-recheck <serial\|none>` | Recheck parallel worker timeouts serially (`serial`, default) or leave unconfirmed (`none`, exits `3`) |
@@ -593,7 +593,7 @@ The idea of generating mutants using test observations is known as *test-aware m
 ### Evaluation semantics & probes
 
 - **Constant replacement & struct base evaluation:** Match guard probes short-circuit before evaluating the guard expression (matching source replacements even when a guard has side effects). Other probed constant replacements still evaluate operands/bodies, and probed struct-field omission evaluates `..base` twice (`--source-only` removes the field and evaluates `base` once).
-- **Indexed ranges.** For indexing, `get` and `get_mut`, runtime probes skip range bounds with field access or unary or binary operators. These expressions can invoke user code through implicit dereferencing or overloaded operators. Use `--source-only` to evaluate source mutations.
+- **Indexed ranges.** For indexing, `get` and `get_mut`, runtime probes skip range bounds with field access or unary or binary operators. These expressions can invoke user code through implicit dereferencing or overloaded operators. Use `--rebuild` or `--source-only` to evaluate these source mutations.
 - **Drop order & `DerefMut`:** Two edge cases differ from uninstrumented code: a temporary with a `Drop` impl inside a struct field with `..base` drops before the next field, and a probed compound assignment evaluates its value before its place, as the language does for primitive types: for `*p += f()` on a type with an overloaded `+=` (a `String`, a `Wrapping`), the uninstrumented code evaluates `*p` first, which shows only when `DerefMut` of `p` has an effect that `f()` can see, or when `f()` changes which place `*p` is (it repoints a pointer that `p` reads through).
 - **`unused_parens` & columns:** Source operator replacements parenthesize operands when precedence changes (`8 - (2 + 3)`), which crates denying `unused_parens` may reject as non-compiling. Probes and source mutants preserve line numbers (`line!()`) but not column numbers (`column!()`).
 

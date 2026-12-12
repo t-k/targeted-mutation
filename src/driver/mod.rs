@@ -2635,10 +2635,26 @@ fn run_package_inner(
             .map(serde_json::Value::to_string)
             .collect();
         build_inputs.sort();
-        // Build script outputs can contain secrets. Only their digest enters
+        // An external crate can inherit package metadata from a workspace
+        // manifest that has no artifact of its own. Bind rustc's observed
+        // compile-time values to each artifact, including absent variables.
+        let mut env_inputs = BTreeSet::new();
+        for (_, artifacts) in &build.artifacts {
+            for artifact in artifacts {
+                if let Some(info) = dependency_file(artifact) {
+                    for value in info
+                        .lines()
+                        .filter_map(|line| line.strip_prefix("# env-dep:"))
+                    {
+                        env_inputs.insert((artifact, value.to_owned()));
+                    }
+                }
+            }
+        }
+        // Build script outputs and compile-time values can contain secrets. Only their digest enters
         // the checkpoint, never the Cargo event payload.
         let settings = serde_json::json!({
-            "build_scripts": build_inputs,
+            "build_scripts": build_inputs, "env_inputs": env_inputs,
             "analysis": &report.analysis, "package": &package.name, "jobs": effective_jobs,
             "verify": options.verify, "audit": options.audit, "effects": options.effects,
             "all_files": options.all_files, "build_scope": build_scope,
@@ -2704,6 +2720,10 @@ fn run_package_inner(
             .with_context(|| format!("making {} private", marks.display()))?;
     }
     let baseline_jobs = options.baseline_jobs.clamp(1, runners.len().max(1));
+    let baseline_threads = (baseline_jobs > 1).then(|| {
+        let cores = std::thread::available_parallelism().map_or(2, |n| n.get());
+        test_threads(cores, baseline_jobs)
+    });
     if options.progress {
         eprintln!(
             "tmt: baselines: 0/{} completed ({} workers)",
@@ -2782,6 +2802,7 @@ fn run_package_inner(
                     wrapper_grace_counter: wrapper_grace_counter.clone(),
                     report_slow: options.progress,
                     disable_proptest_persistence,
+                    baseline_threads,
                     filtered_timings: Default::default(),
                     trace: Trace::default(),
                     effects_baseline: std::sync::OnceLock::new(),
@@ -2800,7 +2821,6 @@ fn run_package_inner(
                     baseline_budget,
                     &work.join(format!("baseline-{index}.log")),
                     false,
-                    baseline_jobs,
                 )? {
                     BaselineRun::Passed => {}
                     BaselineRun::TimedOut {
@@ -2887,7 +2907,6 @@ fn run_package_inner(
                         bin.traced,
                         &work.join(format!("baseline-{index}-untraced.log")),
                         true,
-                        baseline_jobs,
                     )? {
                         BaselineRun::Passed => {
                             let elapsed = started.elapsed();
@@ -3716,6 +3735,7 @@ fn run_package_inner(
                         wrapper_grace_counter: wrapper_grace_counter.clone(),
                         report_slow: options.progress,
                         disable_proptest_persistence,
+                        baseline_threads,
                         filtered_timings: Default::default(),
                         trace: Trace::default(),
                         effects_baseline: std::sync::OnceLock::new(),
@@ -3776,6 +3796,7 @@ fn run_package_inner(
                         wrapper_grace_counter: wrapper_grace_counter.clone(),
                         report_slow: options.progress,
                         disable_proptest_persistence,
+                        baseline_threads,
                         filtered_timings: Default::default(),
                         trace: Trace::default(),
                         effects_baseline: std::sync::OnceLock::new(),

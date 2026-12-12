@@ -68,6 +68,7 @@ pub(super) fn observe_witness(
         wrapper_grace_counter: baseline.wrapper_grace_counter.clone(),
         report_slow: false,
         disable_proptest_persistence: baseline.disable_proptest_persistence,
+        baseline_threads: None,
         filtered_timings: Default::default(),
         trace: Trace::default(),
         effects_baseline: std::sync::OnceLock::new(),

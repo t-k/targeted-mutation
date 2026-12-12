@@ -2875,16 +2875,42 @@ fn a_site_evaluated_again_from_the_source_is_counted_once() {
 
 #[test]
 fn review_checkpoint_tracks_external_manifest() {
-    let path = package("checkpoint-manifest");
-    let helper = package("checkpoint-helper");
-    let manifest = |description: &str| {
+    check_manifest_change("checkpoint-manifest", false);
+}
+
+#[test]
+fn review_checkpoint_tracks_inherited_manifest() {
+    check_manifest_change("checkpoint-inherited", true);
+}
+
+fn check_manifest_change(name: &str, inherited: bool) {
+    let path = package(name);
+    let external = package(&format!("{name}-external"));
+    let helper = external.join("helper");
+    let header = "[package]\nname='helper'\nversion='0.1.0'\n";
+    if inherited {
         write(
             &helper,
             "Cargo.toml",
-            &format!(
-                "[package]\nname='helper'\nversion='0.1.0'\ndescription='{description}'\n[workspace]\n"
-            ),
-        )
+            &format!("{header}description.workspace=true\n"),
+        );
+    }
+    let manifest = |description: &str| {
+        if inherited {
+            write(
+                &external,
+                "Cargo.toml",
+                &format!(
+                    "[workspace]\nmembers=['helper']\n[workspace.package]\ndescription='{description}'\n"
+                ),
+            );
+        } else {
+            write(
+                &helper,
+                "Cargo.toml",
+                &format!("{header}description='{description}'\n[workspace]\n"),
+            );
+        }
     };
     manifest("loose");
     write(
@@ -2895,7 +2921,9 @@ fn review_checkpoint_tracks_external_manifest() {
     write(
         &path,
         "Cargo.toml",
-        "[package]\nname='app'\nversion='0.1.0'\nedition='2021'\n[workspace]\n[dependencies]\nhelper={path='../checkpoint-helper'}\n",
+        &format!(
+            "[package]\nname='app'\nversion='0.1.0'\nedition='2021'\n[workspace]\n[dependencies]\nhelper={{path='../{name}-external/helper'}}\n"
+        ),
     );
     write(
         &path,

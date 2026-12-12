@@ -5151,6 +5151,21 @@ fn review_probe_order() {
         );
         let sites = discover(&src, 0).unwrap().sites;
         let text = render(&src, &sites, &all).text;
+        assert!(
+            sites.iter().any(|s| matches!(
+                s.kind,
+                SiteKind::Return {
+                    option: Some(_),
+                    ..
+                }
+            )),
+            "{row}"
+        );
+        assert_eq!(
+            text.lines().position(|l| l.contains("line!()")),
+            src.lines().position(|l| l.contains("line!()")),
+            "{row}"
+        );
         let indexed = sites
             .iter()
             .any(|s| matches!(s.kind, SiteKind::Range { index: Some(_), .. }));

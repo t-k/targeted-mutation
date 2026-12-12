@@ -996,3 +996,49 @@ fn a_workspace_run_gives_the_resume_hint_when_a_member_checkpoint_is_in_use() {
         );
     }
 }
+
+#[test]
+fn parallel_baseline_keeps_libtest_threads_for_source_mutants() {
+    let pkg = temp_crate("baseline-threads", "pub fn number() -> u32 { 9 }\n");
+    write(
+        &pkg,
+        "tests/observe.rs",
+        r#"
+#[test]
+fn observe() {
+    use std::io::Write;
+    let threads = std::env::args().find(|s| s.starts_with("--test-threads=")).unwrap();
+    let mut file = std::fs::OpenOptions::new().create(true).append(true)
+        .open(std::env::var_os("THREAD_RECORD").unwrap()).unwrap();
+    writeln!(file, "{threads}").unwrap();
+    let _ = baseline_threads::number();
+}
+"#,
+    );
+    let record = pkg.join("observed");
+    let out = tmt_command(
+        &pkg,
+        &[
+            "--no-config",
+            "--source-only",
+            "--baseline-jobs",
+            "2",
+            "--quiet",
+        ],
+    )
+    .env("THREAD_RECORD", &record)
+    .output_within_limit()
+    .unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(2),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let log = fs::read_to_string(record).unwrap();
+    assert!(log.lines().count() > 1, "{log}");
+    assert!(
+        log.lines().all(|line| Some(line) == log.lines().next()),
+        "{log}"
+    );
+}

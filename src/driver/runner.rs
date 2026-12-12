@@ -197,6 +197,8 @@ pub(super) struct TestBinary {
     pub(super) wrapper_grace_counter: Option<Arc<WrapperGraceCounter>>,
     pub(super) report_slow: bool,
     pub(super) disable_proptest_persistence: bool,
+    /// Concurrent baselines set a fixed libtest thread count for all later runs.
+    pub(super) baseline_threads: Option<usize>,
     pub(super) filtered_timings: FilteredTimings,
     pub(super) trace: Trace,
     pub(super) effects_baseline: std::sync::OnceLock<propagation::BaselineIndex>,
@@ -241,6 +243,7 @@ impl TestBinary {
             wrapper_grace_counter: self.wrapper_grace_counter.clone(),
             report_slow: self.report_slow,
             disable_proptest_persistence: self.disable_proptest_persistence,
+            baseline_threads: self.baseline_threads,
             filtered_timings: std::sync::Mutex::new(cached_timings),
             trace: Trace::default(),
             effects_baseline: std::sync::OnceLock::new(),
@@ -305,7 +308,9 @@ impl TestBinary {
             return self.mutant_limit(baseline);
         }
         let cores = std::thread::available_parallelism().map_or(2, |n| n.get());
-        let threads = test_threads(cores, sharing);
+        let threads = self
+            .baseline_threads
+            .unwrap_or_else(|| test_threads(cores, sharing));
         let timed = {
             let mut groups = self
                 .filtered_timings
@@ -777,7 +782,9 @@ pub(super) fn run_binary(
 ) -> Result<Outcome> {
     crate::interrupt::check()?;
     let cores = std::thread::available_parallelism().map_or(2, |n| n.get());
-    let threads = test_threads(cores, sharing);
+    let threads = bin
+        .baseline_threads
+        .unwrap_or_else(|| test_threads(cores, sharing));
     static RUNS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     let unable_mark = reserve_file(&bin.marks, "unable", &RUNS)?;
 
@@ -1970,7 +1977,6 @@ pub(super) fn run_baseline(
     timeout: Duration,
     path: &Path,
     timing_only: bool,
-    sharing: usize,
 ) -> Result<BaselineRun> {
     let mut suffix = 0;
     let (path, mut log) = loop {
@@ -1994,8 +2000,8 @@ pub(super) fn run_baseline(
         }
     };
     let started = Instant::now();
-    let result = run_binary(bin, None, env, timeout, RunOutput::Capture(&log), sharing)
-        .with_context(|| {
+    let result =
+        run_binary(bin, None, env, timeout, RunOutput::Capture(&log), 1).with_context(|| {
             format!(
                 "running baseline for `{}`; output: {}",
                 bin.name,
