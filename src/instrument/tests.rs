@@ -5120,3 +5120,43 @@ fn a_deferred_let_under_cfg_still_keeps_its_initialising_assignment() {
         .collect();
     assert!(deleted.is_empty(), "{deleted:?}");
 }
+
+#[test]
+fn review_probe_order() {
+    let mut failures = vec![];
+    for row in include_str!("../../tests/data/probe-order.pict.tsv")
+        .lines()
+        .skip(1)
+    {
+        let [access, bound, signature]: [&str; 3] =
+            row.split('\t').collect::<Vec<_>>().try_into().unwrap();
+        let end = match bound {
+            "path" => "end",
+            "field" => "bounds.end",
+            "add" => "left + right",
+            "unary" => "!mask",
+            _ => unreachable!(),
+        };
+        let expr = match access {
+            "index" => format!("&xs[0..{end}]"),
+            _ => format!("xs.{access}(0..{end})"),
+        };
+        let ty = if signature == "single" {
+            "Option<u32>"
+        } else {
+            "Option<\n u32,\n>"
+        };
+        let src = format!(
+            "fn f(x:u32) -> {ty} {{ Some(x) }}\nconst L:u32 = line!();\nfn g() {{ let _ = {expr}; }}"
+        );
+        let sites = discover(&src, 0).unwrap().sites;
+        let text = render(&src, &sites, &all).text;
+        let indexed = sites
+            .iter()
+            .any(|s| matches!(s.kind, SiteKind::Range { index: Some(_), .. }));
+        if text.lines().count() != src.lines().count() || indexed != (bound == "path") {
+            failures.push((row, text));
+        }
+    }
+    assert!(failures.is_empty(), "{failures:#?}");
+}

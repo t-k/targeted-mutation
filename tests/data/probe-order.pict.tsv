@@ -1,0 +1,13 @@
+access	bound	signature
+get	path	single
+get	field	multiline
+index	add	single
+get	unary	single
+index	unary	multiline
+index	field	single
+get_mut	add	multiline
+get	add	multiline
+get_mut	field	single
+get_mut	path	multiline
+index	path	single
+get_mut	unary	multiline

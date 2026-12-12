@@ -6478,3 +6478,19 @@ fn the_check_of_the_tests_as_they_were_says_why_it_skips_the_weakened_test_check
         }
     }
 }
+
+#[test]
+fn review_explicit_package_name_overrides_directory() {
+    let id = "path+file:///w/core#client@0.1.0";
+    assert!(!is_package(id, "core"));
+    assert!(is_package(id, "client"));
+    let line = format!(
+        r#"{{"reason":"compiler-artifact","package_id":"{id}","target":{{"name":"demo","kind":["test"]}},"profile":{{"test":true}},"executable":"/w/demo"}}"#
+    );
+    for packages in [["core", "client"], ["client", "core"]] {
+        assert_eq!(
+            parse_build_output(&line, &packages).test_binaries[0].2,
+            "client"
+        );
+    }
+}

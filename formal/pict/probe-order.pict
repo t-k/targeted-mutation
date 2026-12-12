@@ -1,0 +1,3 @@
+access: get, get_mut, index
+bound: path, field, add, unary
+signature: single, multiline
