@@ -389,7 +389,16 @@ impl Finder<'_> {
                     .map(|(from, to)| &self.source[from..to])
                 {
                     // `impl Trait` cannot be written in a `let`.
-                    Some(written) if !written.contains("impl ") => Some(Some(written.to_string())),
+                    Some(written) if !written.contains("impl ") => {
+                        // Do not duplicate line breaks in the inserted type. A literal
+                        // may still contain a newline after tokenization.
+                        let ty = if written.contains('\n') {
+                            tokens_of(written)
+                        } else {
+                            written.to_owned()
+                        };
+                        (!ty.contains('\n')).then_some(Some(ty))
+                    }
                     _ => None,
                 }
             }
@@ -3949,13 +3958,8 @@ fn is_simple_place(expr: &syn::Expr) -> bool {
     }
 }
 
-/// A range bound expression with no calls, method calls, assignments, or mutable borrows,
-/// so evaluating the bounds before indexing cannot reorder observable side effects with
-/// a custom `Deref` on the indexed container.
-///
-/// Soundness: the indexed-range probe evaluates the bounds before the container. No
-/// dereference is allowed in a bound for the same reason: a user's `Deref` in the bound
-/// would run at another time than in the original.
+/// Bounds run before the receiver in the probe. Field access can invoke
+/// implicit Deref and operators can call user code, even on simple paths.
 fn is_pure_range_bound(expr: &syn::Expr) -> bool {
     if has_conditional_or_skip_attr(expr) {
         return false;
@@ -3963,21 +3967,9 @@ fn is_pure_range_bound(expr: &syn::Expr) -> bool {
     match expr {
         syn::Expr::Lit(e) => e.attrs.is_empty(),
         syn::Expr::Path(e) => e.attrs.is_empty(),
-        syn::Expr::Field(e) => e.attrs.is_empty() && is_pure_range_bound(&e.base),
         syn::Expr::Paren(e) => e.attrs.is_empty() && is_pure_range_bound(&e.expr),
         syn::Expr::Group(e) => e.attrs.is_empty() && is_pure_range_bound(&e.expr),
         syn::Expr::Cast(e) => e.attrs.is_empty() && is_pure_range_bound(&e.expr),
-        syn::Expr::Unary(e) => {
-            e.attrs.is_empty()
-                && !matches!(e.op, syn::UnOp::Deref(_))
-                && is_pure_range_bound(&e.expr)
-        }
-        syn::Expr::Binary(e) => {
-            e.attrs.is_empty()
-                && !is_assign_op(&e.op)
-                && is_pure_range_bound(&e.left)
-                && is_pure_range_bound(&e.right)
-        }
         _ => false,
     }
 }
