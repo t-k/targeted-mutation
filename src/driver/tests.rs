@@ -6499,3 +6499,48 @@ fn review_explicit_package_name_overrides_directory() {
         );
     }
 }
+
+#[test]
+fn concurrent_baselines_budget_for_both_phases() {
+    for row in include_str!("../../tests/data/thread-budget.pict.tsv")
+        .lines()
+        .skip(1)
+    {
+        let [cores, baseline, mutants]: [usize; 3] = row
+            .split('\t')
+            .map(|v| v.parse().unwrap())
+            .collect::<Vec<_>>()
+            .try_into()
+            .unwrap();
+        let expected = if baseline == 1 {
+            None
+        } else {
+            Some(test_threads(cores, baseline).min(test_threads(cores, mutants)))
+        };
+        assert_eq!(
+            baseline_thread_count(cores, baseline, mutants),
+            expected,
+            "{row}"
+        );
+    }
+    assert_eq!(baseline_thread_count(16, 1, 8), None);
+    assert_eq!(baseline_thread_count(16, 2, 8), Some(2));
+    assert_eq!(baseline_thread_count(16, 4, 2), Some(4));
+    assert_eq!(baseline_thread_count(16, 2, 2), Some(8));
+    assert_eq!(baseline_thread_count(1, 2, 1), Some(2));
+}
+
+#[test]
+fn checkpoint_inputs_include_effective_edition_and_features() {
+    let parse = |edition: &str, feature: &str| {
+        let msg = serde_json::json!({
+            "reason": "compiler-artifact", "filenames": ["/out/libhelper.rlib"],
+            "target": {"name": "helper", "kind": ["lib"], "src_path": "/external/lib.rs", "edition": edition},
+            "features": [feature]
+        });
+        parse_build_output(&msg.to_string(), &[]).compile_settings
+    };
+    let base = parse("2018", "default");
+    assert_ne!(base, parse("2021", "default"));
+    assert_ne!(base, parse("2018", "strict"));
+}

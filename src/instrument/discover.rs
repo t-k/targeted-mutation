@@ -97,6 +97,12 @@ enum StaticFloatKind {
     NonNegativeFloat,
 }
 
+struct Binding {
+    bit_type: Option<LocalBitType>,
+    // Pointer-sized integers have no fixed bit width across targets.
+    is_usize: bool,
+}
+
 struct Finder<'s> {
     error_values: &'s [&'s str],
     /// Names of the macros this file defines at its top level.
@@ -127,7 +133,7 @@ struct Finder<'s> {
     /// Lexical stack of static primitive-type bindings for disjoint bitop analysis.
     /// `Some(ty)` records a known primitive/slice type; `None` records a shadowing
     /// binding whose type is unknown so outer bindings of the same name are hidden.
-    type_scopes: Vec<HashMap<String, Option<LocalBitType>>>,
+    type_scopes: Vec<HashMap<String, Binding>>,
     /// Lexical stack of static float / non-negative value bindings for rounding-gap hints
     /// and `likely_equivalent` annotations. `Other` explicitly shadows outer bindings.
     non_negative_scopes: Vec<HashMap<String, StaticFloatKind>>,
@@ -521,7 +527,13 @@ impl Finder<'_> {
             scope.insert(name.clone(), StaticFloatKind::Other);
         }
         if let Some(scope) = self.type_scopes.last_mut() {
-            scope.insert(name, ty);
+            scope.insert(
+                name,
+                Binding {
+                    bit_type: ty,
+                    is_usize: false,
+                },
+            );
         }
     }
 
@@ -663,12 +675,14 @@ impl Finder<'_> {
     }
 
     fn lookup_type(&self, name: &str) -> Option<LocalBitType> {
-        for scope in self.type_scopes.iter().rev() {
-            if let Some(entry) = scope.get(name) {
-                return *entry;
-            }
-        }
-        None
+        self.lookup_binding(name)?.bit_type
+    }
+
+    fn lookup_binding(&self, name: &str) -> Option<&Binding> {
+        self.type_scopes
+            .iter()
+            .rev()
+            .find_map(|scope| scope.get(name))
     }
 
     fn seed_item_constants(&mut self, items: &[syn::Item]) {
@@ -705,6 +719,15 @@ impl Finder<'_> {
                 let parsed = parse_local_bit_type(ty, &self.shadowed_prims);
                 let name = ident.ident.to_string();
                 self.bind_type(name.clone(), parsed);
+                if matches!(ty, syn::Type::Path(p) if p.qself.is_none() && p.path.is_ident("usize"))
+                    && !self.shadowed_prims.iter().any(|s| s == "usize")
+                    && let Some(binding) = self
+                        .type_scopes
+                        .last_mut()
+                        .and_then(|scope| scope.get_mut(&name))
+                {
+                    binding.is_usize = true;
+                }
                 if self.is_primitive_float_type(ty) {
                     self.bind_float_kind(name, StaticFloatKind::Float);
                 }
@@ -2869,8 +2892,8 @@ impl<'ast> Visit<'ast> for Finder<'_> {
             && let syn::Expr::Range(range) = strip_parens_ref(&node.args[0])
             && range.attrs.is_empty()
             && let (Some(from), Some(to)) = (&range.start, &range.end)
-            && is_pure_range_bound(from)
-            && is_pure_range_bound(to)
+            && self.safe_range_bound(from)
+            && self.safe_range_bound(to)
             && let (
                 Some((base_start, base_end)),
                 Some((range_start, lhs_end)),
@@ -3975,6 +3998,29 @@ fn is_pure_range_bound(expr: &syn::Expr) -> bool {
 }
 
 impl Finder<'_> {
+    fn safe_range_bound(&self, expr: &syn::Expr) -> bool {
+        if is_pure_range_bound(expr) {
+            return true;
+        }
+        // Keep nested probes for primitive offsets, but never assume that
+        // one primitive operand rules out an overloaded Add or Sub.
+        let known = |operand: &syn::Expr| match operand {
+            syn::Expr::Lit(e) => e.attrs.is_empty() && matches!(e.lit, syn::Lit::Int(_)),
+            syn::Expr::Path(e) => {
+                e.attrs.is_empty()
+                    && e.qself.is_none()
+                    && e.path
+                        .get_ident()
+                        .and_then(|id| self.lookup_binding(&id.to_string()))
+                        .is_some_and(|binding| binding.is_usize)
+            }
+            _ => false,
+        };
+        matches!(expr, syn::Expr::Binary(e) if e.attrs.is_empty()
+            && matches!(e.op, syn::BinOp::Add(_) | syn::BinOp::Sub(_))
+            && known(&e.left) && known(&e.right))
+    }
+
     fn try_record_indexed_range(
         &mut self,
         mode: RangeIndexMode,
@@ -3991,7 +4037,7 @@ impl Finder<'_> {
         let (Some(from), Some(to)) = (&range.start, &range.end) else {
             return;
         };
-        if !range.attrs.is_empty() || !is_pure_range_bound(from) || !is_pure_range_bound(to) {
+        if !range.attrs.is_empty() || !self.safe_range_bound(from) || !self.safe_range_bound(to) {
             return;
         }
         let (

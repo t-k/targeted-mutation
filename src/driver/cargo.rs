@@ -423,6 +423,7 @@ pub(super) struct CargoMessage {
 
 #[derive(Deserialize)]
 pub(super) struct ArtifactTarget {
+    pub(super) edition: Option<String>,
     pub(super) name: String,
     pub(super) kind: Vec<String>,
     pub(super) src_path: Option<PathBuf>,
@@ -500,6 +501,7 @@ pub(super) struct BuildOutput {
     pub(super) build_scripts: Vec<serde_json::Value>,
     pub(super) artifacts: Vec<(PathBuf, Vec<PathBuf>)>,
     pub(super) manifests: BTreeSet<PathBuf>,
+    pub(super) compile_settings: BTreeSet<(PathBuf, Option<String>, Vec<String>)>,
     /// The features each root file was built with, as cargo reports them.
     pub(super) features: Vec<(PathBuf, Vec<String>)>,
 }
@@ -1264,6 +1266,13 @@ pub(super) fn parse_build_output(stdout: &str, packages: &[&str]) -> BuildOutput
             "compiler-artifact" => {
                 out.manifests.extend(msg.manifest_path);
                 let Some(target) = msg.target else { continue };
+                for file in &msg.filenames {
+                    out.compile_settings.insert((
+                        file.clone(),
+                        target.edition.clone(),
+                        msg.features.clone().unwrap_or_default(),
+                    ));
+                }
                 if let Some(path) = target.src_path {
                     let root = normalize(&path);
                     if let Some(features) = msg.features {

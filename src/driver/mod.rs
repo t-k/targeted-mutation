@@ -2628,6 +2628,9 @@ fn run_package_inner(
         runners.push((name, doc, cwd));
     }
     report.analysis.test_selection = selected_tests;
+    let baseline_jobs = options.baseline_jobs.clamp(1, runners.len().max(1));
+    let cores = std::thread::available_parallelism().map_or(2, |n| n.get());
+    let baseline_threads = baseline_thread_count(cores, baseline_jobs, effective_jobs);
     let identity = if checkpoint.is_some() {
         let mut build_inputs: Vec<_> = build
             .build_scripts
@@ -2655,6 +2658,7 @@ fn run_package_inner(
         // the checkpoint, never the Cargo event payload.
         let settings = serde_json::json!({
             "build_scripts": build_inputs, "env_inputs": env_inputs,
+            "compile_settings": build.compile_settings, "baseline_threads": baseline_threads, "cores": cores,
             "analysis": &report.analysis, "package": &package.name, "jobs": effective_jobs,
             "verify": options.verify, "audit": options.audit, "effects": options.effects,
             "all_files": options.all_files, "build_scope": build_scope,
@@ -2719,11 +2723,6 @@ fn run_package_inner(
         fs::set_permissions(&marks, fs::Permissions::from_mode(0o700))
             .with_context(|| format!("making {} private", marks.display()))?;
     }
-    let baseline_jobs = options.baseline_jobs.clamp(1, runners.len().max(1));
-    let baseline_threads = (baseline_jobs > 1).then(|| {
-        let cores = std::thread::available_parallelism().map_or(2, |n| n.get());
-        test_threads(cores, baseline_jobs)
-    });
     if options.progress {
         eprintln!(
             "tmt: baselines: 0/{} completed ({} workers)",

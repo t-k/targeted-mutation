@@ -717,6 +717,16 @@ pub(super) fn next_test_poll(delay: &mut Duration, remaining: Duration) -> Durat
     wait
 }
 
+/// When baselines run concurrently, use one budget throughout the campaign,
+/// including serial rechecks and jobs running at higher concurrency.
+pub(super) fn baseline_thread_count(
+    cores: usize,
+    baseline: usize,
+    mutants: usize,
+) -> Option<usize> {
+    (baseline > 1).then(|| test_threads(cores, baseline.max(mutants)))
+}
+
 /// The test threads of one test binary when `sharing` of them run at the same time: its
 /// share of the cores. Never fewer than two, because the harness runs the tests of a
 /// single thread on the main thread, where they have no name to be told apart by.

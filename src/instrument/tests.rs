@@ -5175,3 +5175,22 @@ fn review_probe_order() {
     }
     assert!(failures.is_empty(), "{failures:#?}");
 }
+
+#[test]
+fn range_arithmetic_requires_known_operands_in_scope() {
+    for (prefix, end, expected) in [
+        ("", "n + 1", true),
+        ("", "1 + n", true),
+        ("", "n - m", true),
+        ("", "n + other", false),
+        ("", "other + n", false),
+        ("let n = other;", "n + 1", false),
+        ("", "obj.n + 1", false),
+    ] {
+        let src = format!("fn f(n:usize, m:usize) {{ {prefix} let _ = xs.get(0..{end}); }}");
+        let found = discover(&src, 0).unwrap();
+        let range = |s: &Site| matches!(s.kind, SiteKind::Range { .. });
+        assert_eq!(found.sites.iter().any(range), expected, "{src}");
+        assert_eq!(found.rebuild_sites.iter().any(range), !expected, "{src}");
+    }
+}

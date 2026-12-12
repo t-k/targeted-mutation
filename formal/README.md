@@ -33,6 +33,7 @@ Combinatorial covering arrays generated from PICT models (with mandatory seed ro
 | `return-probe.pict` | 3-way | Return-value probes by result type, callable kind, and return path (`tests/return_probe.rs`) |
 | `campaign-phases.pict` | 3-way | Baseline and mutant worker counts, recheck mode, and the resulting phase plan (`driver::tests`) |
 | `timeout-baseline.pict` | 3-way | Timeout diagnostics by explicit limit, baseline state, and test selection (`driver::tests`) |
+| `thread-budget.pict` | 2-way | Available cores and concurrent baseline and mutant jobs (`concurrent_baselines_budget_for_both_phases`) |
 | `probe-order.pict` | 2-way | Range access, bound expression and return type layout (`review_probe_order`) |
 | `grouped-baseline-jobs.pict` | 3-way | Baseline worker counts, runner grouping, and failures during tracing or timing (`tests/interrupt_and_baseline_timeout.rs`) |
 | `bit-disjoint.pict` | 2-way | Disjoint-bit operator equivalence by operator, integer type, and operand shapes (`instrument::tests`) |

@@ -13,7 +13,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- **Indexed range coverage.** Runtime probes now skip bounds with field access or unary or binary operators because they can run user code before the receiver. Use `--source-only` for source mutations of these ranges.
+- **Indexed range coverage.** Runtime probes now skip bounds with field access or potentially overloaded operators because they can run user code before the receiver. Use `--source-only` for source mutations of these ranges.
 
 ### Fixed
 
