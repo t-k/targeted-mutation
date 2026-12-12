@@ -4029,6 +4029,11 @@ impl Finder<'_> {
         {
             return false;
         }
+        // Reading the slice reference itself cannot invoke user code. Keep
+        // field bounds visible to unchanged-line weakened-test checks.
+        if matches!(expr, syn::Expr::Field(_)) && is_simple_place(expr) {
+            return true;
+        }
         // Keep nested probes for primitive offsets, but never assume that
         // one primitive operand rules out an overloaded Add or Sub.
         let known = |operand: &syn::Expr| match operand {

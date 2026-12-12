@@ -5224,3 +5224,15 @@ fn shadowed_str_is_not_a_builtin_slice_receiver() {
             .any(|s| matches!(s.kind, SiteKind::Range { .. }))
     );
 }
+
+#[test]
+fn slice_field_bounds_remain_visible_to_weakened_test_checks() {
+    let src = "fn prefix(xs: &[u8], bounds: Bounds) -> &[u8] { &xs[0..bounds.end] }";
+    let result = discover(src, 0).unwrap();
+    assert!(
+        result
+            .sites
+            .iter()
+            .any(|site| matches!(site.kind, SiteKind::Range { index: Some(_), .. }))
+    );
+}
