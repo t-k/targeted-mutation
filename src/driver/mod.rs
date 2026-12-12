@@ -4991,6 +4991,8 @@ fn run_package_inner(
             }
         }
         let mut source_cp_index: Vec<Option<usize>> = vec![None; built.len()];
+        // The outcome and compiler summary must be recovered together.
+        type SourceVerdict = (Option<Outcome>, Option<String>);
         let source_checkpoint = if checkpoint.is_some() {
             let mut keys = Vec::new();
             for (idx, (file, _, mutation, twin)) in built.iter().enumerate() {
@@ -5031,7 +5033,7 @@ fn run_package_inner(
                     continue;
                 }
                 let cached = match (source_checkpoint.as_ref(), source_cp_index[index]) {
-                    (Some(phase), Some(ci)) => phase.get::<Option<Outcome>>(ci)?,
+                    (Some(phase), Some(ci)) => phase.get::<SourceVerdict>(ci)?,
                     _ => None,
                 };
                 if twin.is_some() || cached.is_none() {
@@ -5085,7 +5087,7 @@ fn run_package_inner(
                     }
                     let cp_idx = source_cp_index[index];
                     let cached = match (source_checkpoint.as_ref(), cp_idx) {
-                        (Some(phase), Some(ci)) => phase.get::<Option<Outcome>>(ci)?,
+                        (Some(phase), Some(ci)) => phase.get::<SourceVerdict>(ci)?,
                         _ => None,
                     };
                     let was_cached = cached.is_some();
@@ -5098,7 +5100,7 @@ fn run_package_inner(
                         if let (Some(phase), Some(ci)) = (source_checkpoint.as_ref(), cp_idx)
                             && cached.is_none()
                         {
-                            phase.record(ci, &Some(Outcome::Unable))?;
+                            phase.record(ci, &(Some(Outcome::Unable), None::<String>))?;
                         }
                         if twin.is_none() {
                             report.mutants_not_evaluated += 1;
@@ -5132,7 +5134,8 @@ fn run_package_inner(
                         _ => None,
                     };
                     let mut refusal_diag: Option<String> = None;
-                    let outcome = if let Some(cached) = cached {
+                    let outcome = if let Some((cached, diagnostic)) = cached {
+                        refusal_diag = diagnostic;
                         cached
                     } else {
                         let mutated = format!(
@@ -5168,9 +5171,7 @@ fn run_package_inner(
                             match built {
                                 SourceBuild::Built => run_source_tests(&by_speed).map(Some),
                                 SourceBuild::Refused => {
-                                    if matched_error_expr.is_some()
-                                        && let Some(build_out) = &build_out
-                                    {
+                                    if let Some(build_out) = &build_out {
                                         let parsed = parse_build_output(
                                             &String::from_utf8_lossy(&build_out.stdout),
                                             &[],
@@ -5182,10 +5183,7 @@ fn run_package_inner(
                                                 .unwrap_or_default()
                                                 .trim()
                                                 .to_string();
-                                            refusal_diag = Some(format!(
-                                                "{}:{}: {summary}",
-                                                file.display, site.line
-                                            ));
+                                            refusal_diag = Some(summary);
                                         }
                                     }
                                     Ok(None)
@@ -5230,7 +5228,7 @@ fn run_package_inner(
                         if let (Some(phase), Some(ci)) = (source_checkpoint.as_ref(), cp_idx)
                             && outcome != Some(Outcome::Unable)
                         {
-                            phase.record(ci, &outcome)?;
+                            phase.record(ci, &(outcome, &refusal_diag))?;
                         }
                         outcome
                     };
@@ -5240,7 +5238,9 @@ fn run_package_inner(
                             None => {
                                 entry.1 += 1;
                                 if entry.2.is_none() {
-                                    entry.2 = refusal_diag;
+                                    entry.2 = refusal_diag
+                                        .as_ref()
+                                        .map(|d| format!("{}:{}: {d}", file.display, site.line));
                                 }
                             }
                             Some(Outcome::Unable) => {}
@@ -5284,12 +5284,15 @@ fn run_package_inner(
                     match outcome {
                         None => {
                             report.unviable_mutants += 1;
-                            report.unviable_edits.push(candidate_edit(
-                                file,
-                                mutant.start,
-                                mutant.end,
-                                mutant.replacement.clone(),
-                            ));
+                            report.unviable_edits.push(report::UnviableEdit {
+                                edit: candidate_edit(
+                                    file,
+                                    mutant.start,
+                                    mutant.end,
+                                    mutant.replacement.clone(),
+                                ),
+                                diagnostic: refusal_diag,
+                            });
                         }
                         Some(Outcome::Unable) => report.mutants_not_evaluated += 1,
                         Some(outcome) => {

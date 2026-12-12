@@ -10,7 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 
 - **Concurrent baseline binaries.** Use `--baseline-jobs N` to run up to N test binaries concurrently without isolating individual tests. The default remains one worker.
-- **Compiler exclusions in text reports.** See the location, code and reason for up to five skipped entries and five rejected source edits without rerunning the campaign. Probe errors include the available compiler diagnostic.
+- **Compiler exclusions in text reports.** See the location, code and reason for up to five skipped entries and five rejected source edits without rerunning the campaign. The report includes the available compiler summary even when resuming a rejected source edit from a checkpoint.
 
 ### Changed
 

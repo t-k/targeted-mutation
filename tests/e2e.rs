@@ -4000,7 +4000,14 @@ fn source_mutant_must_still_build_the_production_library() {
     .unwrap();
     let run = tmt(
         &dir,
-        &["--quiet", "--json", "--source-only", "--error", "7"],
+        &[
+            "--quiet",
+            "--json",
+            "--source-only",
+            "--checkpoint",
+            "--error",
+            "7",
+        ],
     );
     let report: Value =
         serde_json::from_str(&run.stdout).unwrap_or_else(|err| panic!("{err}: {}", run.stderr));
@@ -4011,11 +4018,19 @@ fn source_mutant_must_still_build_the_production_library() {
         edit["replacement"].as_str().unwrap().contains("Err(7)"),
         "{edit}"
     );
-    let text = tmt(&dir, &["--quiet", "--source-only", "--error", "7"]);
+    assert!(
+        edit["diagnostic"].as_str().unwrap().contains("E0308"),
+        "{edit}"
+    );
+    let text = tmt(
+        &dir,
+        &["--quiet", "--source-only", "--checkpoint", "--error", "7"],
+    );
     assert!(
         text.stdout.contains("src/lib.rs:6:")
             && text.stdout.contains("Err(7)")
-            && text.stdout.contains("did not compile"),
+            && text.stdout.contains("did not compile")
+            && text.stdout.contains("E0308"),
         "{}",
         text.stdout
     );

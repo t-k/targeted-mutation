@@ -668,6 +668,14 @@ pub struct CandidateEdit {
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct UnviableEdit {
+    #[serde(flatten)]
+    pub edit: CandidateEdit,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub diagnostic: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct Candidate {
     pub what: String,
     pub into: String,
@@ -830,7 +838,7 @@ pub struct Report {
     pub unviable_mutants: usize,
     /// Individual source edits rejected by the compiler, including cached refusals.
     #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub unviable_edits: Vec<CandidateEdit>,
+    pub unviable_edits: Vec<UnviableEdit>,
     /// Mutants that need a build of their own and were not asked for (`--rebuild`).
     pub mutants_not_built: usize,
     /// Mutants that could not be run as what they are (a range that ends at the largest
@@ -3723,14 +3731,20 @@ pub fn render_list_text(report: &Report) -> String {
 fn render_exclusions(report: &Report, out: &mut String) {
     const LIMIT: usize = 5;
     let snippet = |s: &str| sanitize_inline(&one_line(s));
-    for edit in report.unviable_edits.iter().take(LIMIT) {
+    for rejected in report.unviable_edits.iter().take(LIMIT) {
+        let edit = &rejected.edit;
+        let detail = rejected
+            .diagnostic
+            .as_deref()
+            .map(|s| format!(" — {}", snippet(s)))
+            .unwrap_or_default();
         let into = if edit.replacement.trim().is_empty() {
             "(delete)".to_owned()
         } else {
             code_span(&snippet(&edit.replacement))
         };
         out.push_str(&format!(
-            "  {}:{}:{}: {} -> {into} (source edit did not compile)\n",
+            "  {}:{}:{}: {} -> {into} (source edit did not compile){detail}\n",
             sanitize_inline(&edit.file),
             edit.line,
             edit.column,
