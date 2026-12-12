@@ -5,6 +5,22 @@ All notable changes to `targeted-mutation` (`cargo tmt`) are documented in this 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.28.0] - 2026-12-12
+
+### Added
+
+- **Concurrent baseline binaries.** Use `--baseline-jobs N` to run up to N test binaries concurrently without isolating individual tests. The default remains one worker.
+
+### Changed
+
+- **Indexed range coverage.** Runtime probes now skip bounds with field access or unary or binary operators because they can run user code before the receiver. Use `--source-only` for source mutations of these ranges.
+
+### Fixed
+
+- **Workspace test ownership.** An explicit Cargo package name takes precedence over a matching directory name, so tests run in the correct package directory.
+- **Checkpoint invalidation.** Changing an external dependency manifest now invalidates cached outcomes even when its Rust sources stay the same.
+- **Source locations.** Probing a multiline `Option<T>` return type preserves line numbers in the rest of the file.
+
 ## [0.27.1] - 2026-12-11
 
 ### Fixed
