@@ -3778,7 +3778,14 @@ fn render_exclusions(report: &Report, out: &mut String) {
             skip.reason.as_str()
         ));
         if let Some(detail) = skip.diagnostic.as_deref().filter(|s| !s.is_empty()) {
-            out.push_str(&format!(" — {}", snippet(detail)));
+            // Leave room for both the switch description and the error code.
+            let detail = sanitize_inline(detail);
+            let mut chars = detail.chars();
+            out.push_str(" — ");
+            out.extend(chars.by_ref().take(240));
+            if chars.next().is_some() {
+                out.push_str("...");
+            }
         }
         out.push('\n');
     }

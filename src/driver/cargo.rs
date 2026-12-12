@@ -506,6 +506,18 @@ pub(super) struct BuildOutput {
     pub(super) features: Vec<(PathBuf, Vec<String>)>,
 }
 
+impl BuildOutput {
+    /// Use the same diagnostic criteria as the refusal verdict, even when
+    /// another target emitted an unrelated error first.
+    pub(super) fn refusal_summary(&self, root: &Path) -> Option<String> {
+        self.errors
+            .iter()
+            .find(|error| refuses(error, Some(root)))
+            .and_then(|error| error.rendered.lines().next())
+            .map(|line| line.trim().to_owned())
+    }
+}
+
 /// What a build of changed source came to.
 #[derive(Debug, PartialEq)]
 pub(super) enum SourceBuild {

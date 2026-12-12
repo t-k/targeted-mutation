@@ -5176,15 +5176,7 @@ fn run_package_inner(
                                             &String::from_utf8_lossy(&build_out.stdout),
                                             &[],
                                         );
-                                        if let Some(first) = parsed.diagnostics.first() {
-                                            let summary = first
-                                                .lines()
-                                                .next()
-                                                .unwrap_or_default()
-                                                .trim()
-                                                .to_string();
-                                            refusal_diag = Some(summary);
-                                        }
+                                        refusal_diag = parsed.refusal_summary(&copy);
                                     }
                                     Ok(None)
                                 }
@@ -7820,7 +7812,9 @@ fn distinct_changes(changes: Vec<UnevaluatedChange>) -> Vec<UnevaluatedChange> {
 /// still compile those edits separately.
 fn skipped_probe_diagnostic(site: &Site, reason: Option<&str>) -> Option<String> {
     let edit = match &site.kind {
-        SiteKind::Body { value, .. } => format!("body -> {}", report::code_span(value)),
+        SiteKind::Body { value, .. } => {
+            format!("body -> {}", report::code_span(&report::one_line(value)))
+        }
         SiteKind::Guard { .. } => {
             let values = instrument::source_mutants(site)
                 .into_iter()
@@ -7836,7 +7830,7 @@ fn skipped_probe_diagnostic(site: &Site, reason: Option<&str>) -> Option<String>
         _ => return reason.map(str::to_owned),
     };
     Some(format!(
-        "{edit}: {}",
+        "disabled probe ({edit}): {}",
         reason
             .filter(|r| !r.is_empty())
             .unwrap_or("probe did not compile")

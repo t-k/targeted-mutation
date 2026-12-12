@@ -261,6 +261,16 @@ fn failed_build_retains_spanless_and_source_diagnostics() {
 "#;
     let failed = parse_build_output(stdout, &["p"]);
     assert_eq!(failed.errors.len(), 1);
+    assert_eq!(
+        failed.refusal_summary(Path::new("/workspace")).as_deref(),
+        Some("source error")
+    );
+    let outside = stdout.replace("src/lib.rs", "/external/src/lib.rs");
+    assert!(
+        parse_build_output(&outside, &[])
+            .refusal_summary(Path::new("/workspace"))
+            .is_none()
+    );
     let text = failed.diagnostics.join("\n");
     assert!(text.contains("ld: library not found for -liconv"), "{text}");
     assert!(text.contains("source error"), "{text}");
