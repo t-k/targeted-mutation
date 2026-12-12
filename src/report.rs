@@ -5619,6 +5619,47 @@ fn g(s: &str) -> Option<&str> {
     }
 
     #[test]
+    fn skipped_text_matrix() {
+        for row in include_str!("../tests/data/skip-text.pict.tsv").lines().skip(1) {
+            let [reason, diagnostic, count]: [&str; 3] = row.split('\t').collect::<Vec<_>>().try_into().unwrap();
+            let reason = SkipReason::ALL.into_iter().find(|r| r.as_str() == reason).unwrap();
+            let count = count.parse::<usize>().unwrap();
+            let diag = match diagnostic {
+                "none" => None,
+                "ordinary" => Some("error[E0308]: mismatched types".into()),
+                "controls" => Some("error[E0308]: bad\nFORGED\x1b[31m".into()),
+                _ => unreachable!(),
+            };
+            let entry = SkippedSite::new(Location { file: "src/storage.rs".into(), line: 6781, column: 14, code: "!query.trailing || *name != prefix".into(), ..Default::default() }, (6781, 50), reason, diag);
+            let report = Report { skipped: vec![entry; count], ..Default::default() };
+            let output = render_text(&report, false);
+            assert_eq!(output.matches("src/storage.rs:6781:14").count(), count.min(5), "{row}: {output}");
+            assert!(output.contains(reason.as_str()) && output.contains("!query.trailing"), "{output}");
+            assert_eq!(output.contains("error[E0308]"), diagnostic != "none");
+            assert_eq!(output.contains("1 more in --json"), count == 6);
+            assert!(!output.contains("\nFORGED") && !output.contains('\x1b'));
+        }
+    }
+
+    #[test]
+    fn tuple_equality_is_an_unverified_input_condition() {
+        let site = site_of("fn f(at:u32, index:u32, boundary:(u32,u32)) -> bool { (at, index) < boundary }");
+        let mut obs = Obs::of_rel(crate::plan::Rel::Less);
+        obs.merge(&Obs::of_rel(crate::plan::Rel::Greater));
+        let gap = InputGap::EqualNeverObserved { flipped: CmpOp::Le, float_gap: None, never_equal: false };
+        for verified in [false, true] {
+            let finding = input_gap_finding("runtime.rs", &site, &gap, &obs, verified).unwrap();
+            assert!(finding.likely_equivalent().is_none());
+            let json = serde_json::to_value(&finding).unwrap();
+            assert!(json["add_tests"][0].as_str().unwrap().contains("if equality is reachable"), "{json}");
+            let report = Report { findings: vec![finding], ..Default::default() };
+            for text in [render_text(&report, false), render_markdown(&report, false)] {
+                assert!(text.contains("if equality is reachable") && text.contains("boundary"), "{text}");
+            }
+        }
+    }
+
+    #[test]
     fn other_gap_kinds() {
         let site = site_of("fn f(a: f64, b: f64) -> bool { a < b }");
         let mut obs = Obs::of_rel(crate::plan::Rel::Less);

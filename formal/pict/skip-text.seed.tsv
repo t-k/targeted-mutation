@@ -1,0 +1,4 @@
+reason	diagnostic	count
+probe_compile_error	ordinary	1
+probe_compile_error	controls	6
+requires_source_rebuild	none	5

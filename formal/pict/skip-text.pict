@@ -1,0 +1,3 @@
+reason: probe_compile_error, probe_replaced_by_source_rebuild, requires_source_rebuild
+diagnostic: none, ordinary, controls
+count: 1, 5, 6

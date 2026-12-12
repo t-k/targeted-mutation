@@ -4005,6 +4005,11 @@ fn source_mutant_must_still_build_the_production_library() {
     let report: Value =
         serde_json::from_str(&run.stdout).unwrap_or_else(|err| panic!("{err}: {}", run.stderr));
     assert_eq!(report["unviable_mutants"], 1, "{report:#}");
+    let edit = &report["unviable_edits"][0];
+    assert_eq!(edit["file"], "src/lib.rs");
+    assert!(edit["replacement"].as_str().unwrap().contains("Err(7)"), "{edit}");
+    let text = tmt(&dir, &["--quiet", "--source-only", "--error", "7"]);
+    assert!(text.stdout.contains("src/lib.rs:6:") && text.stdout.contains("Err(7)") && text.stdout.contains("did not compile"), "{}", text.stdout);
     assert_eq!(report["mutants_run"], 0, "{report:#}");
 }
 

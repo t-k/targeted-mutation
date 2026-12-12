@@ -1,0 +1,11 @@
+reason	diagnostic	count
+probe_compile_error	ordinary	1
+probe_compile_error	controls	6
+requires_source_rebuild	none	5
+requires_source_rebuild	controls	1
+probe_compile_error	ordinary	5
+probe_replaced_by_source_rebuild	none	6
+requires_source_rebuild	ordinary	6
+probe_replaced_by_source_rebuild	controls	5
+probe_compile_error	none	1
+probe_replaced_by_source_rebuild	ordinary	1
