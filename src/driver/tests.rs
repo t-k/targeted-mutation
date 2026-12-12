@@ -6544,3 +6544,25 @@ fn checkpoint_inputs_include_effective_edition_and_features() {
     assert_ne!(base, parse("2021", "default"));
     assert_ne!(base, parse("2018", "strict"));
 }
+
+#[test]
+fn skipped_match_probes_name_their_edits() {
+    let src = "fn f(value:Option<u8>, flag:bool) -> bool { match value { Some(n) if flag || n != 0 => true, _ => false } }";
+    let found = instrument::discover(src, 0).unwrap();
+    let mut saw_guard = false;
+    for site in found.sites {
+        let detail = skipped_probe_diagnostic(&site, Some("error[E0308]")).unwrap();
+        assert!(detail.contains("error[E0308]"));
+        if matches!(site.kind, SiteKind::Guard { .. }) {
+            saw_guard = true;
+            assert!(detail.contains("guard -> `true`"), "{detail}");
+        }
+        if matches!(site.kind, SiteKind::Arm { .. }) {
+            assert!(
+                detail.contains("guard -> `false`") || detail.contains("remove arm"),
+                "{detail}"
+            );
+        }
+    }
+    assert!(saw_guard);
+}

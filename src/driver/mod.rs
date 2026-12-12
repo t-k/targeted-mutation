@@ -3234,16 +3234,7 @@ fn run_package_inner(
                     } else {
                         report::SkipReason::ProbeCompileError
                     },
-                    match &site.kind {
-                        SiteKind::Body { value, .. } => {
-                            let reason = repairs
-                                .get(&site.id)
-                                .map(String::as_str)
-                                .unwrap_or("did not compile");
-                            Some(format!("body -> {}: {reason}", report::code_span(value)))
-                        }
-                        _ => repairs.get(&site.id).cloned(),
-                    },
+                    skipped_probe_diagnostic(site, repairs.get(&site.id).map(String::as_str)),
                 ));
             }
         }
@@ -7820,6 +7811,33 @@ fn distinct_changes(changes: Vec<UnevaluatedChange>) -> Vec<UnevaluatedChange> {
         .into_iter()
         .filter(|change| seen.insert(change.path.clone()))
         .collect()
+}
+
+/// Name the switches that were in a rejected probe. A source rebuild may
+/// still compile those edits separately.
+fn skipped_probe_diagnostic(site: &Site, reason: Option<&str>) -> Option<String> {
+    let edit = match &site.kind {
+        SiteKind::Body { value, .. } => format!("body -> {}", report::code_span(value)),
+        SiteKind::Guard { .. } => {
+            let values = instrument::source_mutants(site)
+                .into_iter()
+                .map(|m| report::code_span(&m.into))
+                .collect::<Vec<_>>();
+            format!("guard -> {}", values.join(" or "))
+        }
+        SiteKind::Arm {
+            guard: instrument::ArmGuard::Existing(..),
+            ..
+        } => "guard -> `false`".to_owned(),
+        SiteKind::Arm { .. } => "remove arm".to_owned(),
+        _ => return reason.map(str::to_owned),
+    };
+    Some(format!(
+        "{edit}: {}",
+        reason
+            .filter(|r| !r.is_empty())
+            .unwrap_or("probe did not compile")
+    ))
 }
 
 #[cfg(test)]
