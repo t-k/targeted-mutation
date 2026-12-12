@@ -3234,7 +3234,16 @@ fn run_package_inner(
                     } else {
                         report::SkipReason::ProbeCompileError
                     },
-                    repairs.get(&site.id).cloned(),
+                    match &site.kind {
+                        SiteKind::Body { value, .. } => {
+                            let reason = repairs
+                                .get(&site.id)
+                                .map(String::as_str)
+                                .unwrap_or("did not compile");
+                            Some(format!("body -> {}: {reason}", report::code_span(value)))
+                        }
+                        _ => repairs.get(&site.id).cloned(),
+                    },
                 ));
             }
         }
@@ -5282,7 +5291,15 @@ fn run_package_inner(
                         continue;
                     }
                     match outcome {
-                        None => report.unviable_mutants += 1,
+                        None => {
+                            report.unviable_mutants += 1;
+                            report.unviable_edits.push(candidate_edit(
+                                file,
+                                mutant.start,
+                                mutant.end,
+                                mutant.replacement.clone(),
+                            ));
+                        }
                         Some(Outcome::Unable) => report.mutants_not_evaluated += 1,
                         Some(outcome) => {
                             if was_cached && let Some(phase) = source_checkpoint.as_ref() {

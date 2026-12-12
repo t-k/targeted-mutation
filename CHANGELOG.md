@@ -10,9 +10,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 
 - **Concurrent baseline binaries.** Use `--baseline-jobs N` to run up to N test binaries concurrently without isolating individual tests. The default remains one worker.
+- **Compiler exclusions in text reports.** See the location, code and reason for up to five skipped entries and five rejected source edits without rerunning the campaign. Probe errors include the available compiler diagnostic.
 
 ### Changed
 
+- **Rejected edits in JSON.** Reports include an optional `unviable_edits` array for compiler-rejected individual source edits. The existing `unviable_mutants` count also covers other rejection paths.
+- **Conditional equality advice.** An unobserved equality may be unreachable, for example when a scheduler excludes the boundary job. Suggestions now state this condition. A successful survivor recheck confirms the test result only.
 - **Indexed range coverage.** Runtime probes now skip potentially overloaded operators and field bounds on unknown receivers because they can run user code before the receiver. Use `--source-only` for source mutations of these ranges.
 
 ### Fixed

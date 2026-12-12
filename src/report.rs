@@ -828,6 +828,9 @@ pub struct Report {
     /// Values a function's body was to be replaced by that do not have its type
     /// (`Default::default()` for a type without a default): those mutants do not exist.
     pub unviable_mutants: usize,
+    /// Individual source edits rejected by the compiler, including cached refusals.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub unviable_edits: Vec<CandidateEdit>,
     /// Mutants that need a build of their own and were not asked for (`--rebuild`).
     pub mutants_not_built: usize,
     /// Mutants that could not be run as what they are (a range that ends at the largest
@@ -909,6 +912,7 @@ impl Default for Report {
             skipped_sites: 0,
             skipped: Vec::new(),
             unviable_mutants: 0,
+            unviable_edits: Vec::new(),
             mutants_not_built: 0,
             mutants_not_evaluated: 0,
             mutants_not_compiled: 0,
@@ -1931,7 +1935,11 @@ fn input_for(lhs: &str, rhs: &str, literal: LiteralSide, d: i128) -> String {
                 format_literal_value(k - d, display)
             )
         }
-        (LiteralSide::None, 0) => format!("{} equal to {}", code_span(lhs), code_span(rhs)),
+        (LiteralSide::None, 0) => format!(
+            "{} equal to {} if equality is reachable",
+            code_span(lhs),
+            code_span(rhs)
+        ),
         // tmt:ignore 0 is taken by the arm above, so `>=` is the same
         (LiteralSide::None, d) if d > 0 => {
             format!("{} = {} + {d}", code_span(lhs), code_span(rhs))
@@ -2126,7 +2134,7 @@ pub fn input_gap_finding(
                 (
                     survivors.len() as u128,
                     vec![format!(
-                        "{} equal to {} (the original gives {}, the mutant {})",
+                        "{} equal to {} if equality is reachable (the original gives {}, the mutant {})",
                         code_span(&lhs_text),
                         code_span(&rhs_text),
                         op.eval_d(0),
@@ -3712,6 +3720,60 @@ pub fn render_list_text(report: &Report) -> String {
     String::from_utf8(buf).expect("render_list_text writes valid UTF-8")
 }
 
+fn render_exclusions(report: &Report, out: &mut String) {
+    const LIMIT: usize = 5;
+    let snippet = |s: &str| sanitize_inline(&one_line(s));
+    for edit in report.unviable_edits.iter().take(LIMIT) {
+        let into = if edit.replacement.trim().is_empty() {
+            "(delete)".to_owned()
+        } else {
+            code_span(&snippet(&edit.replacement))
+        };
+        out.push_str(&format!(
+            "  {}:{}:{}: {} -> {into} (source edit did not compile)\n",
+            sanitize_inline(&edit.file),
+            edit.line,
+            edit.column,
+            code_span(&snippet(&edit.before))
+        ));
+    }
+    // Changes not evaluated already have their own section below.
+    let entries = report
+        .skipped
+        .iter()
+        .filter(|s| s.reason != SkipReason::ChangeNotEvaluated);
+    let count = entries.clone().count();
+    let compile = |s: &&SkippedSite| {
+        matches!(
+            s.reason,
+            SkipReason::ProbeCompileError | SkipReason::ProbeReplacedBySourceRebuild
+        )
+    };
+    let ordered = entries
+        .clone()
+        .filter(compile)
+        .chain(entries.filter(|s| !compile(s)));
+    for skip in ordered.take(LIMIT) {
+        let at = &skip.at;
+        out.push_str(&format!(
+            "  {}:{}:{}: {} ({})",
+            sanitize_inline(&at.file),
+            at.line,
+            at.column,
+            snippet(&at.code),
+            skip.reason.as_str()
+        ));
+        if let Some(detail) = skip.diagnostic.as_deref().filter(|s| !s.is_empty()) {
+            out.push_str(&format!(" — {}", snippet(detail)));
+        }
+        out.push('\n');
+    }
+    let more = count.saturating_sub(LIMIT) + report.unviable_edits.len().saturating_sub(LIMIT);
+    if more > 0 {
+        out.push_str(&format!("  ({more} more in --json)\n"));
+    }
+}
+
 pub fn render_text(report: &Report, show_unreached: bool) -> String {
     let mut out = String::new();
     let mut previous: Option<(&str, usize)> = None;
@@ -3931,12 +3993,7 @@ pub fn render_text(report: &Report, show_unreached: bool) -> String {
             report.mutants_not_built
         ));
     }
-    if !report.skipped.is_empty() {
-        out.push_str(&format!(
-            "({} skipped entries with locations and reasons in --json)\n",
-            report.skipped.len()
-        ));
-    }
+    render_exclusions(report, &mut out);
     if report.unevaluated_changes().next().is_some() {
         out.push_str(
             "Changes not evaluated (the run cannot pass while they are not; --exclude-file leaves out a file that is not part of the build):\n",
@@ -5620,9 +5677,16 @@ fn g(s: &str) -> Option<&str> {
 
     #[test]
     fn skipped_text_matrix() {
-        for row in include_str!("../tests/data/skip-text.pict.tsv").lines().skip(1) {
-            let [reason, diagnostic, count]: [&str; 3] = row.split('\t').collect::<Vec<_>>().try_into().unwrap();
-            let reason = SkipReason::ALL.into_iter().find(|r| r.as_str() == reason).unwrap();
+        for row in include_str!("../tests/data/skip-text.pict.tsv")
+            .lines()
+            .skip(1)
+        {
+            let [reason, diagnostic, count]: [&str; 3] =
+                row.split('\t').collect::<Vec<_>>().try_into().unwrap();
+            let reason = SkipReason::ALL
+                .into_iter()
+                .find(|r| r.as_str() == reason)
+                .unwrap();
             let count = count.parse::<usize>().unwrap();
             let diag = match diagnostic {
                 "none" => None,
@@ -5630,11 +5694,32 @@ fn g(s: &str) -> Option<&str> {
                 "controls" => Some("error[E0308]: bad\nFORGED\x1b[31m".into()),
                 _ => unreachable!(),
             };
-            let entry = SkippedSite::new(Location { file: "src/storage.rs".into(), line: 6781, column: 14, code: "!query.trailing || *name != prefix".into(), ..Default::default() }, (6781, 50), reason, diag);
-            let report = Report { skipped: vec![entry; count], ..Default::default() };
+            let entry = SkippedSite::new(
+                Location {
+                    file: "src/storage.rs".into(),
+                    line: 6781,
+                    column: 14,
+                    code: "!query.trailing || *name != prefix".into(),
+                    ..Default::default()
+                },
+                (6781, 50),
+                reason,
+                diag,
+            );
+            let report = Report {
+                skipped: vec![entry; count],
+                ..Default::default()
+            };
             let output = render_text(&report, false);
-            assert_eq!(output.matches("src/storage.rs:6781:14").count(), count.min(5), "{row}: {output}");
-            assert!(output.contains(reason.as_str()) && output.contains("!query.trailing"), "{output}");
+            assert_eq!(
+                output.matches("src/storage.rs:6781:14").count(),
+                count.min(5),
+                "{row}: {output}"
+            );
+            assert!(
+                output.contains(reason.as_str()) && output.contains("!query.trailing"),
+                "{output}"
+            );
             assert_eq!(output.contains("error[E0308]"), diagnostic != "none");
             assert_eq!(output.contains("1 more in --json"), count == 6);
             assert!(!output.contains("\nFORGED") && !output.contains('\x1b'));
@@ -5643,18 +5728,36 @@ fn g(s: &str) -> Option<&str> {
 
     #[test]
     fn tuple_equality_is_an_unverified_input_condition() {
-        let site = site_of("fn f(at:u32, index:u32, boundary:(u32,u32)) -> bool { (at, index) < boundary }");
+        let site = site_of(
+            "fn f(at:u32, index:u32, boundary:(u32,u32)) -> bool { (at, index) < boundary }",
+        );
         let mut obs = Obs::of_rel(crate::plan::Rel::Less);
         obs.merge(&Obs::of_rel(crate::plan::Rel::Greater));
-        let gap = InputGap::EqualNeverObserved { flipped: CmpOp::Le, float_gap: None, never_equal: false };
+        let gap = InputGap::EqualNeverObserved {
+            flipped: CmpOp::Le,
+            float_gap: None,
+            never_equal: false,
+        };
         for verified in [false, true] {
             let finding = input_gap_finding("runtime.rs", &site, &gap, &obs, verified).unwrap();
             assert!(finding.likely_equivalent().is_none());
             let json = serde_json::to_value(&finding).unwrap();
-            assert!(json["add_tests"][0].as_str().unwrap().contains("if equality is reachable"), "{json}");
-            let report = Report { findings: vec![finding], ..Default::default() };
+            assert!(
+                json["add_tests"][0]
+                    .as_str()
+                    .unwrap()
+                    .contains("if equality is reachable"),
+                "{json}"
+            );
+            let report = Report {
+                findings: vec![finding],
+                ..Default::default()
+            };
             for text in [render_text(&report, false), render_markdown(&report, false)] {
-                assert!(text.contains("if equality is reachable") && text.contains("boundary"), "{text}");
+                assert!(
+                    text.contains("if equality is reachable") && text.contains("boundary"),
+                    "{text}"
+                );
             }
         }
     }
@@ -5681,7 +5784,9 @@ fn g(s: &str) -> Option<&str> {
         assert_eq!(survivors, ["`a <= b`"]);
         assert_eq!(
             add_tests,
-            ["`a` equal to `b` (the original gives false, the mutant true)"]
+            [
+                "`a` equal to `b` if equality is reachable (the original gives false, the mutant true)"
+            ]
         );
         assert_eq!(observed, None);
 
@@ -5739,7 +5844,9 @@ fn g(s: &str) -> Option<&str> {
         assert_eq!(survivor_count, 3);
         assert_eq!(
             add_tests,
-            ["`celsius` equal to `30.5` (the original gives false, the mutant true)"]
+            [
+                "`celsius` equal to `30.5` if equality is reachable (the original gives false, the mutant true)"
+            ]
         );
         assert_eq!(
             observed.as_deref(),
@@ -5866,7 +5973,9 @@ fn g(s: &str) -> Option<&str> {
         };
         assert_eq!(
             add_tests,
-            ["`a` equal to `b` (the original gives false, the mutant true)"]
+            [
+                "`a` equal to `b` if equality is reachable (the original gives false, the mutant true)"
+            ]
         );
         // Nothing left that is a mutant: no finding.
         let bare = InputGap::EqualNeverObserved {
@@ -6866,7 +6975,7 @@ fn g(s: &str) -> Option<&str> {
     fn non_literal_inputs_in_words() {
         assert_eq!(
             input_for("a", "b", LiteralSide::None, 0),
-            "`a` equal to `b`"
+            "`a` equal to `b` if equality is reachable"
         );
         assert_eq!(input_for("a", "b", LiteralSide::None, 1), "`a` = `b` + 1");
         assert_eq!(input_for("a", "b", LiteralSide::None, -1), "`a` = `b` - 1");
@@ -6899,6 +7008,7 @@ fn g(s: &str) -> Option<&str> {
             skipped_sites: 1,
             skipped: vec![],
             unviable_mutants: 2,
+            unviable_edits: vec![],
             mutants_not_built: 0,
             mutants_not_evaluated: 0,
             mutants_not_compiled: 0,

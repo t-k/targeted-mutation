@@ -4007,9 +4007,18 @@ fn source_mutant_must_still_build_the_production_library() {
     assert_eq!(report["unviable_mutants"], 1, "{report:#}");
     let edit = &report["unviable_edits"][0];
     assert_eq!(edit["file"], "src/lib.rs");
-    assert!(edit["replacement"].as_str().unwrap().contains("Err(7)"), "{edit}");
+    assert!(
+        edit["replacement"].as_str().unwrap().contains("Err(7)"),
+        "{edit}"
+    );
     let text = tmt(&dir, &["--quiet", "--source-only", "--error", "7"]);
-    assert!(text.stdout.contains("src/lib.rs:6:") && text.stdout.contains("Err(7)") && text.stdout.contains("did not compile"), "{}", text.stdout);
+    assert!(
+        text.stdout.contains("src/lib.rs:6:")
+            && text.stdout.contains("Err(7)")
+            && text.stdout.contains("did not compile"),
+        "{}",
+        text.stdout
+    );
     assert_eq!(report["mutants_run"], 0, "{report:#}");
 }
 
@@ -7131,5 +7140,65 @@ mod tests {
     assert!(
         !findings.iter().any(|f| f["item"] == "clamp_with_cast"),
         "expected clamp_with_cast to be fully caught: {report:#}"
+    );
+}
+
+#[test]
+fn guard_exclusions_and_tuple_boundary_advice() {
+    let dir = fixture("eligibility", "guard-tuple-advice");
+    fs::write(
+        dir.join("src/lib.rs"),
+        r#"
+pub struct Cursor(pub bool);
+pub fn select(name: &String, folded: Option<String>, trailing: bool) -> Cursor {
+    match folded {
+        Some(prefix) if !trailing || *name != prefix => Cursor(true),
+        _ => Cursor(false),
+    }
+}
+pub fn keep(runs: &[(usize,u32)], boundary: (u32,usize)) -> usize {
+    runs.partition_point(|&(index, at)| (at, index) < boundary)
+}
+#[test]
+fn examples() {
+    assert!(select(&"a".into(), Some("b".into()), true).0);
+    assert_eq!(keep(&[(0, 1), (2, 1)], (1, 1)), 1);
+}
+"#,
+    )
+    .unwrap();
+    let baseline = dir.join("gaps.json");
+    let args = ["--quiet", "--write-baseline", baseline.to_str().unwrap()];
+    let run = tmt(&dir, &args);
+    assert!(
+        run.stdout.contains("if equality is reachable"),
+        "{} {}",
+        run.stdout,
+        run.stderr
+    );
+    assert!(
+        run.stdout.contains("body ->") && run.stdout.contains("Default::default()"),
+        "{}",
+        run.stdout
+    );
+    let mut saved: Value = serde_json::from_slice(&fs::read(&baseline).unwrap()).unwrap();
+    let entry = saved["findings"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|f| f["code"] == "(at, index) < boundary")
+        .unwrap();
+    let id = entry["id"].as_str().unwrap().to_owned();
+    entry["reason"] = "The first deferred run is excluded".into();
+    fs::write(&baseline, saved.to_string()).unwrap();
+    let again = tmt(&dir, &args);
+    assert_ne!(again.code, 1, "{}", again.stderr);
+    let updated: Value = serde_json::from_slice(&fs::read(&baseline).unwrap()).unwrap();
+    assert!(
+        updated["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["id"] == id && e["reason"] == "The first deferred run is excluded")
     );
 }
