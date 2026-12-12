@@ -5676,7 +5676,9 @@ fn g(s: &str) -> Option<&str> {
                 },
                 survivors: vec!["`age >= 19`".into(), "`age >= 20`".into()],
                 survivor_count: 2,
-                add_tests: vec!["`age` = 18 (the original gives true)".into()],
+                add_tests: vec![
+                    "`age` = 18 if equality is reachable (the original gives true)".into()
+                ],
                 observed: Some("nearest values the tests passed: `age` = 17, 20".into()),
                 tests: vec![],
                 verified: true,
@@ -5696,7 +5698,9 @@ fn g(s: &str) -> Option<&str> {
             "{text}"
         );
         assert!(
-            text.contains("add a test with `age` = 18 (the original gives true)"),
+            text.contains(
+                "add a test with `age` = 18 if equality is reachable (the original gives true)"
+            ),
             "{text}"
         );
         assert!(
