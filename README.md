@@ -69,7 +69,7 @@ INPUT GAP  src/lib.rs:2:5
   passes every test as: `age >= 19`, `age >= 20`  [re-run: tests pass]
   nearest values the tests passed: `age` = 17, 20
   reached by: adult_is_accepted, minor_is_rejected
-  add a test with `age` = 18 (the original gives true)
+  add a test with `age` = 18 if equality is reachable (the original gives true)
   id: input_gap|src/lib.rs|is_eligible|age >= 18|0
 
 demo: 4 sites, 1 input gaps, 0 assertion gaps, 8 mutants run (6 killed), 0 sites unreached
@@ -281,7 +281,7 @@ INPUT GAP  src/lib.rs:27:5
     age >= 18
   passes every test as: `age >= 19`, `age >= 20`  [re-run: tests pass]
   nearest values the tests passed: `age` = 17, 20
-  add a test with `age` = 18 (the original gives true)
+  add a test with `age` = 18 if equality is reachable (the original gives true)
   the tests as they were at e76c0bd70fff found this out: a change to the tests lets it through
 ```
 
@@ -405,7 +405,7 @@ Every JSON report satisfies three exact accounting identities:
 | `mutants_not_built` | Source-only mutants skipped because `--rebuild` was not passed. |
 | `mutants_not_evaluated` | Mutants that could not be evaluated (including `mutants_not_compiled`, unrepresentable probe ranges, unable runs, or unconfirmed timeouts). |
 | `failed_builds` | Builds of a mutant, a change undone (`--since`) or a witness that ended without the compiler judging the code (stopped at the time limit, killed, failed in cargo, or still reused after the retry); omitted when zero. Their mutants are counted in `mutants_not_evaluated`, and the run exits `3` with `incomplete_evaluation` in every mode. |
-| `unviable_edits` | When present, the file, line, column, byte offsets, original code, replacement and available compiler summary of each rejected individual source edit. Text reports show up to five such edits and five skipped entries, prioritizing compiler errors. Probe diagnostics appear in `skipped`. |
+| `unviable_edits` | When present, the file, line, column, byte offsets, original code, replacement and available compiler summary of each rejected individual source edit. Text reports show up to five such edits and five skipped entries, prioritizing compiler errors. Probe diagnostics appear in `skipped`. A build failure can disable several probes together, so a shared message does not establish that each edit fails on its own. |
 | `unviable_mutants` | Candidate mutants rejected by the compiler (never counted in `mutants_run`). |
 | `evaluation` | Omitted (`null`) when every discovered mutant was evaluated (note: `--no-verify` still omits `evaluation` when all scheduled mutants ran; check `analysis.verified` if verification is required); `"partial"` when `mutants_run > 0` and any of `mutants_not_built`, `mutants_not_evaluated` (which includes changed files reported as `change_not_evaluated` in `skipped` under `--since`), `skipped_sites`, `unparseable_source` in `skipped`, `survivor_breakdown.unchanged_not_compared`, `timeout_rechecks.unconfirmed`, or `--source-only` `mutants_timed_out` is non-zero; `"no_sites"` when there is nothing to mutate; `"no_mutants_executed"` when no mutant ran despite sites, skipped files/sites, unbuilt mutants, or unevaluated mutants (exits `3`). |
 

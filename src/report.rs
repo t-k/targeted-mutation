@@ -2161,8 +2161,13 @@ pub fn input_gap_finding(
                 .iter()
                 .map(|d| {
                     format!(
-                        "{} (the original gives {})",
+                        "{}{} (the original gives {})",
                         input_for(&lhs_text, &rhs_text, *literal, *d),
+                        if *d == 0 && !matches!(literal, LiteralSide::None) {
+                            " if equality is reachable"
+                        } else {
+                            ""
+                        },
                         op.eval_d(*d)
                     )
                 })
@@ -3765,7 +3770,12 @@ fn render_exclusions(report: &Report, out: &mut String) {
     };
     let ordered = entries
         .clone()
-        .filter(compile)
+        .filter(|s| s.reason == SkipReason::ProbeCompileError)
+        .chain(
+            entries
+                .clone()
+                .filter(|s| s.reason == SkipReason::ProbeReplacedBySourceRebuild),
+        )
         .chain(entries.filter(|s| !compile(s)));
     for skip in ordered.take(LIMIT) {
         let at = &skip.at;
@@ -5694,6 +5704,51 @@ fn g(s: &str) -> Option<&str> {
             "{text}"
         );
         assert!(report.has_gaps());
+    }
+
+    #[test]
+    fn exclusions_prioritize_unresolved_probes_and_count_both_overflows() {
+        let skip = |reason| {
+            SkippedSite::new(
+                Location {
+                    file: "lib.rs".into(),
+                    line: 2,
+                    column: 1,
+                    code: "flag".into(),
+                    ..Default::default()
+                },
+                (2, 5),
+                reason,
+                None,
+            )
+        };
+        let mut skipped = vec![skip(SkipReason::ProbeReplacedBySourceRebuild); 6];
+        skipped.push(skip(SkipReason::ProbeCompileError));
+        let rejected = UnviableEdit {
+            edit: CandidateEdit {
+                file: "lib.rs".into(),
+                line: 3,
+                column: 1,
+                start: 8,
+                end: 9,
+                before: "x".into(),
+                replacement: String::new(),
+            },
+            diagnostic: None,
+        };
+        let mut text = String::new();
+        render_exclusions(
+            &Report {
+                skipped,
+                unviable_edits: vec![rejected; 8],
+                ..Default::default()
+            },
+            &mut text,
+        );
+        assert_eq!(text.lines().count(), 11);
+        assert_eq!(text.matches("-> (delete)").count(), 5);
+        assert!(text.lines().nth(5).unwrap().contains("probe_compile_error"));
+        assert!(text.ends_with("(5 more in --json)\n"));
     }
 
     #[test]

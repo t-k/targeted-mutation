@@ -509,12 +509,27 @@ pub(super) struct BuildOutput {
 impl BuildOutput {
     /// Use the same diagnostic criteria as the refusal verdict, even when
     /// another target emitted an unrelated error first.
-    pub(super) fn refusal_summary(&self, root: &Path) -> Option<String> {
+    pub(super) fn refusal_summary(
+        &self,
+        root: &Path,
+        confirmed: Option<&RefusalKey>,
+    ) -> Option<String> {
         self.errors
             .iter()
-            .find(|error| refuses(error, Some(root)))
-            .and_then(|error| error.rendered.lines().next())
-            .map(|line| line.trim().to_owned())
+            .filter(|e| refuses(e, Some(root)))
+            .find_map(|error| {
+                let span = error
+                    .primary
+                    .iter()
+                    .find(|span| in_workspace(&span.file, Some(root)))?;
+                if let Some((file, message)) = confirmed
+                    && (error.code.is_some() || file != &span.file || message != &error.message)
+                {
+                    return None;
+                }
+                let line = error.rendered.lines().next()?.trim();
+                Some(format!("{}:{}: {line}", span.file, span.line))
+            })
     }
 }
 
@@ -1134,7 +1149,9 @@ impl ChangedSources<'_> {
         mut build: impl FnMut(std::time::Duration) -> Result<std::process::Output>,
         without_change: &mut dyn FnMut() -> Result<()>,
         with_change: &mut dyn FnMut() -> Result<()>,
+        confirmed: &mut Option<RefusalKey>,
     ) -> Result<(SourceBuild, Option<std::process::Output>)> {
+        *confirmed = None;
         let (built, output) = self.build(settles, &mut build)?;
         let root = self.root.as_deref();
         let Some(said) = output
@@ -1202,6 +1219,7 @@ impl ChangedSources<'_> {
             // One error in common is enough: cargo stops the other targets when one
             // fails, and which of them got to say theirs differs from build to build.
             Some(again_said) if !again_said.is_disjoint(&said) => {
+                *confirmed = again_said.intersection(&said).next().cloned();
                 Ok((SourceBuild::Refused, again_output))
             }
             Some(_) => Ok((

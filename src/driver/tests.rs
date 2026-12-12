@@ -262,13 +262,23 @@ fn failed_build_retains_spanless_and_source_diagnostics() {
     let failed = parse_build_output(stdout, &["p"]);
     assert_eq!(failed.errors.len(), 1);
     assert_eq!(
-        failed.refusal_summary(Path::new("/workspace")).as_deref(),
-        Some("source error")
+        failed
+            .refusal_summary(Path::new("/workspace"), None)
+            .as_deref(),
+        Some("src/lib.rs:2: source error")
+    );
+    let reordered = stdout.replace("source error", "other error") + stdout;
+    let key = ("src/lib.rs".to_owned(), "source error".to_owned());
+    assert_eq!(
+        parse_build_output(&reordered, &[])
+            .refusal_summary(Path::new("/workspace"), Some(&key))
+            .as_deref(),
+        Some("src/lib.rs:2: source error")
     );
     let outside = stdout.replace("src/lib.rs", "/external/src/lib.rs");
     assert!(
         parse_build_output(&outside, &[])
-            .refusal_summary(Path::new("/workspace"))
+            .refusal_summary(Path::new("/workspace"), None)
             .is_none()
     );
     let text = failed.diagnostics.join("\n");
@@ -6295,6 +6305,7 @@ fn a_refusal_without_a_code_counts_only_when_the_code_without_the_change_builds(
                     with += 1;
                     Ok(())
                 },
+                &mut None,
             )
             .unwrap();
         (judged, ran, without, with)
@@ -6569,7 +6580,17 @@ fn skipped_match_probes_name_their_edits() {
         }
         if matches!(site.kind, SiteKind::Arm { .. }) {
             assert!(
-                detail.contains("guard -> `false`") || detail.contains("remove arm"),
+                if matches!(
+                    site.kind,
+                    SiteKind::Arm {
+                        guard: instrument::ArmGuard::Existing(..),
+                        ..
+                    }
+                ) {
+                    detail.contains("guard -> `false`")
+                } else {
+                    detail.contains("remove arm")
+                },
                 "{detail}"
             );
         }

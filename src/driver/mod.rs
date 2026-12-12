@@ -2272,15 +2272,21 @@ fn run_package_inner(
     // undone, the tests as they were): a refusal that rests only on errors without a code
     // is confirmed with the code without the change (`without_change`) and the change
     // again (`with_change`) before it is taken (`ChangedSources::build_confirming`).
-    let build_confirmed = |without_change: &mut dyn FnMut() -> Result<()>,
-                           with_change: &mut dyn FnMut() -> Result<()>|
+    let confirm = |confirmed: &mut Option<cargo::RefusalKey>,
+                   without_change: &mut dyn FnMut() -> Result<()>,
+                   with_change: &mut dyn FnMut() -> Result<()>|
      -> Result<(SourceBuild, Option<std::process::Output>)> {
         changed_sources.build_confirming(
             true,
             |limit| build_test_binaries(false, Some(limit)),
             without_change,
             with_change,
+            confirmed,
         )
+    };
+    let build_confirmed = |without_change: &mut dyn FnMut() -> Result<()>,
+                           with_change: &mut dyn FnMut() -> Result<()>| {
+        confirm(&mut None, without_change, with_change)
     };
     let has_probe_sites = !options.source_only && files.iter().any(|f| !f.sites.is_empty());
     let repair_fingerprint = has_probe_sites.then(|| {
@@ -5166,8 +5172,11 @@ fn run_package_inner(
                         };
                         let mut attempt = || -> Result<Option<Outcome>> {
                             write_mutant()?;
+                            let mut confirmed = None;
                             let (built, build_out) =
-                                build_confirmed(&mut || write_rendered(), &mut || write_mutant())?;
+                                confirm(&mut confirmed, &mut || write_rendered(), &mut || {
+                                    write_mutant()
+                                })?;
                             match built {
                                 SourceBuild::Built => run_source_tests(&by_speed).map(Some),
                                 SourceBuild::Refused => {
@@ -5176,7 +5185,8 @@ fn run_package_inner(
                                             &String::from_utf8_lossy(&build_out.stdout),
                                             &[],
                                         );
-                                        refusal_diag = parsed.refusal_summary(&copy);
+                                        refusal_diag =
+                                            parsed.refusal_summary(&copy, confirmed.as_ref());
                                     }
                                     Ok(None)
                                 }
@@ -7830,7 +7840,7 @@ fn skipped_probe_diagnostic(site: &Site, reason: Option<&str>) -> Option<String>
         _ => return reason.map(str::to_owned),
     };
     Some(format!(
-        "disabled probe ({edit}): {}",
+        "disabled probe ({edit}), related build diagnostic: {}",
         reason
             .filter(|r| !r.is_empty())
             .unwrap_or("probe did not compile")

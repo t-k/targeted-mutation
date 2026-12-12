@@ -126,7 +126,7 @@ fn unpinned_boundary_is_an_input_gap_until_the_boundary_is_tested() {
     assert_eq!(strings(&gap["survivors"]), ["`age >= 19`", "`age >= 20`"]);
     assert_eq!(
         strings(&gap["add_tests"]),
-        ["`age` = 18 (the original gives true)"]
+        ["`age` = 18 if equality is reachable (the original gives true)"]
     );
     assert_eq!(gap["verified"], true);
     assert_eq!(
@@ -269,7 +269,7 @@ fn awkward_constructs() {
     assert_eq!(
         strings(&clamp["add_tests"]),
         [
-            "`value` = 100 (the original gives false)",
+            "`value` = 100 if equality is reachable (the original gives false)",
             "`value` = 101 (the original gives true)"
         ]
     );
@@ -2429,7 +2429,7 @@ fn a_boundary_value_no_input_gives_is_not_asked_for() {
     assert_eq!(
         findings[1]["add_tests"],
         serde_json::json!([
-            "`rate * 8` = 20 (the original gives false)",
+            "`rate * 8` = 20 if equality is reachable (the original gives false)",
             "`rate * 8` = 21 (the original gives true)"
         ]),
     );
