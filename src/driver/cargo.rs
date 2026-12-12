@@ -408,6 +408,7 @@ pub(super) fn test_build_flags(
 pub(super) struct CargoMessage {
     pub(super) reason: String,
     pub(super) package_id: Option<String>,
+    pub(super) manifest_path: Option<PathBuf>,
     pub(super) target: Option<ArtifactTarget>,
     pub(super) profile: Option<Profile>,
     pub(super) executable: Option<PathBuf>,
@@ -498,6 +499,7 @@ pub(super) struct BuildOutput {
     pub(super) diagnostics: Vec<String>,
     pub(super) build_scripts: Vec<serde_json::Value>,
     pub(super) artifacts: Vec<(PathBuf, Vec<PathBuf>)>,
+    pub(super) manifests: BTreeSet<PathBuf>,
     /// The features each root file was built with, as cargo reports them.
     pub(super) features: Vec<(PathBuf, Vec<String>)>,
 }
@@ -1243,10 +1245,13 @@ pub(super) fn dependents_of(package: &str, packages: &[Package]) -> Vec<String> 
 /// Package ids embed the path, and the build runs in a copy, so compare by name.
 /// Ids look like `path+file:///dir#name@1.0.0`, `path+file:///dir/name#1.0.0` or `name 1.0.0 (path+...)`.
 pub(super) fn is_package(id: &str, name: &str) -> bool {
-    let (path, fragment) = id.split_once('#').unwrap_or((id, ""));
-    fragment.split('@').next() == Some(name)
-        || path.rsplit('/').next() == Some(name)
-        || id.split(' ').next() == Some(name)
+    let Some((path, fragment)) = id.split_once('#') else {
+        return id.split(' ').next() == Some(name);
+    };
+    match fragment.split_once('@') {
+        Some((explicit, _)) => explicit == name,
+        None => path.rsplit('/').next() == Some(name),
+    }
 }
 
 pub(super) fn parse_build_output(stdout: &str, packages: &[&str]) -> BuildOutput {
@@ -1257,6 +1262,7 @@ pub(super) fn parse_build_output(stdout: &str, packages: &[&str]) -> BuildOutput
         };
         match msg.reason.as_str() {
             "compiler-artifact" => {
+                out.manifests.extend(msg.manifest_path);
                 let Some(target) = msg.target else { continue };
                 if let Some(path) = target.src_path {
                     let root = normalize(&path);

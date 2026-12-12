@@ -2644,7 +2644,9 @@ fn run_package_inner(
             "all_files": options.all_files, "build_scope": build_scope,
             "runners": runners.iter().map(|(name, runner, cwd)| (name, runner.executable(), cwd)).collect::<Vec<_>>()
         });
-        let mut inputs = BTreeSet::new();
+        // Cargo injects manifest fields through env! even when rustc lists no
+        // manifest among the source dependencies of an external path crate.
+        let mut inputs = build.manifests;
         for (root, artifacts) in &build.artifacts {
             inputs.insert(root.clone());
             if let Some(dependencies) = artifacts
