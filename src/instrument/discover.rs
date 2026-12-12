@@ -101,6 +101,7 @@ struct Binding {
     bit_type: Option<LocalBitType>,
     // Pointer-sized integers have no fixed bit width across targets.
     is_usize: bool,
+    slice_ref: bool,
 }
 
 struct Finder<'s> {
@@ -532,6 +533,7 @@ impl Finder<'_> {
                 Binding {
                     bit_type: ty,
                     is_usize: false,
+                    slice_ref: false,
                 },
             );
         }
@@ -719,14 +721,17 @@ impl Finder<'_> {
                 let parsed = parse_local_bit_type(ty, &self.shadowed_prims);
                 let name = ident.ident.to_string();
                 self.bind_type(name.clone(), parsed);
-                if matches!(ty, syn::Type::Path(p) if p.qself.is_none() && p.path.is_ident("usize"))
-                    && !self.shadowed_prims.iter().any(|s| s == "usize")
-                    && let Some(binding) = self
-                        .type_scopes
-                        .last_mut()
-                        .and_then(|scope| scope.get_mut(&name))
+                if let Some(binding) = self
+                    .type_scopes
+                    .last_mut()
+                    .and_then(|scope| scope.get_mut(&name))
                 {
-                    binding.is_usize = true;
+                    binding.is_usize = matches!(ty, syn::Type::Path(p) if p.qself.is_none() && p.path.is_ident("usize"))
+                        && !self.shadowed_prims.iter().any(|s| s == "usize");
+                    if let syn::Type::Reference(reference) = ty {
+                        binding.slice_ref = matches!(&*reference.elem, syn::Type::Slice(_))
+                            || matches!(&*reference.elem, syn::Type::Path(p) if p.qself.is_none() && p.path.is_ident("str") && !self.shadowed_prims.iter().any(|s| s == "str"));
+                    }
                 }
                 if self.is_primitive_float_type(ty) {
                     self.bind_float_kind(name, StaticFloatKind::Float);
@@ -1130,7 +1135,10 @@ fn collect_shadowed_prim_types(file: &syn::File) -> Vec<String> {
             // `r#f64` names `f64`.
             let name = ident.unraw().to_string();
             if is_prim_type_name(&name)
-                || matches!(name.as_str(), "f32" | "f64" | "core" | "std" | "From")
+                || matches!(
+                    name.as_str(),
+                    "f32" | "f64" | "str" | "core" | "std" | "From"
+                )
             {
                 self.0.insert(name);
             }
@@ -1869,7 +1877,17 @@ impl<'ast> Visit<'ast> for Finder<'_> {
                         .init
                         .as_ref()
                         .and_then(|init| self.infer_init_local_type(&init.expr));
-                    self.bind_type(ident.ident.to_string(), inferred);
+                    let name = ident.ident.to_string();
+                    self.bind_type(name.clone(), inferred);
+                    if let Some(init) = &node.init
+                        && matches!(strip_parens_ref(&init.expr), syn::Expr::Lit(syn::ExprLit { lit: syn::Lit::Int(value), .. }) if value.suffix() == "usize")
+                        && let Some(binding) = self
+                            .type_scopes
+                            .last_mut()
+                            .and_then(|scope| scope.get_mut(&name))
+                    {
+                        binding.is_usize = true;
+                    }
                     if let Some((_, subpat)) = &ident.subpat {
                         self.bind_pat_unknown(subpat);
                     }
@@ -2892,8 +2910,8 @@ impl<'ast> Visit<'ast> for Finder<'_> {
             && let syn::Expr::Range(range) = strip_parens_ref(&node.args[0])
             && range.attrs.is_empty()
             && let (Some(from), Some(to)) = (&range.start, &range.end)
-            && self.safe_range_bound(from)
-            && self.safe_range_bound(to)
+            && self.safe_range_bound(&node.receiver, from)
+            && self.safe_range_bound(&node.receiver, to)
             && let (
                 Some((base_start, base_end)),
                 Some((range_start, lhs_end)),
@@ -3998,9 +4016,18 @@ fn is_pure_range_bound(expr: &syn::Expr) -> bool {
 }
 
 impl Finder<'_> {
-    fn safe_range_bound(&self, expr: &syn::Expr) -> bool {
+    fn safe_range_bound(&self, base: &syn::Expr, expr: &syn::Expr) -> bool {
         if is_pure_range_bound(expr) {
             return true;
+        }
+        if let syn::Expr::Paren(paren) = expr {
+            return paren.attrs.is_empty() && self.safe_range_bound(base, &paren.expr);
+        }
+        // Even primitive addition can panic before an implicit receiver Deref.
+        if !matches!(base, syn::Expr::Path(p) if p.qself.is_none() && p.path.get_ident()
+            .and_then(|id| self.lookup_binding(&id.to_string())).is_some_and(|b| b.slice_ref))
+        {
+            return false;
         }
         // Keep nested probes for primitive offsets, but never assume that
         // one primitive operand rules out an overloaded Add or Sub.
@@ -4037,7 +4064,10 @@ impl Finder<'_> {
         let (Some(from), Some(to)) = (&range.start, &range.end) else {
             return;
         };
-        if !range.attrs.is_empty() || !self.safe_range_bound(from) || !self.safe_range_bound(to) {
+        if !range.attrs.is_empty()
+            || !self.safe_range_bound(&idx.expr, from)
+            || !self.safe_range_bound(&idx.expr, to)
+        {
             return;
         }
         let (

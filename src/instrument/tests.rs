@@ -5180,6 +5180,8 @@ fn review_probe_order() {
 fn range_arithmetic_requires_known_operands_in_scope() {
     for (prefix, end, expected) in [
         ("", "n + 1", true),
+        ("", "(n + 1)", true),
+        ("let n = 4usize;", "n + 1", true),
         ("", "1 + n", true),
         ("", "n - m", true),
         ("", "n + other", false),
@@ -5187,10 +5189,38 @@ fn range_arithmetic_requires_known_operands_in_scope() {
         ("let n = other;", "n + 1", false),
         ("", "obj.n + 1", false),
     ] {
-        let src = format!("fn f(n:usize, m:usize) {{ {prefix} let _ = xs.get(0..{end}); }}");
+        let src =
+            format!("fn f(xs:&[u8], n:usize, m:usize) {{ {prefix} let _ = xs.get(0..{end}); }}");
         let found = discover(&src, 0).unwrap();
         let range = |s: &Site| matches!(s.kind, SiteKind::Range { .. });
         assert_eq!(found.sites.iter().any(range), expected, "{src}");
         assert_eq!(found.rebuild_sites.iter().any(range), !expected, "{src}");
     }
+}
+
+#[test]
+fn a_panicking_offset_must_not_precede_receiver_deref() {
+    for receiver in ["holder", "holder.field"] {
+        let src = format!("fn f(holder: Holder, n: usize) {{ let _ = {receiver}.get(0..n + 1); }}");
+        let found = discover(&src, 0).unwrap();
+        assert!(
+            found
+                .rebuild_sites
+                .iter()
+                .any(|s| matches!(s.kind, SiteKind::Range { .. })),
+            "{src}"
+        );
+    }
+}
+
+#[test]
+fn shadowed_str_is_not_a_builtin_slice_receiver() {
+    let src = "struct str; fn f(s:&str, n:usize) { let _ = s.get(0..n + 1); }";
+    let found = discover(src, 0).unwrap();
+    assert!(
+        found
+            .rebuild_sites
+            .iter()
+            .any(|s| matches!(s.kind, SiteKind::Range { .. }))
+    );
 }

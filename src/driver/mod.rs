@@ -2630,7 +2630,14 @@ fn run_package_inner(
     report.analysis.test_selection = selected_tests;
     let baseline_jobs = options.baseline_jobs.clamp(1, runners.len().max(1));
     let cores = std::thread::available_parallelism().map_or(2, |n| n.get());
-    let baseline_threads = baseline_thread_count(cores, baseline_jobs, effective_jobs);
+    let grouped = runners
+        .iter()
+        .any(|(_, runner, _)| matches!(runner, Runner::Exe(_)));
+    let baseline_threads = if grouped {
+        baseline_thread_count(cores, baseline_jobs, effective_jobs)
+    } else {
+        None
+    };
     let identity = if checkpoint.is_some() {
         let mut build_inputs: Vec<_> = build
             .build_scripts
@@ -2658,7 +2665,7 @@ fn run_package_inner(
         // the checkpoint, never the Cargo event payload.
         let settings = serde_json::json!({
             "build_scripts": build_inputs, "env_inputs": env_inputs,
-            "compile_settings": build.compile_settings, "baseline_threads": baseline_threads, "cores": cores,
+            "compile_settings": build.compile_settings, "baseline_threads": baseline_threads, "cores": grouped.then_some(cores),
             "analysis": &report.analysis, "package": &package.name, "jobs": effective_jobs,
             "verify": options.verify, "audit": options.audit, "effects": options.effects,
             "all_files": options.all_files, "build_scope": build_scope,
