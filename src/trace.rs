@@ -427,6 +427,44 @@ mod tests {
     use crate::plan::{CmpOp, Mutation, Rel, eval_mutated_d};
     use crate::tmt_rt;
 
+    /// Counts the writes and keeps what each brought.
+    #[derive(Clone, Default)]
+    struct Writes(std::rc::Rc<std::cell::RefCell<Vec<String>>>);
+
+    impl std::io::Write for Writes {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            let text = String::from_utf8(bytes.to_vec()).unwrap();
+            self.0.borrow_mut().push(text);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_test_binary_writes_its_trace_in_few_pieces_of_whole_lines() {
+        let lines: Vec<String> = (0..10_000).map(|n| format!("R\t{n}\ttest\t1\n")).collect();
+        for at_once in [false, true] {
+            let writes = Writes::default();
+            let mut out = tmt_rt::TraceOut::new(writes.clone(), at_once);
+            for line in &lines {
+                out.add(line).unwrap();
+            }
+            let before = writes.0.borrow().len();
+            out.flush().unwrap();
+            let pieces = writes.0.borrow();
+            assert_eq!(pieces.concat(), lines.concat());
+            assert!(pieces.iter().all(|piece| piece.ends_with('\n')));
+            if at_once {
+                assert_eq!((before, pieces.len()), (lines.len(), lines.len()));
+            } else {
+                assert!(pieces.len() < 10, "{}", pieces.len());
+            }
+        }
+    }
+
     #[test]
     fn parses_and_merges_lines() {
         let trace = Trace::parse(

@@ -1,7 +1,26 @@
 // Injected by targeted-mutation.
 // This file is not part of the original crate. It records what the tests observe at each
 // instrumented site (TMT_TRACE=<file>) and switches one mutant on (TMT_MUTANT=<site>:<mutation>).
-#![allow(dead_code, unused, missing_docs, clippy::all)]
+//
+// The driver builds with `--cap-lints=allow`, which is what keeps the lints of the crate
+// (also those it forbids) from refusing this file. The list is for a build without it.
+#![allow(
+    dead_code,
+    let_underscore_drop,
+    missing_debug_implementations,
+    missing_docs,
+    single_use_lifetimes,
+    trivial_casts,
+    trivial_numeric_casts,
+    unreachable_pub,
+    unsafe_code,
+    unused,
+    unused_lifetimes,
+    unused_qualifications,
+    unused_results,
+    variant_size_differences,
+    clippy::all
+)]
 
 // `std` is reached through an alias declared in the crate root, so that this module also
 // works in a `#![no_std]` crate (whose tests still link std).
@@ -12,8 +31,8 @@ use std::{format, thread_local};
 use std::cell::{Cell, RefCell};
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
-use std::io::Write;
-use std::sync::atomic::{AtomicU8, AtomicU32, Ordering as Atomic};
+use std::io::{BufWriter, Write};
+use std::sync::atomic::{AtomicI32, AtomicU8, AtomicU32, Ordering as Atomic};
 use std::sync::{Arc, Mutex, OnceLock};
 
 /// Numeric value of a comparison operand.
@@ -611,7 +630,7 @@ struct Shelf {
 }
 
 struct Tracer {
-    out: std::fs::File,
+    out: TraceOut<std::fs::File>,
     names: Vec<String>,
     ids: HashMap<String, u32>,
     shelves: Vec<Shelf>,
@@ -619,6 +638,42 @@ struct Tracer {
     bits: HashMap<(u8, u32, u32), u16>,
     typed: HashSet<u32>,
     cast_typed: HashSet<(u32, u32, Option<(i128, i128)>)>,
+}
+
+/// The lines of the trace on their way to the file.
+///
+/// A line that is not written when the process dies is lost, and the trace would say that
+/// the tests never did what it stood for. The programs that tests start die in every way
+/// (killed, `abort`, `exec`), so each of their lines is written at once. The test binary
+/// itself ends by an exit, or its run counts as failed and nobody reads the trace: it
+/// writes a full buffer, every `FLUSH_EVERY`, and at the exit (`at_exit`). On a slow
+/// file system (a directory shared with a virtual machine) a write per line made a run
+/// a hundred times slower. `formal/tla/TraceBacklog.tla` has both.
+pub struct TraceOut<W: Write> {
+    file: BufWriter<W>,
+    at_once: bool,
+}
+
+const TRACE_BUFFER: usize = 64 * 1024;
+
+impl<W: Write> TraceOut<W> {
+    pub fn new(file: W, at_once: bool) -> TraceOut<W> {
+        TraceOut {
+            file: BufWriter::with_capacity(TRACE_BUFFER, file),
+            at_once,
+        }
+    }
+
+    /// Adds whole lines. A write to the file never ends within one, as several processes
+    /// append to it: the buffer is emptied first when `lines` do not fit.
+    pub fn add(&mut self, lines: &str) -> std::io::Result<()> {
+        self.file.write_all(lines.as_bytes())?;
+        if self.at_once { self.flush() } else { Ok(()) }
+    }
+
+    pub fn flush(&mut self) -> std::io::Result<()> {
+        self.file.flush()
+    }
 }
 
 struct State {
@@ -671,29 +726,40 @@ const INSIDE_BIT: u8 = 1;
 
 /// Marks this thread as at work inside the runtime, until it is dropped. Work inside of
 /// work keeps the mark: each puts back what it found.
-pub struct Inside(u8);
+///
+/// It also keeps `errno`: a probe may stand between a system call that failed and the
+/// code that asks why (`if value == -1 { return Err(io::Error::last_os_error()) }`), and
+/// the locks and files used inside set it to something else.
+pub struct Inside {
+    flags: u8,
+    errno: i32,
+}
 
 impl Inside {
     #[inline]
     pub fn enter() -> Inside {
-        Inside(
-            INSIDE
+        let errno = sys::errno();
+        Inside {
+            flags: INSIDE
                 .try_with(|flags| flags.replace(flags.get() | INSIDE_BIT))
                 .unwrap_or(INSIDE_BIT),
-        )
+            errno,
+        }
     }
 
     /// Whether this thread had opened `table` when it entered.
     #[inline]
     fn had_open(&self, table: u8) -> bool {
-        self.0 & table != 0
+        self.flags & table != 0
     }
 }
 
 impl Drop for Inside {
     #[inline]
     fn drop(&mut self) {
-        let _ = INSIDE.try_with(|flags| flags.set(flags.get() & !INSIDE_BIT | self.0 & INSIDE_BIT));
+        let _ =
+            INSIDE.try_with(|flags| flags.set(flags.get() & !INSIDE_BIT | self.flags & INSIDE_BIT));
+        sys::set_errno(self.errno);
     }
 }
 
@@ -765,15 +831,15 @@ pub fn claims_home(home: &AtomicU32, me: u32) -> bool {
     }
 }
 
+static STATE: OnceLock<State> = OnceLock::new();
+
 /// The settings of the process.
 ///
 /// A child made by `fork` from a process that has read them has them as they were; one
 /// made while they were being read has `FORKED`. A child of a process that had not
 /// started to read them cannot tell that it is one, and reads them as a process of its
-/// own: telling it would take code that runs at the start of every process, which only
-/// `unsafe` attributes can register and a crate may forbid.
+/// own.
 fn state() -> &'static State {
-    static STATE: OnceLock<State> = OnceLock::new();
     if let Some(state) = STATE.get() {
         return state;
     }
@@ -792,16 +858,14 @@ fn state() -> &'static State {
             }
         };
         let tracer = std::env::var_os("TMT_TRACE").map(|path| {
-            let out = match std::fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(&path)
-            {
-                Ok(out) => out,
+            let path = std::path::Path::new(&path);
+            let file = match sys::opened_early(path).map_or_else(|| open_trace(path), Ok) {
+                Ok(file) => file,
                 Err(err) => trace_failed(&err),
             };
+            let keeps_lines = sys::started_by_driver() && sys::call_at_exit();
             Mutex::new(Tracer {
-                out,
+                out: TraceOut::new(file, !keeps_lines),
                 names: Vec::new(),
                 ids: HashMap::new(),
                 shelves: Vec::new(),
@@ -842,9 +906,229 @@ fn trace_failed(err: &std::io::Error) -> ! {
     std::process::abort()
 }
 
-fn write_line(out: &mut std::fs::File, line: &str) {
-    if let Err(err) = out.write_all(line.as_bytes()) {
+fn open_trace(path: &std::path::Path) -> std::io::Result<std::fs::File> {
+    std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+}
+
+fn write_line(out: &mut TraceOut<std::fs::File>, line: &str) {
+    if let Err(err) = out.add(line) {
         trace_failed(&err);
+    }
+}
+
+fn write_out(out: &mut TraceOut<std::fs::File>) {
+    if let Err(err) = out.flush() {
+        trace_failed(&err);
+    }
+}
+
+/// Writes what a test binary has kept back, when it exits: `main` returned or something
+/// called `exit`, perhaps with threads still at work. What they add from now on is
+/// written at once.
+fn at_exit() {
+    // Not `tracer()`: the settings may be what this thread was reading when it gave up.
+    let tracer = match STATE.get() {
+        Some(State {
+            tracer: Some(tracer),
+            home,
+            ..
+        }) if std::process::id() == *home => tracer,
+        _ => return,
+    };
+    let from_inside = inside();
+    let _inside = Inside::enter();
+    let mut tracer = if from_inside {
+        // Something the runtime called (an allocator) exits: this thread may hold the
+        // lock, and waiting for it would be for ever.
+        match tracer.try_lock() {
+            Ok(tracer) => tracer,
+            Err(std::sync::TryLockError::Poisoned(tracer)) => tracer.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => trace_failed(&std::io::Error::new(
+                std::io::ErrorKind::Other,
+                "the process exits while a line is being added",
+            )),
+        }
+    } else {
+        locked(tracer)
+    };
+    let t = &mut *tracer;
+    if !from_inside {
+        write_backlogs(t);
+    }
+    t.out.at_once = true;
+    write_out(&mut t.out);
+}
+
+/// What takes the C library. `unsafe` is a lint that a crate may forbid: the driver's
+/// `--cap-lints=allow` lifts that for the working copy.
+#[cfg(unix)]
+mod sys {
+    use crate::__tmt_std as std;
+    use std::mem::ManuallyDrop;
+    use std::os::raw::c_int;
+    use std::os::unix::fs::MetadataExt;
+    use std::os::unix::io::{FromRawFd, IntoRawFd};
+    use std::prelude::v1::*;
+
+    // The driver writes this as `extern "C"` for the editions before 2024
+    // (`instrument::runtime_source`), and the attributes of `OPEN_EARLY` likewise.
+    unsafe extern "C" {
+        #[cfg(any(
+            target_vendor = "apple",
+            target_os = "freebsd",
+            target_os = "linux",
+            target_os = "android",
+            target_os = "netbsd",
+            target_os = "openbsd"
+        ))]
+        #[cfg_attr(
+            any(target_vendor = "apple", target_os = "freebsd"),
+            link_name = "__error"
+        )]
+        #[cfg_attr(target_os = "linux", link_name = "__errno_location")]
+        #[cfg_attr(
+            any(target_os = "android", target_os = "netbsd", target_os = "openbsd"),
+            link_name = "__errno"
+        )]
+        fn errno_location() -> *mut c_int;
+
+        fn atexit(handler: extern "C" fn()) -> c_int;
+    }
+
+    #[cfg(any(
+        target_vendor = "apple",
+        target_os = "freebsd",
+        target_os = "linux",
+        target_os = "android",
+        target_os = "netbsd",
+        target_os = "openbsd"
+    ))]
+    #[inline]
+    fn errno_cell() -> Option<*mut c_int> {
+        // SAFETY: takes nothing and gives the address of this thread's `errno`.
+        Some(unsafe { errno_location() })
+    }
+
+    #[cfg(not(any(
+        target_vendor = "apple",
+        target_os = "freebsd",
+        target_os = "linux",
+        target_os = "android",
+        target_os = "netbsd",
+        target_os = "openbsd"
+    )))]
+    #[inline]
+    fn errno_cell() -> Option<*mut c_int> {
+        None
+    }
+
+    #[inline]
+    pub fn errno() -> i32 {
+        // SAFETY: the address is valid for as long as the thread runs.
+        errno_cell().map_or(0, |cell| unsafe { *cell })
+    }
+
+    #[inline]
+    pub fn set_errno(value: i32) {
+        if let Some(cell) = errno_cell() {
+            // SAFETY: as above, and no other thread has this address.
+            unsafe { *cell = value }
+        }
+    }
+
+    /// Whether the driver itself started this process: a test binary, not a program that
+    /// a test started, nor a child made by `fork`. Those inherit the variable and have
+    /// another parent. (Process 1 is everyone's parent in the end, so it does not count.)
+    pub fn started_by_driver() -> bool {
+        std::env::var("TMT_DRIVER")
+            .ok()
+            .and_then(|pid| pid.parse::<u32>().ok())
+            .is_some_and(|pid| pid > 1 && pid == std::os::unix::process::parent_id())
+    }
+
+    extern "C" fn exiting() {
+        super::at_exit();
+    }
+
+    /// Has `at_exit` called when the process exits; false when that cannot be had.
+    pub fn call_at_exit() -> bool {
+        // SAFETY: the handler is a function of the program, which stays loaded.
+        unsafe { atexit(exiting) == 0 }
+    }
+
+    /// The descriptor of the trace opened before `main`, until the runtime starts.
+    static EARLY: super::AtomicI32 = super::AtomicI32::new(-1);
+
+    /// Opens the trace before `main`. The runtime starts at the first probe, and a test
+    /// may by then have lowered the limit of open files to what the code needs.
+    ///
+    /// Nothing else is done this early: no thread, no lock, no message. What fails here
+    /// is tried again, and reported, when the runtime starts.
+    extern "C" fn open_early() {
+        let Some(path) = std::env::var_os("TMT_TRACE") else {
+            return;
+        };
+        let Ok(file) = super::open_trace(std::path::Path::new(&path)) else {
+            return;
+        };
+        let fd = file.into_raw_fd();
+        if fd > 2 {
+            EARLY.store(fd, super::Atomic::Release);
+        } else {
+            // The process was started without a standard stream, whose place this is.
+            // SAFETY: the descriptor was opened above and is closed here.
+            drop(unsafe { std::fs::File::from_raw_fd(fd) });
+        }
+    }
+
+    #[used]
+    #[cfg_attr(
+        target_vendor = "apple",
+        unsafe(link_section = "__DATA,__mod_init_func")
+    )]
+    #[cfg_attr(not(target_vendor = "apple"), unsafe(link_section = ".init_array"))]
+    static OPEN_EARLY: extern "C" fn() = open_early;
+
+    /// The trace as `open_early` opened it. A program may have closed every descriptor
+    /// it did not know since (a daemon does), and the number may be another file's now:
+    /// the descriptor is then left alone.
+    pub fn opened_early(path: &std::path::Path) -> Option<std::fs::File> {
+        let fd = EARLY.swap(-1, super::Atomic::AcqRel);
+        if fd < 0 {
+            return None;
+        }
+        // SAFETY: only looked at, and not closed, until it is known to be the trace.
+        let file = ManuallyDrop::new(unsafe { std::fs::File::from_raw_fd(fd) });
+        let (here, there) = (file.metadata().ok()?, std::fs::metadata(path).ok()?);
+        ((here.dev(), here.ino()) == (there.dev(), there.ino()))
+            .then(|| ManuallyDrop::into_inner(file))
+    }
+}
+
+#[cfg(not(unix))]
+mod sys {
+    use crate::__tmt_std as std;
+    use std::prelude::v1::*;
+
+    pub fn errno() -> i32 {
+        0
+    }
+
+    pub fn set_errno(_: i32) {}
+
+    pub fn started_by_driver() -> bool {
+        false
+    }
+
+    pub fn call_at_exit() -> bool {
+        false
+    }
+
+    pub fn opened_early(_: &std::path::Path) -> Option<std::fs::File> {
+        None
     }
 }
 
@@ -1038,6 +1322,17 @@ fn flush_backlogs(leaving: Option<&Arc<Mutex<Backlog>>>) {
     };
     let mut tracer = locked(tracer);
     let t = &mut *tracer;
+    write_backlogs(t);
+    match leaving {
+        Some(leaving) => t
+            .shelves
+            .retain(|shelf| !Arc::ptr_eq(&shelf.backlog, leaving)),
+        // The flusher: also what the test binary has kept back.
+        None => write_out(&mut t.out),
+    }
+}
+
+fn write_backlogs(t: &mut Tracer) {
     let mut batch = String::new();
     for shelf in &t.shelves {
         let name = &t.names[shelf.test as usize];
@@ -1047,10 +1342,6 @@ fn flush_backlogs(leaving: Option<&Arc<Mutex<Backlog>>>) {
     }
     if !batch.is_empty() {
         write_line(&mut t.out, &batch);
-    }
-    if let Some(leaving) = leaving {
-        t.shelves
-            .retain(|shelf| !Arc::ptr_eq(&shelf.backlog, leaving));
     }
 }
 

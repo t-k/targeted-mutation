@@ -299,6 +299,7 @@ const MAX_REPAIR_ROUNDS: usize = 40;
 const MAX_TEST_FILTERS: usize = 200;
 
 mod cargo;
+mod lint_cap;
 mod repair_cache;
 mod runner;
 mod scope_blame;
@@ -307,6 +308,7 @@ mod witness_runner;
 mod workcopy;
 
 use cargo::*;
+use lint_cap::*;
 use runner::*;
 use scope_blame::*;
 use session::*;
@@ -2174,7 +2176,7 @@ fn run_package_inner(
     } else {
         state.write(
             &source_dir.join(format!("{RUNTIME_MOD}.rs")),
-            crate::RUNTIME_SOURCE,
+            &instrument::runtime_source(&root_target.edition),
         )?;
         let std_alias = format!("extern crate std as {STD_ALIAS};");
         if root_source.contains(&std_alias) {
@@ -2228,6 +2230,7 @@ fn run_package_inner(
     // that compiles the crate takes (formal/tla/SourceRebuild.tla).
     let source_disk = OnDisk { copy: &copy };
     let changed_sources = ChangedSources::new(&source_disk).within(&copy);
+    let lint_cap = LintCap::for_directory(&copy);
     let build_test_binaries = |observer: bool,
                                limit: Option<Duration>|
      -> Result<std::process::Output> {
@@ -2246,6 +2249,7 @@ fn run_package_inner(
             .env("CARGO_TARGET_DIR", &build_target)
             .env("CARGO_BUILD_BUILD_DIR", &build_target)
             .envs(profile_env(options.opt_level));
+        lint_cap.apply(&mut command);
         let started = Instant::now();
         let output = run_cargo_with_progress(&mut command, options.progress && !observer, limit)?;
         if output.status.success() {
@@ -2515,6 +2519,7 @@ fn run_package_inner(
                 profile: nextest.profile.clone(),
                 opt_level: options.opt_level,
                 flags,
+                lint_cap: lint_cap.clone(),
             },
             session.package_dir.clone(),
         ));
@@ -2624,6 +2629,7 @@ fn run_package_inner(
             package: owner.cargo_spec(&metadata.packages),
             opt_level: options.opt_level,
             flags: options.cargo.flags(),
+            lint_cap: lint_cap.clone(),
         };
         let name = if owner.name == package.name {
             "doc tests".to_owned()
@@ -3044,6 +3050,7 @@ fn run_package_inner(
                         profile,
                         opt_level,
                         flags,
+                        lint_cap,
                     } => {
                         bin.tests = list_nextest_tests(
                             copy,
@@ -3051,6 +3058,7 @@ fn run_package_inner(
                             profile.as_deref(),
                             *opt_level,
                             flags,
+                            lint_cap,
                             &work,
                             work_lock.as_deref(),
                         )
@@ -5618,6 +5626,7 @@ fn run_package_inner(
                                                 profile,
                                                 opt_level,
                                                 flags,
+                                                lint_cap,
                                             } if !bin.tests.is_empty() => {
                                                 let current = list_nextest_tests(
                                                     copy,
@@ -5625,6 +5634,7 @@ fn run_package_inner(
                                                     profile.as_deref(),
                                                     *opt_level,
                                                     flags,
+                                                    lint_cap,
                                                     &bin.git_ceiling,
                                                     bin.work_lock.as_deref(),
                                                 )?;

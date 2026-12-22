@@ -33,6 +33,8 @@ fn build(dir: &Path, name: &str, flags: &[&str], program: &str) -> PathBuf {
         .args(["--edition", "2021", "-o"])
         .arg(&exe)
         .args(flags)
+        // Another `cc` first on the PATH may link programs that cannot unwind.
+        .args(cfg!(target_os = "macos").then_some("-Clinker=/usr/bin/cc"))
         .arg(&source)
         .output_within_limit()
         .unwrap();
@@ -383,9 +385,8 @@ fn worker_distances(trace: &Path) -> Vec<i128> {
 /// difference further from zero. The analysis may ask for an input a test already gave (a
 /// gap that is not one); it cannot miss a gap for it.
 ///
-/// The runtime has no way to write at the exit of the process: it is injected as source
-/// without dependencies and without `unsafe` (a crate may forbid it), and the standard
-/// library has no exit hook.
+/// This is a program that a test starts. The test binary itself, which the driver starts,
+/// writes everything when it exits (`a_test_binary_writes_everything_it_kept_when_it_exits`).
 #[test]
 fn a_thread_alive_at_the_exit_may_leave_nearer_differences_unwritten_but_no_outcome() {
     let dir = work_dir("exit-backlog");
@@ -423,4 +424,318 @@ fn a_thread_alive_at_the_exit_may_leave_nearer_differences_unwritten_but_no_outc
     assert_eq!(ended.code, Some(0), "{}", ended.stderr);
     let distances = worker_distances(&trace);
     assert!(distances.contains(&-1), "{distances:?}");
+}
+
+/// Probes at as many sites as asked for, so that each is news and takes the locks, on
+/// threads that all do so at once; `errno` is what the failed call left, every time.
+/// Whether a lock that is waited for changes `errno` depends on the system, so the
+/// allocator, which the runtime uses for every line, always does.
+#[cfg(unix)]
+const ERRNO: &str = r#"
+use crate::__tmt_rt::{ValAny, ValNum};
+use std::os::raw::{c_char, c_int};
+
+unsafe extern "C" {
+    fn access(path: *const c_char, mode: c_int) -> c_int;
+    fn close(fd: c_int) -> c_int;
+}
+
+struct Failing;
+
+unsafe impl std::alloc::GlobalAlloc for Failing {
+    unsafe fn alloc(&self, layout: std::alloc::Layout) -> *mut u8 {
+        unsafe { close(-1); std::alloc::System.alloc(layout) }
+    }
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: std::alloc::Layout) {
+        unsafe { close(-1); std::alloc::System.dealloc(ptr, layout) }
+    }
+}
+
+#[global_allocator]
+static ALLOCATOR: Failing = Failing;
+
+fn is_minus_one(site: u32, value: c_int) -> bool {
+    crate::__tmt_rt::eq(site, 4, &value, &-1, crate::__tmt_rt::W(&value).tmt_val(), crate::__tmt_rt::W(&-1i32).tmt_val())
+}
+
+fn main() {
+    let missing = std::ffi::CString::new("/no/such/file/anywhere").unwrap();
+    let start = std::sync::Arc::new(std::sync::Barrier::new(16));
+    let threads: Vec<_> = (0..16u32)
+        .map(|thread| {
+            let (missing, start) = (missing.clone(), start.clone());
+            std::thread::Builder::new()
+                .name(format!("test-{thread}"))
+                .spawn(move || {
+                    start.wait();
+                    let mut wrong = 0;
+                    for round in 0..2000u32 {
+                        let value = unsafe { access(missing.as_ptr(), 0) };
+                        if is_minus_one(round, value) {
+                            let error = std::io::Error::last_os_error();
+                            wrong += (error.kind() != std::io::ErrorKind::NotFound) as u32;
+                        }
+                    }
+                    wrong
+                })
+                .unwrap()
+        })
+        .collect();
+    let wrong: u32 = threads.into_iter().map(|thread| thread.join().unwrap()).sum();
+    println!("wrong {wrong}");
+}
+"#;
+
+#[cfg(unix)]
+#[test]
+fn a_probe_leaves_errno_as_the_failed_call_set_it() {
+    let dir = work_dir("errno");
+    let exe = build(&dir, "errno", &[], ERRNO);
+    let driver = PathBuf::from(std::process::id().to_string());
+    // As a program that a test starts (a write for each line) and as the test binary.
+    for as_test_binary in [false, true] {
+        let trace = dir.join(format!("trace-{as_test_binary}"));
+        let mut envs = vec![("TMT_TRACE", trace.as_path())];
+        if as_test_binary {
+            envs.push(("TMT_DRIVER", &driver));
+        }
+        let ended = run(&exe, &[], &envs, LIMIT).unwrap();
+        assert_eq!(ended.stdout, "wrong 0\n", "{}", ended.stderr);
+        let recorded = fs::read_to_string(&trace).unwrap();
+        assert_eq!(recorded.matches("O\t").count(), 16 * 2000);
+    }
+}
+
+/// The first probe comes after the limit of open files was lowered to one more than are
+/// open: the code can open its file only if the trace took none of what is left.
+#[cfg(unix)]
+const LIMITED: &str = r#"
+use std::os::raw::{c_int, c_ulonglong};
+use std::os::unix::io::AsRawFd;
+
+#[repr(C)]
+struct Limit { soft: c_ulonglong, hard: c_ulonglong }
+
+unsafe extern "C" {
+    fn setrlimit(resource: c_int, limit: *const Limit) -> c_int;
+}
+
+const RLIMIT_NOFILE: c_int = if cfg!(target_os = "linux") { 7 } else { 8 };
+
+fn main() {
+    let next = std::fs::File::open("/dev/null").unwrap().as_raw_fd() as c_ulonglong;
+    let limit = Limit { soft: next + 1, hard: next + 1 };
+    assert_eq!(unsafe { setrlimit(RLIMIT_NOFILE, &limit) }, 0);
+    assert!(crate::__tmt_rt::live(3));
+    std::fs::File::open("/dev/null").unwrap();
+    println!("opened");
+}
+"#;
+
+#[cfg(unix)]
+#[test]
+fn a_program_that_limits_its_open_files_has_the_same_number_left_when_traced() {
+    let dir = work_dir("limited");
+    let exe = build(&dir, "limited", &[], LIMITED);
+    let trace = dir.join("trace");
+    for envs in [&[][..], &[("TMT_TRACE", trace.as_path())][..]] {
+        let ended = run(&exe, &[], envs, LIMIT).unwrap();
+        assert_eq!(ended.stdout, "opened\n", "{envs:?}: {}", ended.stderr);
+    }
+    let recorded = fs::read_to_string(&trace).unwrap();
+    assert_eq!(lines_of(&recorded, "R", 3).len(), 1, "{recorded}");
+}
+
+/// Closes the descriptors it finds open, as a daemon does, and opens a file of its own in
+/// their place before the first probe.
+#[cfg(unix)]
+const CLOSES_ALL: &str = r#"
+use std::io::Write;
+unsafe extern "C" { fn close(fd: i32) -> i32; }
+
+fn main() {
+    for fd in 3..64 { unsafe { close(fd); } }
+    let mut own = std::fs::File::create(std::env::args().nth(1).unwrap()).unwrap();
+    assert!(crate::__tmt_rt::live(3));
+    own.write_all(b"mine").unwrap();
+}
+"#;
+
+#[cfg(unix)]
+#[test]
+fn a_descriptor_that_became_another_file_is_not_written_to() {
+    let dir = work_dir("closes-all");
+    let exe = build(&dir, "closes", &[], CLOSES_ALL);
+    let (trace, own) = (dir.join("trace"), dir.join("own"));
+    let ended = run(
+        &exe,
+        &[own.to_str().unwrap()],
+        &[("TMT_TRACE", &trace)],
+        LIMIT,
+    )
+    .unwrap();
+    assert_eq!(ended.code, Some(0), "{}", ended.stderr);
+    assert_eq!(fs::read_to_string(&own).unwrap(), "mine");
+    let recorded = fs::read_to_string(&trace).unwrap();
+    assert_eq!(lines_of(&recorded, "R", 3).len(), 1, "{recorded}");
+}
+
+/// A process without a standard stream gives its number to the next file opened: that
+/// must not be the trace, or what the program prints would go there.
+#[cfg(unix)]
+#[test]
+fn the_trace_does_not_take_the_place_of_a_closed_standard_stream() {
+    let dir = work_dir("closed-stdout");
+    let exe = build(
+        &dir,
+        "prints",
+        &[],
+        r#"fn main() { println!("printed"); assert!(crate::__tmt_rt::live(3)); println!("printed"); }"#,
+    );
+    let trace = dir.join("trace");
+    let status = fixture_command("sh")
+        .args(["-c", "exec \"$0\" >&-"])
+        .arg(&exe)
+        .env("TMT_TRACE", &trace)
+        .status()
+        .unwrap();
+    assert!(status.success(), "{status}");
+    assert_eq!(fs::read_to_string(&trace).unwrap(), "R\t3\t?\t1\n");
+}
+
+/// Threads record at many sites, more than the buffer holds, and one of them stays alive
+/// with nearer differences in its backlog. Then the process ends as the argument says.
+#[cfg(unix)]
+const MANY_LINES: &str = r#"
+use crate::__tmt_rt::{ValAny, ValNum};
+unsafe extern "C" { fn fork() -> i32; fn waitpid(pid: i32, status: *mut i32, options: i32) -> i32; }
+
+fn below(i: u64, bound: u64) -> bool {
+    crate::__tmt_rt::ord(5, 0, &i, &bound, crate::__tmt_rt::W(&i).tmt_val(), crate::__tmt_rt::W(&bound).tmt_val())
+}
+
+fn main() {
+    let how = std::env::args().nth(1).unwrap();
+    let workers: Vec<_> = (0..4u32)
+        .map(|worker| {
+            std::thread::Builder::new()
+                .name(format!("a-test-with-quite-a-long-name-{worker}"))
+                .spawn(|| for site in 100..2100 { assert!(crate::__tmt_rt::live(site)); })
+                .unwrap()
+        })
+        .collect();
+    for worker in workers { worker.join().unwrap(); }
+    let (done, is_done) = std::sync::mpsc::channel();
+    let by_worker = how == "exit-in-thread";
+    std::thread::Builder::new()
+        .name("pool-worker".to_string())
+        .spawn(move || {
+            for round in 0..1000 { assert!(below(round, 1000)); }
+            if by_worker { std::process::exit(7); }
+            done.send(()).unwrap();
+            loop { std::thread::park(); }
+        })
+        .unwrap();
+    is_done.recv().unwrap();
+    assert!(crate::__tmt_rt::live(3));
+    match how.as_str() {
+        "return" => {}
+        "exit" => std::process::exit(7),
+        // As the test harness does: the test's thread panics, and the process says so.
+        "panic" => {
+            let test = std::thread::Builder::new().name("panics".to_string());
+            let test = test.spawn(|| { panic!("on purpose") }).unwrap();
+            assert!(test.join().is_err());
+            std::process::exit(101)
+        }
+        "abort" => std::process::abort(),
+        "exec" => panic!("{}", std::os::unix::process::CommandExt::exec(&mut std::process::Command::new("true"))),
+        // The child leaves through `exit` with a copy of the parent's buffer.
+        "fork" => unsafe {
+            let child = fork();
+            if child == 0 { std::process::exit(0); }
+            let mut status = 0;
+            assert_eq!(waitpid(child, &mut status, 0), child);
+            assert_eq!(status, 0);
+        },
+        other => panic!("{other}"),
+    }
+}
+"#;
+
+/// The trace of `MANY_LINES`, each line whole and there once.
+#[cfg(unix)]
+fn assert_all_sites(trace: &Path, how: &str) -> String {
+    let recorded = fs::read_to_string(trace).unwrap();
+    assert!(recorded.ends_with('\n'), "{how}");
+    let mut sites = std::collections::HashMap::new();
+    for line in recorded.lines() {
+        let fields: Vec<&str> = line.split('\t').collect();
+        match fields.as_slice() {
+            ["R", site, test, "1"] => {
+                *sites
+                    .entry((site.to_string(), test.to_string()))
+                    .or_insert(0) += 1
+            }
+            ["T", "5", _, _, _, _] => {}
+            ["O", "5", "pool-worker", ..] if fields.len() == 10 => {}
+            _ => panic!("{how}: not a line of the trace: {line:?}"),
+        }
+    }
+    assert!(sites.values().all(|times| *times == 1), "{how}");
+    let of_workers = sites.keys().filter(|(site, _)| site != "3").count();
+    assert_eq!(of_workers, 4 * 2000, "{how}");
+    recorded
+}
+
+#[cfg(unix)]
+#[test]
+fn a_test_binary_writes_everything_it_kept_when_it_exits() {
+    let dir = work_dir("kept-lines");
+    let exe = build(&dir, "lines", &[], MANY_LINES);
+    let driver = PathBuf::from(std::process::id().to_string());
+    for (how, code) in [
+        ("return", 0),
+        ("exit", 7),
+        ("exit-in-thread", 7),
+        ("panic", 101),
+        ("fork", 0),
+    ] {
+        let trace = dir.join(format!("trace-{how}"));
+        let ended = run(
+            &exe,
+            &[how],
+            &[("TMT_TRACE", &trace), ("TMT_DRIVER", &driver)],
+            LIMIT,
+        )
+        .unwrap();
+        assert_eq!(ended.code, Some(code), "{how}: {}", ended.stderr);
+        let recorded = assert_all_sites(&trace, how);
+        let main = lines_of(&recorded, "R", 3).len();
+        assert_eq!(main, usize::from(how != "exit-in-thread"), "{how}");
+        // Also what the thread that is still alive had put off.
+        assert!(worker_distances(&trace).contains(&-1), "{how}");
+    }
+}
+
+/// A program that a test starts may be stopped in ways nothing in it hears of. It has the
+/// variable of the test binary, but not its parent, and writes each line at once.
+#[cfg(unix)]
+#[test]
+fn a_program_started_by_a_test_loses_no_line_however_it_ends() {
+    let dir = work_dir("program-lines");
+    let exe = build(&dir, "lines", &[], MANY_LINES);
+    let not_the_parent = PathBuf::from(std::os::unix::process::parent_id().to_string());
+    for how in ["abort", "exec", "return"] {
+        let trace = dir.join(format!("trace-{how}"));
+        run(
+            &exe,
+            &[how],
+            &[("TMT_TRACE", &trace), ("TMT_DRIVER", &not_the_parent)],
+            LIMIT,
+        )
+        .unwrap();
+        let recorded = assert_all_sites(&trace, how);
+        assert_eq!(lines_of(&recorded, "R", 3).len(), 1, "{how}");
+    }
 }

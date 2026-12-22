@@ -69,6 +69,7 @@ Combinatorial covering arrays generated from PICT models (with mandatory seed ro
 | `readonly-source.pict` | 3-way | A read-only source file in the working copy by mode, what an earlier run left, and what the run does to it: instrument, restore, touch (`driver::tests`) |
 | `mutated-trace.pict` | 3-way | A surviving mutant's effect trace by how it was read, what it holds and how the run ended: compared only when read whole (`driver::tests`) |
 | `refusal_confirm.pict` | 2-way | A refused build whose errors carry no code: where they point, what the unchanged code and a second build of the mutant do, and what is remembered (`driver::tests`) |
+| `lint_cap.pict` | 2-way | Where cargo takes a crate's compiler flags from (variables, `build` and `target` tables, included files), and so where `--cap-lints=allow` is added; cargo itself is the oracle (`driver::lint_cap`) |
 | `fork-child-probes.pict` | 3-way | A probe in a child made by fork: which table, used before the fork or not, a new site or not (`fixtures/fork-allocator`, `tests/e2e.rs`) |
 
 ```sh
@@ -86,7 +87,7 @@ Each table under `tests/data` was generated from its model at the order given ab
 | `CampaignPhases.tla` | Worker bounds during tracing, baseline timing and mutation, and provisional parallel timeout resolution order |
 | `CheckpointInputs.tla` | A resumed outcome matches the external manifest even when source files stay unchanged |
 | `CampaignCheckpoint.tla` | Safe outcome reuse only on exact context/inventory match, including partial completion on `Unable`; compacting the log on open (staged file, rename, a crash in between) keeps every phase's last record, the last campaign and its completion |
-| `TraceBacklog.tla` | Per-thread observation batching never loses nearest distances |
+| `TraceBacklog.tla` | Per-thread observation batching never loses nearest distances. The test binary keeps its lines in a buffer that is written when it exits, whatever its threads are doing; a program that a test starts may be killed and writes each line at once |
 | `WorkCopy.tla` | Crash-safe working copy synchronization across interrupted runs |
 | `TargetCoverage.tla` | Uncompiled source targets remain unevaluated and mutated files are restored before recording verdicts |
 | `OutputFixture.tla` | Unowned output preservation and ownership journaling across interruptions |
@@ -106,7 +107,7 @@ Each table under `tests/data` was generated from its model at the order given ab
 | `ForkedProbe.tla` | A child made by fork of a process that has started its runtime records nothing and neither allocates nor waits for the parent's initialisation (a child forked before the parent reached any probe starts a runtime of its own): the process that reads the settings claims them with its id first |
 | `BoundedWait.tla` | The test harness's bounded wait: a process past its limit is stopped (SIGTERM, then SIGKILL) with what was seen running under it, reaped, and its output returned whole or shown in the failure |
 
-`formal/check.sh` also checks two counterexamples in `formal/tla/negative/`. `WeakenedScopeCap_AutoDiscards.cfg` restores the old automatic filtering and must violate `AutoKeepsPreOnly`. `WeakenedScopeCap_IgnoreNarrowedWhenEmpty.cfg` treats an empty narrowed run as complete and must violate `NoSilentDrop`.
+`formal/check.sh` also checks counterexamples in `formal/tla/negative/`. The three of `TraceBacklog` (`NoExitFlush`, `AllKeep`, `LateKept`) leave out the write at the exit, let a program that may be killed keep lines back, and keep back what is added after the exit began; each must violate `EndLosesLittle`. `WeakenedScopeCap_AutoDiscards.cfg` restores the old automatic filtering and must violate `AutoKeepsPreOnly`. `WeakenedScopeCap_IgnoreNarrowedWhenEmpty.cfg` treats an empty narrowed run as complete and must violate `NoSilentDrop`.
 
 ```sh
 # -metadir keeps TLC's states/ directory out of the repository.

@@ -5,6 +5,18 @@ All notable changes to `targeted-mutation` (`cargo tmt`) are documented in this 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Changed
+
+- **The trace of a test binary is written in blocks.** The runtime wrote every line of the trace by itself, which made tracing about a hundred times slower on a shared directory (a bind mount, a virtual machine). The test binary now writes a full buffer, every 20 ms, and when it exits. Programs that tests start still write each line at once, because they may be killed.
+
+### Fixed
+
+- **Lints of the crate no longer refuse probes, the runtime or mutants.** `[lints.rust]`, `#![deny(warnings)]`, `#![forbid(..)]` and `RUSTFLAGS=-Dwarnings` could stop the run with a build error in `src/__tmt_rt.rs`, or silently drop sites whose probe had extra parentheses and count source mutants as not compiling. Builds in the working copy now run with `--cap-lints=allow`, added to the compiler flags that cargo already uses, including those of `.cargo/config.toml`. A cached list of sites that failed to compile is made anew.
+- **Probes keep `errno` (Unix).** A probe between a failed system call and `io::Error::last_os_error()` could change the error the code saw, so that tests failed now and then while being traced.
+- **Tests that limit their open files pass while being traced (Unix).** The trace file is opened before `main` instead of at the first probe, by when a test may have lowered `RLIMIT_NOFILE` to exactly what it needs.
+
 ## [0.29.0] - 2026-12-22
 
 ### Changed

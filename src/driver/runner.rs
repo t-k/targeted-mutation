@@ -34,6 +34,7 @@ pub(super) enum Runner {
         profile: Option<String>,
         opt_level: Option<u8>,
         flags: Vec<String>,
+        lint_cap: LintCap,
     },
     /// The package's doc tests, through `cargo test --doc` in the working copy. rustdoc
     /// compiles them on every run, and they cannot be selected by name.
@@ -43,6 +44,7 @@ pub(super) enum Runner {
         package: String,
         opt_level: Option<u8>,
         flags: Vec<String>,
+        lint_cap: LintCap,
     },
 }
 
@@ -644,12 +646,14 @@ pub(super) fn list_tests(
 }
 
 /// Lists the runnable tests selected by `cargo nextest list` (excluding ignored tests).
+#[allow(clippy::too_many_arguments)]
 pub(super) fn list_nextest_tests(
     copy: &Path,
     target_dir: &Path,
     profile: Option<&str>,
     opt_level: Option<u8>,
     flags: &[String],
+    lint_cap: &LintCap,
     git_ceiling: &Path,
     work_lock: Option<&WorkLock>,
 ) -> Result<BTreeSet<String>> {
@@ -672,6 +676,7 @@ pub(super) fn list_nextest_tests(
         .env("CARGO_TARGET_DIR", target_dir)
         .env("CARGO_BUILD_BUILD_DIR", target_dir)
         .envs(profile_env(opt_level));
+    lint_cap.apply(&mut cmd);
     isolate_copy_command(&mut cmd, git_ceiling);
     if let Some(lock) = work_lock {
         lock.retain_for(&mut cmd);
@@ -838,6 +843,7 @@ pub(super) fn run_binary(
             profile,
             opt_level,
             flags,
+            lint_cap,
         } => {
             let mut cmd = Command::new("cargo");
             cmd.args(["nextest", "run", "--no-tests=fail", "--color", "never"]);
@@ -849,6 +855,7 @@ pub(super) fn run_binary(
                 .env("CARGO_TARGET_DIR", target_dir)
                 .env("CARGO_BUILD_BUILD_DIR", target_dir)
                 .envs(profile_env(*opt_level));
+            lint_cap.apply(&mut cmd);
             cmd
         }
         Runner::Doc {
@@ -857,6 +864,7 @@ pub(super) fn run_binary(
             package,
             opt_level,
             flags,
+            lint_cap,
         } => {
             let mut cmd = Command::new("cargo");
             cmd.args(["test", "--doc", "-p", package])
@@ -865,6 +873,7 @@ pub(super) fn run_binary(
                 .env("CARGO_TARGET_DIR", target_dir)
                 .env("CARGO_BUILD_BUILD_DIR", target_dir)
                 .envs(profile_env(*opt_level));
+            lint_cap.apply(&mut cmd);
             cmd
         }
     };
@@ -875,6 +884,7 @@ pub(super) fn run_binary(
     cmd.env_remove("TMT_TRACE")
         .env_remove("TMT_MUTANT")
         .env_remove("TMT_TEST")
+        .env_remove("TMT_DRIVER")
         .env_remove(witness::OUTPUT_ENV)
         .env("TMT_UNABLE", &unable_mark);
     if bin.disable_proptest_persistence
@@ -882,6 +892,11 @@ pub(super) fn run_binary(
         && !keep_proptest_persistence_requested(std::env::var_os(TMT_KEEP_PROPTEST_PERSISTENCE_ENV))
     {
         cmd.env(PROPTEST_DISABLE_ENV, "1");
+    }
+    if env.iter().any(|(name, _)| *name == "TMT_TRACE") {
+        // Tells the test binary started here from the programs its tests start, which
+        // inherit the trace: only the former may keep lines back until it exits.
+        cmd.env("TMT_DRIVER", std::process::id().to_string());
     }
     cmd.envs(env.iter().copied()).stdin(Stdio::null());
     if let Runner::Isolated { test, .. } = &bin.runner {

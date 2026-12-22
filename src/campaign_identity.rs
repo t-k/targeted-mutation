@@ -64,8 +64,9 @@ fn hash_path(hash: &mut Sha256, path: &Path) -> Result<()> {
 /// named after `GITHUB_RUN_ATTEMPT`), and removing them from the user's environment
 /// would change the program under test. `TMT_LEAVE_PROCESSES` and
 /// `TMT_KEEP_PROPTEST_PERSISTENCE` change what a run does and stay in it too.
-pub(crate) const PROTOCOL_ENV: [&str; 5] = [
+pub(crate) const PROTOCOL_ENV: [&str; 6] = [
     "TMT_TRACE",
+    "TMT_DRIVER",
     "TMT_MUTANT",
     "TMT_TEST",
     "TMT_UNABLE",

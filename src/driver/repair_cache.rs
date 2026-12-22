@@ -20,7 +20,7 @@ use crate::instrument::RUNTIME_MOD;
 use super::{CargoConfig, SourceFile, WorkCopy};
 
 const CACHE_FILE: &str = ".tmt-repair-cache.json";
-const CACHE_VERSION: u32 = 2;
+const CACHE_VERSION: u32 = 3;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub(super) struct CachedSite {
@@ -158,7 +158,7 @@ pub(super) fn compute_fingerprint(
     files: &[SourceFile],
 ) -> String {
     let mut hash = Sha256::new();
-    frame(&mut hash, b"tmt-repair-cache-v2");
+    frame(&mut hash, b"tmt-repair-cache-v3");
     frame(&mut hash, env!("CARGO_PKG_VERSION").as_bytes());
 
     if let Ok(output) = Command::new("rustc")

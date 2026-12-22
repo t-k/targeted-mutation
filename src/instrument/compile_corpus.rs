@@ -227,7 +227,11 @@ fn scratch(name: &str) -> PathBuf {
 /// it. Panics with the compiler's output when the build fails.
 fn build_and_run(dir: &Path, source: &str, edition: &str) {
     std::fs::write(dir.join("main.rs"), source).unwrap();
-    std::fs::write(dir.join(format!("{RUNTIME_MOD}.rs")), crate::RUNTIME_SOURCE).unwrap();
+    std::fs::write(
+        dir.join(format!("{RUNTIME_MOD}.rs")),
+        super::runtime_source(edition).as_ref(),
+    )
+    .unwrap();
     let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
     let out = Command::new(rustc)
         .args([

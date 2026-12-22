@@ -1,0 +1,11 @@
+# Where cargo finds the compiler flags of a crate, and so where `--cap-lints=allow` has to
+# be added without hiding any of them (`driver::lint_cap`). Cargo uses one source only:
+# the encoded variable, the plain one, the target tables that apply, `build.rustflags`.
+Encoded: unset, empty, set
+Plain: unset, empty, set
+Build: none, list, string
+BuildEnv: unset, set
+TargetCfg: none, applies, other
+TargetTriple: none, host, other
+TargetEnv: unset, host
+Place: package, above, home, included

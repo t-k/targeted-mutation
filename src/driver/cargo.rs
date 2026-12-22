@@ -128,6 +128,8 @@ pub(super) struct Target {
     pub(super) name: String,
     pub(super) kind: Vec<String>,
     pub(super) src_path: PathBuf,
+    #[serde(default)]
+    pub(super) edition: String,
     pub(super) test: bool,
     #[serde(default)]
     pub(super) doctest: bool,

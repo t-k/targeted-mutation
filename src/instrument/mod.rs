@@ -13,6 +13,7 @@ mod discover;
 mod items;
 mod model;
 mod render;
+mod runtime;
 mod source_mutants;
 mod tokens;
 
@@ -34,6 +35,7 @@ pub use model::{
     TestModule, TrimOp,
 };
 pub use render::{Rendered, blame, render};
+pub(crate) use runtime::runtime_source;
 pub use source_mutants::{SourceMutant, keep_line_ends, source_mutants};
 pub(crate) use source_mutants::{literal_operator_mutants, source_boundary_mutant};
 pub(crate) use tokens::{LEFT_OUT, same_built_tokens, same_tokens};
