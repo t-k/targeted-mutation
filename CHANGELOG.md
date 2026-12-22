@@ -5,6 +5,18 @@ All notable changes to `targeted-mutation` (`cargo tmt`) are documented in this 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.29.0] - 2026-12-22
+
+### Changed
+
+- **`--weakened-tests=auto` prioritizes instead of discarding unchanged-line mutants.** Under `--since`, the default `auto` mode no longer drops unchanged-line mutants that the edited test functions stopped reaching (for example when a boundary assertion and its call were deleted from a test). When unchanged-line checks fit within the cap (default `200`, or `--max-weakened-mutants`), `auto` runs all of them; when capped, it round-robins predicted-gap confirmations (changed-test and other) and changed-test runs before remaining unchanged-line mutants, keeping other sites eligible up to the cap while still reporting `skipped_reason: "capped"` and `evaluation: "partial"`. Sites that *no* current test reaches after a deletion remain outside current-trace weakened-test detection.
+- **Narrowed-out counts and `evaluation: "partial"` for `--weakened-tests=changed-fns`.** Explicit `--weakened-tests=changed-fns` continues to narrow strictly to sites reached by edited test functions and now records `weakened_checks.narrowed_out_sites` and `weakened_checks.narrowed_out_mutants` in JSON (omitted when zero) and in text/Markdown summaries. When narrowing leaves zero runnable mutants (with no changed-line production sites or failures), the report now marks `evaluation: "partial"` (exit `0`, preserving baseline entries) instead of `"no_sites"`.
+
+### Fixed
+
+- **Empty-job narrowing and disabled unchanged probes under `--weakened-tests=changed-fns`.** Narrowing now also applies when unchanged-line candidates exist only as pre-job `NotEvaluated` ranges or disabled probes, excluding their counts and diagnostics from the narrowed scope instead of leaking into `mutants_not_evaluated` or forcing exit `3` (`no_mutants_executed`). Similarly, matching only a siteless (`Planned::Nothing`) unchanged site with zero scoped sites stays `partial` (exit `0`).
+- **Cargo subcommand test isolation.** `started_by_cargo_as_one_of_its_subcommands` now ensures the freshly built `cargo-tmt` precedes `$CARGO_HOME/bin` on `PATH` and verifies `capabilities.tool_version`.
+
 ## [0.28.0] - 2026-12-12
 
 ### Added

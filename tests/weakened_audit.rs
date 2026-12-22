@@ -3813,8 +3813,16 @@ fn edited() {
     );
     let ja_all: Value = serde_json::from_str(&run_a_all.stdout).unwrap();
     assert!(
-        !ja_all["skipped"].as_array().unwrap().is_empty(),
-        "expected disabled probe diagnostic under --weakened-tests=all:\n{ja_all:#}"
+        ja_all["skipped"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|s| s["reason"] == "probe_compile_error"),
+        "expected probe_compile_error diagnostic under --weakened-tests=all:\n{ja_all:#}"
+    );
+    assert!(
+        ja_all["unviable_mutants"].as_u64().unwrap_or(0) >= 1,
+        "expected unviable_mutants >= 1 under --weakened-tests=all:\n{ja_all:#}"
     );
     let run_a = tmt(
         &dir_a,

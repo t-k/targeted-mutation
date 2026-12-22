@@ -426,8 +426,9 @@ pub(crate) fn decide_weakened_plan(input: WeakenedPlanInput) -> WeakenedPlanDeci
     }
 }
 
-/// Keep the first confirmation available for the early compatibility check. Share
-/// the remaining budget between possible deleted calls and changed tests' runs.
+/// Keep a confirmation at index 0 for the early compatibility check, and round-robin
+/// all three priority groups (changed-test confirmations, other confirmations, and
+/// changed-test normal runs) so no single group crowds out the others under a cap.
 pub(crate) fn prioritize_beyond_order(
     beyond_order: &[usize],
     confirm_jobs: &HashSet<usize>,
@@ -800,6 +801,15 @@ mod tests {
                     scheduled.contains(&(cc + oc)),
                     "({cc},{oc},{cr}) missing changed_run"
                 );
+            }
+            if (cc, oc, cr) == (201, 201, 201) {
+                let cc_n = scheduled.iter().filter(|&&j| j < cc).count();
+                let oc_n = scheduled
+                    .iter()
+                    .filter(|&&j| j >= cc && j < cc + oc)
+                    .count();
+                let cr_n = scheduled.iter().filter(|&&j| j >= cc + oc).count();
+                assert_eq!((cc_n, oc_n, cr_n), (67, 67, 66));
             }
             result.sort_unstable();
             assert_eq!(result, order);
