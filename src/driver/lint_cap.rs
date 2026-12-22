@@ -393,6 +393,17 @@ mod tests {
             .lines()
             .find_map(|line| line.strip_prefix("host: ").map(str::to_owned))
             .unwrap();
+        let cargo_version = Command::new("cargo").arg("--version").output().unwrap();
+        let supports_config_include = String::from_utf8(cargo_version.stdout)
+            .ok()
+            .and_then(|s| s.split_whitespace().nth(1).map(str::to_owned))
+            .and_then(|v| {
+                let mut parts = v.split('.');
+                let major: u32 = parts.next()?.parse().ok()?;
+                let minor: u32 = parts.next()?.parse().ok()?;
+                Some((major, minor) >= (1, 90))
+            })
+            .unwrap_or(false);
         let rows: Vec<Vec<&str>> = include_str!("../../tests/data/lint_cap.pict.tsv")
             .lines()
             .skip(1)
@@ -412,6 +423,9 @@ mod tests {
             else {
                 panic!("bad PICT row: {row:?}");
             };
+            if *place == "included" && !supports_config_include {
+                return;
+            }
             let dir = scratch(&format!("row-{index}"));
             let (home, package) = (dir.join("home"), dir.join("above/package"));
             write(
@@ -450,7 +464,7 @@ mod tests {
                 "included" => {
                     write(
                         &package.join(".cargo/config.toml"),
-                        "include = [\"more.toml\"]\n",
+                        "include = [{ path = \"more.toml\" }]\n",
                     );
                     package.join(".cargo/more.toml")
                 }
