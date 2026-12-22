@@ -1,0 +1,10 @@
+Manifest	Answer	Target	Name	Ignored
+own	own_text	none	none	no
+own	nothing	none	none	no
+own	nothing	test	none	no
+own	nothing	none	exclude	no
+own	nothing	none	filter	no
+own	tests	test	include	no
+own	tests	none	none	no
+libtest	tests	none	none	no
+libtest	nothing	none	none	no

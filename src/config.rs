@@ -208,7 +208,7 @@ pub fn workspace_packages(dir: &Path) -> anyhow::Result<Option<WorkspacePackages
 
 /// Cargo treats `-` and `_` alike in many places and people type either; case is the
 /// other slip that leaves a name looking right.
-fn package_name_key(name: &str) -> String {
+pub(crate) fn package_name_key(name: &str) -> String {
     name.replace('-', "_").to_lowercase()
 }
 

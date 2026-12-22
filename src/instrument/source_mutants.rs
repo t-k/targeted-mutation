@@ -4,6 +4,7 @@ use syn::spanned::Spanned;
 
 use crate::plan::CmpOp;
 
+use super::body_values::STD_PATH;
 use super::discover::written_bool;
 use super::model::{ArmGuard, Site, SiteKind};
 
@@ -99,6 +100,12 @@ pub fn keep_line_ends(source: &str, mutants: &mut [SourceMutant]) {
 }
 
 pub fn source_mutants(site: &Site) -> Vec<SourceMutant> {
+    source_mutants_in(site, None)
+}
+
+/// The same for a crate without the prelude of `std`, which has `Vec` and `Box` at the path
+/// `alloc` (see `alloc_path`).
+pub(crate) fn source_mutants_in(site: &Site, alloc: Option<&str>) -> Vec<SourceMutant> {
     let change =
         |start: usize, end: usize, replacement: String, what: &str, into: &str| SourceMutant {
             start,
@@ -220,11 +227,15 @@ pub fn source_mutants(site: &Site) -> Vec<SourceMutant> {
             "-",
             "",
         )],
-        SiteKind::Body { value, .. } => {
+        SiteKind::Body { value, code, .. } => {
+            let written = match (alloc, code) {
+                (Some(alloc), Some(code)) => code.replace(STD_PATH, alloc),
+                _ => value.clone(),
+            };
             vec![change(
                 site.start,
                 site.end,
-                format!(" {value} "),
+                format!(" {written} "),
                 "body",
                 value,
             )]

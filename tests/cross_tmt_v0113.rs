@@ -73,6 +73,7 @@ fn make_cmp_site(text: &str, line: usize, column: usize) -> Site {
             literal: LiteralSide::None,
             gap: (0, 0),
             guarded_ne: false,
+            guarded_ne_if_primitive: false,
         },
     }
 }

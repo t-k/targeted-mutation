@@ -1866,8 +1866,7 @@ pub fn limit() -> u32 { 41 }
     /// Whether the one change between two texts is outside of a build with these
     /// features, now and undone.
     fn outside(old: &str, new: &str, features: &[&str]) -> bool {
-        let features: std::collections::BTreeSet<String> =
-            features.iter().map(|name| name.to_string()).collect();
+        let features: instrument::KnownCfg = features.iter().map(|name| name.to_string()).collect();
         let off = |text: &str| {
             instrument::parse_source(text)
                 .map(|parsed| instrument::inactive_ranges(text, &parsed, &features))
@@ -1997,7 +1996,7 @@ pub fn basic() -> u32 {
         // both together put it back.
         let old = "fn f() -> u8 {\n    #[cfg(feature = \"basic\")]\n    #[allow(unreachable_code)]\n    #[cfg(feature = \"basic\")]\n    return 1;\n    2\n}\n";
         let new = old.replace("basic", "extra");
-        let features: std::collections::BTreeSet<String> = ["basic".to_string()].into();
+        let features = instrument::KnownCfg::from_iter(["basic".to_string()]);
         let off = |text: &str| {
             instrument::inactive_ranges(text, &instrument::parse_source(text).unwrap(), &features)
         };
@@ -2106,8 +2105,7 @@ pub fn basic() -> u32 {
                 "{with}"
             );
             // Built, it is another program.
-            let all: std::collections::BTreeSet<String> =
-                ["basic".to_string(), "extra".to_string()].into();
+            let all = instrument::KnownCfg::from_iter(["basic".to_string(), "extra".to_string()]);
             let none = |text: &str| {
                 instrument::inactive_ranges(text, &instrument::parse_source(text).unwrap(), &all)
             };

@@ -4322,7 +4322,7 @@ fn code_a_feature_leaves_out_is_not_a_survivor_when_built_one_by_one() {
         skipped
             .iter()
             .all(|s| [9, 10, 15, 16].contains(&s["line"].as_u64().unwrap())
-                && s["diagnostic"] == "under a `cfg` that the features of this build turn off"),
+                && s["diagnostic"] == "under a `cfg` that is off in this build"),
         "{report:#}"
     );
     let left_out = report["mutants_not_compiled"].as_u64().unwrap();

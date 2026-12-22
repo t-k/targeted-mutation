@@ -1116,6 +1116,127 @@ fn mutant_timeout_scales_with_the_baseline() {
     );
 }
 
+#[test]
+fn only_a_timeout_that_is_confirmed_later_may_come_early() {
+    let quick = Duration::from_millis(100);
+    let exe = || PathBuf::from("/nonexistent/tests");
+    let wrapper = || Some(PathBuf::from("/nonexistent/wrapper"));
+    let isolated = |wrapper| Runner::Isolated {
+        exe: exe(),
+        test: "t".into(),
+        ignored: false,
+        wrapper,
+    };
+    let custom = |wrapper| Runner::Custom {
+        exe: exe(),
+        wrapper,
+    };
+    let doc = || Runner::Doc {
+        copy: PathBuf::new(),
+        target_dir: PathBuf::new(),
+        package: "p".into(),
+        opt_level: None,
+        flags: vec![],
+        lint_cap: LintCap::default(),
+    };
+    let full = mutant_timeout(quick);
+    let early = provisional_timeout(quick);
+    assert_eq!(early, Duration::from_millis(1500));
+    for (name, runner, short) in [
+        ("libtest", Runner::Exe(exe()), true),
+        ("isolated", isolated(None), true),
+        ("custom", custom(None), true),
+        ("isolated, wrapped", isolated(wrapper()), false),
+        ("custom, wrapped", custom(wrapper()), false),
+        ("doc", doc(), false),
+    ] {
+        let mut bin = quick_binary(runner);
+        bin.baseline = quick;
+        let limits = |bin: &TestBinary| {
+            [
+                bin.limit_under_mutant(None, 2, true),
+                // Nothing confirms these: a run by itself, the confirming one included,
+                // and any run without rechecks.
+                bin.limit_under_mutant(None, 1, true),
+                bin.limit_under_mutant(None, 2, false),
+                bin.limit_under_mutant(None, 1, false),
+            ]
+        };
+        let first = if short { early } else { full };
+        assert_eq!(limits(&bin), [first, full, full, full], "{name}");
+
+        bin.timeout = Some(Duration::from_secs(9));
+        assert_eq!(limits(&bin), [Duration::from_secs(9); 4], "{name}");
+        bin.timeout = None;
+        bin.baseline = QUICK_BASELINE;
+        assert_eq!(limits(&bin), [mutant_timeout(QUICK_BASELINE); 4], "{name}");
+    }
+}
+
+/// The short limit ends the first run of a program that takes two seconds. That is no
+/// verdict yet, and the run that confirms lets it end.
+#[cfg(unix)]
+#[test]
+fn a_timeout_under_the_short_limit_is_no_verdict_yet() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let dir = scratch("short-limit");
+    let exe = dir.join("tests.sh");
+    fs::write(&exe, "#!/bin/sh\nexec sleep 2\n").unwrap();
+    fs::set_permissions(&exe, fs::Permissions::from_mode(0o755)).unwrap();
+    let mut bin = quick_binary(Runner::Custom { exe, wrapper: None });
+    bin.cwd = dir.clone();
+    bin.marks = dir.clone();
+    bin.git_ceiling = dir.clone();
+    let session = Session {
+        progress: false,
+        serial_timeout_rechecks: true,
+        package_dir: dir,
+        binaries: vec![bin],
+    };
+    let job = |site| Job {
+        site,
+        mutation: Mutation::Const(true),
+        tests: vec![(0, None)],
+    };
+    // Two such mutants at a time: each is stopped once, and lets its program end when it is
+    // run by itself.
+    let jobs = [job(0), job(1)];
+    let results = session.run_jobs(&jobs, 2, "test", None).unwrap();
+    for result in &results {
+        assert!(result.first_pass_timeout, "{result:?}");
+        assert!(
+            !result.timed_out && !result.unconfirmed_timeout,
+            "{result:?}"
+        );
+        assert!(result.survived.is_some(), "{result:?}");
+    }
+}
+
+fn quick_binary(runner: Runner) -> TestBinary {
+    TestBinary {
+        name: "tests".into(),
+        cwd: PathBuf::new(),
+        marks: PathBuf::new(),
+        git_ceiling: PathBuf::new(),
+        work_lock: None,
+        tests: BTreeSet::new(),
+        runner,
+        baseline: Duration::ZERO,
+        untraced_baseline: None,
+        timeout_diagnostic: std::sync::Once::new(),
+        traced: Duration::ZERO,
+        timeout: None,
+        wrapper_grace: Duration::ZERO,
+        wrapper_grace_counter: None,
+        report_slow: false,
+        disable_proptest_persistence: false,
+        baseline_threads: None,
+        filtered_timings: Default::default(),
+        trace: Trace::default(),
+        effects_baseline: std::sync::OnceLock::new(),
+    }
+}
+
 #[cfg(unix)]
 #[test]
 fn stopping_nextest_reaps_a_runner_that_ignores_termination() {
@@ -6600,4 +6721,202 @@ fn skipped_match_probes_name_their_edits() {
         }
     }
     assert!(saw_guard);
+}
+
+fn packages_of(json: serde_json::Value) -> Vec<Package> {
+    serde_json::from_value(json).unwrap()
+}
+
+fn named_package(name: &str) -> serde_json::Value {
+    serde_json::json!({
+        "name": name, "version": "1.2.0", "features": {},
+        "manifest_path": format!("/w/{name}/Cargo.toml"), "targets": [],
+    })
+}
+
+#[test]
+fn a_package_that_is_not_there_is_answered_with_the_nearest_names() {
+    let packages = packages_of(serde_json::json!([
+        named_package("percent-encoding"),
+        named_package("url"),
+        named_package("url_debug_tests"),
+        named_package("form_urlencoded"),
+        named_package("data-url"),
+        named_package("data-uri"),
+    ]));
+    for (spec, hint) in [
+        ("percent_encoding", "did you mean `percent-encoding`?"),
+        ("Percent-Encoding", "did you mean `percent-encoding`?"),
+        ("percent_encoding@1.2.0", "did you mean `percent-encoding`?"),
+        ("url@3.0.0", "did you mean `url@1.2.0`?"),
+        ("ulr_debug_tests", "did you mean `url_debug_tests`?"),
+        ("form-urlencode", "did you mean `form_urlencoded`?"),
+        ("data-urx", "did you mean `data-url` or `data-uri`?"),
+        (
+            "idna",
+            "the packages of the workspace: percent-encoding, url, ",
+        ),
+        // One edit is as much as so short a name bears.
+        ("uri", "did you mean `url`?"),
+        ("uxx", "the packages of the workspace: "),
+    ] {
+        let said = no_such_package(&packages, spec);
+        assert!(
+            said.starts_with(&format!("no package `{spec}` in the workspace (")),
+            "{said}"
+        );
+        assert!(said.contains(hint), "{spec}: {said}");
+    }
+    assert!(!no_such_package(&packages, "a\u{1b}[31m\nb").contains(['\u{1b}', '\n']));
+}
+
+#[test]
+fn a_long_list_of_names_is_cut() {
+    let names: Vec<String> = (0..22).map(|n| format!("m{n}")).collect();
+    let of = |count: usize| listed(names[..count].iter().map(String::as_str));
+    assert_eq!(of(2), "m0, m1");
+    assert!(of(20).ends_with(", m19"));
+    assert!(of(21).ends_with(", m19 and 1 more"));
+    assert!(of(22).ends_with(", m19 and 2 more"));
+}
+
+#[test]
+fn only_ways_that_would_run_tests_are_offered() {
+    let target = |kind: &str, test: bool, doctest: bool| {
+        serde_json::json!({
+            "name": "t", "kind": [kind], "src_path": "/w/x.rs", "test": test, "doctest": doctest,
+        })
+    };
+    let member = |name: &str, targets: serde_json::Value, needs: &[&str]| {
+        let mut package = named_package(name);
+        package["targets"] = targets;
+        package["dependencies"] = needs
+            .iter()
+            .map(|n| serde_json::json!({ "name": n, "path": format!("/w/{n}") }))
+            .collect();
+        package
+    };
+    let packages = packages_of(serde_json::json!([
+        member(
+            "documented",
+            serde_json::json!([target("lib", false, true)]),
+            &[]
+        ),
+        member(
+            "program",
+            serde_json::json!([target("bin", false, false)]),
+            &[]
+        ),
+        member(
+            "user",
+            serde_json::json!([target("lib", true, true)]),
+            &["documented"]
+        ),
+        member(
+            "untested",
+            serde_json::json!([target("lib", false, false)]),
+            &["program"]
+        ),
+    ]));
+    let said = |index: usize, doc, dependents| {
+        no_test_binaries(&packages[index], &packages, doc, dependents)
+    };
+    let both = said(0, false, false);
+    assert!(
+        both.contains("`--doc`") && both.contains("`--dependents`"),
+        "{both}"
+    );
+    assert!(
+        both.starts_with("`documented` has no test binaries; pass "),
+        "{both}"
+    );
+    assert!(both.ends_with("(user)"), "{both}");
+    assert!(!said(0, true, false).contains("`--doc`"));
+    assert!(!said(0, false, true).contains("`--dependents`"));
+    assert_eq!(said(0, true, true), "`documented` has no test binaries");
+    // No documentation tests, and what depends on it has no tests either.
+    assert_eq!(said(1, false, false), "`program` has no test binaries");
+}
+
+#[test]
+fn flags_that_decide_about_debug_assertions_are_seen() {
+    for flags in [
+        "-C debug-assertions=off",
+        "-Cdebug-assertions",
+        "--cfg debug_assertions",
+        "-Copt-level=3",
+        "-O",
+        "-C\u{1f}opt-level=1",
+    ] {
+        assert!(names_debug_assertions(flags), "{flags}");
+    }
+    for flags in [
+        "",
+        "-D warnings",
+        "-C target-cpu=native",
+        "--cfg tokio_unstable",
+    ] {
+        assert!(!names_debug_assertions(flags), "{flags}");
+    }
+    let dir = scratch("config-assertions");
+    let home = dir.join("home");
+    fs::create_dir_all(&home).unwrap();
+    for (config, expected) in [
+        ("[build]\nrustflags = [\"-Cdebug-assertions=no\"]\n", true),
+        // The profile, which cargo reports.
+        (
+            "[profile.dev]\ndebug-assertions = false\nopt-level = 1\n",
+            false,
+        ),
+        ("[build]\nrustflags = [\"-Dwarnings\"]\n", false),
+        (
+            "[build]\nrustflags = [\"-Cdebug-\\u0061ssertions=no\"]\n",
+            true,
+        ),
+    ] {
+        fs::write(home.join("config.toml"), config).unwrap();
+        assert_eq!(
+            configured_flags_name(&dir, Some(home.clone()), names_debug_assertions),
+            expected,
+            "{config}"
+        );
+    }
+}
+
+#[test]
+fn flags_that_add_to_the_target_are_seen() {
+    for flags in [
+        "--cfg target_os=\"other\"",
+        "--cfg\u{1f}windows",
+        "--cfg=unix",
+        "--cfg target_env=\"x\" -Aexplicit_builtin_cfgs_in_flags",
+    ] {
+        assert!(adds_target_cfg(flags), "{flags}");
+    }
+    for flags in [
+        "",
+        "-C target-feature=+avx2",
+        "--cfg tokio_unstable -C target-cpu=native",
+    ] {
+        assert!(!adds_target_cfg(flags), "{flags}");
+    }
+}
+
+/// Only artifacts directly under the profile's directory are of a build for the host.
+#[test]
+fn the_target_is_described_only_for_a_build_without_one() {
+    let dir = scratch("target-cfg");
+    let of = |files: &[&str]| {
+        let files = files.iter().map(|f| dir.join("target").join(f)).collect();
+        target_of_build(
+            &[(dir.join("src/lib.rs"), files)],
+            &dir.join("target"),
+            &dir,
+            &dir,
+        )
+    };
+    assert!(of(&["debug/deps/a.d"]).is_some());
+    assert!(of(&["wasm32-unknown-unknown/debug/deps/a.d"]).is_none());
+    assert!(of(&["debug/deps/a.d", "wasm32-unknown-unknown/debug/deps/a.d"]).is_none());
+    assert!(of(&["../elsewhere/a.d"]).is_none());
 }

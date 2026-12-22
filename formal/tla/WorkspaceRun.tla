@@ -1,46 +1,80 @@
 --------------------------- MODULE WorkspaceRun ----------------------------
-CONSTANT Members
-VARIABLES remaining, reports, failures, active, output
-vars == <<remaining, reports, failures, active, output>>
+(***************************************************************************)
+(* The members of a workspace run, one after the other.  A member gives a  *)
+(* report (with or without gaps), fails, or has nothing to run: no lib or  *)
+(* bin target, or no test binary.  Such a member is left out of a run of   *)
+(* the whole workspace and does not decide its exit code, unless every     *)
+(* member is one.  LeftOutFails is the defect: it counts as a failure, and *)
+(* the gaps of the others are hidden behind exit 1.                        *)
+(***************************************************************************)
+CONSTANTS Members, LeftOutFails
+VARIABLES remaining, clean, gaps, failures, leftOut, active, exit
+vars == <<remaining, clean, gaps, failures, leftOut, active, exit>>
 
 NoMember == "idle"
+Running == 99
+reports == clean \cup gaps
+done == reports \cup failures \cup leftOut
+
 Init ==
     /\ remaining = Members
-    /\ reports = {}
+    /\ clean = {}
+    /\ gaps = {}
     /\ failures = {}
+    /\ leftOut = {}
     /\ active = NoMember
-    /\ output = FALSE
+    /\ exit = Running
 
 Start ==
     /\ active = NoMember
     /\ \E member \in remaining:
         /\ active' = member
         /\ remaining' = remaining \ {member}
-    /\ UNCHANGED <<reports, failures, output>>
+    /\ UNCHANGED <<clean, gaps, failures, leftOut, exit>>
 
 Finish ==
     /\ active \in Members
-    /\ \/ /\ reports' = reports \cup {active}
-          /\ UNCHANGED failures
+    /\ \/ /\ clean' = clean \cup {active}
+          /\ UNCHANGED <<gaps, failures, leftOut>>
+       \/ /\ gaps' = gaps \cup {active}
+          /\ UNCHANGED <<clean, failures, leftOut>>
        \/ /\ failures' = failures \cup {active}
-          /\ UNCHANGED reports
+          /\ UNCHANGED <<clean, gaps, leftOut>>
+       \/ /\ leftOut' = leftOut \cup {active}
+          /\ UNCHANGED <<clean, gaps, failures>>
     /\ active' = NoMember
-    /\ UNCHANGED <<remaining, output>>
+    /\ UNCHANGED <<remaining, exit>>
+
+Failed ==
+    \/ failures # {}
+    \/ leftOut = Members
+    \/ LeftOutFails /\ leftOut # {}
 
 Publish ==
     /\ active = NoMember
     /\ remaining = {}
-    /\ output' = TRUE
-    /\ UNCHANGED <<remaining, reports, failures, active>>
+    /\ exit = Running
+    /\ exit' = IF Failed THEN 1 ELSE IF gaps # {} THEN 2 ELSE 0
+    /\ UNCHANGED <<remaining, clean, gaps, failures, leftOut, active>>
 
-Next == Start \/ Finish \/ Publish
+Ended == exit # Running /\ UNCHANGED vars
+
+Next == Start \/ Finish \/ Publish \/ Ended
 Spec == Init /\ [][Next]_vars
 
 ExactlyOneState ==
+    /\ clean \cap gaps = {}
     /\ reports \cap failures = {}
-    /\ (reports \cup failures) \cap remaining = {}
-    /\ active \notin (reports \cup failures \cup remaining)
-    /\ Members = reports \cup failures \cup remaining \cup ({active} \cap Members)
+    /\ leftOut \cap (reports \cup failures) = {}
+    /\ done \cap remaining = {}
+    /\ active \notin (done \cup remaining)
+    /\ Members = done \cup remaining \cup ({active} \cap Members)
 
-CompleteOutput == output => reports \cup failures = Members
+CompleteOutput == exit # Running => done = Members
+
+\* Only a member that failed takes the exit code away from a gap.
+GapsDecide == (exit # Running /\ gaps # {} /\ failures = {}) => exit = 2
+
+\* A run that analysed nothing is no success.
+NothingIsNoSuccess == (exit # Running /\ reports = {}) => exit = 1
 =============================================================================

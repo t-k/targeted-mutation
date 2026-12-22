@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, anyhow, bail};
 
 use crate::checkpoint::{Checkpoint, Phase};
-use crate::instrument::{self, RUNTIME_MOD, Rendered, Site, SiteKind};
+use crate::instrument::{self, RUNTIME_MOD, Rendered, Site, SiteKind, TargetCfg};
 use crate::output_fixture::{self, Fixture};
 use crate::plan::{self, Mutation};
 use crate::propagation::Change;
@@ -86,6 +86,30 @@ impl std::fmt::Display for BaselineError {
 }
 
 impl std::error::Error for BaselineError {}
+
+/// A package has nothing `cargo tmt` could change, or no tests to run against a change.
+/// An error for a package that was asked for by name; a run of a whole workspace leaves
+/// such a member out.
+#[derive(Clone, Debug)]
+pub struct NothingToRun {
+    pub reason: NothingToRunReason,
+    pub message: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NothingToRunReason {
+    NoLibOrBin,
+    NoTestBinaries,
+}
+
+impl std::fmt::Display for NothingToRun {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for NothingToRun {}
 
 fn round_millis(d: Duration) -> f64 {
     (d.as_secs_f64() * 1000.0).round() / 1000.0
@@ -245,6 +269,15 @@ impl TestSelection {
             || self.wrapper.is_some()
     }
 
+    /// Whether tests are selected one by one, not only the binaries they are in.
+    fn picks_tests(&self) -> bool {
+        self.isolate
+            || !self.include.is_empty()
+            || !self.filter.is_empty()
+            || !self.exclude.is_empty()
+            || self.include_ignored
+    }
+
     pub(crate) fn matches_test(&self, test: &str, was_ignored: bool) -> bool {
         if was_ignored && !self.include_ignored {
             return false;
@@ -299,6 +332,7 @@ const MAX_REPAIR_ROUNDS: usize = 40;
 const MAX_TEST_FILTERS: usize = 200;
 
 mod cargo;
+mod harness;
 mod lint_cap;
 mod repair_cache;
 mod runner;
@@ -308,6 +342,7 @@ mod witness_runner;
 mod workcopy;
 
 use cargo::*;
+use harness::Harnesses;
 use lint_cap::*;
 use runner::*;
 use scope_blame::*;
@@ -478,7 +513,7 @@ pub fn run_packages_each_with(
         let mut resolved = BTreeSet::new();
         for spec in names {
             let pkg = find_package(&metadata.packages, spec)
-                .ok_or_else(|| anyhow!("no package `{spec}` in the workspace"))?;
+                .ok_or_else(|| anyhow!(no_such_package(&metadata.packages, spec)))?;
             resolved.insert(pkg.name.clone());
         }
         resolved
@@ -821,10 +856,7 @@ fn run_package_inner(
     }
     .ok_or_else(|| {
         if let Some(name) = &options.package {
-            anyhow!(
-                "no package `{}` in workspace",
-                crate::report::sanitize_inline(name)
-            )
+            anyhow!(no_such_package(&metadata.packages, name))
         } else if let Some(owner) = enclosing_package {
             anyhow!(
                 "`{}` is a subdirectory of package `{}` (no Cargo.toml); pass `--package {}` from the workspace/package root (and `--lines <path-relative-to-package-or-workspace>` to narrow files)",
@@ -833,7 +865,12 @@ fn run_package_inner(
                 crate::report::sanitize_inline(&owner.name),
             )
         } else {
-            anyhow!("cannot tell which package to analyse; pass --package <name>")
+            anyhow!(
+                "cannot tell which package to analyse; pass `--package <name>` for one of the workspace's packages ({}), or `--workspace` for all of them",
+                crate::report::sanitize_inline(&listed(
+                    metadata.packages.iter().map(|p| p.name.as_str())
+                ))
+            )
         }
     })?;
     *resolved_package = Some(package.name.clone());
@@ -853,7 +890,7 @@ fn run_package_inner(
     let mut test_packages: Vec<&Package> = vec![package];
     for name in &options.also_test {
         let other = find_package(&metadata.packages, name)
-            .ok_or_else(|| anyhow!("--also-test: no package `{name}` in the workspace"))?;
+            .ok_or_else(|| anyhow!("--also-test: {}", no_such_package(&metadata.packages, name)))?;
         if !test_packages.iter().any(|p| p.name == other.name) {
             test_packages.push(other);
         }
@@ -880,9 +917,6 @@ fn run_package_inner(
             }
         }
     }
-    if !options.list {
-        validate_target_selection(&test_packages, selection)?;
-    }
     let is_kind = |t: &Target, kinds: &[&str]| t.kind.iter().any(|k| kinds.contains(&k.as_str()));
     let root_target = package
         .targets
@@ -894,7 +928,33 @@ fn run_package_inner(
             )
         })
         .or_else(|| package.targets.iter().find(|t| is_kind(t, &["bin"])))
-        .ok_or_else(|| anyhow!("package `{}` has no lib or bin target", package.name))?;
+        .ok_or_else(|| NothingToRun {
+            reason: NothingToRunReason::NoLibOrBin,
+            message: format!("package `{}` has no lib or bin target", package.name),
+        })?;
+    if !options.list
+        && let Err(err) = validate_target_selection(&test_packages, selection)
+    {
+        // A name that matches nothing is a slip in a package with tests. In one without
+        // any it is not what is wrong.
+        let testless = !test_packages
+            .iter()
+            .any(|p| p.targets.iter().any(|target| target.test));
+        return Err(if testless && !options.doc {
+            NothingToRun {
+                reason: NothingToRunReason::NoTestBinaries,
+                message: no_test_binaries(
+                    package,
+                    &metadata.packages,
+                    options.doc,
+                    options.dependents || options.test_workspace,
+                ),
+            }
+            .into()
+        } else {
+            err
+        });
+    }
 
     let package_orig_dir = package
         .manifest_path
@@ -1877,8 +1937,11 @@ fn run_package_inner(
         }
     }
 
+    let alloc_path = state
+        .original(&root_file, &workspace)?
+        .and_then(|text| instrument::alloc_path(&instrument::parse_source(&text).ok()?));
     let source_mutants = |file: &SourceFile, site: &Site, include_boundary: bool| {
-        let mut mutants = instrument::source_mutants(site);
+        let mut mutants = instrument::source_mutants_in(site, alloc_path.as_deref());
         if include_boundary {
             mutants.extend(instrument::source_boundary_mutant(site));
         }
@@ -1976,6 +2039,7 @@ fn run_package_inner(
                 .map(|value| (*value).to_owned())
                 .collect(),
             test_selection: None,
+            custom_harnesses: vec![],
             git_index: options.git_index,
             copy_fixtures: options.copy_fixtures.clone(),
             copy_fixture_excludes: options.copy_fixture_excludes.clone(),
@@ -2454,7 +2518,37 @@ fn run_package_inner(
             &copy,
             std::env::var_os("CARGO_HOME").map(PathBuf::from),
         );
-        BuiltSources::from_artifacts(&build.artifacts, &build.features, !behind_cargo, &copy)
+        // The other settings the compiler has by itself, too.
+        let set_by_flags = |names: fn(&str) -> bool| {
+            std::env::vars_os()
+                .filter(|(name, _)| name.to_string_lossy().ends_with("RUSTFLAGS"))
+                .any(|(_, flags)| names(&flags.to_string_lossy()))
+                || configured_flags_name(
+                    &copy,
+                    std::env::var_os("CARGO_HOME").map(PathBuf::from),
+                    names,
+                )
+        };
+        let set_by_a_script = |names: fn(&str) -> bool| {
+            build
+                .build_scripts
+                .iter()
+                .filter_map(|script| script["cfgs"].as_array())
+                .flatten()
+                .any(|cfg| cfg.as_str().is_none_or(names))
+        };
+        let assertions_behind_cargo =
+            set_by_flags(names_debug_assertions) || set_by_a_script(names_debug_assertions);
+        let target_behind_cargo =
+            set_by_flags(adds_target_cfg) || set_by_a_script(TargetCfg::is_named_in);
+        let reported = Reported {
+            features: !behind_cargo,
+            debug_assertions: !assertions_behind_cargo,
+            target: (!target_behind_cargo)
+                .then(|| target_of_build(&build.artifacts, &build_target, &copy, &work))
+                .flatten(),
+        };
+        BuiltSources::from_artifacts(&build.artifacts, &build.features, &reported, &copy)
     } else {
         BuiltSources::default()
     };
@@ -2465,7 +2559,17 @@ fn run_package_inner(
         .iter()
         .filter(|p| options.doc && p.targets.iter().any(|target| target.doctest));
     if build.test_binaries.is_empty() && doc_packages.clone().next().is_none() {
-        bail!("{build_note}`{}` has no test binaries", package.name);
+        let text = no_test_binaries(
+            package,
+            &metadata.packages,
+            options.doc,
+            options.dependents || options.test_workspace,
+        );
+        return Err(NothingToRun {
+            reason: NothingToRunReason::NoTestBinaries,
+            message: format!("{build_note}{text}"),
+        }
+        .into());
     }
 
     // 5. Trace run: what does each test observe?
@@ -2526,7 +2630,7 @@ fn run_package_inner(
     } else {
         validate_built_targets(&test_packages, selection, &build.test_binaries)?;
         let mut matched_includes: BTreeSet<String> = BTreeSet::new();
-        for (name, exe, owner, kind) in build.test_binaries {
+        for (name, exe, owner, kind) in build.test_binaries.iter().cloned() {
             if !artifact_target_selected(&name, &kind, selection) {
                 continue;
             }
@@ -2540,6 +2644,38 @@ fn run_package_inner(
                     .parent()
                     .expect("manifest has a parent"),
             )?;
+            let custom = Harnesses::of_manifest(&cwd.join("Cargo.toml")).is_custom(&name, &kind);
+            let planned = harness::plan(custom, selection, || {
+                lists_like_libtest(&exe, &cwd, &work, work_lock.as_deref())
+            })?;
+            if planned != harness::Plan::Libtest {
+                let full = if selection.enabled() {
+                    format!("{owner}::{}::{name}", kind.join("+"))
+                } else if owner == package.name {
+                    name
+                } else {
+                    format!("{owner}::{name}")
+                };
+                if planned == harness::Plan::LeftOut {
+                    note(&format!(
+                        "`{full}` has a harness of its own (`harness = false`) and lists no tests to select by name; it is not run"
+                    ));
+                    continue;
+                }
+                note(&format!(
+                    "`{full}` has a harness of its own (`harness = false`); it is run whole and without arguments, as by `cargo test`"
+                ));
+                report.analysis.custom_harnesses.push(full.clone());
+                runners.push((
+                    full,
+                    Runner::Custom {
+                        exe,
+                        wrapper: wrapper.clone(),
+                    },
+                    cwd,
+                ));
+                continue;
+            }
             if selection.enabled() {
                 let all = list_tests(&exe, &cwd, &work, false, true, work_lock.as_deref())?;
                 if all.is_empty() && kind.first().map(String::as_str) == Some("bin") {
@@ -2853,7 +2989,7 @@ fn run_package_inner(
                                 vec!["--include-test".to_string(), test.clone()],
                                 vec!["--exclude-test".to_string(), test.clone()],
                             ),
-                            Runner::Exe(_) => {
+                            Runner::Exe(_) | Runner::Custom { .. } => {
                                 let target = bin
                                     .name
                                     .rsplit_once("::")
@@ -3561,7 +3697,9 @@ fn run_package_inner(
         (changed_test_fns_possible && !changed_test_fns.is_empty()).then_some(changed_test_fns);
     let site_matches_changed = |site: u32, fns: &BTreeSet<String>| {
         session.binaries.iter().any(|b| match &b.runner {
-            Runner::Doc { .. } | Runner::Nextest { .. } => b.trace.site_reached_by(site, |_| true),
+            Runner::Doc { .. } | Runner::Nextest { .. } | Runner::Custom { .. } => {
+                b.trace.site_reached_by(site, |_| true)
+            }
             Runner::Isolated { test, .. } => b.trace.site_reached_by(site, |t| {
                 t != test || crate::weakened_scope::test_name_matches_changed(t, fns)
             }),
@@ -3769,14 +3907,41 @@ fn run_package_inner(
                         .parent()
                         .expect("manifest has a parent"),
                 )?;
-                let all = list_tests(&exe, &cwd, &work, false, true, work_lock.as_deref())?;
-                let ignored = list_tests(&exe, &cwd, &work, true, true, work_lock.as_deref())?;
-                for test in all {
-                    let was_ignored = ignored.contains(&test);
-                    if !selection.matches_test(&test, was_ignored) {
-                        continue;
+                let custom =
+                    Harnesses::of_manifest(&cwd.join("Cargo.toml")).is_custom(&name, &kind);
+                let mut selected: Vec<(String, Runner)> = vec![];
+                match harness::plan(custom, selection, || {
+                    lists_like_libtest(&exe, &cwd, &work, work_lock.as_deref())
+                })? {
+                    harness::Plan::LeftOut => {}
+                    harness::Plan::Whole => selected.push((
+                        format!("{owner}::{}::{name}", kind.join("+")),
+                        Runner::Custom {
+                            exe,
+                            wrapper: wrapper.clone(),
+                        },
+                    )),
+                    harness::Plan::Libtest => {
+                        let all = list_tests(&exe, &cwd, &work, false, true, work_lock.as_deref())?;
+                        let ignored =
+                            list_tests(&exe, &cwd, &work, true, true, work_lock.as_deref())?;
+                        for test in all {
+                            let was_ignored = ignored.contains(&test);
+                            if selection.matches_test(&test, was_ignored) {
+                                selected.push((
+                                    format!("{owner}::{}::{name}::{test}", kind.join("+")),
+                                    Runner::Isolated {
+                                        exe: exe.clone(),
+                                        test,
+                                        ignored: was_ignored,
+                                        wrapper: wrapper.clone(),
+                                    },
+                                ));
+                            }
+                        }
                     }
-                    let full_name = format!("{owner}::{}::{name}::{test}", kind.join("+"));
+                }
+                for (full_name, runner) in selected {
                     let matched_curr = session.binaries.iter().find(|b| b.name == full_name);
                     earlier_binaries.push(TestBinary {
                         name: full_name,
@@ -3785,12 +3950,7 @@ fn run_package_inner(
                         git_ceiling: work.clone(),
                         work_lock: work_lock.clone(),
                         tests: BTreeSet::new(),
-                        runner: Runner::Isolated {
-                            exe: exe.clone(),
-                            test,
-                            ignored: was_ignored,
-                            wrapper: wrapper.clone(),
-                        },
+                        runner,
                         baseline: matched_curr.map_or(default_baseline, |b| b.baseline),
                         untraced_baseline: matched_curr.and_then(|b| b.untraced_baseline),
                         timeout_diagnostic: std::sync::Once::new(),
@@ -3808,42 +3968,41 @@ fn run_package_inner(
                 }
             }
         } else {
-            for (name, exe, owner, _) in earlier_built.test_binaries {
+            for (name, exe, owner, kind) in earlier_built.test_binaries {
+                let Some(owner_package) = test_packages.iter().find(|p| p.name == owner) else {
+                    continue;
+                };
+                let cwd = in_copy(
+                    owner_package
+                        .manifest_path
+                        .parent()
+                        .expect("manifest has a parent"),
+                )?;
+                let custom =
+                    Harnesses::of_manifest(&cwd.join("Cargo.toml")).is_custom(&name, &kind);
                 let bin_name = if owner == package.name {
                     name
                 } else {
                     format!("{owner}::{name}")
                 };
-                let all = list_tests(
-                    &exe,
-                    &session.package_dir,
-                    &work,
-                    false,
-                    false,
-                    work_lock.as_deref(),
-                )
-                .unwrap_or_default();
-                let ignored = list_tests(
-                    &exe,
-                    &session.package_dir,
-                    &work,
-                    true,
-                    false,
-                    work_lock.as_deref(),
-                )
-                .unwrap_or_default();
-                let known_tests: BTreeSet<String> = all.difference(&ignored).cloned().collect();
+                let (runner, known_tests): (Runner, BTreeSet<String>) = if custom {
+                    let exe = exe.clone();
+                    (Runner::Custom { exe, wrapper: None }, BTreeSet::new())
+                } else {
+                    let all = list_tests(&exe, &cwd, &work, false, false, work_lock.as_deref())
+                        .unwrap_or_default();
+                    let ignored = list_tests(&exe, &cwd, &work, true, false, work_lock.as_deref())
+                        .unwrap_or_default();
+                    (
+                        Runner::Exe(exe.clone()),
+                        all.difference(&ignored).cloned().collect(),
+                    )
+                };
                 if let Some(curr) = session.binaries.iter().find(|b| b.name == bin_name) {
                     let mut cloned = curr.with_executable(exe);
                     cloned.tests = known_tests;
                     earlier_binaries.push(cloned);
-                } else if let Some(owner_pkg) = test_packages.iter().find(|p| p.name == owner) {
-                    let cwd = in_copy(
-                        owner_pkg
-                            .manifest_path
-                            .parent()
-                            .expect("manifest has a parent"),
-                    )?;
+                } else {
                     earlier_binaries.push(TestBinary {
                         name: bin_name,
                         cwd,
@@ -3851,7 +4010,7 @@ fn run_package_inner(
                         git_ceiling: work.clone(),
                         work_lock: work_lock.clone(),
                         tests: known_tests,
-                        runner: Runner::Exe(exe),
+                        runner,
                         baseline: default_baseline,
                         untraced_baseline: None,
                         timeout_diagnostic: std::sync::Once::new(),
@@ -3911,7 +4070,7 @@ fn run_package_inner(
     // each. A source file that none of them read (`src/main.rs` under `--lib`, a module
     // that a feature leaves out) need not be compiled by the next build: it only must
     // not be reused stale by a unit that reads it.
-    let built_files = BuiltSources::from_artifacts(&build.artifacts, &[], false, &copy).files;
+    let built_files = BuiltSources::files_of(&build.artifacts, &copy);
     let write_source = |file: &SourceFile, text: &str| -> Result<()> {
         let key = comparable_path(&file.path);
         let built = file.compiled_by.iter().any(|root| {
@@ -4986,7 +5145,7 @@ fn run_package_inner(
                     })
                 };
                 let mut compared = vec![];
-                let mut mutants = instrument::source_mutants(site);
+                let mut mutants = instrument::source_mutants_in(site, alloc_path.as_deref());
                 instrument::keep_line_ends(&file.original, &mut mutants);
                 for mutant in mutants {
                     // The first of the mutations that are this change and that was run.
@@ -5176,8 +5335,7 @@ fn run_package_inner(
                                     file.lines.position(&file.original, site.end),
                                     report::SkipReason::SourceNotBuilt,
                                     left_out.then(|| {
-                                        "under a `cfg` that the features of this build turn off"
-                                            .to_string()
+                                        "under a `cfg` that is off in this build".to_string()
                                     }),
                                 ));
                             }
@@ -5936,7 +6094,9 @@ fn run_package_inner(
                                 test.ends_with(&format!("::{required}"))
                             }
                             Runner::Isolated { test, .. } => test == required,
-                            Runner::Doc { .. } | Runner::Nextest { .. } => false,
+                            Runner::Doc { .. } | Runner::Nextest { .. } | Runner::Custom { .. } => {
+                                false
+                            }
                         })
                 })
             };
@@ -6133,10 +6293,7 @@ fn run_package_inner(
                                     at,
                                     file.lines.position(&file.original, span.end),
                                     report::SkipReason::SourceNotBuilt,
-                                    Some(
-                                        "under a `cfg` that the features of this build turn off"
-                                            .to_string(),
-                                    ),
+                                    Some("under a `cfg` that is off in this build".to_string()),
                                 ));
                             }
                             if was_cached {

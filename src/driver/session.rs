@@ -499,6 +499,7 @@ impl Session {
                 rhs,
                 gap: operator,
                 guarded_ne,
+                guarded_ne_if_primitive,
             } => {
                 let op = *op;
                 let mut merged = Obs::default();
@@ -576,7 +577,7 @@ impl Session {
                     });
                 }
                 let mut cmp_plan = plan::plan_cmp(op, &merged, domain);
-                if *guarded_ne {
+                if *guarded_ne || (*guarded_ne_if_primitive && merged.primitive()) {
                     // An enclosing `if lhs != rhs` on operands of a primitive type: equal
                     // operands are no input to ask for, and `>` <-> `>=`, `<` <-> `<=`
                     // are no mutants.
@@ -923,7 +924,10 @@ impl Session {
                 }
                 let filter = match bin.runner {
                     Runner::Exe(_) => test_filter(&tests, &bin.tests),
-                    Runner::Doc { .. } | Runner::Isolated { .. } | Runner::Nextest { .. } => None,
+                    Runner::Custom { .. }
+                    | Runner::Doc { .. }
+                    | Runner::Isolated { .. }
+                    | Runner::Nextest { .. } => None,
                 };
                 Some((index, filter))
             })
@@ -949,7 +953,7 @@ impl Session {
                 bin,
                 filter.as_deref(),
                 &[("TMT_MUTANT", &spec)],
-                bin.filtered_limit(filter.as_deref(), false, sharing),
+                bin.limit_under_mutant(filter.as_deref(), sharing, self.serial_timeout_rechecks),
                 RunOutput::FirstFailure,
                 sharing,
             )?;

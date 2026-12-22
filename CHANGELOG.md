@@ -11,11 +11,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **The trace of a test binary is written in blocks.** The runtime wrote every line of the trace by itself, which made tracing about a hundred times slower on a shared directory (a bind mount, a virtual machine). The test binary now writes a full buffer, every 20 ms, and when it exits. Programs that tests start still write each line at once, because they may be killed.
 
+- **With `--jobs N`, endless loops under quick tests hold a worker for a shorter time.** Where the tests take less than 0.2 s, a mutant first gets `1s + 5x` the baseline instead of `5s + 5x`. One that runs out of it is run again by itself, as before, with the whole limit, and that run decides. Runs with one worker, an explicit `--timeout` or `--timeout-recheck none` keep the limits as they were.
+- **Functions that return `Ordering` are replaced by `Less`, `Equal` and `Greater`** instead of `Default::default()`, which never compiled.
+
 ### Fixed
 
 - **Lints of the crate no longer refuse probes, the runtime or mutants.** `[lints.rust]`, `#![deny(warnings)]`, `#![forbid(..)]` and `RUSTFLAGS=-Dwarnings` could stop the run with a build error in `src/__tmt_rt.rs`, or silently drop sites whose probe had extra parentheses and count source mutants as not compiling. Builds in the working copy now run with `--cap-lints=allow`, added to the compiler flags that cargo already uses, including those of `.cargo/config.toml`. A cached list of sites that failed to compile is made anew.
 - **Probes keep `errno` (Unix).** A probe between a failed system call and `io::Error::last_os_error()` could change the error the code saw, so that tests failed now and then while being traced.
 - **Tests that limit their open files pass while being traced (Unix).** The trace file is opened before `main` instead of at the first probe, by when a test may have lowered `RLIMIT_NOFILE` to exactly what it needs.
+- **Test targets with `harness = false` find mutants.** They were given `--test-threads` and `--exact`; a program that takes its arguments for names of cases then ran nothing, succeeded, and its mutants were reported as survivors. They now run whole and without arguments, as by `cargo test`. A note says so, and `analysis.custom_harnesses` names them.
+- **`--workspace` skips members there is nothing to run for.** A member without a lib or bin target or without a test binary made the whole run exit `1` and hid the gaps of the others. It is now reported as skipped (`skipped_members` in JSON, `skipped_member` in JSONL, a note in SARIF and Markdown). If every member is skipped, or the package was named with `-p`, it is still an error.
+- **Errors about packages say what to do.** A package without test binaries is told of `--doc` and `--dependents`, the root of a workspace of its members and `--workspace`, and an unknown `-p` of the nearest names.
+- **Replaced function bodies compile in `no_std` crates that use `alloc`.** `Vec`, `Box`, `String` and `vec!` were not in scope there.
+- **Equal operands that a `!=` guard rules out are no longer reported for fields and variables bound by a pattern,** where the trace shows that both are numbers. Types with a `PartialOrd` of their own are reported as before.
+- **`--source-only` does not report code that a `cfg` leaves out as survivors.** Only features were looked at; `debug_assertions` and the settings of the target now count too. Such mutants are not evaluated (`source_not_built`).
 
 ## [0.29.0] - 2026-12-22
 

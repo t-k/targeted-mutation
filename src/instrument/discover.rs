@@ -11,7 +11,7 @@ use syn::visit::{self, Visit};
 use crate::plan::CmpOp;
 
 use super::body_values::{
-    body_values_with_errors, does_nothing_else, may_bypass_result_probe, tokens_of,
+    Names, body_values_with_errors, does_nothing_else, may_bypass_result_probe, tokens_of,
 };
 use super::cfg::{
     infer_bit_value_type, is_assign_op, is_prim_type_name, is_skipped, is_test_only,
@@ -246,17 +246,29 @@ impl Finder<'_> {
             self.found.single_statement_bodies.push(name);
             return;
         }
-        let probe_values = body_values_with_errors(&sig.output, self.error_values, false);
+        let values = |extended| {
+            let of =
+                |names| body_values_with_errors(&sig.output, self.error_values, extended, names);
+            of(Names::Prelude)
+                .into_iter()
+                .zip(of(Names::Path))
+                .map(|(value, code)| {
+                    let code = (code != value).then_some(code);
+                    (value, code)
+                })
+                .collect::<Vec<(String, Option<String>)>>()
+        };
+        let (probe_values, all_values) = (values(false), values(true));
         // tmt:ignore performance only: the set answers what `probe_values.contains` answers
         let probe_index = (probe_values.len() > 32).then(|| {
             probe_values
                 .iter()
-                .map(String::as_str)
+                .map(|(value, _)| value.as_str())
                 .collect::<HashSet<_>>()
         });
-        for value in body_values_with_errors(&sig.output, self.error_values, true) {
+        for (value, code) in all_values {
             let is_probe = probe_index.as_ref().map_or_else(
-                || probe_values.contains(&value),
+                || probe_values.iter().any(|(probed, _)| *probed == value),
                 |index| index.contains(value.as_str()),
             );
             if !is_probe && !is_written(&value) {
@@ -265,6 +277,7 @@ impl Finder<'_> {
                     kind: SiteKind::Body {
                         name: name.clone(),
                         value,
+                        code,
                         sole_expr: sole_plain,
                     },
                     line: at.line,
@@ -275,13 +288,14 @@ impl Finder<'_> {
                 });
             }
         }
-        for value in probe_values {
+        for (value, code) in probe_values {
             if !is_written(&value) {
                 push(
                     self,
                     SiteKind::Body {
                         name: name.clone(),
                         value,
+                        code,
                         sole_expr: sole_plain,
                     },
                 );
@@ -3446,11 +3460,11 @@ impl<'ast> Visit<'ast> for Finder<'_> {
             };
             let lhs_text = self.source[start..lhs_end].to_string();
             let rhs_text = self.source[rhs_start..end].to_string();
-            let guarded_ne = matches!(op, CmpOp::Lt | CmpOp::Le | CmpOp::Gt | CmpOp::Ge)
+            let under_guard = matches!(op, CmpOp::Lt | CmpOp::Le | CmpOp::Gt | CmpOp::Ge)
                 && is_pure_guard_operand(&node.left)
                 && is_pure_guard_operand(&node.right)
-                && self.is_guarded_ne(&lhs_text, &rhs_text)
-                && self.compares_primitives(&node.left, &node.right);
+                && self.is_guarded_ne(&lhs_text, &rhs_text);
+            let guarded_ne = under_guard && self.compares_primitives(&node.left, &node.right);
             let kind = SiteKind::Cmp {
                 op,
                 lhs: lhs_text,
@@ -3458,6 +3472,10 @@ impl<'ast> Visit<'ast> for Finder<'_> {
                 literal,
                 gap: (lhs_end, rhs_start),
                 guarded_ne,
+                guarded_ne_if_primitive: under_guard
+                    && !guarded_ne
+                    && !calls_negation(&node.left)
+                    && !calls_negation(&node.right),
             };
             self.push(kind, start, end, node.left.span());
         } else if node.attrs.is_empty()
@@ -3893,7 +3911,8 @@ fn type_name(ty: &syn::Type) -> Option<String> {
 /// Soundness: a comparison of the same operands under the guard is taken to never see
 /// them equal (`guarded_ne`), which leaves out mutants. That is only true if the operands
 /// cannot change or give another value in between: what a user's `Deref` or `Index`
-/// returns could, so neither is allowed here.
+/// returns could, so neither is allowed here. (`a.x` may go through a `Deref` that the
+/// source does not show. One that returns another place each time is not provided for.)
 fn is_pure_guard_operand(expr: &syn::Expr) -> bool {
     match strip_parens_ref(expr) {
         syn::Expr::Path(p) => p.qself.is_none() && p.attrs.is_empty(),
@@ -3907,6 +3926,17 @@ fn is_pure_guard_operand(expr: &syn::Expr) -> bool {
                 && matches!(u.op, syn::UnOp::Neg(_))
                 && is_pure_guard_operand(&u.expr)
         }
+        _ => false,
+    }
+}
+
+/// Whether a guard operand negates something else than a literal. What is negated may be of
+/// a type of its own even where the result is a number, and its `neg` do anything.
+fn calls_negation(operand: &syn::Expr) -> bool {
+    match strip_parens_ref(operand) {
+        syn::Expr::Unary(u) => !matches!(strip_parens_ref(&u.expr), syn::Expr::Lit(_)),
+        syn::Expr::Field(f) => calls_negation(&f.base),
+        syn::Expr::Reference(r) => calls_negation(&r.expr),
         _ => false,
     }
 }

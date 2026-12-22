@@ -6,6 +6,20 @@ use syn::visit::{self, Visit};
 
 use super::discover::has_ident;
 
+/// How the standard library is named inside a replacement value.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Names {
+    /// As a person would write it, and as reports show it: `vec![0]`. It compiles where
+    /// the prelude of `std` is.
+    Prelude,
+    /// By a path from [`STD_PATH`], for code that is compiled in any crate: one with
+    /// `#![no_std]` has neither `Vec` nor `vec!` in scope.
+    Path,
+}
+
+/// The name the instrumented crate has for `std` (see `runtime`).
+pub(super) const STD_PATH: &str = "crate::__tmt_std";
+
 /// The iterators to return in place of the body of a function that returns
 /// `impl Iterator<Item = T>`: an empty one, and one of each value of `T`.
 pub fn iterator_values(output: &syn::ReturnType) -> Vec<String> {
@@ -15,13 +29,14 @@ pub fn iterator_values(output: &syn::ReturnType) -> Vec<String> {
     let syn::Type::ImplTrait(opaque) = &**ty else {
         return vec![];
     };
-    iterator_type_values(opaque, &[], false)
+    iterator_type_values(opaque, &[], false, Names::Prelude)
 }
 
 pub(super) fn iterator_type_values(
     opaque: &syn::TypeImplTrait,
     error_values: &[&str],
     extended: bool,
+    names: Names,
 ) -> Vec<String> {
     let item = opaque.bounds.iter().find_map(|bound| {
         let syn::TypeParamBound::Trait(bound) = bound else {
@@ -45,7 +60,7 @@ pub(super) fn iterator_type_values(
     }
     let mut values = vec!["::core::iter::empty()".to_string()];
     values.extend(
-        values_of(item, error_values, extended)
+        values_of(item, error_values, extended, names)
             .iter()
             .map(|value| format!("::core::iter::once({value})")),
     );
@@ -149,16 +164,50 @@ pub(super) fn does_nothing_else(expr: &syn::Expr) -> bool {
     !effects.0
 }
 
+/// The path of the crate that has `Vec`, `Box` and `vec!`, for a value written into the
+/// source of a crate that has no prelude of `std`: `::alloc`, by the name the crate root
+/// gives it. `None` where the prelude's names are to be used: the crate has them, or it
+/// depends on the build whether it does.
+pub(crate) fn alloc_path(root: &syn::File) -> Option<String> {
+    let mentions_no_std = |attr: &syn::Attribute| {
+        attr.path().is_ident("cfg_attr") && has_ident(attr.meta.to_token_stream(), "no_std")
+    };
+    let always = root.attrs.iter().any(|attr| attr.path().is_ident("no_std"));
+    if !always && !root.attrs.iter().any(mentions_no_std) {
+        return None;
+    }
+    let has_cfg =
+        |item: &syn::ItemExternCrate| item.attrs.iter().any(|attr| attr.path().is_ident("cfg"));
+    let named = |library: &str| {
+        root.items
+            .iter()
+            .filter_map(|item| match item {
+                syn::Item::ExternCrate(item) if item.ident == library => Some(item),
+                _ => None,
+            })
+            // Under a `cfg` of its own it may be missing, and the prelude there instead.
+            .filter(|item| always || !has_cfg(item))
+            // One that is there in every build comes first.
+            .min_by_key(|item| has_cfg(item))
+            .map(|item| match &item.rename {
+                Some((_, name)) => format!("::{name}"),
+                None => format!("::{library}"),
+            })
+    };
+    named("alloc").or_else(|| named("std"))
+}
+
 /// The values to replace a function's body with, by its return type. The table is that
 /// of cargo-mutants (https://mutants.rs/mutants.html), applied to the type as written.
 pub fn body_values(output: &syn::ReturnType) -> Vec<String> {
-    body_values_with_errors(output, &[], false)
+    body_values_with_errors(output, &[], false, Names::Prelude)
 }
 
 pub(super) fn body_values_with_errors(
     output: &syn::ReturnType,
     error_values: &[&str],
     extended: bool,
+    names: Names,
 ) -> Vec<String> {
     match output {
         syn::ReturnType::Default => vec!["()".to_string()],
@@ -168,7 +217,7 @@ pub(super) fn body_values_with_errors(
             if !extended && has_ident(ty.to_token_stream(), "impl") {
                 return vec![];
             }
-            values_of(ty, error_values, extended)
+            values_of(ty, error_values, extended, names)
         }
     }
 }
@@ -197,24 +246,25 @@ fn product(parts: &[Vec<String>], format: impl Fn(&[&str]) -> String) -> Vec<Str
     }
 }
 
-fn values_of(ty: &syn::Type, error_values: &[&str], extended: bool) -> Vec<String> {
+fn values_of(ty: &syn::Type, error_values: &[&str], extended: bool, names: Names) -> Vec<String> {
+    let path = names == Names::Path;
     let each = |inner: &syn::Type, wrap: &dyn Fn(&str) -> String| -> Vec<String> {
-        values_of(inner, error_values, extended)
+        values_of(inner, error_values, extended, names)
             .iter()
             .map(|v| wrap(v))
             .collect()
     };
     match ty {
-        syn::Type::Paren(t) => values_of(&t.elem, error_values, extended),
-        syn::Type::Group(t) => values_of(&t.elem, error_values, extended),
+        syn::Type::Paren(t) => values_of(&t.elem, error_values, extended, names),
+        syn::Type::Group(t) => values_of(&t.elem, error_values, extended, names),
         syn::Type::Never(_) => vec![],
-        syn::Type::ImplTrait(opaque) => iterator_type_values(opaque, error_values, extended),
+        syn::Type::ImplTrait(opaque) => iterator_type_values(opaque, error_values, extended, names),
         // Also the empty one: one row of no values, written `()`.
         syn::Type::Tuple(t) => {
             let parts: Vec<Vec<String>> = t
                 .elems
                 .iter()
-                .map(|ty| values_of(ty, error_values, extended))
+                .map(|ty| values_of(ty, error_values, extended, names))
                 .collect();
             product(&parts, |row| match row {
                 [one] => format!("({one},)"),
@@ -230,11 +280,23 @@ fn values_of(ty: &syn::Type, error_values: &[&str], extended: bool) -> Vec<Strin
                 vec!["\"\"".to_string(), "\"xyzzy\"".to_string()]
             }
             syn::Type::Slice(slice) => {
-                let mut values = vec!["Vec::leak(Vec::new())".to_string()];
-                values.extend(each(&slice.elem, &|v| format!("Vec::leak(vec![{v}])")));
+                let (vec, list) = if path {
+                    (format!("{STD_PATH}::vec::Vec"), format!("{STD_PATH}::vec"))
+                } else {
+                    ("Vec".to_string(), "vec".to_string())
+                };
+                let mut values = vec![format!("{vec}::leak({vec}::new())")];
+                values.extend(each(&slice.elem, &|v| format!("{vec}::leak({list}![{v}])")));
                 values
             }
-            inner => each(inner, &|v| format!("Box::leak(Box::new({v}))")),
+            inner => {
+                let one = if path {
+                    format!("{STD_PATH}::boxed::Box")
+                } else {
+                    "Box".to_string()
+                };
+                each(inner, &|v| format!("{one}::leak({one}::new({v}))"))
+            }
         },
         syn::Type::Path(p) if p.qself.is_none() => {
             let Some(last) = p.path.segments.last() else {
@@ -283,7 +345,15 @@ fn values_of(ty: &syn::Type, error_values: &[&str], extended: bool) -> Vec<Strin
                     }
                     values
                 }
+                // By the name the type is written with, which is in scope.
+                ("String", []) if path => vec![format!("{bare}::new()"), "\"xyzzy\".into()".into()],
                 ("String", []) => texts(&["String::new()", "\"xyzzy\".into()"]),
+                // It has no `Default`.
+                ("Ordering", []) => texts(&[
+                    "::core::cmp::Ordering::Less",
+                    "::core::cmp::Ordering::Equal",
+                    "::core::cmp::Ordering::Greater",
+                ]),
                 ("Result", arguments) => {
                     let mut values = match arguments.first() {
                         Some(ok) => each(ok, &|v| format!("Ok({v})")),
@@ -307,8 +377,13 @@ fn values_of(ty: &syn::Type, error_values: &[&str], extended: bool) -> Vec<Strin
                     values
                 }
                 ("Vec", [inner]) => {
-                    let mut values = vec!["vec![]".to_string()];
-                    values.extend(each(inner, &|v| format!("vec![{v}]")));
+                    let list = if path {
+                        format!("{STD_PATH}::vec")
+                    } else {
+                        "vec".to_string()
+                    };
+                    let mut values = vec![format!("{list}![]")];
+                    values.extend(each(inner, &|v| format!("{list}![{v}]")));
                     values
                 }
                 ("Box" | "Rc" | "Arc" | "Cell" | "RefCell" | "Mutex", [inner]) => {
@@ -323,8 +398,8 @@ fn values_of(ty: &syn::Type, error_values: &[&str], extended: bool) -> Vec<Strin
                     let mut values = vec![format!("{bare}::new()")];
                     values.extend(product(
                         &[
-                            values_of(key, error_values, extended),
-                            values_of(value, error_values, extended),
+                            values_of(key, error_values, extended, names),
+                            values_of(value, error_values, extended, names),
                         ],
                         |row| format!("{bare}::from_iter([({})])", row.join(", ")),
                     ));
@@ -332,12 +407,18 @@ fn values_of(ty: &syn::Type, error_values: &[&str], extended: bool) -> Vec<Strin
                 }
                 ("Cow", [inner]) => {
                     let borrowed: syn::Type = syn::parse_quote!(&#inner);
-                    values_of(&borrowed, error_values, extended)
+                    values_of(&borrowed, error_values, extended, names)
                         .iter()
                         .flat_map(|v| {
                             [
                                 format!("{bare}::Borrowed({v})"),
-                                format!("{bare}::Owned({v}.to_owned())"),
+                                if path {
+                                    format!(
+                                        "{bare}::Owned({STD_PATH}::borrow::ToOwned::to_owned({v}))"
+                                    )
+                                } else {
+                                    format!("{bare}::Owned({v}.to_owned())")
+                                },
                             ]
                         })
                         .collect()
@@ -345,7 +426,7 @@ fn values_of(ty: &syn::Type, error_values: &[&str], extended: bool) -> Vec<Strin
                 ("HttpResponse", []) => vec![format!("{bare}::Ok().finish()")],
                 (_, [inner]) if extended => {
                     let mut values = vec![format!("{bare}::new()")];
-                    for value in values_of(inner, error_values, extended) {
+                    for value in values_of(inner, error_values, extended, names) {
                         values.extend([
                             format!("{bare}::from_iter([{value}])"),
                             format!("{bare}::new({value})"),
@@ -358,5 +439,115 @@ fn values_of(ty: &syn::Type, error_values: &[&str], extended: bool) -> Vec<Strin
             }
         }
         _ => vec!["Default::default()".to_string()],
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn output(ty: &str) -> syn::ReturnType {
+        syn::parse_str(&format!("-> {ty}")).unwrap()
+    }
+
+    #[test]
+    fn an_ordering_is_replaced_by_each_of_its_values() {
+        let each = [
+            "::core::cmp::Ordering::Less",
+            "::core::cmp::Ordering::Equal",
+            "::core::cmp::Ordering::Greater",
+        ];
+        for ty in ["Ordering", "cmp::Ordering", "std::cmp::Ordering"] {
+            assert_eq!(body_values(&output(ty)), each, "{ty}");
+        }
+        let mut optional = vec!["None".to_string()];
+        optional.extend(each.map(|value| format!("Some({value})")));
+        assert_eq!(body_values(&output("Option<Ordering>")), optional);
+    }
+
+    #[test]
+    fn a_value_has_the_same_place_under_both_ways_to_name_it() {
+        for ty in [
+            "bool",
+            "String",
+            "string::String",
+            "&str",
+            "&[u8]",
+            "&mut Thing",
+            "Vec<String>",
+            "Option<Box<[u8; 2]>>",
+            "Cow<'static, [u8]>",
+            "Cow<'static, str>",
+            "Result<Vec<u8>, Error>",
+            "(Vec<u8>, &'static [bool])",
+            "impl Iterator<Item = Vec<u8>>",
+            "Ordering",
+        ] {
+            for extended in [false, true] {
+                let values =
+                    |names| body_values_with_errors(&output(ty), &["Vec::own()"], extended, names);
+                let (shown, compiled) = (values(Names::Prelude), values(Names::Path));
+                assert_eq!(shown.len(), compiled.len(), "{ty}");
+                for (shown, compiled) in shown.iter().zip(&compiled) {
+                    assert!(!shown.contains(STD_PATH), "{ty}: {shown}");
+                    // Nothing is left that only the prelude of `std` has, except in what
+                    // the user wrote.
+                    let ours = compiled.replace("Vec::own()", "");
+                    let bare = ours
+                        .replace(&format!("{STD_PATH}::vec::Vec"), "")
+                        .replace(&format!("{STD_PATH}::vec!"), "")
+                        .replace(&format!("{STD_PATH}::boxed::Box"), "")
+                        .replace(&format!("{STD_PATH}::borrow::ToOwned::to_owned"), "");
+                    for name in ["Vec::", "vec!", "Box::leak", ".to_owned()"] {
+                        assert!(!bare.contains(name), "{ty}: {compiled}");
+                    }
+                    assert_eq!(compiled.contains("Err("), shown.contains("Err("), "{ty}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_crate_root_says_where_vec_is() {
+        for (root, path) in [
+            ("", None),
+            ("extern crate alloc;", None),
+            ("#![no_std]", None),
+            ("#![no_std] extern crate alloc;", Some("::alloc")),
+            (
+                "#![no_std] #[macro_use] extern crate alloc;",
+                Some("::alloc"),
+            ),
+            ("#![no_std] extern crate alloc as std;", Some("::std")),
+            (
+                "#![no_std] #[cfg(any())] extern crate alloc as heap; extern crate alloc;",
+                Some("::alloc"),
+            ),
+            (
+                "#![no_std] #[cfg(feature = \"alloc\")] extern crate alloc;",
+                Some("::alloc"),
+            ),
+            ("#![no_std] extern crate std;", Some("::std")),
+            (
+                "#![no_std] #[cfg(feature = \"std\")] extern crate std; extern crate alloc;",
+                Some("::alloc"),
+            ),
+            (
+                "#![cfg_attr(not(feature = \"std\"), no_std)] extern crate alloc;",
+                Some("::alloc"),
+            ),
+            // With the feature on there is no `alloc`, and the prelude has `Vec`.
+            (
+                "#![cfg_attr(not(feature = \"std\"), no_std)] #[cfg(not(feature = \"std\"))] extern crate alloc;",
+                None,
+            ),
+            (
+                "#![cfg_attr(docsrs, feature(doc_cfg))] extern crate alloc;",
+                None,
+            ),
+        ] {
+            let file = syn::parse_file(root).unwrap();
+            assert_eq!(alloc_path(&file).as_deref(), path, "{root}");
+        }
     }
 }

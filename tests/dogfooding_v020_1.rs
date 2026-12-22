@@ -77,7 +77,8 @@ fn pict_dogfooding_v020_1_interrupt_and_checkpoint_matrix() {
         match phase {
             "WorkspaceEarly" => match format {
                 "Sarif" => {
-                    let sarif_str = report::workspace_sarif_interrupted(&[], &[], true).to_string();
+                    let sarif_str =
+                        report::workspace_sarif_interrupted(&[], &[], &[], true).to_string();
                     let sarif: Value = serde_json::from_str(&sarif_str).unwrap();
                     assert_eq!(sarif["runs"].as_array().unwrap().len(), 1);
                     assert_eq!(
@@ -124,7 +125,7 @@ fn pict_dogfooding_v020_1_interrupt_and_checkpoint_matrix() {
                 assert!(partial.counts_reconcile());
                 if format == "Sarif" {
                     let sarif_str =
-                        report::workspace_sarif_interrupted(&[done, partial], &[], true)
+                        report::workspace_sarif_interrupted(&[done, partial], &[], &[], true)
                             .to_string();
                     let sarif: Value = serde_json::from_str(&sarif_str).unwrap();
                     assert_eq!(sarif["runs"].as_array().unwrap().len(), 2);
@@ -182,9 +183,10 @@ fn pict_dogfooding_v020_1_interrupt_and_checkpoint_matrix() {
     assert!(rows >= 24, "expected at least 24 PICT rows, got {rows}");
 
     // Non-interrupted empty workspace SARIF must keep empty runs array.
-    let empty_ok: Value =
-        serde_json::from_str(&report::workspace_sarif_interrupted(&[], &[], false).to_string())
-            .unwrap();
+    let empty_ok: Value = serde_json::from_str(
+        &report::workspace_sarif_interrupted(&[], &[], &[], false).to_string(),
+    )
+    .unwrap();
     assert!(empty_ok["runs"].as_array().unwrap().is_empty());
 
     // Workspace interrupted between members (only completed members in `reports`):
@@ -197,7 +199,7 @@ fn pict_dogfooding_v020_1_interrupt_and_checkpoint_matrix() {
         ..Report::default()
     };
     let between_members: Value = serde_json::from_str(
-        &report::workspace_sarif_interrupted(&[done_only], &[], true).to_string(),
+        &report::workspace_sarif_interrupted(&[done_only], &[], &[], true).to_string(),
     )
     .unwrap();
     let runs = between_members["runs"].as_array().unwrap();

@@ -191,6 +191,11 @@ fn every_mutant_of_cargo_mutants_has_a_counterpart() {
             key("op", 48, "&&", "||"),
             "a let chain: `if let .. || ..` does not compile",
         ),
+        (
+            "semantics",
+            key("body", 0, "partial_cmp", "Some(Default::default())"),
+            "an `Ordering` has no default; its three values take the place of it",
+        ),
         // The fixture marks `untouched` with `cfg_attr(any(), mutants::skip)` so that it
         // needs no dependency; cargo-mutants reads the plain attribute and `cfg_attr(test, ..)`.
         (

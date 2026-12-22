@@ -1,5 +1,3 @@
-use std::collections::BTreeSet;
-
 use anyhow::Result;
 
 use crate::plan::CmpOp;
@@ -304,7 +302,7 @@ fn comments_documentation_and_spacing_are_not_program_text() {
 
 #[test]
 fn a_cfg_is_decided_only_as_far_as_the_features_decide_it() {
-    let on: BTreeSet<String> = ["basic".to_string()].into();
+    let on = KnownCfg::from_iter(["basic".to_string()]);
     for (predicate, expected) in [
         (r#"feature = "basic""#, Some(true)),
         (r#"feature = "extra""#, Some(false)),
@@ -336,6 +334,106 @@ fn a_cfg_is_decided_only_as_far_as_the_features_decide_it() {
     ] {
         let meta: syn::Meta = syn::parse_str(predicate).unwrap();
         assert_eq!(cfg_value(&meta, &on), expected, "{predicate}");
+    }
+}
+
+#[test]
+fn a_cfg_of_the_target_and_of_debug_assertions_is_decided_where_they_are_known() {
+    let printed = "debug_assertions\npanic=\"unwind\"\ntarget_arch=\"x86_64\"\ntarget_env=\"\"\ntarget_family=\"unix\"\ntarget_feature=\"sse2\"\ntarget_os=\"linux\"\ntarget_pointer_width=\"64\"\nunix\n";
+    let known = KnownCfg {
+        debug_assertions: Some(true),
+        target: Some(TargetCfg::parse(printed).unwrap()),
+        ..KnownCfg::default()
+    };
+    let optimised = KnownCfg {
+        debug_assertions: Some(false),
+        ..KnownCfg::default()
+    };
+    let nothing = KnownCfg::default();
+    for (predicate, on_linux, in_release, unknown) in [
+        ("debug_assertions", Some(true), Some(false), None),
+        ("not(debug_assertions)", Some(false), Some(true), None),
+        ("unix", Some(true), None, None),
+        ("windows", Some(false), None, None),
+        (r#"target_os = "linux""#, Some(true), None, None),
+        (r#"target_os = "macos""#, Some(false), None, None),
+        (r#"target_family = "windows""#, Some(false), None, None),
+        (r#"target_env = """#, Some(true), None, None),
+        (r#"target_pointer_width = "32""#, Some(false), None, None),
+        ("all(unix, windows)", Some(false), None, None),
+        (
+            "any(windows, not(debug_assertions))",
+            Some(false),
+            Some(true),
+            None,
+        ),
+        // Flags of the build decide about these, or nobody says.
+        (r#"target_feature = "sse2""#, None, None, None),
+        (r#"target_feature = "avx2""#, None, None, None),
+        (r#"panic = "abort""#, None, None, None),
+        ("test", None, None, None),
+        ("miri", None, None, None),
+        ("target_os", None, None, None),
+    ] {
+        let meta: syn::Meta = syn::parse_str(predicate).unwrap();
+        assert_eq!(cfg_value(&meta, &known), on_linux, "{predicate}");
+        assert_eq!(cfg_value(&meta, &optimised), in_release, "{predicate}");
+        assert_eq!(cfg_value(&meta, &nothing), unknown, "{predicate}");
+    }
+    // Only what describes a target is kept.
+    assert_eq!(
+        TargetCfg::parse(&format!("{printed}tokio_unstable\nfeature=\"x\"\n")),
+        TargetCfg::parse(&printed.replace("panic=\"unwind\"\n", ""))
+    );
+    for bad in [
+        "",
+        "unix\n",
+        "error: no such option\n",
+        "target_os=linux\ntarget_arch=\"x\"\n",
+    ] {
+        assert_eq!(TargetCfg::parse(bad), None, "{bad}");
+    }
+}
+
+#[test]
+fn a_cfg_given_by_another_attribute_leaves_code_out_too() {
+    let known = KnownCfg::from_iter(["basic".to_string()]);
+    for (attribute, off) in [
+        (r#"cfg(feature = "extra")"#, true),
+        (r#"cfg(feature = "basic")"#, false),
+        (
+            r#"cfg_attr(feature = "basic", cfg(feature = "extra"))"#,
+            true,
+        ),
+        (
+            r#"cfg_attr(feature = "basic", inline, cfg(feature = "extra"))"#,
+            true,
+        ),
+        (
+            r#"cfg_attr(feature = "basic", cfg(feature = "basic"))"#,
+            false,
+        ),
+        (
+            r#"cfg_attr(feature = "extra", cfg(feature = "extra"))"#,
+            false,
+        ),
+        (r#"cfg_attr(test, cfg(feature = "extra"))"#, false),
+        (
+            r#"cfg_attr(feature = "basic", cfg_attr(feature = "basic", cfg(feature = "extra")))"#,
+            true,
+        ),
+        (r#"cfg_attr(feature = "basic", inline)"#, false),
+        ("cfg_attr()", false),
+        (r#"doc(cfg(feature = "extra"))"#, false),
+        ("inline", false),
+    ] {
+        let source = format!("#[{attribute}]\nfn f() {{}}\n");
+        let file = parse_source(&source).unwrap();
+        assert_eq!(
+            !inactive_ranges(&source, &file, &known).is_empty(),
+            off,
+            "{attribute}"
+        );
     }
 }
 
@@ -385,7 +483,7 @@ fn code_under_a_feature_that_is_off_is_not_in_the_build() {
             }
         "#;
     let file = parse_source(source).unwrap();
-    let on: BTreeSet<String> = ["basic".to_string()].into();
+    let on = KnownCfg::from_iter(["basic".to_string()]);
     let ranges = inactive_ranges(source, &file, &on);
     let left_out = |text: &str| {
         let at = source.find(text).unwrap_or_else(|| panic!("{text}"));
@@ -451,7 +549,7 @@ fn code_under_a_feature_that_is_off_is_not_in_the_build() {
     }
     // With the feature only what asks for its absence is left out, and a file that is
     // off as a whole is all out.
-    let both: BTreeSet<String> = ["basic".to_string(), "extra".to_string()].into();
+    let both = KnownCfg::from_iter(["basic".to_string(), "extra".to_string()]);
     let with_extra = inactive_ranges(source, &file, &both);
     assert_eq!(with_extra.len(), 1, "{with_extra:?}");
     assert!(source[with_extra[0].0..with_extra[0].1].starts_with("#[cfg(not(feature"));
@@ -4726,7 +4824,12 @@ fn a_guard_of_unequal_operands_counts_for_primitive_operands_only() {
             .iter()
             .find(|site| matches!(site.kind, SiteKind::Cmp { .. }) && site.text == comparison)
             .unwrap_or_else(|| panic!("{row}: no site for `{comparison}` in\n{source}"));
-        let SiteKind::Cmp { guarded_ne, .. } = site.kind else {
+        let SiteKind::Cmp {
+            guarded_ne,
+            guarded_ne_if_primitive,
+            ..
+        } = site.kind
+        else {
             unreachable!()
         };
         // `!=` rules out that the order calls the operands equal only where both are of
@@ -4737,6 +4840,9 @@ fn a_guard_of_unequal_operands_counts_for_primitive_operands_only() {
         );
         let expected = primitive && matches!(*guard, "return_ne" | "tail_ne");
         assert_eq!(guarded_ne, expected, "{row}:\n{source}");
+        // Where the source does not say what the operands are, the trace has to.
+        let unknown = !primitive && matches!(*guard, "return_ne" | "tail_ne");
+        assert_eq!(guarded_ne_if_primitive, unknown, "{row}:\n{source}");
         guarded_rows += expected as usize;
         // The operator with the other treatment of "equal" is left out of the mutants
         // built from the source exactly there.
@@ -5235,4 +5341,30 @@ fn slice_field_bounds_remain_visible_to_weakened_test_checks() {
             .iter()
             .any(|site| matches!(site.kind, SiteKind::Range { index: Some(_), .. }))
     );
+}
+
+#[test]
+fn a_negated_operand_of_unknown_type_is_not_ruled_out_by_a_guard() {
+    for (operand, counts) in [
+        ("a.x", true),
+        ("-a.x", false),
+        ("-a", false),
+        ("(-a).x", false),
+        ("&-a.x", false),
+        ("-1", true),
+    ] {
+        let source = format!(
+            "fn check(a: &Row, b: &Row) -> bool {{ if {operand} != b.x {{ return {operand} > b.x; }} false }}\n"
+        );
+        let found = discover(&source, 0).unwrap();
+        let counted = found.sites.iter().find_map(|site| match site.kind {
+            SiteKind::Cmp {
+                op: CmpOp::Gt,
+                guarded_ne_if_primitive,
+                ..
+            } => Some(guarded_ne_if_primitive),
+            _ => None,
+        });
+        assert_eq!(counted, Some(counts), "{operand}");
+    }
 }

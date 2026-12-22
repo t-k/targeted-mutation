@@ -333,6 +333,10 @@ pub struct Analysis {
     pub error_values: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub test_selection: Option<TestSelection>,
+    /// The test targets with a harness of their own (`harness = false`): each was run whole
+    /// and without arguments.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub custom_harnesses: Vec<String>,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub git_index: bool,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -2805,15 +2809,17 @@ pub fn render_sarif(report: &Report) -> String {
 /// that takes several runs of one tool keeps them apart.
 #[doc(hidden)]
 pub fn workspace_sarif(reports: &[Report], failed: &[(String, String)]) -> impl std::fmt::Display {
-    workspace_sarif_interrupted(reports, failed, false)
+    workspace_sarif_interrupted(reports, failed, &[], false)
 }
 
 /// Workspace SARIF helper that also emits an unsuccessful interrupted run when
-/// the workspace run stopped before any member produced a report or error.
+/// the workspace run stopped before any member produced a report or error, and a run
+/// with a note for each member there was nothing to run for. These alone are no success.
 #[doc(hidden)]
 pub fn workspace_sarif_interrupted(
     reports: &[Report],
     failed: &[(String, String)],
+    left_out: &[(String, String)],
     interrupted: bool,
 ) -> impl std::fmt::Display {
     let category = |package: &str| serde_json::json!({ "id": format!("tmt/{package}/") });
@@ -2837,6 +2843,21 @@ pub fn workspace_sarif_interrupted(
                 "toolExecutionNotifications": [{
                     "level": "error",
                     "message": { "text": error },
+                }],
+            }],
+            "properties": { "package": package },
+            "results": [],
+        }));
+    }
+    for (package, reason) in left_out {
+        runs.push(serde_json::json!({
+            "tool": sarif_tool(),
+            "automationDetails": category(package),
+            "invocations": [{
+                "executionSuccessful": !(reports.is_empty() && failed.is_empty()),
+                "toolExecutionNotifications": [{
+                    "level": "note",
+                    "message": { "text": format!("skipped: {reason}") },
                 }],
             }],
             "properties": { "package": package },
@@ -4875,6 +4896,24 @@ pub fn render_workspace_markdown_summary(
     interrupted: bool,
 ) -> String {
     render_workspace_markdown_impl(reports, errors, show_unreached, interrupted, true)
+}
+
+/// The section of a workspace's Markdown report on the members there was nothing to run
+/// for, to follow what [`render_workspace_markdown`] gives.
+#[doc(hidden)]
+pub fn render_workspace_left_out_markdown(left_out: &[(String, String)], first: bool) -> String {
+    let mut out = String::new();
+    if left_out.is_empty() {
+        return out;
+    }
+    if !first {
+        out.push_str("\n---\n\n");
+    }
+    out.push_str("## Skipped Packages\n\n");
+    for (package, reason) in left_out {
+        out.push_str(&format!("- {}: {}\n", md_code(package), md_text(reason)));
+    }
+    sanitize_terminal(&out)
 }
 
 fn render_workspace_markdown_impl(

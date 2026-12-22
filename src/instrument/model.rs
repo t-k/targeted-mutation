@@ -53,6 +53,9 @@ pub enum SiteKind {
         /// and the operands are known to be of a primitive type: only there does `!=` say
         /// that the order does not call them equal either.
         guarded_ne: bool,
+        /// The same guard on operands whose type the source does not tell (a field, a name
+        /// bound by a pattern). It counts if the tests compared primitive numbers here.
+        guarded_ne_if_primitive: bool,
     },
     /// `lhs && rhs` or `lhs || rhs`.
     Logic {
@@ -342,6 +345,9 @@ pub enum SiteKind {
     Body {
         name: String,
         value: String,
+        /// The value as a probe has it, where that is not as it is shown: with paths that
+        /// do not need the prelude of `std`.
+        code: Option<String>,
         /// The body when it is one expression that only computes its value (no call,
         /// no macro, nothing assigned, no early exit): replacing the body by the value
         /// that expression always had is then the same program for the tests.

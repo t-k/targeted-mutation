@@ -181,6 +181,13 @@ impl Obs {
         self.reached() && !self.unvalued
     }
 
+    /// Whether every observation was of primitive integers (or `char`), or every one of
+    /// floats. The two operands have a type each in the source, so this is what they are:
+    /// in a generic function a probe sees no number, whatever the function is called with.
+    pub fn primitive(&self) -> bool {
+        self.reached() && !(self.unvalued && self.unfloat)
+    }
+
     pub fn merge(&mut self, other: &Obs) {
         self.lt |= other.lt;
         self.eq |= other.eq;
@@ -1476,6 +1483,21 @@ mod tests {
         Reach::Bits(0b0110),
         Reach::Below(5),
     ];
+
+    #[test]
+    fn operands_are_primitive_only_if_every_observation_had_a_value() {
+        assert!(!Obs::default().primitive(), "nothing was seen");
+        let whole = Obs::of_d(1);
+        let float = Obs::of_f(0.5);
+        let other = Obs::of_rel(Rel::Less);
+        assert!(whole.primitive() && float.primitive() && !other.primitive());
+        let mut mixed = whole;
+        mixed.merge(&other);
+        assert!(!mixed.primitive());
+        let mut both = whole;
+        both.merge(&Obs::of_d(-3));
+        assert!(both.primitive());
+    }
 
     #[test]
     fn the_next_value_an_expression_can_be() {

@@ -9,7 +9,7 @@ use std::process::Command;
 use anyhow::{Context, Result, bail};
 use serde::Deserialize;
 
-use crate::instrument::{self};
+use crate::instrument::{self, KnownCfg, TargetCfg};
 use crate::reverts;
 
 use super::*;
@@ -114,6 +114,97 @@ pub(super) fn find_package<'a>(packages: &'a [Package], spec: &str) -> Option<&'
     } else {
         packages.iter().find(|p| p.name == spec)
     }
+}
+
+/// What to say of a package spec that names no package: the names it may have been meant
+/// for, or else the packages there are.
+pub(super) fn no_such_package(packages: &[Package], spec: &str) -> String {
+    let bare = spec.split_once('@').map_or(spec, |(name, _)| name);
+    let hint = match nearest_packages(packages, bare).as_slice() {
+        [] => format!(
+            "the packages of the workspace: {}",
+            listed(packages.iter().map(|p| p.name.as_str()))
+        ),
+        [same] if same.name == bare => {
+            format!("did you mean `{}@{}`?", same.name, same.version)
+        }
+        near => {
+            let names: Vec<String> = near.iter().map(|p| format!("`{}`", p.name)).collect();
+            format!("did you mean {}?", names.join(" or "))
+        }
+    };
+    format!(
+        "no package `{}` in the workspace ({})",
+        crate::report::sanitize_inline(spec),
+        crate::report::sanitize_inline(&hint)
+    )
+}
+
+/// The packages whose names differ from `name` by `-`/`_` or case only; without one, those
+/// that are the fewest edits away, if that is few for the length of the name.
+fn nearest_packages<'a>(packages: &'a [Package], name: &str) -> Vec<&'a Package> {
+    let key = crate::config::package_name_key(name);
+    let allowed = (key.chars().count() / 3).min(3);
+    let distances: Vec<(usize, &Package)> = packages
+        .iter()
+        .map(|p| {
+            let other = crate::config::package_name_key(&p.name);
+            (crate::baseline::levenshtein(&key, &other), p)
+        })
+        .filter(|(distance, _)| *distance <= allowed)
+        .collect();
+    let least = distances.iter().map(|(distance, _)| *distance).min();
+    distances
+        .into_iter()
+        .filter(|(distance, _)| Some(*distance) == least)
+        .map(|(_, package)| package)
+        .collect()
+}
+
+/// Names for a message, cut where a big workspace would fill the screen.
+pub(super) fn listed<'a>(names: impl Iterator<Item = &'a str>) -> String {
+    const SHOWN: usize = 20;
+    let names: Vec<&str> = names.collect();
+    let mut text = names[..names.len().min(SHOWN)].join(", ");
+    if names.len() > SHOWN {
+        text.push_str(&format!(" and {} more", names.len() - SHOWN));
+    }
+    text
+}
+
+/// Why no test of `package` was built, and what would run some against it.
+pub(super) fn no_test_binaries(
+    package: &Package,
+    packages: &[Package],
+    doc: bool,
+    dependents: bool,
+) -> String {
+    let mut ways = vec![];
+    if !doc && package.targets.iter().any(|target| target.doctest) {
+        ways.push("pass `--doc` to run its documentation tests".to_string());
+    }
+    if !dependents {
+        let users: Vec<String> = dependents_of(&package.name, packages)
+            .into_iter()
+            .filter(|name| {
+                packages
+                    .iter()
+                    .any(|p| p.name == *name && p.targets.iter().any(|target| target.test))
+            })
+            .collect();
+        if !users.is_empty() {
+            ways.push(format!(
+                "pass `--dependents` to run the tests of the workspace packages that depend on it ({})",
+                listed(users.iter().map(String::as_str))
+            ));
+        }
+    }
+    let mut text = format!("`{}` has no test binaries", package.name);
+    if !ways.is_empty() {
+        text.push_str("; ");
+        text.push_str(&ways.join(", or "));
+    }
+    text
 }
 
 #[derive(Deserialize)]
@@ -434,6 +525,7 @@ pub(super) struct ArtifactTarget {
 #[derive(Deserialize)]
 pub(super) struct Profile {
     pub(super) test: bool,
+    pub(super) debug_assertions: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -504,8 +596,9 @@ pub(super) struct BuildOutput {
     pub(super) artifacts: Vec<(PathBuf, Vec<PathBuf>)>,
     pub(super) manifests: BTreeSet<PathBuf>,
     pub(super) compile_settings: BTreeSet<(PathBuf, Option<String>, Vec<String>)>,
-    /// The features each root file was built with, as cargo reports them.
-    pub(super) features: Vec<(PathBuf, Vec<String>)>,
+    /// The features each root file was built with, as cargo reports them, and whether its
+    /// profile has debug assertions.
+    pub(super) features: Vec<(PathBuf, Vec<String>, Option<bool>)>,
 }
 
 impl BuildOutput {
@@ -1308,7 +1401,8 @@ pub(super) fn parse_build_output(stdout: &str, packages: &[&str]) -> BuildOutput
                 if let Some(path) = target.src_path {
                     let root = normalize(&path);
                     if let Some(features) = msg.features {
-                        out.features.push((root.clone(), features));
+                        let assertions = msg.profile.as_ref().and_then(|p| p.debug_assertions);
+                        out.features.push((root.clone(), features, assertions));
                     }
                     out.artifacts.push((root, msg.filenames));
                 }
@@ -1533,10 +1627,10 @@ pub(super) fn artifact_inputs(artifact: &Path, root: &Path, copy: &Path) -> BTre
 #[derive(Default)]
 pub(super) struct BuiltSources {
     pub(super) files: BTreeMap<PathBuf, BTreeSet<PathBuf>>,
-    /// The features a root file was built with, build by build (a host and a target
-    /// build may differ). A root without an entry was built by a cargo that did not
-    /// say, or with flags that may turn features on behind cargo's back.
-    pub(super) features: BTreeMap<PathBuf, Vec<BTreeSet<String>>>,
+    /// The features and other settings a root file was built with, build by build (a host
+    /// and a target build may differ). A root without an entry was built by a cargo that
+    /// did not say, or with flags that may turn features on behind cargo's back.
+    pub(super) settings: BTreeMap<PathBuf, Vec<KnownCfg>>,
 }
 
 /// The ranges that every build leaves out: those of one build that lie within a range
@@ -1561,6 +1655,43 @@ pub(super) fn left_out_of_all(per_build: &[Vec<(usize, usize)>]) -> Vec<(usize, 
 /// `--cfg` flag and a feature (`rustflags = ["--cfg", 'feature="x"']`): read as text, so
 /// rather once too often than once too rarely.
 pub(super) fn configuration_names_a_feature(dir: &Path, cargo_home: Option<PathBuf>) -> bool {
+    configuration_says(dir, cargo_home, |text| {
+        text.contains("--cfg") && text.contains("feature")
+    })
+}
+
+/// Whether a cargo configuration file that holds for a build in `dir` may give the compiler
+/// flags that `names` finds.
+pub(super) fn configured_flags_name(
+    dir: &Path,
+    cargo_home: Option<PathBuf>,
+    names: impl Fn(&str) -> bool,
+) -> bool {
+    configuration_says(dir, cargo_home, |text| {
+        // A name may be written with escapes (`\u006f`): not looked into, but not trusted.
+        text.contains("rustflags") && (names(text) || text.contains("\\u") || text.contains("\\U"))
+    })
+}
+
+/// Whether flags for the compiler may add to what it says of the target
+/// (`--cfg target_os="x"`, with the lint against it allowed).
+pub(super) fn adds_target_cfg(flags: &str) -> bool {
+    flags.contains("--cfg") && TargetCfg::is_named_in(flags)
+}
+
+/// Whether flags for the compiler may decide about debug assertions: by name, or by the
+/// optimisation level they follow where cargo passes none.
+pub(super) fn names_debug_assertions(flags: &str) -> bool {
+    ["debug-assertions", "debug_assertions", "opt-level", "-O"]
+        .iter()
+        .any(|flag| flags.contains(flag))
+}
+
+fn configuration_says(
+    dir: &Path,
+    cargo_home: Option<PathBuf>,
+    says: impl Fn(&str) -> bool,
+) -> bool {
     let home = cargo_home
         .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".cargo")));
     dir.ancestors()
@@ -1568,7 +1699,46 @@ pub(super) fn configuration_names_a_feature(dir: &Path, cargo_home: Option<PathB
         .chain(home)
         .flat_map(|dir| [dir.join("config.toml"), dir.join("config")])
         .filter_map(|file| fs::read_to_string(file).ok())
-        .any(|text| text.contains("--cfg") && text.contains("feature"))
+        .any(|text| says(&text))
+}
+
+/// The description of the target of a build, from the compiler that `dir` selects. `None`
+/// where it is not the host's: only artifacts of a build without `--target` lie directly
+/// in the profile's directory.
+pub(super) fn target_of_build(
+    artifacts: &[(PathBuf, Vec<PathBuf>)],
+    build_target: &Path,
+    dir: &Path,
+    git_ceiling: &Path,
+) -> Option<TargetCfg> {
+    let for_host = |file: &PathBuf| {
+        file.strip_prefix(build_target).is_ok_and(|inside| {
+            inside
+                .components()
+                .next()
+                .is_some_and(|first| first.as_os_str() == "debug")
+        })
+    };
+    if !artifacts.iter().flat_map(|(_, files)| files).all(for_host) {
+        return None;
+    }
+    let mut command = Command::new(std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into()));
+    isolate_copy_command(&mut command, git_ceiling);
+    command.args(["--print", "cfg"]).current_dir(dir);
+    let printed = output_interruptible(&mut command).ok()?;
+    if !printed.status.success() {
+        return None;
+    }
+    TargetCfg::parse(&String::from_utf8_lossy(&printed.stdout))
+}
+
+/// What of the settings that cargo reports holds for the compiler too.
+pub(super) struct Reported {
+    /// Nothing but cargo's features turns one on. Where something may, nothing is taken to
+    /// be left out of a build.
+    pub(super) features: bool,
+    pub(super) debug_assertions: bool,
+    pub(super) target: Option<TargetCfg>,
 }
 
 /// Whether the compiler may be told of features that cargo does not report
@@ -1584,29 +1754,19 @@ pub(super) fn features_from_flags(
 }
 
 impl BuiltSources {
-    /// `features_known` is false where something other than cargo's features may turn
-    /// one on: nothing is then taken to be left out.
-    pub(super) fn from_artifacts(
+    /// The files each root was built from, by its dependency lists.
+    pub(super) fn files_of(
         artifacts: &[(PathBuf, Vec<PathBuf>)],
-        features: &[(PathBuf, Vec<String>)],
-        features_known: bool,
         copy: &Path,
-    ) -> Self {
-        let mut built = Self::default();
+    ) -> BTreeMap<PathBuf, BTreeSet<PathBuf>> {
+        let mut built: BTreeMap<PathBuf, BTreeSet<PathBuf>> = BTreeMap::new();
         let copy_key = comparable_path(copy);
-        for (root, features) in features.iter().filter(|_| features_known) {
-            let set: BTreeSet<String> = features.iter().cloned().collect();
-            let sets = built.features.entry(comparable_path(root)).or_default();
-            if !sets.contains(&set) {
-                sets.push(set);
-            }
-        }
         for (root, artifacts) in artifacts {
             let root_key = comparable_path(root);
             if !root_key.starts_with(&copy_key) {
                 continue;
             }
-            let files = built.files.entry(root_key.clone()).or_default();
+            let files = built.entry(root_key.clone()).or_default();
             files.insert(root_key);
             if let Some(inputs) = artifacts
                 .iter()
@@ -1619,6 +1779,28 @@ impl BuiltSources {
         built
     }
 
+    pub(super) fn from_artifacts(
+        artifacts: &[(PathBuf, Vec<PathBuf>)],
+        features: &[(PathBuf, Vec<String>, Option<bool>)],
+        reported: &Reported,
+        copy: &Path,
+    ) -> Self {
+        let mut built = Self::default();
+        for (root, features, assertions) in features.iter().filter(|_| reported.features) {
+            let set = KnownCfg {
+                features: features.iter().cloned().collect(),
+                debug_assertions: assertions.filter(|_| reported.debug_assertions),
+                target: reported.target.clone(),
+            };
+            let sets = built.settings.entry(comparable_path(root)).or_default();
+            if !sets.contains(&set) {
+                sets.push(set);
+            }
+        }
+        built.files = Self::files_of(artifacts, copy);
+        built
+    }
+
     pub(super) fn contains(&self, source: &SourceFile) -> bool {
         let source_key = comparable_path(&source.path);
         source.owners.iter().any(|root| {
@@ -1628,19 +1810,19 @@ impl BuiltSources {
         })
     }
 
-    /// The parts of a built file that no build of it compiled: code under a `cfg` that
-    /// the features of every build that owns the file turn off. Nothing when one of
+    /// The parts of a built file that no build of it compiled: code under a `cfg` that is
+    /// off in every build that owns the file. Nothing when one of
     /// those builds did not say its features.
     pub(super) fn left_out(&self, source: &SourceFile) -> Vec<(usize, usize)> {
         self.left_out_of(source, &source.original)
             .unwrap_or_default()
     }
 
-    /// The feature sets of the builds that compiled the file. `None` when one of them
+    /// The settings of the builds that compiled the file. `None` when one of them
     /// did not say its features.
-    pub(super) fn builds_of(&self, source: &SourceFile) -> Option<Vec<&BTreeSet<String>>> {
+    pub(super) fn builds_of(&self, source: &SourceFile) -> Option<Vec<&KnownCfg>> {
         let source_key = comparable_path(&source.path);
-        let mut builds: Vec<&BTreeSet<String>> = vec![];
+        let mut builds: Vec<&KnownCfg> = vec![];
         for root in &source.owners {
             let root_key = comparable_path(root);
             if !self
@@ -1650,7 +1832,7 @@ impl BuiltSources {
             {
                 continue;
             }
-            builds.extend(self.features.get(&root_key)?);
+            builds.extend(self.settings.get(&root_key)?);
         }
         Some(builds)
     }
@@ -1682,7 +1864,7 @@ impl BuiltSources {
         ) else {
             return false;
         };
-        let apart = |text: &str, parsed: &syn::File, features: &BTreeSet<String>| {
+        let apart = |text: &str, parsed: &syn::File, features: &KnownCfg| {
             let mut ranges = instrument::inactive_ranges(text, parsed, features);
             ranges.extend(instrument::settled_cfg_attributes(text, parsed, features));
             ranges

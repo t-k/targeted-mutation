@@ -1,0 +1,15 @@
+# What a run of several workspace members makes of those it has nothing to run for
+# (src/main.rs, `LeftOut`; formal/tla/WorkspaceRun.tla). They are errors where packages
+# are named, and left out of a run of the whole workspace unless nothing else is in it.
+#   Others:    the other members: none, all tested, one with a gap, one whose tests fail
+#   LeftOut:   none, no_target (no lib or bin), no_tests (`[lib] test = false`), both
+#   Selection: workspace (`--workspace`), named (`-p` for each member)
+# Replayed by `tests/dogfooding_batch_b.rs`.
+Format:    json, jsonl, sarif, markdown, text
+Others:    none, tested, gap, failing
+LeftOut:   none, no_target, no_tests, both
+Selection: workspace, named
+
+IF [Others] = "none" THEN [LeftOut] <> "none";
+# One package named on its own is not a run of several.
+IF [Others] = "none" AND [Selection] = "named" THEN [LeftOut] = "both";

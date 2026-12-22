@@ -22,6 +22,12 @@ use super::*;
 pub(super) enum Runner {
     /// A libtest executable.
     Exe(PathBuf),
+    /// A test target with a harness of its own (`harness = false`): run whole and without
+    /// arguments, and judged by its exit status alone (see [`harness`]).
+    Custom {
+        exe: PathBuf,
+        wrapper: Option<PathBuf>,
+    },
     Isolated {
         exe: PathBuf,
         test: String,
@@ -51,8 +57,15 @@ pub(super) enum Runner {
 impl Runner {
     pub(super) fn executable(&self) -> Option<&Path> {
         match self {
-            Self::Exe(exe) | Self::Isolated { exe, .. } => Some(exe),
+            Self::Exe(exe) | Self::Isolated { exe, .. } | Self::Custom { exe, .. } => Some(exe),
             Self::Doc { .. } | Self::Nextest { .. } => None,
+        }
+    }
+
+    fn wrapper(&self) -> Option<&Path> {
+        match self {
+            Self::Isolated { wrapper, .. } | Self::Custom { wrapper, .. } => wrapper.as_deref(),
+            Self::Exe(_) | Self::Doc { .. } | Self::Nextest { .. } => None,
         }
     }
 }
@@ -210,6 +223,10 @@ impl TestBinary {
     pub(super) fn with_executable(&self, new_exe: PathBuf) -> Self {
         let runner = match &self.runner {
             Runner::Exe(_) => Runner::Exe(new_exe),
+            Runner::Custom { wrapper, .. } => Runner::Custom {
+                exe: new_exe,
+                wrapper: wrapper.clone(),
+            },
             Runner::Isolated {
                 test,
                 ignored,
@@ -254,6 +271,31 @@ impl TestBinary {
 
     pub(super) fn mutant_limit(&self, baseline: Duration) -> Duration {
         self.timeout.unwrap_or_else(|| mutant_timeout(baseline))
+    }
+
+    /// The time limit of a run of a mutant while `sharing` of them run at the same time.
+    ///
+    /// Beside others a timeout is no verdict: the mutant is run again by itself, with the
+    /// whole limit, if timeouts are rechecked. The first run of quick tests can therefore
+    /// be given up early. Not with a limit of the user's, nor with a runner whose own work
+    /// (cargo's, a wrapper's) is part of the time.
+    pub(super) fn limit_under_mutant(
+        &self,
+        filter: Option<&[String]>,
+        sharing: usize,
+        rechecks: bool,
+    ) -> Duration {
+        let bare = match self.runner {
+            Runner::Exe(_) | Runner::Isolated { .. } | Runner::Custom { .. } => {
+                self.runner.wrapper().is_none()
+            }
+            Runner::Doc { .. } | Runner::Nextest { .. } => false,
+        };
+        let confirmed_later = sharing > 1 && rechecks;
+        if confirmed_later && bare && self.timeout.is_none() && self.baseline < QUICK_BASELINE {
+            return provisional_timeout(self.baseline);
+        }
+        self.filtered_limit(filter, false, sharing)
     }
 
     pub(super) fn warn_timeout_conflict(&self, filter: Option<&[String]>) {
@@ -645,6 +687,28 @@ pub(super) fn list_tests(
     Ok(parse_test_list(&String::from_utf8_lossy(&listing.stdout)))
 }
 
+/// Whether a program with a harness of its own lists its tests as libtest does, so that
+/// they can be run one by one.
+pub(super) fn lists_like_libtest(
+    exe: &Path,
+    cwd: &Path,
+    work: &Path,
+    lock: Option<&WorkLock>,
+) -> Result<bool> {
+    let mut command = Command::new(exe);
+    isolate_copy_command(&mut command, work);
+    if let Some(lock) = lock {
+        lock.retain_for(&mut command);
+    }
+    command
+        .args(["--list", "--format", "terse"])
+        .current_dir(cwd);
+    let listing = output_interruptible(&mut command)
+        .with_context(|| format!("listing tests of {}", exe.display()))?;
+    Ok(listing.status.success()
+        && harness::is_libtest_listing(&String::from_utf8_lossy(&listing.stdout)))
+}
+
 /// Lists the runnable tests selected by `cargo nextest list` (excluding ignored tests).
 #[allow(clippy::too_many_arguments)]
 pub(super) fn list_nextest_tests(
@@ -709,6 +773,16 @@ pub(super) const SLOW_TRACE: Duration = Duration::from_secs(2);
 
 pub(super) fn mutant_timeout(baseline: Duration) -> Duration {
     Duration::from_secs(5) + baseline * 5
+}
+
+/// Tests quicker than this are stopped early under a mutant that is run again if it times
+/// out.
+pub(super) const QUICK_BASELINE: Duration = Duration::from_millis(200);
+
+/// The limit of a first run that decides nothing if it times out, for tests quicker than
+/// [`QUICK_BASELINE`]. A busy machine can exceed it.
+pub(super) fn provisional_timeout(baseline: Duration) -> Duration {
+    Duration::from_secs(1) + baseline * 5
 }
 
 pub(super) const TEST_POLL_INITIAL: Duration = Duration::from_micros(250);
@@ -803,7 +877,21 @@ pub(super) fn run_binary(
     static RUNS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     let unable_mark = reserve_file(&bin.marks, "unable", &RUNS)?;
 
+    let through = |wrapper: Option<&Path>, exe: &Path| match wrapper {
+        Some(wrapper) => {
+            let mut cmd = Command::new(wrapper);
+            cmd.arg(exe);
+            cmd
+        }
+        None => Command::new(exe),
+    };
     let mut cmd = match &bin.runner {
+        Runner::Custom { exe, wrapper } => {
+            let mut cmd = through(wrapper.as_deref(), exe);
+            cmd.current_dir(&bin.cwd)
+                .env("CARGO_MANIFEST_DIR", &bin.cwd);
+            cmd
+        }
         Runner::Exe(exe) => {
             let mut cmd = Command::new(exe);
             // With one test thread libtest runs tests on the main thread, and the runtime
@@ -822,13 +910,7 @@ pub(super) fn run_binary(
             ignored,
             wrapper,
         } => {
-            let mut cmd = if let Some(wrapper) = wrapper {
-                let mut cmd = Command::new(wrapper);
-                cmd.arg(exe);
-                cmd
-            } else {
-                Command::new(exe)
-            };
+            let mut cmd = through(wrapper.as_deref(), exe);
             cmd.args(["--exact", "--test-threads=1", test]);
             if *ignored {
                 cmd.arg("--ignored");
@@ -913,7 +995,12 @@ pub(super) fn run_binary(
             }
             cmd.stdout(file.try_clone()?).stderr(file.try_clone()?);
         }
-        RunOutput::FirstFailure if !nextest && !matches!(bin.runner, Runner::Isolated { .. }) => {
+        // Not the output of a harness of its own: a line of it that looks like a failure
+        // of libtest need not be one.
+        RunOutput::FirstFailure
+            if !nextest
+                && !matches!(bin.runner, Runner::Isolated { .. } | Runner::Custom { .. }) =>
+        {
             // A regular file has a readable end even if a descendant keeps stdout.
             // Reuse the per-run marker, whose contents are never interpreted by probes.
             let writer = fs::OpenOptions::new().append(true).open(&unable_mark)?;
@@ -977,8 +1064,8 @@ pub(super) fn run_binary(
             reaped_for_interrupt = true;
             return Err(crate::interrupt::Interrupted.into());
         }
-        let cleanup_group =
-            matches!(bin.runner, Runner::Isolated { .. }) || output_to_watch.is_some();
+        let cleanup_group = matches!(bin.runner, Runner::Isolated { .. } | Runner::Custom { .. })
+            || output_to_watch.is_some();
         if let Some(status) = try_reap_child(&mut child, group, cleanup_group)? {
             if nextest {
                 let text = if let Some(path) = nextest_log_path.as_deref() {
@@ -1033,16 +1120,7 @@ pub(super) fn run_binary(
         }
         // tmt:ignore at exactly the limit either is right, and no test can stop the clock there
         if elapsed >= timeout {
-            if cfg!(unix)
-                && !bin.wrapper_grace.is_zero()
-                && matches!(
-                    &bin.runner,
-                    Runner::Isolated {
-                        wrapper: Some(_),
-                        ..
-                    }
-                )
-            {
+            if cfg!(unix) && !bin.wrapper_grace.is_zero() && bin.runner.wrapper().is_some() {
                 signal_test_group(group, 15);
                 let began = Instant::now();
                 let mut exited_in_grace = false;

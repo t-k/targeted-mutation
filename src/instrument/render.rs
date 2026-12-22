@@ -925,8 +925,12 @@ pub fn render(source: &str, sites: &[Site], enabled: &dyn Fn(u32) -> bool) -> Re
             SiteKind::Field {
                 from_base: None, ..
             } => continue,
-            SiteKind::Body { value, .. } => (
-                format!(" if !{rt}::live({}u32) {{ return {value}; }}", site.id),
+            SiteKind::Body { value, code, .. } => (
+                format!(
+                    " if !{rt}::live({}u32) {{ return {}; }}",
+                    site.id,
+                    code.as_ref().unwrap_or(value)
+                ),
                 String::new(),
             ),
         };

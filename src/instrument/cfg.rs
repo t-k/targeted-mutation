@@ -63,24 +63,107 @@ pub(crate) fn cfg_possible_without_test(meta: &syn::Meta, desired: bool) -> bool
     true
 }
 
-/// What a `cfg` predicate is, as far as the features that are on decide it: `None` when
-/// it depends on something else (the target, `test`, a `--cfg` of the build).
-pub(super) fn cfg_value(meta: &syn::Meta, features: &BTreeSet<String>) -> Option<bool> {
+/// What is known of the `cfg` settings of one build of a file.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct KnownCfg {
+    /// The features that are on; every other one is off.
+    pub(crate) features: BTreeSet<String>,
+    pub(crate) debug_assertions: Option<bool>,
+    /// The names and values that describe the target, if they are known.
+    pub(crate) target: Option<TargetCfg>,
+}
+
+impl FromIterator<String> for KnownCfg {
+    /// Of the features that are on, with nothing else known.
+    fn from_iter<T: IntoIterator<Item = String>>(features: T) -> Self {
+        Self {
+            features: features.into_iter().collect(),
+            ..Self::default()
+        }
+    }
+}
+
+/// What the compiler says of a target (`rustc --print cfg`), without what flags change
+/// (`target_feature`) and what is not of the target.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct TargetCfg(BTreeSet<(String, Option<String>)>);
+
+impl TargetCfg {
+    const NAMES: [&str; 2] = ["unix", "windows"];
+    const KEYS: [&str; 7] = [
+        "target_arch",
+        "target_endian",
+        "target_env",
+        "target_family",
+        "target_os",
+        "target_pointer_width",
+        "target_vendor",
+    ];
+
+    /// `None` for a text that is not a description of a target.
+    pub(crate) fn parse(printed: &str) -> Option<Self> {
+        let known: BTreeSet<(String, Option<String>)> = printed
+            .lines()
+            .filter_map(|line| match line.split_once('=') {
+                Some((key, value)) if Self::KEYS.contains(&key) => {
+                    let value = value.strip_prefix('"')?.strip_suffix('"')?;
+                    Some((key.to_string(), Some(value.to_string())))
+                }
+                None if Self::NAMES.contains(&line) => Some((line.to_string(), None)),
+                _ => None,
+            })
+            .collect();
+        ["target_arch", "target_os"]
+            .iter()
+            .all(|needed| known.iter().any(|(key, _)| key == needed))
+            .then_some(Self(known))
+    }
+
+    /// Whether a text has the name of a setting that describes a target.
+    pub(crate) fn is_named_in(text: &str) -> bool {
+        Self::NAMES
+            .iter()
+            .chain(&Self::KEYS)
+            .any(|name| text.contains(name))
+    }
+
+    fn has(&self, key: &str, value: Option<&str>) -> bool {
+        self.0
+            .iter()
+            .any(|(k, v)| k == key && v.as_deref() == value)
+    }
+}
+
+/// What a `cfg` predicate is, as far as what is known of the build decides it: `None` when
+/// it depends on something else (`test`, a `--cfg` of the build).
+pub(super) fn cfg_value(meta: &syn::Meta, known: &KnownCfg) -> Option<bool> {
     match meta {
-        syn::Meta::NameValue(pair) if pair.path.is_ident("feature") => match &pair.value {
-            syn::Expr::Lit(syn::ExprLit {
-                lit: syn::Lit::Str(name),
+        syn::Meta::Path(path) if path.is_ident("debug_assertions") => known.debug_assertions,
+        syn::Meta::Path(path) => {
+            let name = TargetCfg::NAMES.iter().find(|name| path.is_ident(name))?;
+            Some(known.target.as_ref()?.has(name, None))
+        }
+        syn::Meta::NameValue(pair) => {
+            let syn::Expr::Lit(syn::ExprLit {
+                lit: syn::Lit::Str(value),
                 ..
-            }) => Some(features.contains(&name.value())),
-            _ => None,
-        },
+            }) = &pair.value
+            else {
+                return None;
+            };
+            if pair.path.is_ident("feature") {
+                return Some(known.features.contains(&value.value()));
+            }
+            let key = TargetCfg::KEYS.iter().find(|key| pair.path.is_ident(key))?;
+            Some(known.target.as_ref()?.has(key, Some(&value.value())))
+        }
         syn::Meta::List(list) => {
             let parts = list
                 .parse_args_with(
                     syn::punctuated::Punctuated::<syn::Meta, syn::Token![,]>::parse_terminated,
                 )
                 .ok()?;
-            let mut values = parts.iter().map(|part| cfg_value(part, features));
+            let mut values = parts.iter().map(|part| cfg_value(part, known));
             if list.path.is_ident("not") && parts.len() == 1 {
                 values.next()?.map(|value| !value)
             } else if list.path.is_ident("all") {
@@ -104,29 +187,47 @@ pub(super) fn cfg_value(meta: &syn::Meta, features: &BTreeSet<String>) -> Option
                 None
             }
         }
-        _ => None,
     }
 }
 
-fn cfg_is_off(attrs: &[syn::Attribute], features: &BTreeSet<String>) -> bool {
-    attrs.iter().any(|attr| {
-        attr.path().is_ident("cfg")
-            && attr
-                .parse_args::<syn::Meta>()
-                .is_ok_and(|meta| cfg_value(&meta, features) == Some(false))
-    })
+fn cfg_is_off(attrs: &[syn::Attribute], known: &KnownCfg) -> bool {
+    attrs.iter().any(|attr| turns_off(&attr.meta, known))
 }
 
-/// Byte ranges of the `cfg` attributes that are on whatever else holds, given the
-/// features that are on: with or without one of them the build is the same.
+/// Whether an attribute leaves out what it is on: a `cfg` that is off, by itself or given
+/// by a `cfg_attr` that is on.
+fn turns_off(attribute: &syn::Meta, known: &KnownCfg) -> bool {
+    let syn::Meta::List(list) = attribute else {
+        return false;
+    };
+    if list.path.is_ident("cfg") {
+        return list
+            .parse_args::<syn::Meta>()
+            .is_ok_and(|meta| cfg_value(&meta, known) == Some(false));
+    }
+    if !list.path.is_ident("cfg_attr") {
+        return false;
+    }
+    let parts = list
+        .parse_args_with(syn::punctuated::Punctuated::<syn::Meta, syn::Token![,]>::parse_terminated)
+        .unwrap_or_default();
+    let mut parts = parts.iter();
+    parts
+        .next()
+        .is_some_and(|condition| cfg_value(condition, known) == Some(true))
+        && parts.any(|given| turns_off(given, known))
+}
+
+/// Byte ranges of the `cfg` attributes that are on whatever else holds, given what
+/// is known of the build: with or without one of them the build is the same.
 pub(crate) fn settled_cfg_attributes(
     source: &str,
     file: &syn::File,
-    features: &BTreeSet<String>,
+    known: &KnownCfg,
 ) -> Vec<(usize, usize)> {
     struct Settled<'a> {
         source: &'a str,
-        features: &'a BTreeSet<String>,
+        known: &'a KnownCfg,
         found: Vec<(usize, usize)>,
     }
     impl<'ast> Visit<'ast> for Settled<'_> {
@@ -135,7 +236,7 @@ pub(crate) fn settled_cfg_attributes(
             if attr.path().is_ident("cfg")
                 && attr
                     .parse_args::<syn::Meta>()
-                    .is_ok_and(|meta| cfg_value(&meta, self.features) == Some(true))
+                    .is_ok_and(|meta| cfg_value(&meta, self.known) == Some(true))
                 && self.source.get(range.clone()).is_some()
             {
                 self.found.push((range.start, range.end));
@@ -144,23 +245,23 @@ pub(crate) fn settled_cfg_attributes(
     }
     let mut settled = Settled {
         source,
-        features,
+        known,
         found: vec![],
     };
     settled.visit_file(file);
     settled.found
 }
 
-/// Byte ranges of the code that the features that are on leave out of the build: what is
-/// under a `cfg` that is off whatever the target is. Its mutants would change nothing.
+/// Byte ranges of the code that a build leaves out: what is under a `cfg` that is off by
+/// what is known of the build, whatever else holds. Its mutants would change nothing.
 pub(crate) fn inactive_ranges(
     source: &str,
     file: &syn::File,
-    features: &BTreeSet<String>,
+    known: &KnownCfg,
 ) -> Vec<(usize, usize)> {
     struct Inactive<'a> {
         source: &'a str,
-        features: &'a BTreeSet<String>,
+        known: &'a KnownCfg,
         found: Vec<(usize, usize)>,
         /// The file defines a `vec!` of its own, which may do anything.
         own_vec: bool,
@@ -168,7 +269,7 @@ pub(crate) fn inactive_ranges(
     impl Inactive<'_> {
         /// Whether the node is left out; then its range is noted and it is not entered.
         fn off(&mut self, attrs: &[syn::Attribute], span: Span) -> bool {
-            if !cfg_is_off(attrs, self.features) {
+            if !cfg_is_off(attrs, self.known) {
                 return false;
             }
             let range = span.byte_range();
@@ -288,12 +389,12 @@ pub(crate) fn inactive_ranges(
         visit_expr_try_block, visit::visit_expr_try_block, syn::ExprTryBlock;
         visit_expr_raw_addr, visit::visit_expr_raw_addr, syn::ExprRawAddr;
     }
-    if cfg_is_off(&file.attrs, features) {
+    if cfg_is_off(&file.attrs, known) {
         return vec![(0, source.len())];
     }
     let mut inactive = Inactive {
         source,
-        features,
+        known,
         found: vec![],
         // Anywhere in it: in a module, in a function.
         own_vec: source.split("macro_rules").skip(1).any(|after| {

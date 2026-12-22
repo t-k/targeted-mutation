@@ -1341,6 +1341,7 @@ fn main() -> ExitCode {
             {
                 let shown = show_workspace(
                     vec![],
+                    false,
                     output_format,
                     show_unreached,
                     true,
@@ -1384,6 +1385,7 @@ fn main() -> ExitCode {
                 .any(|(_, res)| res.as_ref().is_ok_and(|r| r.interrupted));
         let shown = show_workspace(
             members,
+            cli.package.is_empty(),
             output_format,
             show_unreached,
             interrupted,
@@ -2130,11 +2132,22 @@ fn stream_reports(
     let mut member_failed = false;
     let mut collected = Vec::new();
     let mut collected_errors = Vec::new();
+    let mut left_out: Vec<LeftOut> = Vec::new();
+    let mut completed = 0_usize;
+    let may_leave_out = workspace && packages.is_empty();
     let mut any_interrupted = false;
     let mut emit = |name: String, result: anyhow::Result<report::Report>| -> anyhow::Result<()> {
         let mut interrupted = false;
         let (record, rank) = match result {
+            Err(err) if may_leave_out && LeftOut::of(&name, &err).is_some() => {
+                let member = LeftOut::of(&name, &err).expect("just seen");
+                member.note();
+                let record = member.record();
+                left_out.push(member);
+                (record, (0, 0))
+            }
             Ok(mut result) => {
+                completed += 1;
                 interrupted = result.interrupted;
                 any_interrupted |= interrupted;
                 let ignore_le = member_ignore_likely_eq
@@ -2163,6 +2176,7 @@ fn stream_reports(
                 {
                     return Err(targeted_mutation::interrupt::Interrupted.into());
                 }
+                completed += 1;
                 member_failed = true;
                 // The record on stdout is for the program that reads it; with stdout
                 // redirected, a person looking at the job log has only stderr.
@@ -2216,13 +2230,15 @@ fn stream_reports(
             .as_ref()
             .err()
             .is_some_and(targeted_mutation::interrupt::is_interrupted_err);
+    let nothing_analysed =
+        !interrupted && result.is_ok() && LeftOut::is_everything(&left_out, completed);
     // Whether `--json-out` was written (or not asked for).
     let write_json = |is_interrupted: bool| -> bool {
         let Some(json_path) = json_out else {
             return true;
         };
         let value = if workspace {
-            workspace_json(&collected, &collected_errors, is_interrupted)
+            workspace_json(&collected, &collected_errors, &left_out, is_interrupted)
         } else if let Some(single) = collected.first() {
             report_json(single)
         } else if let Some(err_entry) = collected_errors.first() {
@@ -2235,7 +2251,7 @@ fn stream_reports(
             }
             val
         } else {
-            workspace_json(&collected, &collected_errors, is_interrupted)
+            workspace_json(&collected, &collected_errors, &left_out, is_interrupted)
         };
         if let Err(err) = write_json_out(json_path, &value) {
             eprintln!(
@@ -2248,7 +2264,11 @@ fn stream_reports(
     };
     let json_written = if interrupted {
         write_json(true)
-    } else if result.is_err() && collected.is_empty() && collected_errors.is_empty() {
+    } else if result.is_err()
+        && collected.is_empty()
+        && collected_errors.is_empty()
+        && left_out.is_empty()
+    {
         true
     } else {
         write_json(false)
@@ -2266,7 +2286,7 @@ fn stream_reports(
     finish_run(
         Ending {
             interrupted,
-            failed: member_failed || result.is_err(),
+            failed: member_failed || nothing_analysed || result.is_err(),
             write_failed: !json_written,
             code: status.1,
             checkpoint: checkpoint_used.get(),
@@ -2276,9 +2296,66 @@ fn stream_reports(
     )
 }
 
+/// A member that a run of the whole workspace leaves out: there is nothing in it to
+/// change, or no test to run.
+struct LeftOut {
+    package: String,
+    why: driver::NothingToRun,
+}
+
+impl LeftOut {
+    fn of(package: &str, err: &anyhow::Error) -> Option<Self> {
+        Some(Self {
+            package: package.to_string(),
+            why: err.downcast_ref::<driver::NothingToRun>()?.clone(),
+        })
+    }
+
+    fn note(&self) {
+        eprintln!(
+            "tmt: {}: skipped: {}",
+            report::sanitize_inline(&self.package),
+            report::sanitize_terminal(&self.why.message)
+        );
+    }
+
+    fn json(&self) -> serde_json::Value {
+        serde_json::json!({
+            "package": self.package,
+            "reason": self.why.reason,
+            "message": self.why.message,
+        })
+    }
+
+    /// The line of a JSONL stream.
+    fn record(&self) -> serde_json::Value {
+        serde_json::json!({
+            "schema_version": report::SCHEMA_VERSION,
+            "package": self.package,
+            "skipped_member": {
+                "reason": self.why.reason,
+                "message": self.why.message,
+            },
+        })
+    }
+
+    /// Whether nothing but left-out members came of a run, which is then no success: says
+    /// so if it is.
+    fn is_everything(left_out: &[Self], completed: usize) -> bool {
+        let everything = completed == 0 && !left_out.is_empty();
+        if everything {
+            eprintln!(
+                "tmt: error: every member of the workspace was skipped; nothing was analysed"
+            );
+        }
+        everything
+    }
+}
+
 fn workspace_json(
     reports: &[report::Report],
     errors: &[serde_json::Value],
+    left_out: &[LeftOut],
     interrupted: bool,
 ) -> serde_json::Value {
     let mut combined = serde_json::json!({
@@ -2289,12 +2366,16 @@ fn workspace_json(
     }
     combined["packages"] = serde_json::Value::Array(reports.iter().map(report_json).collect());
     combined["errors"] = serde_json::Value::Array(errors.to_vec());
+    if !left_out.is_empty() {
+        combined["skipped_members"] = left_out.iter().map(LeftOut::json).collect();
+    }
     combined
 }
 
 #[allow(clippy::too_many_arguments)]
 fn show_workspace(
     members: Vec<(String, anyhow::Result<report::Report>)>,
+    may_leave_out: bool,
     format: OutputFormat,
     show_unreached: bool,
     interrupted: bool,
@@ -2306,8 +2387,14 @@ fn show_workspace(
 
     let mut reports = vec![];
     let mut errors = vec![];
+    let mut left_out: Vec<LeftOut> = vec![];
     for (package, result) in members {
         match result {
+            Err(err) if may_leave_out && LeftOut::of(&package, &err).is_some() => {
+                let member = LeftOut::of(&package, &err).expect("just seen");
+                member.note();
+                left_out.push(member);
+            }
             Ok(mut result) => {
                 let ignore_le = member_ignore_likely_eq
                     .get(&result.package)
@@ -2342,10 +2429,16 @@ fn show_workspace(
             }
         }
     }
-    let has_errors = !errors.is_empty();
+    let nothing_analysed =
+        !interrupted && LeftOut::is_everything(&left_out, reports.len() + errors.len());
+    let has_errors = !errors.is_empty() || nothing_analysed;
+    let reasons: Vec<(String, String)> = left_out
+        .iter()
+        .map(|member| (member.package.clone(), member.why.message.clone()))
+        .collect();
     let write_res: std::io::Result<()> = match format {
         OutputFormat::Json => {
-            let combined = workspace_json(&reports, &errors, interrupted);
+            let combined = workspace_json(&reports, &errors, &left_out, interrupted);
             let mut stdout = std::io::BufWriter::new(std::io::stdout().lock());
             writeln!(stdout, "{combined:#}").and_then(|()| stdout.flush())
         }
@@ -2361,7 +2454,7 @@ fn show_workspace(
             writeln!(
                 stdout,
                 "{:#}",
-                report::workspace_sarif_interrupted(&reports, &failed, interrupted)
+                report::workspace_sarif_interrupted(&reports, &failed, &reasons, interrupted)
             )
             .and_then(|()| stdout.flush())
         }
@@ -2394,13 +2487,17 @@ fn show_workspace(
                 report::render_workspace_markdown(&reports, &failed, show_unreached, interrupted)
             };
             let mut stdout = std::io::BufWriter::new(std::io::stdout().lock());
-            write!(stdout, "{rendered}").and_then(|()| stdout.flush())
+            let skips = report::render_workspace_left_out_markdown(&reasons, rendered.is_empty());
+            write!(stdout, "{rendered}{skips}").and_then(|()| stdout.flush())
         }
         OutputFormat::Jsonl => unreachable!("jsonl output is streamed by stream_reports"),
     };
     // After the report on stdout, and whatever became of it: see the single-package run.
     let json_written = json_out.map_or(Ok(()), |path| {
-        write_json_out(path, &workspace_json(&reports, &errors, interrupted))
+        write_json_out(
+            path,
+            &workspace_json(&reports, &errors, &left_out, interrupted),
+        )
     });
     if let Err(err) = &write_res {
         eprintln!(
@@ -2433,7 +2530,7 @@ fn show_workspace(
 /// What [`show_workspace`] did, for [`finish_run`].
 struct WorkspaceShown {
     reports: Vec<report::Report>,
-    /// A member failed.
+    /// A member failed, or there was nothing to analyse in any.
     failed: bool,
     write_failed: bool,
     code: u8,
@@ -3124,7 +3221,7 @@ mod tests {
                 }
                 "json" => {
                     if workspace {
-                        let doc = parse(&format!("{:#}", workspace_json(reports, &[], false)));
+                        let doc = parse(&format!("{:#}", workspace_json(reports, &[], &[], false)));
                         check_json(&doc["packages"][0]["findings"][0]);
                     } else {
                         let doc = parse(&report_json_text(&rep));
@@ -3135,7 +3232,7 @@ mod tests {
                 }
                 "json_out" => {
                     let value = if workspace {
-                        workspace_json(reports, &[], false)
+                        workspace_json(reports, &[], &[], false)
                     } else {
                         report_json(&rep)
                     };
@@ -3157,14 +3254,14 @@ mod tests {
                     check_json(&doc["report"]["findings"][0]);
                 }
                 "workspace_json" => {
-                    let doc = parse(&format!("{:#}", workspace_json(reports, &[], false)));
+                    let doc = parse(&format!("{:#}", workspace_json(reports, &[], &[], false)));
                     check_json(&doc["packages"][0]["findings"][0]);
                 }
                 "sarif" => {
                     let doc = if workspace {
                         parse(&format!(
                             "{:#}",
-                            report::workspace_sarif_interrupted(reports, &[], false)
+                            report::workspace_sarif_interrupted(reports, &[], &[], false)
                         ))
                     } else {
                         parse(&report::render_sarif(&rep))

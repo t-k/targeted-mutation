@@ -1,0 +1,14 @@
+# How a test target is started (src/driver/harness.rs, `plan`). A target with
+# `harness = false` is given the arguments of libtest only where tests are selected one by
+# one (not by `--test t`, which selects the program) and it lists its tests as libtest does; otherwise it runs whole, without arguments.
+#   Manifest: libtest (the default), own (`harness = false`)
+#   Answer:   what the program prints for `--list --format terse`
+#   Target:   none, test (`--test t`), isolate (`--isolate-tests`)
+#   Name:     none, include (`--include-test`), filter (`--test-filter`), exclude (`--exclude-test`)
+#   Ignored:  `--include-ignored`
+# Replayed by `driver::harness::tests::a_harness_is_given_the_arguments_of_libtest_only_if_it_is_one`.
+Manifest: libtest, own
+Answer:   tests, tests_and_benchmarks, benchmarks, nothing, own_text
+Target:   none, test, isolate
+Name:     none, include, filter, exclude
+Ignored:  no, yes

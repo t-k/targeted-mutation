@@ -32,6 +32,8 @@ Combinatorial covering arrays generated from PICT models (with mandatory seed ro
 | `weakened_scope_cap.pict` | 2-way | Mode, scale (including `large_within_cap`), changed-test matches (including `available_zero`), and explicit limits. Only `changed-fns` narrows. Capped `auto` runs prioritize changed tests when identifiable (`weakened_scope::tests::pict_weakened_scope_cap_decision_matrix`). |
 | `return-probe.pict` | 3-way | Return-value probes by result type, callable kind, and return path (`tests/return_probe.rs`) |
 | `campaign-phases.pict` | 3-way | Baseline and mutant worker counts, recheck mode, and the resulting phase plan (`driver::tests`) |
+| `test_harness.pict` | 3-way | How a test target is started, by what the manifest says of its harness, what it answers to `--list`, and the selection of tests (`driver::harness::tests`) |
+| `workspace_members.pict` | 2-way | Members there is nothing to run for beside tested, failing and gap-ridden ones, by output format and by `--workspace` or `-p` (`tests/dogfooding_batch_b.rs`) |
 | `timeout-baseline.pict` | 3-way | Timeout diagnostics by explicit limit, baseline state, and test selection (`driver::tests`) |
 | `thread-budget.pict` | 2-way | Available cores and concurrent baseline and mutant jobs (`concurrent_baselines_budget_for_both_phases`) |
 | `skip-text.pict` | 2-way | Text skip diagnostics, reasons and display limit (`skipped_text_matrix`) |
@@ -84,7 +86,7 @@ Each table under `tests/data` was generated from its model at the order given ab
 |---|---|
 | `RepairLoop.tla` | Instrument → build → drop-failing-probe loop terminates and ships no uncompilable probe |
 | `JobPool.tla` | Parallel runner executes every mutant exactly once and collects all results; a failing or panicking job stops the pool, and no more than workers-1 jobs begin after it |
-| `CampaignPhases.tla` | Worker bounds during tracing, baseline timing and mutation, and provisional parallel timeout resolution order |
+| `CampaignPhases.tla` | Worker bounds during tracing, baseline timing and mutation, and provisional parallel timeout resolution order: a timeout beside other mutants, under the short limit of quick tests or not, is final only after a run on its own |
 | `CheckpointInputs.tla` | A resumed outcome matches the external manifest even when source files stay unchanged |
 | `CampaignCheckpoint.tla` | Safe outcome reuse only on exact context/inventory match, including partial completion on `Unable`; compacting the log on open (staged file, rename, a crash in between) keeps every phase's last record, the last campaign and its completion |
 | `TraceBacklog.tla` | Per-thread observation batching never loses nearest distances. The test binary keeps its lines in a buffer that is written when it exits, whatever its threads are doing; a program that a test starts may be killed and writes each line at once |
@@ -95,7 +97,7 @@ Each table under `tests/data` was generated from its model at the order given ab
 | `InterruptReap.tla` | Cooperative stop on SIGINT, SIGTERM, SIGHUP and SIGQUIT (an inherited ignore stays ignored), bounded-grace SIGTERM→SIGKILL worker reaping, and follow-on work-lock reacquisition, a bounded wait for the output of an ended command that a helper keeps open, and a report that survives a signal while the baseline waits for its lock |
 | `Leftovers.tla` | Only holders of the run's locked description are stopped, never a process that merely opened the mark file; without the system's report of lock holders nobody is stopped; subreaper/PID-1 orphan sweeping (`is_left_candidate`) and draining of leftovers; only holders that started since the run are stopped (a lock taken after the run released its own, and the macOS FHASLOCK flag) |
 | `NextestStop.tla` | Process-group reaping before publishing test verdicts |
-| `WorkspaceRun.tla` | Multi-package workspace scheduling and isolated member error handling |
+| `WorkspaceRun.tla` | Multi-package workspace scheduling and isolated member error handling; a member there is nothing to run for does not decide the exit code unless every member is one |
 | `TestPoll.tla` | Incremental test output polling and timeout termination |
 | `PositionWitness.tla`, `CompoundWitness.tla`, `SharedWitness.tla` | Witness discovery, verification ordering, and shared-build binary preservation; a compound candidate is dropped only if one of its components survives alone (a timeout counts as found out) |
 | `WeakenedPrecheck.tla` | Lazy earlier-test precheck, `SavedExecutable` preservation, build-count bound (`<=` baseline builds), pure-test-failure exit gating, SIGINT survivor accounting, and a partial report (later phases not evaluated) when the build that puts the tests back fails |
@@ -107,7 +109,7 @@ Each table under `tests/data` was generated from its model at the order given ab
 | `ForkedProbe.tla` | A child made by fork of a process that has started its runtime records nothing and neither allocates nor waits for the parent's initialisation (a child forked before the parent reached any probe starts a runtime of its own): the process that reads the settings claims them with its id first |
 | `BoundedWait.tla` | The test harness's bounded wait: a process past its limit is stopped (SIGTERM, then SIGKILL) with what was seen running under it, reaped, and its output returned whole or shown in the failure |
 
-`formal/check.sh` also checks counterexamples in `formal/tla/negative/`. The three of `TraceBacklog` (`NoExitFlush`, `AllKeep`, `LateKept`) leave out the write at the exit, let a program that may be killed keep lines back, and keep back what is added after the exit began; each must violate `EndLosesLittle`. `WeakenedScopeCap_AutoDiscards.cfg` restores the old automatic filtering and must violate `AutoKeepsPreOnly`. `WeakenedScopeCap_IgnoreNarrowedWhenEmpty.cfg` treats an empty narrowed run as complete and must violate `NoSilentDrop`.
+`formal/check.sh` also checks counterexamples in `formal/tla/negative/`. The three of `TraceBacklog` (`NoExitFlush`, `AllKeep`, `LateKept`) leave out the write at the exit, let a program that may be killed keep lines back, and keep back what is added after the exit began; each must violate `EndLosesLittle`. `WeakenedScopeCap_AutoDiscards.cfg` restores the old automatic filtering and must violate `AutoKeepsPreOnly`. `WeakenedScopeCap_IgnoreNarrowedWhenEmpty.cfg` treats an empty narrowed run as complete and must violate `NoSilentDrop`. `CampaignPhases_ShortIsFinal.cfg` takes a timeout under the short limit as the verdict and must violate `TimeoutNeedsTime`. `WorkspaceRun_LeftOutFails.cfg` counts a member there is nothing to run for as a failure and must violate `GapsDecide`.
 
 ```sh
 # -metadir keeps TLC's states/ directory out of the repository.

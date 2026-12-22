@@ -17,12 +17,14 @@ mod runtime;
 mod source_mutants;
 mod tokens;
 
+pub(crate) use body_values::alloc_path;
 pub use body_values::{body_values, iterator_values};
 #[cfg(test)]
 use cfg::cfg_value;
 pub(crate) use cfg::{
-    cfg_possible_without_test, disjoint_bits, inactive_ranges, is_pure_logic_operand, is_skipped,
-    is_test_only, reach, settled_cfg_attributes, test_only_ranges,
+    KnownCfg, TargetCfg, cfg_possible_without_test, disjoint_bits, inactive_ranges,
+    is_pure_logic_operand, is_skipped, is_test_only, reach, settled_cfg_attributes,
+    test_only_ranges,
 };
 pub use discover::discover;
 #[allow(unused_imports)]
@@ -37,7 +39,9 @@ pub use model::{
 pub use render::{Rendered, blame, render};
 pub(crate) use runtime::runtime_source;
 pub use source_mutants::{SourceMutant, keep_line_ends, source_mutants};
-pub(crate) use source_mutants::{literal_operator_mutants, source_boundary_mutant};
+pub(crate) use source_mutants::{
+    literal_operator_mutants, source_boundary_mutant, source_mutants_in,
+};
 pub(crate) use tokens::{LEFT_OUT, same_built_tokens, same_tokens};
 
 #[cfg(test)]
