@@ -3801,6 +3801,21 @@ fn edited() {
         src_a.replace("1 + 1, 2", "2 + 2, 4"),
     )
     .unwrap();
+    let run_a_all = tmt(
+        &dir_a,
+        &[
+            "--since",
+            "HEAD",
+            "--json",
+            "--no-effects",
+            "--weakened-tests=all",
+        ],
+    );
+    let ja_all: Value = serde_json::from_str(&run_a_all.stdout).unwrap();
+    assert!(
+        !ja_all["skipped"].as_array().unwrap().is_empty(),
+        "expected disabled probe diagnostic under --weakened-tests=all:\n{ja_all:#}"
+    );
     let run_a = tmt(
         &dir_a,
         &[
@@ -3815,6 +3830,19 @@ fn edited() {
     assert_eq!(run_a.code, 0, "{}\n{ja:#}", run_a.stderr);
     assert_eq!(ja["evaluation"], "partial", "{ja:#}");
     assert_eq!(ja["mutants_run"], 0, "{ja:#}");
+    assert!(
+        ja["skipped"].is_null() || ja["skipped"].as_array().is_some_and(Vec::is_empty),
+        "{ja:#}"
+    );
+    assert_eq!(ja["skipped_sites"], 0, "{ja:#}");
+    assert_eq!(ja["unviable_mutants"], 0, "{ja:#}");
+    assert!(
+        ja["weakened_checks"]["narrowed_out_sites"]
+            .as_u64()
+            .unwrap_or(0)
+            >= 1,
+        "{ja:#}"
+    );
 
     // Path B: edited test only reaches a `Planned::Nothing` site (`Duration + Duration` in `impl Into`).
     let src_b = r#"use std::time::Duration;
@@ -3853,6 +3881,10 @@ fn edited() {
     assert_eq!(run_b.code, 0, "{}\n{jb:#}", run_b.stderr);
     assert_eq!(jb["evaluation"], "partial", "{jb:#}");
     assert_eq!(jb["mutants_run"], 0, "{jb:#}");
+    assert!(
+        jb["weakened_checks"]["sites"].as_u64().unwrap_or(0) >= 1,
+        "expected matched Planned::Nothing site to remain in weakened_checks.sites:\n{jb:#}"
+    );
 }
 
 #[test]

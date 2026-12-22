@@ -452,17 +452,20 @@ pub(crate) fn prioritize_beyond_order(
             }
         }
     }
+    let mut changed_confirms = changed_confirms.into_iter();
     let mut other_confirms = other_confirms.into_iter();
-    for confirm in changed_confirms {
-        ordered.push(confirm);
-        ordered.extend(other_confirms.next());
-    }
     let mut changed_runs = changed_runs.into_iter();
-    for confirm in other_confirms {
-        ordered.push(confirm);
-        ordered.extend(changed_runs.next());
+    loop {
+        let a = changed_confirms.next();
+        let b = other_confirms.next();
+        let c = changed_runs.next();
+        if a.is_none() && b.is_none() && c.is_none() {
+            break;
+        }
+        ordered.extend(a);
+        ordered.extend(b);
+        ordered.extend(c);
     }
-    ordered.extend(changed_runs);
     ordered.extend(other_runs);
     ordered.extend(redundant);
     ordered
@@ -731,7 +734,7 @@ mod tests {
             &HashSet::from([9, 3]),
             |j| matches!(j, 9 | 7 | 6 | 4 | 2),
         );
-        assert_eq!(result, [6, 8, 2, 5, 7, 4, 1, 0, 9, 3]);
+        assert_eq!(result, [6, 8, 7, 2, 5, 4, 1, 0, 9, 3]);
     }
 
     #[test]
@@ -762,16 +765,45 @@ mod tests {
             assert_eq!(result, order);
         }
 
-        // Even when changed-test confirmations alone exceed the default cap (200),
-        // an unreached confirmation (e.g. from a deleted call) still lands inside the cap.
-        let order: Vec<usize> = (0..202).collect();
-        let confirm_jobs: HashSet<usize> = order.iter().copied().collect();
-        let result = prioritize_beyond_order(&order, &confirm_jobs, &HashSet::new(), |j| j < 201);
-        assert_eq!(result[0], 0);
-        assert!(
-            result[..DEFAULT_MAX_WEAKENED_MUTANTS].contains(&201),
-            "unreached confirmation must not be crowded out by >200 changed confirmations"
-        );
+        // Even when changed-test confirmations and/or other confirmations exceed the default cap,
+        // all three priority groups (changed_confirms, other_confirms, changed_runs) share the cap.
+        for (cc, oc, cr) in [
+            (201usize, 1usize, 0usize),
+            (100, 100, 50),
+            (200, 1, 1),
+            (201, 0, 1),
+            (201, 201, 201),
+        ] {
+            let order: Vec<usize> = (0..cc + oc + cr).collect();
+            let confirm_jobs: HashSet<usize> = (0..cc + oc).collect();
+            let mut result = prioritize_beyond_order(&order, &confirm_jobs, &HashSet::new(), |j| {
+                j < cc || j >= cc + oc
+            });
+            let scheduled = &result[..result.len().min(DEFAULT_MAX_WEAKENED_MUTANTS)];
+            if cc + oc > 0 {
+                assert!(confirm_jobs.contains(&scheduled[0]));
+            }
+            if cc > 0 {
+                assert!(
+                    scheduled.contains(&0),
+                    "({cc},{oc},{cr}) missing changed_confirm"
+                );
+            }
+            if oc > 0 {
+                assert!(
+                    scheduled.contains(&cc),
+                    "({cc},{oc},{cr}) missing other_confirm"
+                );
+            }
+            if cr > 0 {
+                assert!(
+                    scheduled.contains(&(cc + oc)),
+                    "({cc},{oc},{cr}) missing changed_run"
+                );
+            }
+            result.sort_unstable();
+            assert_eq!(result, order);
+        }
     }
 
     #[test]
