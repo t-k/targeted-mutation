@@ -435,6 +435,7 @@ pub(crate) fn prioritize_beyond_order(
     matches_changed: impl Fn(usize) -> bool,
 ) -> Vec<usize> {
     let mut ordered = Vec::with_capacity(beyond_order.len());
+    let mut changed_confirms = Vec::new();
     let mut other_confirms = Vec::new();
     let mut changed_runs = Vec::new();
     let mut other_runs = Vec::new();
@@ -444,12 +445,17 @@ pub(crate) fn prioritize_beyond_order(
             redundant.push(j);
         } else {
             match (confirm_jobs.contains(&j), matches_changed(j)) {
-                (true, true) => ordered.push(j),
+                (true, true) => changed_confirms.push(j),
                 (true, false) => other_confirms.push(j),
                 (false, true) => changed_runs.push(j),
                 (false, false) => other_runs.push(j),
             }
         }
+    }
+    let mut other_confirms = other_confirms.into_iter();
+    for confirm in changed_confirms {
+        ordered.push(confirm);
+        ordered.extend(other_confirms.next());
     }
     let mut changed_runs = changed_runs.into_iter();
     for confirm in other_confirms {
@@ -725,7 +731,7 @@ mod tests {
             &HashSet::from([9, 3]),
             |j| matches!(j, 9 | 7 | 6 | 4 | 2),
         );
-        assert_eq!(result, [6, 2, 8, 7, 5, 4, 1, 0, 9, 3]);
+        assert_eq!(result, [6, 8, 2, 5, 7, 4, 1, 0, 9, 3]);
     }
 
     #[test]
@@ -755,6 +761,17 @@ mod tests {
             result.sort_unstable();
             assert_eq!(result, order);
         }
+
+        // Even when changed-test confirmations alone exceed the default cap (200),
+        // an unreached confirmation (e.g. from a deleted call) still lands inside the cap.
+        let order: Vec<usize> = (0..202).collect();
+        let confirm_jobs: HashSet<usize> = order.iter().copied().collect();
+        let result = prioritize_beyond_order(&order, &confirm_jobs, &HashSet::new(), |j| j < 201);
+        assert_eq!(result[0], 0);
+        assert!(
+            result[..DEFAULT_MAX_WEAKENED_MUTANTS].contains(&201),
+            "unreached confirmation must not be crowded out by >200 changed confirmations"
+        );
     }
 
     #[test]

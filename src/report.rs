@@ -974,9 +974,17 @@ impl Report {
                 .as_ref()
                 .and_then(|wc| wc.skipped_reason)
                 .is_some_and(WeakenedSkipReason::is_baseline_failure);
+            let weakened_narrowed = self
+                .weakened_checks
+                .as_ref()
+                .is_some_and(|wc| wc.narrowed_to_changed_fns);
+            let scoped_sites = self
+                .weakened_checks
+                .as_ref()
+                .map_or(self.sites, |wc| self.sites.saturating_sub(wc.sites));
             let nothing_to_run = !self.interrupted
                 && !weakened_baseline_failed
-                && self.sites == 0
+                && (self.sites == 0 || (weakened_narrowed && scoped_sites == 0))
                 && self.skipped.is_empty()
                 && self.mutants_not_built == 0
                 && self.mutants_not_evaluated == 0
@@ -9303,6 +9311,52 @@ fn g(s: &str) -> Option<&str> {
             suppressed_summary.contains("1 suppressed"),
             "{suppressed_summary}"
         );
+
+        let narrowed_zero_excluded = format_weakened_checks_summary(&WeakenedChecks {
+            sites: 1,
+            evaluated: 1,
+            killed: 1,
+            narrowed_to_changed_fns: true,
+            narrowed_out_sites: 0,
+            narrowed_out_mutants: 0,
+            ..WeakenedChecks::default()
+        });
+        assert!(
+            narrowed_zero_excluded.contains("narrowed to changed test functions")
+                && !narrowed_zero_excluded.contains("excluded"),
+            "{narrowed_zero_excluded}"
+        );
+
+        let narrowed_zero_sites_some_mutants = format_weakened_checks_summary(&WeakenedChecks {
+            sites: 1,
+            evaluated: 1,
+            killed: 1,
+            narrowed_to_changed_fns: true,
+            narrowed_out_sites: 0,
+            narrowed_out_mutants: 2,
+            ..WeakenedChecks::default()
+        });
+        assert!(
+            narrowed_zero_sites_some_mutants.contains("0 sites and 2 mutants excluded"),
+            "{narrowed_zero_sites_some_mutants}"
+        );
+
+        // Path B: narrowed to a site that produced zero runnable mutants (`Planned::Nothing`)
+        // with zero scoped sites must be `Partial` (not `NoMutantsExecuted`).
+        let mut path_b = Report {
+            sites: 1,
+            mutants_run: 0,
+            weakened_checks: Some(WeakenedChecks {
+                sites: 1,
+                narrowed_to_changed_fns: true,
+                narrowed_out_sites: 1,
+                narrowed_out_mutants: 2,
+                ..WeakenedChecks::default()
+            }),
+            ..Report::default()
+        };
+        path_b.record_evaluation();
+        assert_eq!(path_b.evaluation, Some(Evaluation::Partial));
     }
 
     proptest::proptest! {

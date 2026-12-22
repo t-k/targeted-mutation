@@ -54,7 +54,7 @@ Report counts (JSON):
   mutants_run = mutants_killed + mutants_survived
   mutants_timed_out is a subset of mutants_killed (mutants_timed_out <= mutants_killed)
   mutants_survived = survivor_breakdown.{reported + suppressed + redundant_constant + preexisting_unchanged + unchanged_not_compared + unconfirmed_gap}
-  evaluation is \"partial\" when mutants_not_built, mutants_not_evaluated, skipped_sites, unparseable_source, unchanged_not_compared, unconfirmed timeouts, or source-only timeouts remain";
+  evaluation is \"partial\" when mutants_not_built, mutants_not_evaluated, skipped_sites, unparseable_source, unchanged_not_compared, unconfirmed timeouts, source-only timeouts, or weakened-test narrowing/capping remain";
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, clap::ValueEnum)]
 enum OutputFormat {
@@ -240,8 +240,9 @@ struct Cli {
 
     /// Strategy for unchanged-line weakened-test checks under `--since` (default: auto).
     ///
-    /// On oversized diffs, `auto` prioritizes predicted gaps and sites reached by changed test functions
-    /// before applying `--max-weakened-mutants` (default 200). Other sites remain eligible up to the cap.
+    /// When capped (by default on oversized diffs at 200, or by explicit `--max-weakened-mutants`),
+    /// `auto` prioritizes predicted gaps and sites reached by changed test functions while keeping
+    /// other unchanged-line sites eligible up to the cap.
     #[arg(
         long,
         value_enum,

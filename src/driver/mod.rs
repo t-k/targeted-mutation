@@ -3220,17 +3220,23 @@ fn run_package_inner(
     };
 
     // 6. Plan every site, run the mutants, and put the findings together.
+    let mut disabled_beyond_skipped: Vec<(usize, bool)> = Vec::new();
     for file in &files {
         for site in &file.sites {
             if disabled.contains(&site.id) {
+                let is_beyond = beyond.contains(&site.id);
                 let fallback = options.rebuild
-                    && !beyond.contains(&site.id)
+                    && !is_beyond
                     && !matches!(site.kind, SiteKind::Body { .. })
                     && !instrument::source_mutants(site).is_empty();
+                let is_body = matches!(site.kind, SiteKind::Body { .. });
                 match site.kind {
                     SiteKind::Body { .. } => report.unviable_mutants += 1,
                     _ if fallback => {}
                     _ => report.skipped_sites += 1,
+                }
+                if is_beyond {
+                    disabled_beyond_skipped.push((report.skipped.len(), is_body));
                 }
                 report.skipped.push(report::SkippedSite::new(
                     report::location(&file.display, site),
@@ -3647,6 +3653,30 @@ fn run_package_inner(
             capped_beyond_count = dropped.len();
             skipped_beyond_jobs.extend(dropped);
             weakened_capped = true;
+        }
+    } else if !beyond.is_empty()
+        && options.weakened_tests == crate::weakened_scope::WeakenedTestsMode::ChangedFns
+        && let Some(fns) = changed_test_fns.as_ref()
+    {
+        weakened_narrowed = true;
+        active_beyond_sites = beyond
+            .iter()
+            .copied()
+            .filter(|&site_id| site_matches_changed(site_id, fns))
+            .collect();
+        effective_beyond_sites = active_beyond_sites.len();
+        let dropped_beyond_sites = beyond.len().saturating_sub(effective_beyond_sites);
+        narrowed_out_sites = dropped_beyond_sites;
+        report.sites = report.sites.saturating_sub(dropped_beyond_sites);
+    }
+    if weakened_narrowed && !disabled_beyond_skipped.is_empty() {
+        for &(idx, is_body) in disabled_beyond_skipped.iter().rev() {
+            if is_body {
+                report.unviable_mutants = report.unviable_mutants.saturating_sub(1);
+            } else {
+                report.skipped_sites = report.skipped_sites.saturating_sub(1);
+            }
+            report.skipped.remove(idx);
         }
     }
     let scheduled_beyond_sites: HashSet<u32> = beyond_order.iter().map(|&j| jobs[j].site).collect();
@@ -4523,6 +4553,8 @@ fn run_package_inner(
         .filter(|id| active_beyond_sites.contains(id))
         .count();
     let effective_beyond_pre_job_not_evaluated = if weakened_narrowed {
+        narrowed_out_mutants +=
+            beyond_pre_job_not_evaluated.saturating_sub(active_beyond_pre_job_not_evaluated);
         active_beyond_pre_job_not_evaluated
     } else {
         beyond_pre_job_not_evaluated

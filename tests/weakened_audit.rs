@@ -3713,9 +3713,146 @@ fn edited() {
     };
     let all = check("--weakened-tests=all");
     assert_eq!(all["mutants_not_evaluated"], 1, "{all:#}");
+    let all_mutants =
+        all["mutants_run"].as_u64().unwrap() + all["mutants_not_evaluated"].as_u64().unwrap();
     let narrowed = check("--weakened-tests=changed-fns");
     assert_eq!(narrowed["mutants_not_evaluated"], 0, "{narrowed:#}");
     assert_eq!(narrowed["evaluation"], "partial", "{narrowed:#}");
+    assert_eq!(
+        narrowed["weakened_checks"]["narrowed_out_mutants"], all_mutants,
+        "narrowed_out_mutants must include both runnable and pre-job NotEvaluated mutants:\n{narrowed:#}"
+    );
+}
+
+#[test]
+fn changed_fns_narrows_when_only_beyond_candidate_is_pre_job_not_evaluated() {
+    let src = r#"pub fn span(end: u8) -> usize {
+    let mut count = 0;
+    for _ in 0..end {
+        count += 1;
+    }
+    count
+}
+#[test]
+fn untouched() {
+    assert_eq!(span(u8::MAX), 255);
+}
+#[test]
+fn edited() {
+    assert_eq!(1 + 1, 2);
+}
+"#;
+    let dir = temp_crate("weakened-only-not-eval", src);
+    fs::write(dir.join("src/lib.rs"), src.replace("1 + 1, 2", "2 + 2, 4")).unwrap();
+    let run = tmt(
+        &dir,
+        &[
+            "--since",
+            "HEAD",
+            "--json",
+            "--no-effects",
+            "--weakened-tests=changed-fns",
+        ],
+    );
+    let j: Value = serde_json::from_str(&run.stdout).unwrap();
+    assert_eq!(run.code, 0, "{}\n{j:#}", run.stderr);
+    assert_eq!(j["evaluation"], "partial", "{j:#}");
+    assert_eq!(j["mutants_not_evaluated"], 0, "{j:#}");
+    assert_eq!(
+        j["weakened_checks"]["narrowed_to_changed_fns"], true,
+        "{j:#}"
+    );
+    assert!(
+        j["weakened_checks"]["narrowed_out_sites"]
+            .as_u64()
+            .unwrap_or(0)
+            >= 1,
+        "{j:#}"
+    );
+    assert!(
+        j["weakened_checks"]["narrowed_out_mutants"]
+            .as_u64()
+            .unwrap_or(0)
+            >= 1,
+        "{j:#}"
+    );
+}
+
+#[test]
+fn changed_fns_zero_mutants_stays_partial_with_disabled_beyond_probe_and_siteless_match() {
+    // Path A: unchanged function returning a non-Default type produces a disabled Body probe.
+    let src_a = r#"pub struct Money(pub u32);
+pub fn make(v: u32) -> Money { Money(v) }
+pub fn gate(x: i32) -> bool { x >= 10 }
+#[test]
+fn untouched() {
+    assert_eq!(make(5).0, 5);
+    assert!(gate(10));
+    assert!(!gate(9));
+}
+#[test]
+fn edited() {
+    assert_eq!(1 + 1, 2);
+}
+"#;
+    let dir_a = temp_crate("weakened-path-a", src_a);
+    fs::write(
+        dir_a.join("src/lib.rs"),
+        src_a.replace("1 + 1, 2", "2 + 2, 4"),
+    )
+    .unwrap();
+    let run_a = tmt(
+        &dir_a,
+        &[
+            "--since",
+            "HEAD",
+            "--json",
+            "--no-effects",
+            "--weakened-tests=changed-fns",
+        ],
+    );
+    let ja: Value = serde_json::from_str(&run_a.stdout).unwrap();
+    assert_eq!(run_a.code, 0, "{}\n{ja:#}", run_a.stderr);
+    assert_eq!(ja["evaluation"], "partial", "{ja:#}");
+    assert_eq!(ja["mutants_run"], 0, "{ja:#}");
+
+    // Path B: edited test only reaches a `Planned::Nothing` site (`Duration + Duration` in `impl Into`).
+    let src_b = r#"use std::time::Duration;
+pub fn total(a: Duration, b: Duration) -> impl Into<Duration> { a + b }
+pub fn gate(x: i32) -> bool { x >= 10 }
+#[test]
+fn untouched() {
+    assert!(gate(10));
+    assert!(!gate(9));
+}
+#[test]
+fn edited() {
+    let d: Duration = total(Duration::from_secs(1), Duration::from_secs(2)).into();
+    assert_eq!(d.as_secs(), 3);
+}
+"#;
+    let dir_b = temp_crate("weakened-path-b", src_b);
+    fs::write(
+        dir_b.join("src/lib.rs"),
+        src_b
+            .replace("from_secs(2)", "from_secs(3)")
+            .replace("3);", "4);"),
+    )
+    .unwrap();
+    let run_b = tmt(
+        &dir_b,
+        &[
+            "--since",
+            "HEAD",
+            "--json",
+            "--no-effects",
+            "--weakened-tests=changed-fns",
+        ],
+    );
+    let jb: Value = serde_json::from_str(&run_b.stdout).unwrap();
+    assert_eq!(run_b.code, 0, "{}\n{jb:#}", run_b.stderr);
+    assert_eq!(jb["evaluation"], "partial", "{jb:#}");
+    assert_eq!(jb["mutants_run"], 0, "{jb:#}");
 }
 
 #[test]

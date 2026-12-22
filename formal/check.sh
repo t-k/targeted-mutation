@@ -39,8 +39,10 @@ done
 # Negative TLC checks: each config under formal/tla/negative/<Module>_<Variant>.cfg
 # must declare `\* EXPECT_VIOLATED: <InvariantName>` and TLC must violate that exact invariant.
 if [ -d "$tmp/tla/negative" ]; then
+  neg_checked=0
   for ncfg in "$tmp"/tla/negative/*.cfg; do
     [ -f "$ncfg" ] || continue
+    neg_checked=$((neg_checked + 1))
     nbase="$(basename "$ncfg" .cfg)"
     module="${nbase%%_*}"
     expected="$(sed -n 's/^\\\* EXPECT_VIOLATED:[[:space:]]*\([A-Za-z0-9_]*\).*/\1/p' "$ncfg" | head -1)"
@@ -59,6 +61,9 @@ if [ -d "$tmp/tla/negative" ]; then
       failed=1
     fi
   done
+  if [ "$neg_checked" -eq 0 ]; then
+    echo "TLC negative: no negative .cfg files found under formal/tla/negative" >&2; failed=1
+  fi
 fi
 
 # Lean: no proof is left open, and the file checks.
