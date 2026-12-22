@@ -460,8 +460,9 @@ pub struct WrapperGraceOutcomes {
 pub enum Evaluation {
     NoSites,
     NoMutantsExecuted,
-    /// At least one mutant ran, but other mutants were left unbuilt (`--rebuild`),
-    /// could not be evaluated, had skipped probes, or had unconfirmed timeouts.
+    /// Evaluation was incomplete due to unbuilt or unevaluated mutants, skipped probes,
+    /// unconfirmed timeouts, or incomplete weakened-test checks. Narrowing or capping
+    /// can leave a partial evaluation even when no mutants ran.
     Partial,
     /// Baseline tests failed or timed out before mutation evaluation could begin.
     BaselineFailed,
@@ -780,6 +781,12 @@ pub struct WeakenedChecks {
     /// True when unchanged-line weakened-test checks were narrowed to sites reached by changed test functions.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub narrowed_to_changed_fns: bool,
+    /// Unchanged-line (`beyond`) sites excluded by `--weakened-tests=changed-fns` narrowing.
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub narrowed_out_sites: usize,
+    /// Unchanged-line (`beyond`) mutants excluded by `--weakened-tests=changed-fns` narrowing.
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub narrowed_out_mutants: usize,
 }
 
 impl WeakenedChecks {
@@ -950,41 +957,56 @@ impl Report {
     /// Whether this report is incomplete (`Partial` or `NoMutantsExecuted`), meaning
     /// existing baseline entries must not be pruned as resolved.
     pub(crate) fn is_incomplete_evaluation(&self) -> bool {
-        let weakened_baseline_failed = self
+        matches!(
+            self.compute_evaluation(),
+            Some(Evaluation::Partial | Evaluation::NoMutantsExecuted)
+        )
+    }
+
+    fn compute_evaluation(&self) -> Option<Evaluation> {
+        let weakened_incomplete = self
             .weakened_checks
             .as_ref()
-            .and_then(|wc| wc.skipped_reason)
-            .is_some_and(WeakenedSkipReason::is_baseline_failure);
+            .is_some_and(WeakenedChecks::is_incomplete);
         if self.mutants_run == 0 {
-            !(!self.interrupted
+            let weakened_baseline_failed = self
+                .weakened_checks
+                .as_ref()
+                .and_then(|wc| wc.skipped_reason)
+                .is_some_and(WeakenedSkipReason::is_baseline_failure);
+            let nothing_to_run = !self.interrupted
                 && !weakened_baseline_failed
                 && self.sites == 0
                 && self.skipped.is_empty()
                 && self.mutants_not_built == 0
                 && self.mutants_not_evaluated == 0
-                && self.failed_builds == 0)
-        } else {
-            self.interrupted
-                || self.mutants_not_built > 0
-                || self.mutants_not_evaluated > 0
-                // Not always among those: an audit twin or an existing witness whose build
-                // failed has no mutant of its own there.
-                || self.failed_builds > 0
-                || self.skipped_sites > 0
-                || self.timeout_rechecks.unconfirmed > 0
-                || self.survivor_breakdown.unchanged_not_compared > 0
-                || self
-                    .weakened_checks
-                    .as_ref()
-                    .is_some_and(WeakenedChecks::is_incomplete)
-                || (self.analysis.source_only && self.mutants_timed_out > 0)
-                || self.skipped.iter().any(|entry| {
-                    matches!(
-                        entry.reason,
-                        SkipReason::UnparseableSource | SkipReason::ChangeNotEvaluated
-                    )
-                })
+                && self.failed_builds == 0;
+            return Some(if !nothing_to_run {
+                Evaluation::NoMutantsExecuted
+            } else if weakened_incomplete {
+                Evaluation::Partial
+            } else {
+                Evaluation::NoSites
+            });
         }
+        let incomplete = self.interrupted
+            || self.mutants_not_built > 0
+            || self.mutants_not_evaluated > 0
+            // Not always among those: an audit twin or an existing witness whose build
+            // failed has no mutant of its own there.
+            || self.failed_builds > 0
+            || self.skipped_sites > 0
+            || self.timeout_rechecks.unconfirmed > 0
+            || self.survivor_breakdown.unchanged_not_compared > 0
+            || weakened_incomplete
+            || (self.analysis.source_only && self.mutants_timed_out > 0)
+            || self.skipped.iter().any(|entry| {
+                matches!(
+                    entry.reason,
+                    SkipReason::UnparseableSource | SkipReason::ChangeNotEvaluated
+                )
+            });
+        incomplete.then_some(Evaluation::Partial)
     }
 
     /// Under `--since`, the changed files that no analysis accounts for.
@@ -995,17 +1017,7 @@ impl Report {
     }
 
     pub fn record_evaluation(&mut self) {
-        self.evaluation = if self.mutants_run == 0 {
-            if !self.is_incomplete_evaluation() {
-                Some(Evaluation::NoSites)
-            } else {
-                Some(Evaluation::NoMutantsExecuted)
-            }
-        } else if self.is_incomplete_evaluation() {
-            Some(Evaluation::Partial)
-        } else {
-            None
-        };
+        self.evaluation = self.compute_evaluation();
     }
 
     /// Whether the mutant counts are internally consistent:
@@ -1056,6 +1068,8 @@ impl Report {
                     .is_some_and(|n| n <= self.mutants_not_evaluated);
             wc.sites <= self.sites
                 && zero_sites_clean
+                && ((wc.narrowed_out_sites == 0 && wc.narrowed_out_mutants == 0)
+                    || wc.narrowed_to_changed_fns)
                 && scoped_killed <= scoped_run
                 && wc.incomplete <= self.mutants_not_evaluated
                 && interrupted_not_eval_ok
@@ -4158,10 +4172,21 @@ fn scoped_breakdown(report: &Report, wc: &WeakenedChecks) -> (usize, usize, usiz
 }
 
 fn format_weakened_checks_summary(wc: &WeakenedChecks) -> String {
+    let narrowing = wc.narrowed_to_changed_fns.then(|| {
+        let sites = wc.narrowed_out_sites;
+        let mutants = wc.narrowed_out_mutants;
+        let note = "narrowed to changed test functions";
+        if sites == 0 && mutants == 0 {
+            return note.to_string();
+        }
+        let site = if sites == 1 { "site" } else { "sites" };
+        let mutant = if mutants == 1 { "mutant" } else { "mutants" };
+        format!("{note}, {sites} {site} and {mutants} {mutant} excluded")
+    });
     if let Some(reason) = wc.skipped_reason {
         let (head, skipped_noun) = match reason {
-            WeakenedSkipReason::Disabled => return "skipped (--no-weakened-tests)".to_string(),
-            WeakenedSkipReason::SourceOnly => return "skipped (--source-only mode)".to_string(),
+            WeakenedSkipReason::Disabled => ("skipped (--no-weakened-tests", "skipped"),
+            WeakenedSkipReason::SourceOnly => ("skipped (--source-only mode", "skipped"),
             WeakenedSkipReason::IncompatiblePreviousTests => (
                 "skipped (earlier tests did not pass against current code",
                 "skipped",
@@ -4181,16 +4206,10 @@ fn format_weakened_checks_summary(wc: &WeakenedChecks) -> String {
                 "incomplete (earlier tests could not be run",
                 "not evaluated",
             ),
-            WeakenedSkipReason::Capped => (
-                if wc.narrowed_to_changed_fns {
-                    "capped (narrowed to changed test functions, weakened-test limit reached"
-                } else {
-                    "capped (weakened-test limit reached"
-                },
-                "skipped",
-            ),
+            WeakenedSkipReason::Capped => ("capped (weakened-test limit reached", "skipped"),
         };
         let mut details = Vec::new();
+        details.extend(narrowing);
         if wc.evaluated > 0 {
             if wc.killed > 0 {
                 details.push(format!("{} evaluated ({} killed)", wc.evaluated, wc.killed));
@@ -4235,9 +4254,7 @@ fn format_weakened_checks_summary(wc: &WeakenedChecks) -> String {
     if wc.not_evaluated > 0 {
         parts.push(format!("{} not evaluated", wc.not_evaluated));
     }
-    if wc.narrowed_to_changed_fns {
-        parts.push("narrowed to changed test functions".to_string());
-    }
+    parts.extend(narrowing);
     format!(
         "{} sites, {} evaluated ({})",
         wc.sites,
@@ -5355,13 +5372,49 @@ fn g(s: &str) -> Option<&str> {
     }
 
     #[test]
+    fn empty_narrowed_scope_is_partial_and_preserves_baseline_entries() {
+        let mut report = Report {
+            weakened_checks: Some(WeakenedChecks {
+                narrowed_to_changed_fns: true,
+                narrowed_out_sites: 1,
+                narrowed_out_mutants: 3,
+                ..WeakenedChecks::default()
+            }),
+            ..Report::default()
+        };
+        assert!(report.is_incomplete_evaluation());
+        report.record_evaluation();
+        assert_eq!(report.evaluation, Some(Evaluation::Partial));
+        assert!(report.counts_reconcile());
+        for output in [
+            render_text(&report, false),
+            render_markdown(&report, false),
+            render_markdown_summary(&report, false),
+        ] {
+            let output = output.to_lowercase();
+            assert!(!output.contains("no mutation sites"), "{output}");
+            assert!(output.contains("partial evaluation"), "{output}");
+            assert!(output.contains("1 site and 3 mutants excluded"), "{output}");
+        }
+
+        for (sites, mutants) in [(1, 0), (0, 1), (1, 3)] {
+            report.weakened_checks = Some(WeakenedChecks {
+                narrowed_out_sites: sites,
+                narrowed_out_mutants: mutants,
+                ..WeakenedChecks::default()
+            });
+            assert!(!report.counts_reconcile());
+        }
+    }
+
+    #[test]
     fn evaluation_pict_table() {
         let table = include_str!("../tests/data/report_evaluation.pict.tsv");
         let mut lines = table.lines();
         let header = lines.next().expect("header");
         assert_eq!(
             header,
-            "sites\tmutants_run\tskipped_entries\tskipped_sites\tunparseable_source\tmutants_not_built\tmutants_not_evaluated\tunconfirmed_timeouts\tsource_only_timeout\thas_gaps\tsource_only\tchange_not_evaluated\tfailed_builds"
+            "sites\tmutants_run\tskipped_entries\tskipped_sites\tunparseable_source\tmutants_not_built\tmutants_not_evaluated\tunconfirmed_timeouts\tsource_only_timeout\thas_gaps\tsource_only\tchange_not_evaluated\tfailed_builds\tweakened_scope"
         );
         let dummy = || Location {
             file: "src/lib.rs".into(),
@@ -5374,7 +5427,27 @@ fn g(s: &str) -> Option<&str> {
         for line in lines.filter(|line| !line.trim().is_empty()) {
             rows += 1;
             let cols: Vec<&str> = line.split('\t').collect();
-            assert_eq!(cols.len(), 13, "row: {line}");
+            assert_eq!(cols.len(), 14, "row: {line}");
+            let weakened_checks = match cols[13] {
+                "none" => None,
+                "narrowed_out" => Some(WeakenedChecks {
+                    narrowed_to_changed_fns: true,
+                    narrowed_out_sites: 1,
+                    narrowed_out_mutants: 3,
+                    ..WeakenedChecks::default()
+                }),
+                "capped" => Some(WeakenedChecks {
+                    sites: 1,
+                    not_evaluated: 1,
+                    skipped_reason: Some(WeakenedSkipReason::Capped),
+                    ..WeakenedChecks::default()
+                }),
+                "baseline_failed" => Some(WeakenedChecks {
+                    skipped_reason: Some(WeakenedSkipReason::PreviousTestsFailed),
+                    ..WeakenedChecks::default()
+                }),
+                other => panic!("unexpected weakened_scope: {other}"),
+            };
             let change_not_evaluated = cols[11] == "true";
             let failed_builds = usize::from(cols[12] == "nonzero");
             let mut skipped = if cols[4] == "true" {
@@ -5421,6 +5494,7 @@ fn g(s: &str) -> Option<&str> {
                 mutants_not_evaluated: usize::from(cols[6] == "nonzero")
                     + usize::from(change_not_evaluated),
                 failed_builds,
+                weakened_checks,
                 timeout_rechecks: TimeoutRechecks {
                     first_pass: usize::from(cols[7] == "nonzero"),
                     unconfirmed: usize::from(cols[7] == "nonzero"),
@@ -5439,8 +5513,14 @@ fn g(s: &str) -> Option<&str> {
                         && cols[2] == "empty"
                         && cols[5] == "zero"
                         && cols[6] == "zero"
+                        && cols[12] == "zero"
+                        && cols[13] != "baseline_failed"
                     {
-                        Some(Evaluation::NoSites)
+                        Some(if cols[13] == "none" {
+                            Evaluation::NoSites
+                        } else {
+                            Evaluation::Partial
+                        })
                     } else {
                         Some(Evaluation::NoMutantsExecuted)
                     }
@@ -5453,6 +5533,8 @@ fn g(s: &str) -> Option<&str> {
                         || cols[7] == "nonzero"
                         || source_only_timeout
                         || change_not_evaluated
+                        || failed_builds > 0
+                        || cols[13] != "none"
                     {
                         Some(Evaluation::Partial)
                     } else {
@@ -5462,6 +5544,14 @@ fn g(s: &str) -> Option<&str> {
                 other => panic!("unexpected mutants_run value: {other}"),
             };
             assert_eq!(report.evaluation, expected, "row: {line}");
+            assert_eq!(
+                report.is_incomplete_evaluation(),
+                matches!(
+                    expected,
+                    Some(Evaluation::Partial | Evaluation::NoMutantsExecuted)
+                ),
+                "row: {line}"
+            );
             // A change that was not evaluated is named, in every format meant for people.
             for (format, rendered) in [
                 ("text", render_text(&report, false)),
@@ -9170,6 +9260,8 @@ fn g(s: &str) -> Option<&str> {
                 not_evaluated: 5,
                 skipped_reason: Some(WeakenedSkipReason::Capped),
                 narrowed_to_changed_fns: true,
+                narrowed_out_sites: 2,
+                narrowed_out_mutants: 1,
             }),
             ..Report::default()
         };
@@ -9187,6 +9279,7 @@ fn g(s: &str) -> Option<&str> {
         );
         assert!(text.contains("1 weakened"), "{text}");
         assert!(text.contains("5 skipped"), "{text}");
+        assert!(text.contains("2 sites and 1 mutant excluded"), "{text}");
 
         let md = render_markdown(&r, false);
         assert!(md.contains("capped"), "{md}");

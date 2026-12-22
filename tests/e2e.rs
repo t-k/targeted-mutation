@@ -4882,6 +4882,17 @@ fn started_by_cargo_as_one_of_its_subcommands() {
     // `cargo tmt` finds `cargo-tmt` on the path and gives it its own name first.
     let exe = Path::new(env!("CARGO_BIN_EXE_cargo-tmt"));
     let mut path = vec![exe.parent().unwrap().to_path_buf()];
+    // Cargo prepends its bin directory if it is absent from PATH.
+    let cargo_home = std::env::var_os("CARGO_HOME")
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("HOME")
+                .or_else(|| std::env::var_os("USERPROFILE"))
+                .map(|home| PathBuf::from(home).join(".cargo"))
+        });
+    if let Some(home) = cargo_home {
+        path.push(home.join("bin"));
+    }
     path.extend(std::env::split_paths(&std::env::var_os("PATH").unwrap()));
     let output = fixture_command("cargo")
         .args(["tmt", "--json", "--quiet"])
@@ -4896,6 +4907,10 @@ fn started_by_cargo_as_one_of_its_subcommands() {
         String::from_utf8_lossy(&output.stderr)
     );
     let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(
+        report["capabilities"]["tool_version"],
+        env!("CARGO_PKG_VERSION")
+    );
     assert_eq!(report["package"], "eligibility");
     assert_eq!(findings(&report, "input_gap").len(), 1, "{report:#}");
     // Started by its own name it is the same, and it says how it is called.

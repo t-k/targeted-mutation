@@ -1,6 +1,6 @@
-//! Scoping, automatic narrowing, and mutant-count capping for `--since` weakened-test checks.
+//! Scoping, prioritization, and mutant-count capping for `--since` weakened-test checks.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 use std::time::Duration;
 
 use clap::ValueEnum;
@@ -17,7 +17,7 @@ use crate::trace;
 pub(crate) const DEFAULT_MAX_WEAKENED_MUTANTS: usize = 200;
 
 /// Minimum unchanged-line mutant count before `auto` mode triggers large-run protection
-/// (auto-narrowing to changed test functions and/or capping).
+/// (a warning and, when over budget, prioritization and capping).
 pub(crate) const AUTO_LARGE_MIN_MUTANTS: usize = 100;
 
 /// Ratio of unchanged-line mutants to scoped mutants that triggers `auto` large-run
@@ -33,8 +33,8 @@ pub(crate) const AUTO_LARGE_EST: Duration = Duration::from_secs(300);
 #[serde(rename_all = "kebab-case")]
 #[value(rename_all = "kebab-case")]
 pub enum WeakenedTestsMode {
-    /// Run all unchanged-line checks on small diffs; automatically narrow to changed test
-    /// functions and cap at `--max-weakened-mutants` (default 200) on oversized diffs.
+    /// Check all unchanged-line mutants up to `--max-weakened-mutants` (default 200).
+    /// When capping, prioritize predicted gaps and sites reached by changed test functions.
     #[default]
     Auto,
     /// Only check unchanged-line sites reached by the changed `#[test]` functions (falls back
@@ -300,7 +300,8 @@ pub(crate) struct WeakenedPlanInput {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct WeakenedPlanDecision {
     pub narrow_to_changed_fns: bool,
-    /// Mutant cap to apply after narrowing (if any).
+    pub prioritize_changed_fns: bool,
+    /// Mutant cap to apply after narrowing or prioritization (if any).
     pub cap: Option<usize>,
     /// Pre-run warning/notice to emit to stderr, if any.
     pub warning: Option<String>,
@@ -312,6 +313,7 @@ pub(crate) fn decide_weakened_plan(input: WeakenedPlanInput) -> WeakenedPlanDeci
     if !input.mode.is_enabled() || input.all_beyond_mutants == 0 {
         return WeakenedPlanDecision {
             narrow_to_changed_fns: false,
+            prioritize_changed_fns: false,
             cap: None,
             warning: None,
         };
@@ -348,6 +350,7 @@ pub(crate) fn decide_weakened_plan(input: WeakenedPlanInput) -> WeakenedPlanDeci
             };
             WeakenedPlanDecision {
                 narrow_to_changed_fns: false,
+                prioritize_changed_fns: false,
                 cap,
                 warning,
             }
@@ -362,6 +365,7 @@ pub(crate) fn decide_weakened_plan(input: WeakenedPlanInput) -> WeakenedPlanDeci
                 });
                 WeakenedPlanDecision {
                     narrow_to_changed_fns: true,
+                    prioritize_changed_fns: false,
                     cap,
                     warning,
                 }
@@ -372,6 +376,7 @@ pub(crate) fn decide_weakened_plan(input: WeakenedPlanInput) -> WeakenedPlanDeci
                     .unwrap_or_default();
                 WeakenedPlanDecision {
                     narrow_to_changed_fns: false,
+                    prioritize_changed_fns: false,
                     cap,
                     warning: Some(format!(
                         "warning: --weakened-tests=changed-fns could not narrow because test changes touched code outside test function bodies; checking {} unchanged-line mutants{cap_note}",
@@ -381,68 +386,80 @@ pub(crate) fn decide_weakened_plan(input: WeakenedPlanInput) -> WeakenedPlanDeci
             }
         }
         WeakenedTestsMode::Auto => {
-            if is_large {
-                if let Some(narrowed) = input.narrowed_beyond_mutants {
-                    let cap = (narrowed > auto_cap).then_some(auto_cap);
-                    let warning = if let Some(c) = cap {
-                        format!(
-                            "warning: {} unchanged-line mutants planned for weakened-test checks (scoped: {}, est. ~{}); narrowed to {narrowed} mutants reached by changed test functions and capped at {c} (pass --weakened-tests=all to check all, --max-weakened-mutants=N to adjust, or --no-weakened-tests to skip)",
-                            input.all_beyond_mutants,
-                            input.scoped_mutants,
-                            progress::format_approx_duration(input.all_beyond_est),
-                        )
-                    } else {
-                        format!(
-                            "warning: {} unchanged-line mutants planned for weakened-test checks (scoped: {}, est. ~{}); narrowed to {narrowed} mutants reached by changed test functions (pass --weakened-tests=all to check all, or --no-weakened-tests to skip)",
-                            input.all_beyond_mutants,
-                            input.scoped_mutants,
-                            progress::format_approx_duration(input.all_beyond_est),
-                        )
-                    };
-                    WeakenedPlanDecision {
-                        narrow_to_changed_fns: true,
-                        cap,
-                        warning: Some(warning),
-                    }
-                } else {
-                    let cap = (input.all_beyond_mutants > auto_cap).then_some(auto_cap);
-                    let warning = if let Some(c) = cap {
-                        format!(
-                            "warning: {} unchanged-line mutants planned for weakened-test checks (scoped: {}, est. ~{}); test changes touched code outside test function bodies, so capping at {c} (pass --weakened-tests=all to check all, --max-weakened-mutants=N to adjust, or --no-weakened-tests to skip)",
-                            input.all_beyond_mutants,
-                            input.scoped_mutants,
-                            progress::format_approx_duration(input.all_beyond_est),
-                        )
-                    } else {
-                        format!(
-                            "warning: {} unchanged-line mutants planned for weakened-test checks (scoped: {}, est. ~{}); pass --max-weakened-mutants=N or --no-weakened-tests to bound runtime",
-                            input.all_beyond_mutants,
-                            input.scoped_mutants,
-                            progress::format_approx_duration(input.all_beyond_est),
-                        )
-                    };
-                    WeakenedPlanDecision {
-                        narrow_to_changed_fns: false,
-                        cap,
-                        warning: Some(warning),
-                    }
-                }
+            let cap = if is_large || input.explicit_cap.is_some() {
+                (input.all_beyond_mutants > auto_cap).then_some(auto_cap)
             } else {
-                let cap = input.explicit_cap.filter(|&c| input.all_beyond_mutants > c);
-                let warning = cap.map(|c| {
-                    format!(
-                        "warning: {} unchanged-line mutants planned for weakened-test checks; capping at {c} (--max-weakened-mutants={c})",
-                        input.all_beyond_mutants,
-                    )
-                });
-                WeakenedPlanDecision {
-                    narrow_to_changed_fns: false,
-                    cap,
-                    warning,
+                None
+            };
+            // Keep the checkpoint key order unchanged when all jobs fit.
+            let prioritize_changed_fns = cap.is_some() && input.narrowed_beyond_mutants.is_some();
+            let warning = (is_large || cap.is_some()).then(|| {
+                let plan = format!(
+                    "warning: {} unchanged-line mutants planned for weakened-test checks (scoped: {}, est. ~{})",
+                    input.all_beyond_mutants,
+                    input.scoped_mutants,
+                    progress::format_approx_duration(input.all_beyond_est),
+                );
+                if let Some(c) = cap {
+                    let priority = if prioritize_changed_fns {
+                        ", prioritizing predicted gaps and sites reached by changed test functions before remaining unchanged-line mutants"
+                    } else {
+                        ""
+                    };
+                    let all = if input.explicit_cap.is_none() {
+                        "--weakened-tests=all to check all, "
+                    } else {
+                        ""
+                    };
+                    format!("{plan}; capping at {c}{priority} (pass {all}--max-weakened-mutants=N to adjust, or --no-weakened-tests to skip)")
+                } else {
+                    format!("{plan}; all unchanged-line mutants will run (pass --max-weakened-mutants=N or --no-weakened-tests to bound runtime)")
                 }
+            });
+            WeakenedPlanDecision {
+                narrow_to_changed_fns: false,
+                prioritize_changed_fns,
+                cap,
+                warning,
             }
         }
     }
+}
+
+/// Keep the first confirmation available for the early compatibility check. Share
+/// the remaining budget between possible deleted calls and changed tests' runs.
+pub(crate) fn prioritize_beyond_order(
+    beyond_order: &[usize],
+    confirm_jobs: &HashSet<usize>,
+    redundant_jobs: &HashSet<usize>,
+    matches_changed: impl Fn(usize) -> bool,
+) -> Vec<usize> {
+    let mut ordered = Vec::with_capacity(beyond_order.len());
+    let mut other_confirms = Vec::new();
+    let mut changed_runs = Vec::new();
+    let mut other_runs = Vec::new();
+    let mut redundant = Vec::new();
+    for &j in beyond_order {
+        if redundant_jobs.contains(&j) {
+            redundant.push(j);
+        } else {
+            match (confirm_jobs.contains(&j), matches_changed(j)) {
+                (true, true) => ordered.push(j),
+                (true, false) => other_confirms.push(j),
+                (false, true) => changed_runs.push(j),
+                (false, false) => other_runs.push(j),
+            }
+        }
+    }
+    let mut changed_runs = changed_runs.into_iter();
+    for confirm in other_confirms {
+        ordered.push(confirm);
+        ordered.extend(changed_runs.next());
+    }
+    ordered.extend(changed_runs);
+    ordered.extend(other_runs);
+    ordered.extend(redundant);
+    ordered
 }
 
 #[cfg(test)]
@@ -616,12 +633,14 @@ mod tests {
             };
             let (scoped, all_beyond, est) = match scale_s {
                 "small" => (20, 40, Duration::from_secs(10)),
+                "large_within_cap" => (10, 150, Duration::from_secs(30)),
                 "large_ratio" => (25, 350, Duration::from_secs(30)),
                 "large_count" => (100, 500, Duration::from_secs(60)),
                 "large_est" => (50, 350, Duration::from_secs(600)),
                 other => panic!("unknown scale: {other}"),
             };
             let narrowed = match narrow_s {
+                "available_zero" => Some(0),
                 "available_small" => Some(25),
                 "available_still_over_cap" => Some(300),
                 "unavailable" => None,
@@ -643,13 +662,11 @@ mod tests {
                 all_beyond_est: est,
             });
 
-            // Universal invariants
-            if narrowed.is_none() {
-                assert!(
-                    !d.narrow_to_changed_fns,
-                    "row {rows}: cannot narrow when unavailable"
-                );
-            }
+            assert_eq!(
+                d.prioritize_changed_fns,
+                mode == WeakenedTestsMode::Auto && d.cap.is_some() && narrowed.is_some(),
+                "row {rows}: {line}"
+            );
             match mode {
                 WeakenedTestsMode::Off => {
                     assert!(!d.narrow_to_changed_fns);
@@ -659,11 +676,11 @@ mod tests {
                 WeakenedTestsMode::All => {
                     assert!(!d.narrow_to_changed_fns);
                     assert_eq!(d.cap, explicit_cap.filter(|&c| all_beyond > c));
-                    if scale_s != "small" || d.cap.is_some() {
-                        assert!(d.warning.is_some(), "row {rows}: expected warning");
-                    } else {
-                        assert!(d.warning.is_none(), "row {rows}: unexpected warning");
-                    }
+                    let large = all_beyond >= 100
+                        && (all_beyond >= 10 * scoped
+                            || all_beyond > explicit_cap.unwrap_or(200)
+                            || est >= AUTO_LARGE_EST);
+                    assert_eq!(d.warning.is_some(), large || d.cap.is_some(), "{line}");
                 }
                 WeakenedTestsMode::ChangedFns => {
                     assert_eq!(d.narrow_to_changed_fns, narrowed.is_some());
@@ -674,20 +691,70 @@ mod tests {
                     }
                 }
                 WeakenedTestsMode::Auto => {
-                    if scale_s == "small" {
-                        assert!(!d.narrow_to_changed_fns);
-                        assert_eq!(d.cap, explicit_cap.filter(|&c| all_beyond > c));
+                    assert!(!d.narrow_to_changed_fns, "{line}");
+                    let limit = explicit_cap.unwrap_or(DEFAULT_MAX_WEAKENED_MUTANTS);
+                    assert_eq!(d.cap, (all_beyond > limit).then_some(limit), "{line}");
+                    if let Some(c) = d.cap {
+                        let warning = d.warning.unwrap();
+                        assert!(warning.contains(&format!("capping at {c}")), "{line}");
+                        assert_eq!(warning.contains("predicted gaps"), narrowed.is_some());
+                        assert_eq!(
+                            warning.contains("--weakened-tests=all"),
+                            explicit_cap.is_none()
+                        );
+                        assert!(warning.contains("--max-weakened-mutants=N"));
+                    } else if scale_s != "small" {
+                        let warning = d.warning.unwrap();
+                        assert!(warning.contains("all unchanged-line mutants"), "{line}");
+                        assert!(!warning.contains("narrowed") && !warning.contains("skipped"));
                     } else {
-                        assert!(d.warning.is_some(), "row {rows}: auto large must warn");
-                        assert_eq!(d.narrow_to_changed_fns, narrowed.is_some());
-                        let eff = narrowed.unwrap_or(all_beyond);
-                        let target_cap = explicit_cap.unwrap_or(DEFAULT_MAX_WEAKENED_MUTANTS);
-                        assert_eq!(d.cap, (eff > target_cap).then_some(target_cap));
+                        assert!(d.warning.is_none());
                     }
                 }
             }
         }
-        assert!(rows >= 10);
+        assert!(rows >= 26);
+    }
+
+    #[test]
+    fn priority_preserves_each_group_and_puts_redundant_jobs_last() {
+        let order = [9, 7, 8, 6, 5, 4, 3, 2, 1, 0];
+        let result = prioritize_beyond_order(
+            &order,
+            &HashSet::from([8, 6, 5, 2]),
+            &HashSet::from([9, 3]),
+            |j| matches!(j, 9 | 7 | 6 | 4 | 2),
+        );
+        assert_eq!(result, [6, 2, 8, 7, 5, 4, 1, 0, 9, 3]);
+    }
+
+    #[test]
+    fn priority_shares_the_cap_between_confirmations_and_changed_runs() {
+        for (confirms, runs) in [(201, 1), (1, 201), (201, 201), (0, 201), (201, 0), (0, 0)] {
+            let order: Vec<_> = (0..confirms + runs).collect();
+            let confirm_jobs = (0..confirms).collect();
+            let mut result =
+                prioritize_beyond_order(&order, &confirm_jobs, &HashSet::new(), |j| j >= confirms);
+            let scheduled = &result[..result.len().min(DEFAULT_MAX_WEAKENED_MUTANTS)];
+            if confirms > 0 {
+                assert_eq!(scheduled[0], 0);
+            }
+            if runs > 0 {
+                assert!(scheduled.contains(&confirms));
+            }
+            if confirms > 200 && runs > 200 {
+                assert!(
+                    scheduled
+                        .as_chunks::<2>()
+                        .0
+                        .iter()
+                        .enumerate()
+                        .all(|(i, pair)| *pair == [i, confirms + i])
+                );
+            }
+            result.sort_unstable();
+            assert_eq!(result, order);
+        }
     }
 
     #[test]
@@ -770,6 +837,7 @@ fn ws_test() {
             zero,
             WeakenedPlanDecision {
                 narrow_to_changed_fns: false,
+                prioritize_changed_fns: false,
                 cap: None,
                 warning: None,
             }
@@ -796,7 +864,7 @@ fn ws_test() {
             narrowed_beyond_mutants: Some(10),
             all_beyond_est: Duration::from_secs(10),
         });
-        assert!(at_ratio.narrow_to_changed_fns);
+        assert!(!at_ratio.narrow_to_changed_fns && at_ratio.warning.is_some());
 
         let below_ratio = decide_weakened_plan(WeakenedPlanInput {
             mode: WeakenedTestsMode::Auto,
@@ -806,7 +874,7 @@ fn ws_test() {
             narrowed_beyond_mutants: Some(10),
             all_beyond_est: AUTO_LARGE_EST - Duration::from_secs(1),
         });
-        assert!(!below_ratio.narrow_to_changed_fns);
+        assert!(!below_ratio.narrow_to_changed_fns && below_ratio.warning.is_none());
 
         let at_est = decide_weakened_plan(WeakenedPlanInput {
             mode: WeakenedTestsMode::Auto,
@@ -816,7 +884,7 @@ fn ws_test() {
             narrowed_beyond_mutants: Some(10),
             all_beyond_est: AUTO_LARGE_EST,
         });
-        assert!(at_est.narrow_to_changed_fns);
+        assert!(!at_est.narrow_to_changed_fns && at_est.warning.is_some());
 
         // Exact cap equality (`== cap` does not cap; `cap + 1` caps) across all modes.
         for mode in [
@@ -874,8 +942,8 @@ fn ws_test() {
             narrowed_beyond_mutants: Some(DEFAULT_MAX_WEAKENED_MUTANTS),
             all_beyond_est: Duration::from_secs(10),
         });
-        assert!(auto_n_eq.narrow_to_changed_fns);
-        assert_eq!(auto_n_eq.cap, None);
+        assert!(auto_n_eq.prioritize_changed_fns);
+        assert_eq!(auto_n_eq.cap, Some(DEFAULT_MAX_WEAKENED_MUTANTS));
 
         let auto_n_over = decide_weakened_plan(WeakenedPlanInput {
             mode: WeakenedTestsMode::Auto,
@@ -885,7 +953,7 @@ fn ws_test() {
             narrowed_beyond_mutants: Some(DEFAULT_MAX_WEAKENED_MUTANTS + 1),
             all_beyond_est: Duration::from_secs(10),
         });
-        assert!(auto_n_over.narrow_to_changed_fns);
+        assert!(auto_n_over.prioritize_changed_fns);
         assert_eq!(auto_n_over.cap, Some(DEFAULT_MAX_WEAKENED_MUTANTS));
 
         let auto_u_eq = decide_weakened_plan(WeakenedPlanInput {

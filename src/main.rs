@@ -240,8 +240,8 @@ struct Cli {
 
     /// Strategy for unchanged-line weakened-test checks under `--since` (default: auto).
     ///
-    /// `auto` checks all unchanged lines on small diffs and narrows to changed test functions
-    /// (and/or caps at `--max-weakened-mutants`, default 200) on oversized diffs.
+    /// On oversized diffs, `auto` prioritizes predicted gaps and sites reached by changed test functions
+    /// before applying `--max-weakened-mutants` (default 200). Other sites remain eligible up to the cap.
     #[arg(
         long,
         value_enum,
@@ -2853,9 +2853,12 @@ mod tests {
 
     #[test]
     fn report_exit_pict_table() {
+        use report::{WeakenedChecks, WeakenedSkipReason};
+
         let table = include_str!("../tests/data/report_evaluation.pict.tsv");
         let mut lines = table.lines();
-        let _header = lines.next().expect("header");
+        let header = lines.next().expect("header");
+        assert_eq!(header.split('\t').nth(13), Some("weakened_scope"));
         let dummy = || report::Location {
             file: "src/lib.rs".into(),
             line: 1,
@@ -2865,7 +2868,27 @@ mod tests {
         };
         for line in lines.filter(|line| !line.trim().is_empty()) {
             let cols: Vec<&str> = line.split('\t').collect();
-            assert_eq!(cols.len(), 13, "row: {line}");
+            assert_eq!(cols.len(), 14, "row: {line}");
+            let weakened_checks = match cols[13] {
+                "none" => None,
+                "narrowed_out" => Some(WeakenedChecks {
+                    narrowed_to_changed_fns: true,
+                    narrowed_out_sites: 1,
+                    narrowed_out_mutants: 3,
+                    ..WeakenedChecks::default()
+                }),
+                "capped" => Some(WeakenedChecks {
+                    sites: 1,
+                    not_evaluated: 1,
+                    skipped_reason: Some(WeakenedSkipReason::Capped),
+                    ..WeakenedChecks::default()
+                }),
+                "baseline_failed" => Some(WeakenedChecks {
+                    skipped_reason: Some(WeakenedSkipReason::PreviousTestsFailed),
+                    ..WeakenedChecks::default()
+                }),
+                other => panic!("unexpected weakened_scope: {other}"),
+            };
             let change_not_evaluated = cols[11] == "true";
             let failed_builds = usize::from(cols[12] == "nonzero");
             let mut skipped = if cols[4] == "true" {
@@ -2910,6 +2933,7 @@ mod tests {
                 mutants_not_evaluated: usize::from(cols[6] == "nonzero")
                     + usize::from(change_not_evaluated),
                 failed_builds,
+                weakened_checks,
                 timeout_rechecks: report::TimeoutRechecks {
                     first_pass: usize::from(cols[7] == "nonzero"),
                     unconfirmed: usize::from(cols[7] == "nonzero"),
@@ -2926,36 +2950,16 @@ mod tests {
                 },
                 ..report::Report::default()
             };
-            rep.evaluation = match cols[1] {
-                "zero" => {
-                    if cols[0] == "zero"
-                        && cols[2] == "empty"
-                        && cols[5] == "zero"
-                        && cols[6] == "zero"
-                    {
-                        Some(report::Evaluation::NoSites)
-                    } else {
-                        Some(report::Evaluation::NoMutantsExecuted)
-                    }
-                }
-                "nonzero" => {
-                    if cols[3] == "nonzero"
-                        || cols[4] == "true"
-                        || cols[5] == "nonzero"
-                        || cols[6] == "nonzero"
-                        || cols[7] == "nonzero"
-                        || source_only_timeout
-                    {
-                        Some(report::Evaluation::Partial)
-                    } else {
-                        None
-                    }
-                }
-                other => panic!("unexpected mutants_run value: {other}"),
-            };
+            rep.record_evaluation();
+            let no_mutants_executed = cols[1] == "zero"
+                && (cols[0] == "nonzero"
+                    || cols[2] == "nonempty"
+                    || cols[5] == "nonzero"
+                    || cols[6] == "nonzero");
             // A build that failed without a verdict keeps any run from passing, with
             // probes or without.
             let expected = if cols[7] == "nonzero"
+                || cols[13] == "baseline_failed"
                 || failed_builds > 0
                 || (cols[10] == "true" && (source_only_timeout || cols[6] == "nonzero"))
             {
@@ -2966,7 +2970,7 @@ mod tests {
                 (3, "unevaluated_changes")
             } else if cols[9] == "true" {
                 (2, "gaps_found")
-            } else if rep.evaluation == Some(report::Evaluation::NoMutantsExecuted) {
+            } else if no_mutants_executed {
                 (3, "no_mutants_executed")
             } else {
                 (0, "ok")

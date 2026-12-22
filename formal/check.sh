@@ -36,6 +36,31 @@ for tla in "$tmp"/tla/*.tla; do
   fi
 done
 
+# Negative TLC checks: each config under formal/tla/negative/<Module>_<Variant>.cfg
+# must declare `\* EXPECT_VIOLATED: <InvariantName>` and TLC must violate that exact invariant.
+if [ -d "$tmp/tla/negative" ]; then
+  for ncfg in "$tmp"/tla/negative/*.cfg; do
+    [ -f "$ncfg" ] || continue
+    nbase="$(basename "$ncfg" .cfg)"
+    module="${nbase%%_*}"
+    expected="$(sed -n 's/^\\\* EXPECT_VIOLATED:[[:space:]]*\([A-Za-z0-9_]*\).*/\1/p' "$ncfg" | head -1)"
+    if [ -z "$expected" ] || [ ! -f "$tmp/tla/$module.tla" ]; then
+      echo "TLC negative $nbase: missing EXPECT_VIOLATED or $module.tla" >&2; failed=1; continue
+    fi
+    if (cd "$tmp/tla" && java -XX:+UseParallelGC -cp "$TLA_JAR" tlc2.TLC -workers "${TLC_WORKERS:-2}" \
+          -config "negative/$nbase.cfg" "$module.tla") > "$tmp/neg-$nbase.log" 2>&1; then
+      echo "TLC negative $nbase: FAILED (expected violation of $expected, but TLC passed)" >&2
+      failed=1
+    elif grep -q "Error: Invariant $expected is violated\." "$tmp/neg-$nbase.log"; then
+      echo "TLC negative $nbase: ok (violated $expected as expected)"
+    else
+      echo "TLC negative $nbase: FAILED (did not violate $expected)" >&2
+      tail -30 "$tmp/neg-$nbase.log" >&2
+      failed=1
+    fi
+  done
+fi
+
 # Lean: no proof is left open, and the file checks.
 for lean in formal/lean/*.lean; do
   if grep -nE '\b(sorry|admit|native_decide)\b|^axiom ' "$lean"; then

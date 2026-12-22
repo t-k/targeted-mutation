@@ -15,8 +15,9 @@ use std::collections::{BTreeSet, HashSet};
 use proptest::prelude::*;
 use serde_json::Value;
 use targeted_mutation::report::{
-    Audit, Finding, Location, Report, SourceDisagreement, SurvivorBreakdown, WeakenedChecks,
-    finding_id, render_markdown, render_markdown_summary, render_sarif, render_text,
+    Audit, Evaluation, Finding, Location, Report, SourceDisagreement, SurvivorBreakdown,
+    WeakenedChecks, finding_id, render_markdown, render_markdown_summary, render_sarif,
+    render_text,
 };
 
 const FILE: &str = "src/lib.rs";
@@ -438,6 +439,25 @@ fn row_case(cols: &[&str]) -> (Vec<Candidate>, Extras) {
         },
     };
     (all, extras)
+}
+
+#[test]
+fn zero_sites_after_narrowing_reconcile_across_formats() {
+    let report = Report {
+        evaluation: Some(Evaluation::Partial),
+        weakened_checks: Some(WeakenedChecks {
+            narrowed_to_changed_fns: true,
+            narrowed_out_sites: 1,
+            narrowed_out_mutants: 3,
+            ..WeakenedChecks::default()
+        }),
+        ..Report::default()
+    };
+    check_outputs(&[], &report).unwrap();
+    let json = serde_json::to_value(&report).unwrap();
+    assert_eq!(json["evaluation"], "partial");
+    assert_eq!(json["weakened_checks"]["narrowed_out_sites"], 1);
+    assert_eq!(json["weakened_checks"]["narrowed_out_mutants"], 3);
 }
 
 #[test]

@@ -3513,6 +3513,7 @@ fn run_package_inner(
     let scoped_indices: Vec<usize> = (0..jobs.len())
         .filter(|&j| !beyond.contains(&jobs[j].site))
         .collect();
+    let mut confirm_beyond_jobs: HashSet<usize> = HashSet::new();
     let mut redundant_beyond_jobs: HashSet<usize> = HashSet::new();
     let mut beyond_order: Vec<usize> = Vec::new();
     {
@@ -3521,6 +3522,7 @@ fn run_package_inner(
             for (_, confirm, _) in &item.gaps {
                 for &j in confirm {
                     if seen_beyond.insert(j) {
+                        confirm_beyond_jobs.insert(j);
                         beyond_order.push(j);
                     }
                 }
@@ -3556,6 +3558,8 @@ fn run_package_inner(
         })
     };
     let mut weakened_narrowed = false;
+    let mut narrowed_out_sites = 0usize;
+    let mut narrowed_out_mutants = 0usize;
     let mut weakened_capped = false;
     let mut capped_beyond_count = 0usize;
     let mut effective_beyond_sites: usize = beyond.len();
@@ -3623,7 +3627,18 @@ fn run_package_inner(
                 .collect();
             effective_beyond_sites = active_beyond_sites.len();
             let dropped_beyond_sites = beyond.len().saturating_sub(effective_beyond_sites);
+            narrowed_out_mutants = all_beyond_mutants.saturating_sub(beyond_order.len());
+            narrowed_out_sites = dropped_beyond_sites;
             report.sites = report.sites.saturating_sub(dropped_beyond_sites);
+        } else if decision.prioritize_changed_fns
+            && let Some(fns) = changed_test_fns.as_ref()
+        {
+            beyond_order = crate::weakened_scope::prioritize_beyond_order(
+                &beyond_order,
+                &confirm_beyond_jobs,
+                &redundant_beyond_jobs,
+                |j| site_matches_changed(jobs[j].site, fns),
+            );
         }
         if let Some(cap) = decision.cap
             && beyond_order.len() > cap
@@ -4507,6 +4522,11 @@ fn run_package_inner(
         .iter()
         .filter(|id| active_beyond_sites.contains(id))
         .count();
+    let effective_beyond_pre_job_not_evaluated = if weakened_narrowed {
+        active_beyond_pre_job_not_evaluated
+    } else {
+        beyond_pre_job_not_evaluated
+    };
     let executed_jobs = jobs.len().saturating_sub(skipped_beyond_jobs.len());
     let unable = results
         .iter()
@@ -4524,7 +4544,7 @@ fn run_package_inner(
     );
     if !retry_from_source {
         report.mutants_not_evaluated =
-            scoped_pre_job_not_evaluated + beyond_pre_job_not_evaluated + unable;
+            scoped_pre_job_not_evaluated + effective_beyond_pre_job_not_evaluated + unable;
     } else {
         let beyond_unable = jobs
             .iter()
@@ -4548,7 +4568,8 @@ fn run_package_inner(
                     && (r.unable || r.unconfirmed_timeout)
             })
             .count();
-        report.mutants_not_evaluated = beyond_pre_job_not_evaluated + beyond_unable + not_retried;
+        report.mutants_not_evaluated =
+            effective_beyond_pre_job_not_evaluated + beyond_unable + not_retried;
     }
     report.mutants_run = executed_jobs - unable;
     report.mutants_killed = results
@@ -4567,11 +4588,7 @@ fn run_package_inner(
     if !beyond.is_empty() {
         let mut beyond_evaluated = 0usize;
         let mut beyond_killed = 0usize;
-        let mut beyond_incomplete = if weakened_narrowed {
-            active_beyond_pre_job_not_evaluated
-        } else {
-            beyond_pre_job_not_evaluated
-        };
+        let mut beyond_incomplete = effective_beyond_pre_job_not_evaluated;
         let mut beyond_pending_cmp = 0usize;
         let mut beyond_not_eval = capped_beyond_count;
         for (pos, slot) in beyond_slots.iter().enumerate() {
@@ -4609,6 +4626,8 @@ fn run_package_inner(
             not_evaluated: beyond_not_eval,
             skipped_reason: weakened_skip_reason,
             narrowed_to_changed_fns: weakened_narrowed,
+            narrowed_out_sites,
+            narrowed_out_mutants,
         });
     }
 

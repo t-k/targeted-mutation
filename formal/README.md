@@ -27,9 +27,9 @@ Combinatorial covering arrays generated from PICT models (with mandatory seed ro
 | `unpinned_calls.pict` | 2-way | Test call contexts, argument shapes, and function kinds (`witness::assertions::tests::pict_table`) |
 | `output-destinations.pict` | 2-way | Staged output fixture destination conflicts (`output_fixture::tests`) |
 | `dogfooding.pict` | 2-way | Suppression and exclusion matrix (`tests/dogfooding_improvements.rs`) |
-| `report_evaluation.pict` | 2-way | Report evaluation and exit code matrix (`report::tests`, `tests`) |
+| `report_evaluation.pict` | 2-way | Report evaluation and CLI exit codes across 14 factors, including weakened-test scope (`none`, `narrowed_out`, `capped`, `baseline_failed`) and zero-mutant runs (`report::tests::evaluation_pict_table`, `tests::report_exit_pict_table`) |
 | `weakened_audit.pict` | 2-way | `--since` weakened-test precheck, production-diff boundary, interruption, and summary formatting (`tests/weakened_audit.rs`) |
-| `weakened_scope_cap.pict` | 2-way | `--since` weakened-test scoping mode (`auto` / `changed-fns` / `all` / `off`), auto-narrowing to changed test functions, and mutant-count capping (`weakened_scope::tests::pict_weakened_scope_cap_decision_matrix`) |
+| `weakened_scope_cap.pict` | 2-way | Mode, scale (including `large_within_cap`), changed-test matches (including `available_zero`), and explicit limits. Only `changed-fns` narrows. Capped `auto` runs prioritize changed tests when identifiable (`weakened_scope::tests::pict_weakened_scope_cap_decision_matrix`). |
 | `return-probe.pict` | 3-way | Return-value probes by result type, callable kind, and return path (`tests/return_probe.rs`) |
 | `campaign-phases.pict` | 3-way | Baseline and mutant worker counts, recheck mode, and the resulting phase plan (`driver::tests`) |
 | `timeout-baseline.pict` | 3-way | Timeout diagnostics by explicit limit, baseline state, and test selection (`driver::tests`) |
@@ -98,13 +98,15 @@ Each table under `tests/data` was generated from its model at the order given ab
 | `TestPoll.tla` | Incremental test output polling and timeout termination |
 | `PositionWitness.tla`, `CompoundWitness.tla`, `SharedWitness.tla` | Witness discovery, verification ordering, and shared-build binary preservation; a compound candidate is dropped only if one of its components survives alone (a timeout counts as found out) |
 | `WeakenedPrecheck.tla` | Lazy earlier-test precheck, `SavedExecutable` preservation, build-count bound (`<=` baseline builds), pure-test-failure exit gating, SIGINT survivor accounting, and a partial report (later phases not evaluated) when the build that puts the tests back fails |
-| `WeakenedScopeCap.tla` | Scoped-before-beyond ordering, safe narrowing to changed test functions, cap enforcement (`Capped` marks `Partial` without exit `3`), and scoped result preservation on interruption |
+| `WeakenedScopeCap.tla` | Scoped mutants run first and survive interruption in the report. `auto` retains candidates reached only before a test edit until capping (`AutoKeepsPreOnly`) and schedules all within budget (`AutoWithinCapChecksAll`). Explicit narrowing and capping account for exclusions and keep empty narrowed runs partial (`NoSilentDrop`). A cap alone never forces exit `3`. |
 | `SinceDiff.tla` | `--since`: REV resolved to one commit once; the changes, with the text of untracked files, read once for every package; each package's copy (a file an earlier run wrote read once) checked to be the text they were read from before any of its lines are scoped, undone or put back as earlier tests; and no changed or new file left silently unevaluated; a changed file deleted during the run, and the package's tests outside its directory, are checked too |
 | `SourceRebuild.tla` | A verdict is recorded only for a binary built from this mutant's source, under coarse timestamps and clock steps; otherwise the mutant is not evaluated |
 | `ProbeReentrancy.tla` | A probe entered while the runtime is already working on the same thread (a global allocator, initialisation, recording) takes the original path, records nothing, and never deadlocks |
 | `RefusalConfirm.tla` | A refusal with an error that carries no code counts only once the unchanged code builds and the mutant is refused again with the same error; an error the unchanged code gives too is remembered as the environment's, one confirmed as the change's is not; at most two extra builds per confirmation |
 | `ForkedProbe.tla` | A child made by fork of a process that has started its runtime records nothing and neither allocates nor waits for the parent's initialisation (a child forked before the parent reached any probe starts a runtime of its own): the process that reads the settings claims them with its id first |
 | `BoundedWait.tla` | The test harness's bounded wait: a process past its limit is stopped (SIGTERM, then SIGKILL) with what was seen running under it, reaped, and its output returned whole or shown in the failure |
+
+`formal/check.sh` also checks two counterexamples in `formal/tla/negative/`. `WeakenedScopeCap_AutoDiscards.cfg` restores the old automatic filtering and must violate `AutoKeepsPreOnly`. `WeakenedScopeCap_IgnoreNarrowedWhenEmpty.cfg` treats an empty narrowed run as complete and must violate `NoSilentDrop`.
 
 ```sh
 # -metadir keeps TLC's states/ directory out of the repository.

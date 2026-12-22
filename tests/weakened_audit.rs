@@ -241,6 +241,8 @@ fn pict_weakened_audit_summary_reconciles_across_all_formats() {
             not_evaluated: beyond_not_eval,
             skipped_reason,
             narrowed_to_changed_fns: false,
+            narrowed_out_sites: 0,
+            narrowed_out_mutants: 0,
         };
 
         let mut report = Report {
@@ -3534,11 +3536,61 @@ mod tests {
     assert_eq!(j_file["findings"], j["findings"], "{j_file:#}");
 }
 
+fn deleted_boundary_calls(name: &str, unrelated: usize) -> Value {
+    let mut src = String::from("pub fn eligible(age: i32) -> bool { age >= 18 }\n");
+    let mut checks = String::new();
+    for i in 0..unrelated {
+        src.push_str(&format!("pub fn other_{i}(x: i32) -> bool {{ x >= 10 }}\n"));
+        checks.push_str(&format!(
+            "    assert!(other_{i}(10));\n    assert!(!other_{i}(9));\n"
+        ));
+    }
+    src.push_str("#[test]\nfn smoke() {\n    assert!(eligible(40));\n    assert!(!eligible(3));\n");
+    src.push_str(&checks);
+    src.push_str("}\n#[test]\nfn boundary() {\n");
+    let calls = "    assert!(eligible(18));\n    assert!(!eligible(17));\n";
+    let dir = temp_crate(name, &format!("{src}{calls}}}\n"));
+    fs::write(dir.join("src/lib.rs"), format!("{src}}}\n")).unwrap();
+
+    let run = tmt(&dir, &["--since", "HEAD", "--json", "--no-effects"]);
+    assert_eq!(run.code, 2, "{}\n{}", run.stderr, run.stdout);
+    let j: Value = serde_json::from_str(&run.stdout).unwrap();
+    assert!(
+        j["weakened_checks"]["weakened"].as_u64().unwrap() >= 1,
+        "{j:#}"
+    );
+    assert!(
+        j["weakened_checks"]["narrowed_to_changed_fns"].is_null(),
+        "{j:#}"
+    );
+    j
+}
+
+#[test]
+fn weakened_tests_auto_detects_deleted_boundary_calls_in_large_crate() {
+    let j = deleted_boundary_calls("weakened-auto-large", 40);
+    assert_eq!(j["weakened_checks"]["evaluated"], 200, "{j:#}");
+    assert_eq!(j["weakened_checks"]["skipped_reason"], "capped", "{j:#}");
+    assert_eq!(j["evaluation"], "partial", "{j:#}");
+}
+
+#[test]
+fn weakened_tests_auto_within_cap_runs_all_and_detects_deleted_call() {
+    let j = deleted_boundary_calls("weakened-auto-within-cap", 16);
+    let wc = &j["weakened_checks"];
+    assert!(
+        (100..=200).contains(&wc["evaluated"].as_u64().unwrap()),
+        "{j:#}"
+    );
+    assert!(wc["skipped_reason"].is_null(), "{j:#}");
+    assert!(wc["not_evaluated"].is_null(), "{j:#}");
+    assert!(j["evaluation"].is_null(), "{j:#}");
+}
+
 #[test]
 fn weakened_tests_changed_fns_zero_targets_runs_no_dropped_beyond_mutants() {
-    let dir = temp_crate(
-        "weakened-changed-fns-zero",
-        r#"pub fn untouched_prod(x: i32) -> bool {
+    // An opaque return type leaves the comparison as the only probe site.
+    let src = r#"pub fn untouched_prod(x: i32) -> impl Into<bool> {
     x >= 10
 }
 
@@ -3548,8 +3600,9 @@ mod tests {
 
     #[test]
     fn test_prod() {
-        assert!(untouched_prod(10));
-        assert!(!untouched_prod(9));
+        let yes: bool = untouched_prod(10).into();
+        let no: bool = untouched_prod(9).into();
+        assert!(yes && !no);
     }
 
     #[test]
@@ -3557,44 +3610,39 @@ mod tests {
         assert_eq!(1 + 1, 2);
     }
 }
-"#,
-    );
+"#;
+    let dir = temp_crate("weakened-changed-fns-zero", src);
     let base = git(&dir, &["rev-parse", "HEAD"]);
+    fs::write(dir.join("src/lib.rs"), src.replace("1 + 1, 2", "2 + 2, 4")).unwrap();
+
+    let baseline = dir.join("known.json");
+    let entry = serde_json::json!({
+        "id": "input_gap|src/lib.rs|untouched_prod|x >= 10|0",
+        "package": "weakened-changed-fns-zero",
+        "file": "src/lib.rs",
+        "line": 2,
+        "reason": "keep during incomplete evaluation"
+    });
     fs::write(
-        dir.join("src/lib.rs"),
-        r#"pub fn untouched_prod(x: i32) -> bool {
-    x >= 10
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_prod() {
-        assert!(untouched_prod(10));
-        assert!(!untouched_prod(9));
-    }
-
-    #[test]
-    fn test_pure_local() {
-        assert_eq!(2 + 2, 4);
-    }
-}
-"#,
+        &baseline,
+        serde_json::json!({"version": 3, "findings": [entry]}).to_string(),
     )
     .unwrap();
-
+    let args = [
+        "--since",
+        &base,
+        "--weakened-tests=changed-fns",
+        "--no-effects",
+    ];
     let run = tmt(
         &dir,
         &[
-            "--since",
-            &base,
-            "--weakened-tests=changed-fns",
-            "--json",
-            "--no-effects",
-        ],
+            &args[..],
+            &["--json", "--write-baseline", baseline.to_str().unwrap()],
+        ]
+        .concat(),
     );
+    assert_eq!(run.code, 0, "{}\n{}", run.stderr, run.stdout);
     let j: Value = serde_json::from_str(&run.stdout).unwrap();
     assert_eq!(
         j["mutants_run"], 0,
@@ -3610,6 +3658,64 @@ mod tests {
         j["weakened_checks"]["narrowed_to_changed_fns"], true,
         "{j:#}"
     );
+    assert_eq!(j["evaluation"], "partial", "{j:#}");
+    assert_eq!(j["weakened_checks"]["narrowed_out_sites"], 1, "{j:#}");
+    assert!(
+        j["weakened_checks"]["narrowed_out_mutants"]
+            .as_u64()
+            .unwrap()
+            > 0,
+        "{j:#}"
+    );
+    let written: Value = serde_json::from_slice(&fs::read(baseline).unwrap()).unwrap();
+    assert_eq!(written["findings"][0]["id"], entry["id"]);
+    assert_eq!(written["findings"][0]["reason"], entry["reason"]);
+    for format in ["text", "markdown"] {
+        let run = tmt(&dir, &[&args[..], &["--format", format]].concat());
+        assert_eq!(run.code, 0, "{}", run.stderr);
+        let output = run.stdout.to_lowercase();
+        assert!(!output.contains("no mutation sites"), "{output}");
+        assert!(
+            output.contains("partial") && output.contains("excluded"),
+            "{output}"
+        );
+    }
+}
+
+#[test]
+fn changed_fns_excludes_ranges_that_cannot_be_evaluated_before_scheduling() {
+    // At u8::MAX a range cannot be extended by one, so it has no runnable job.
+    let src = r#"pub fn span(end: u8) -> usize {
+    let mut count = 0;
+    for _ in 0..end {
+        count += 1;
+    }
+    count
+}
+pub fn gate(n: i32) -> bool { n >= 10 }
+#[test]
+fn untouched() {
+    assert_eq!(span(u8::MAX), 255);
+    assert!(gate(10));
+}
+#[test]
+fn edited() {
+    assert_eq!(1 + 1, 2);
+}
+"#;
+    let dir = temp_crate("weakened-range-excluded", src);
+    fs::write(dir.join("src/lib.rs"), src.replace("1 + 1, 2", "2 + 2, 4")).unwrap();
+    let check = |mode| {
+        let run = tmt(&dir, &["--since", "HEAD", "--json", "--no-effects", mode]);
+        let j: Value = serde_json::from_str(&run.stdout).unwrap();
+        assert_eq!(run.code, 0, "{}\n{j:#}", run.stderr);
+        j
+    };
+    let all = check("--weakened-tests=all");
+    assert_eq!(all["mutants_not_evaluated"], 1, "{all:#}");
+    let narrowed = check("--weakened-tests=changed-fns");
+    assert_eq!(narrowed["mutants_not_evaluated"], 0, "{narrowed:#}");
+    assert_eq!(narrowed["evaluation"], "partial", "{narrowed:#}");
 }
 
 #[test]
