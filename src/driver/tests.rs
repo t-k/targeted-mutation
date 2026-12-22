@@ -2077,24 +2077,31 @@ fn findings_at_one_place_have_ids_of_their_own() {
 #[test]
 fn a_finding_ends_where_the_code_it_names_ends() {
     let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures");
-    let mut sources = vec![
+    let sources = vec![
         "fn f(a: bool, b: bool, c: &str) -> bool {\n    c == \"\u{e9}\u{1f600}\" && a\n        || b\n}\n"
             .to_string(),
-        // Kinds that no fixture has in its `src/lib.rs`.
-        "fn g(s: &str, x: f64, n: u32, i: i32, v: &[u32]) {\n\
+        // Self-contained coverage of all 30 `SiteKind::name` variants so packaged `cargo test --lib`
+        // (which excludes `fixtures/`) still exercises every kind.
+        "struct Pair { a: i32, b: i32 }\n\
+         fn g(s: &str, x: f64, n: u32, i: i32, v: &[u32], m: &mut Vec<u32>, base: Pair) -> i32 {\n\
+         if !s.is_empty() { m.push(n); }\n\
+         let mut acc = (n + 1).max(2);\n\
+         let _p = Pair { a: -i, ..base };\n\
+         for k in 0..n {\n\
+             if k == 1 { break; }\n\
+             acc = acc.wrapping_add(k);\n\
+         }\n\
+         let _ = (v.first(), s.trim(), n.to_be_bytes(), v.iter().position(|y| *y == n));\n\
          let _ = (s.starts_with(\"\u{e9}\"), s.replace(\"\u{e9}\", \"e\"), i.clamp(1, 9));\n\
          let _ = (x.floor(), v.iter().any(|y| *y > n), n.saturating_add(1), i.abs());\n\
          let _ = (s.eq_ignore_ascii_case(\"a\"), v.iter().take(3).count(), n.leading_zeros());\n\
-         let _ = (matches!(n, 1 | 2 | 3), (1..=9).contains(&n), [\"a\", \"b\"].contains(&s));\n}\n"
+         let _ = (matches!(n, 1 | 2 | 3), (1..=9).contains(&n), [\"a\", \"b\"].contains(&s));\n\
+         match n { 0 => 0, k if k > 1 => return 1, _ => acc as i32 }\n}\n\
+         const fn h(x: u32) -> u32 { x + 1 }\n\
+         fn res(x: u32) -> Result<u32, ()> { if x > 0 { Ok(x) } else { Err(()) } }\n"
             .to_string(),
     ];
-    for package in fs::read_dir(fixture).unwrap() {
-        sources.extend(fs::read_to_string(
-            package.unwrap().path().join("src/lib.rs"),
-        ));
-    }
-    let mut kinds = BTreeSet::new();
-    for source in &sources {
+    let check_source = |source: &str, kinds: &mut BTreeSet<&'static str>| {
         let found = instrument::discover(source, 0).unwrap();
         let lines = scope::LineIndex::new(source);
         let file = FilePlaces {
@@ -2118,9 +2125,21 @@ fn a_finding_ends_where_the_code_it_names_ends() {
             }
             kinds.insert(site.kind.name());
         }
+    };
+    let mut kinds = BTreeSet::new();
+    for source in &sources {
+        check_source(source, &mut kinds);
     }
-    // All that `SiteKind::name` tells apart.
+    // All that `SiteKind::name` tells apart (verified without `fixtures/`, which are excluded
+    // from packaged crates).
     assert_eq!(kinds.len(), 30, "{kinds:?}");
+    if fixture.is_dir() {
+        for package in fs::read_dir(fixture).unwrap() {
+            if let Ok(source) = fs::read_to_string(package.unwrap().path().join("src/lib.rs")) {
+                check_source(&source, &mut kinds);
+            }
+        }
+    }
 }
 
 /// `|` also parts the pieces of a name, and a file may have one in its own.

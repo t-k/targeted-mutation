@@ -450,7 +450,7 @@ mod tests {
                 "included" => {
                     write(
                         &package.join(".cargo/config.toml"),
-                        "include = [{ path = \"more.toml\" }]\n",
+                        "include = [\"more.toml\"]\n",
                     );
                     package.join(".cargo/more.toml")
                 }
