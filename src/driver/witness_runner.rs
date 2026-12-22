@@ -157,7 +157,11 @@ pub(super) fn stronger_assertions<'a>(
                         advice: None,
                         file: Default::default(),
                         scenarios: function.scenarios.clone(),
-                        finding_at: Some((site.line, site.column)),
+                        finding_at: Some(witness::FindingPlace {
+                            line: site.line,
+                            column: site.column,
+                            site: report::site_variant(site),
+                        }),
                     });
                 }
             }
@@ -173,12 +177,21 @@ pub(super) fn witness_location(
     let span = &candidate.edits[0].span;
     let (line, column) = candidate
         .finding_at
+        .as_ref()
+        .map(|found| (found.line, found.column))
         .unwrap_or_else(|| source.lines.position(&source.original, span.start));
     report::Location {
         file: source.display.clone(),
         line,
         column,
         code: report::one_line(&source.original[span.clone()]),
+        origin: report::Origin {
+            end: match candidate.finding_at {
+                None => report::SiteEnd::Offset(span.end),
+                Some(_) => report::SiteEnd::Unknown,
+            },
+            ..Default::default()
+        },
         ..Default::default()
     }
 }

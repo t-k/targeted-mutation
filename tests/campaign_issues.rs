@@ -67,7 +67,9 @@ fn checkpoint_reuses_only_the_same_campaign_context() {
         "--json",
     ];
     let run = || command(&path, &args).output_within_limit().unwrap();
-    let first = json(&run(), 0);
+    let mut first = json(&run(), 0);
+    // How long it took is the one thing that two runs do not have in common.
+    first.as_object_mut().unwrap().remove("timings").unwrap();
     let checkpoint_path = first["analysis"]["checkpoint"].as_str().unwrap();
     let events = || {
         fs::read_to_string(checkpoint_path)
@@ -93,6 +95,7 @@ fn checkpoint_reuses_only_the_same_campaign_context() {
     let mut resumed = json(&run(), 0);
     assert_eq!(resumed["checkpoint_reused"], 2);
     resumed.as_object_mut().unwrap().remove("checkpoint_reused");
+    resumed.as_object_mut().unwrap().remove("timings").unwrap();
     assert_eq!(resumed, first);
     assert!(events().iter().any(|row| row["event"] == "phase_resumed"
         && row["phase"] == "source"

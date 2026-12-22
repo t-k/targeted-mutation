@@ -103,6 +103,7 @@ fn pict_dogfooding_v017_matrix() {
             code: code.into(),
             item: "f".into(),
             id: id.into(),
+            ..Default::default()
         },
         survivors: vec!["`x > 0`".into()],
         survivor_count: 1,

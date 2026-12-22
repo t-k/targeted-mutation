@@ -101,6 +101,7 @@ fn pict_suppression_and_exclusion_matrix() {
                     code: "x > 0".into(),
                     item: "f".into(),
                     id: id.clone(),
+                    ..Default::default()
                 },
                 survivors: vec!["`x >= 0`".into()],
                 survivor_count: 1,
@@ -118,11 +119,13 @@ fn pict_suppression_and_exclusion_matrix() {
                     code: "x > 0".into(),
                     item: "f".into(),
                     id: id.clone(),
+                    ..Default::default()
                 },
                 survivors: vec!["`!(x > 0)`".into()],
                 tests: vec!["t".into()],
                 effects: vec![],
                 effects_of: None,
+                effects_missing: None,
                 witness: None,
                 likely_equivalent: None,
             },
@@ -134,6 +137,7 @@ fn pict_suppression_and_exclusion_matrix() {
                     code: "x > 0".into(),
                     item: "f".into(),
                     id: id.clone(),
+                    ..Default::default()
                 },
                 survivors: vec!["`!(x > 0)`".into()],
                 witness: None,

@@ -22,14 +22,119 @@ pub struct Location {
     /// What the finding at this place is known by across runs: see [`finding_id`].
     #[serde(skip_serializing_if = "String::is_empty")]
     pub id: String,
+    /// Line and column just past the code, both from 1. Only SARIF has them.
+    #[serde(skip)]
+    pub end: Option<(usize, usize)>,
+    /// What the place is of, to tell apart findings that are otherwise printed alike.
+    #[serde(skip)]
+    pub origin: Origin,
+}
+
+impl Location {
+    /// Whether both are printed as the same place, whatever site or mutant they are of.
+    pub(crate) fn same_place(&self, other: &Location) -> bool {
+        (&self.file, self.line, self.column, &self.code)
+            == (&other.file, other.line, other.column, &other.code)
+    }
+
+    /// What tells the finding here from others that are printed alike, `None` where it is
+    /// not of a site.
+    pub(crate) fn variant(&self) -> Option<String> {
+        let Origin { site, mutant, .. } = &self.origin;
+        (!site.is_empty()).then(|| variant_hash(&[site, mutant]))
+    }
+}
+
+/// The site and mutant a [`Location`] stands for. Several can share a place and its
+/// printed code: the values a body is replaced by, the two bounds of a `clamp`, and
+/// expressions that start together and differ only past the point where code is cut.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Origin {
+    /// The site: see [`site_variant`]. Empty where the place is not that of a site.
+    pub site: String,
+    /// The mutant, where each mutant of the site has a finding of its own. Empty for the
+    /// first of them.
+    pub mutant: String,
+    pub end: SiteEnd,
+    /// Each surviving mutant as it is shown and as 0.29.0 and earlier wrote it, where any
+    /// of them is not written alike (see [`describe_within`]): what users accepted under
+    /// the earlier wording is the same mutant.
+    pub earlier: Vec<(String, String)>,
+}
+
+/// Where the code of a site ends in its file.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SiteEnd {
+    #[default]
+    Unknown,
+    /// At this byte offset.
+    Offset(usize),
+    /// This many bytes after its line and column. The range of a site that is a whole
+    /// function is the inside of its body, while its place and code are the signature.
+    Length(usize),
 }
 
 /// The name a finding keeps from run to run: its kind, its file, the item it is in, its
 /// code, and which of the places with that code in that item it is (0 for the first).
 /// Lines are not in it, so code that moves keeps its name, and neither are the words
 /// that describe the surviving mutants, so those can be improved.
+///
+/// Several findings of one kind at one place share this name. All but the first of them
+/// have [`finding_variant_id`]s.
 pub fn finding_id(kind: &str, at: &Location, nth: usize) -> String {
     format!("{kind}|{}|{}|{}|{nth}", at.file, at.item, at.code)
+}
+
+/// The name of a finding that is not the first at its place: the shared name followed by
+/// `~` and eight hexadecimal digits of a hash of what it is (`variant`).
+pub fn finding_variant_id(base: &str, variant: &[&str]) -> String {
+    format!("{base}~{}", variant_hash(variant))
+}
+
+fn variant_hash(variant: &[&str]) -> String {
+    use sha2::{Digest, Sha256};
+    let mut hash = Sha256::new();
+    for part in variant {
+        hash.update((part.len() as u64).to_le_bytes());
+        hash.update(part.as_bytes());
+    }
+    let digest = hash.finalize();
+    format!(
+        "{:02x}{:02x}{:02x}{:02x}",
+        digest[0], digest[1], digest[2], digest[3]
+    )
+}
+
+/// The name a finding shares with the others at its place: `id` without what
+/// [`finding_variant_id`] added. It is the whole `id` of the first of them, and the `id`
+/// all of them had in 0.29.0 and earlier.
+pub fn shared_finding_id(id: &str) -> &str {
+    // The last part of a shared name is a number, so a `~` after the last `|` is not of
+    // the code.
+    let last = id.rfind('|').map_or(id.len(), |at| at + 1);
+    match id[last..].split_once('~') {
+        Some((nth, _)) if !nth.is_empty() && nth.bytes().all(|b| b.is_ascii_digit()) => {
+            &id[..last + nth.len()]
+        }
+        _ => id,
+    }
+}
+
+/// What tells a site from the others that start at the same place with the same printed
+/// code: its kind, the value a body is replaced by, and the code where it was cut.
+pub(crate) fn site_variant(site: &Site) -> String {
+    let value = match &site.kind {
+        SiteKind::Body { value, .. } => value.as_str(),
+        _ => "",
+    };
+    let whole = one_line_within(&site.text, usize::MAX);
+    // Most code is not cut, and is in the name already.
+    let whole = if whole == one_line(&site.text) {
+        ""
+    } else {
+        &whole
+    };
+    format!("{}|{value}|{whole}", site.kind.name())
 }
 
 /// Annotation for a finding that is likely equivalent (not auto-suppressed to avoid
@@ -79,6 +184,9 @@ pub enum Finding {
         effects: Vec<String>,
         /// The mutant whose effects those are, as it is written in `survivors`.
         effects_of: Option<String>,
+        /// Why `effects` is empty although the mutant was followed.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        effects_missing: Option<EffectsMissing>,
         #[serde(skip_serializing_if = "Option::is_none")]
         witness: Option<VerifiedWitness>,
         /// Present when the gap is statically likely to be equivalent.
@@ -211,6 +319,30 @@ impl Finding {
         | Finding::AssertionGap { survivors, .. }
         | Finding::Survivor { survivors, .. }) = self;
         survivors
+    }
+
+    /// Whether `text` names a surviving mutant, as it is shown or as it was before.
+    pub(crate) fn has_survivor(&self, text: &str) -> bool {
+        (self.survivors().iter()).any(|shown| self.is_shown_as(shown, text))
+    }
+
+    /// Whether `text` names the mutant that is `shown`: it is how that is written now or was
+    /// written before.
+    pub(crate) fn is_shown_as(&self, shown: &str, text: &str) -> bool {
+        let mut earlier = self.at().origin.earlier.iter();
+        shown == text || earlier.any(|(now, was)| now == shown && was == text)
+    }
+
+    /// The surviving mutants in the wording of 0.29.0 and earlier.
+    pub(crate) fn earlier_survivors(&self) -> Vec<String> {
+        let earlier = &self.at().origin.earlier;
+        if earlier.is_empty() {
+            return self.survivors().to_vec();
+        }
+        let known = |shown: &String| self.survivors().contains(shown);
+        (earlier.iter().filter(|(shown, _)| known(shown)))
+            .map(|(_, was)| was.clone())
+            .collect()
     }
 
     pub(crate) fn set_witness(&mut self, evidence: VerifiedWitness) {
@@ -540,6 +672,79 @@ impl TimeoutRechecks {
     fn is_empty(&self) -> bool {
         self.first_pass == 0
     }
+}
+
+/// Why nothing is known of what a surviving mutant changes in the tests.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EffectsMissing {
+    /// The tests ran out of time while they were recorded.
+    Timeout,
+    /// A test failed while it was recorded, though it passes otherwise.
+    TestFailed,
+    /// The test program gave up, or could not run as this mutant.
+    Unable,
+    /// The tests passed, but their record is missing, empty or cut short.
+    IncompleteTrace,
+}
+
+impl EffectsMissing {
+    pub const ALL: [EffectsMissing; 4] = [
+        Self::Timeout,
+        Self::TestFailed,
+        Self::Unable,
+        Self::IncompleteTrace,
+    ];
+
+    /// The reason as JSON spells it.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Timeout => "timeout",
+            Self::TestFailed => "test_failed",
+            Self::Unable => "unable",
+            Self::IncompleteTrace => "incomplete_trace",
+        }
+    }
+
+    /// The reason in words, for the text formats.
+    pub fn describe(self) -> &'static str {
+        match self {
+            Self::Timeout => {
+                "the tests timed out while they were recorded (a longer `--timeout` may help)"
+            }
+            Self::TestFailed => "a test failed while it was recorded, though it passes otherwise",
+            Self::Unable => "the tests could not be run while recording",
+            Self::IncompleteTrace => "the record of the tests is empty or incomplete",
+        }
+    }
+}
+
+/// How long each phase of a run took, by the clock. A phase that did not run took 0, and
+/// the phases add up to `total_seconds`. Rounded to milliseconds.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize)]
+pub struct Timings {
+    /// Reading the package, copying the workspace and finding the sites.
+    pub setup_seconds: f64,
+    /// Building the instrumented tests, again where a probe did not compile.
+    pub build_seconds: f64,
+    /// Running the unchanged tests, with and without recording.
+    pub baseline_seconds: f64,
+    /// Planning and running the mutants that are switched on in the built tests, with
+    /// their timeout rechecks and the checks for weakened tests.
+    pub mutants_seconds: f64,
+    /// The checks of `--audit` that need no build.
+    pub audit_seconds: f64,
+    /// Following the surviving mutants through the tests.
+    pub effects_seconds: f64,
+    /// Building and running mutants of the source.
+    pub source_mutants_seconds: f64,
+    /// Undoing the changes since `--since`, one by one.
+    pub changes_seconds: f64,
+    /// Looking for tests that tell a survivor from the original.
+    pub witnesses_seconds: f64,
+    /// Naming, suppressing and recording the findings.
+    pub report_seconds: f64,
+    pub total_seconds: f64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize)]
@@ -905,6 +1110,9 @@ pub struct Report {
     /// Accounting of unchanged-line (`beyond`) weakened-test checks under `--since`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub weakened_checks: Option<WeakenedChecks>,
+    /// How long the phases of the run took. Absent for `--list` and where nothing ran.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub timings: Option<Timings>,
 }
 
 /// Whether a weakened-test location names the finding at `at`: the same place, and the
@@ -953,6 +1161,7 @@ impl Default for Report {
             unstable: Vec::new(),
             weakened: Vec::new(),
             weakened_checks: None,
+            timings: None,
         }
     }
 }
@@ -1197,6 +1406,17 @@ pub fn location(file: &str, site: &Site) -> Location {
         line: site.line,
         column: site.column,
         code: one_line(&site.text),
+        origin: Origin {
+            site: site_variant(site),
+            mutant: String::new(),
+            end: match site.kind {
+                SiteKind::Body { .. } | SiteKind::Return { .. } => SiteEnd::Length(site.text.len()),
+                // It is at its operator, `&&` or `||`: there can be several in a chain.
+                SiteKind::Logic { .. } => SiteEnd::Length(2),
+                _ => SiteEnd::Offset(site.end),
+            },
+            earlier: vec![],
+        },
         ..Location::default()
     }
 }
@@ -1211,26 +1431,37 @@ pub(crate) fn short_revision(revision: &str) -> &str {
 /// while preserving horizontal whitespace inside string, byte-string, C-string, raw-string,
 /// and char/byte-char literals, and truncates at 100 characters with `"..."`.
 pub(crate) fn one_line(code: &str) -> String {
-    const LIMIT: usize = 100;
-    const ELLIPSIS: &str = "...";
-    const PREFIX: usize = LIMIT - ELLIPSIS.len();
+    one_line_within(code, 100)
+}
+
+/// What [`one_line`] ends code with that it cut.
+const ELLIPSIS: &str = "...";
+
+/// Whether `text` holds code that [`one_line`] may have cut.
+pub(crate) fn is_cut(text: &str) -> bool {
+    text.contains(ELLIPSIS)
+}
+
+/// [`one_line`] with another limit on the number of characters.
+fn one_line_within(code: &str, limit: usize) -> String {
+    let prefix = limit - ELLIPSIS.len();
 
     let bytes = code.as_bytes();
     let len = bytes.len();
-    let mut output = String::with_capacity(code.len().min(LIMIT + 4));
+    let mut output = String::with_capacity(code.len().min(limit.saturating_add(4)));
     let mut width = 0usize;
     let mut shortened_at = 0usize;
     let mut separated = false;
 
     let push_ch = |ch: char, out: &mut String, w: &mut usize, short_at: &mut usize| -> bool {
-        if *w == LIMIT {
+        if *w == limit {
             out.truncate(*short_at);
             out.push_str(ELLIPSIS);
             return false;
         }
         out.push(ch);
         *w += 1;
-        if *w == PREFIX {
+        if *w == prefix {
             *short_at = out.len();
         }
         true
@@ -1530,6 +1761,42 @@ fn show_float_as(v: f64, single: bool) -> String {
 /// rounded away.
 fn show_float(v: f64) -> String {
     format!("{v:?}")
+}
+
+/// The value a comparison with a literal always has under `m`, if it has only one for
+/// every value of the other operand's type (`operand`: the least and the greatest).
+/// `x > -1` does not compile for an unsigned `x`, and `x < 0` is never true.
+fn settled(site: &Site, m: Mutation, operand: Option<(i128, i128)>) -> Option<bool> {
+    let SiteKind::Cmp { op, literal, .. } = &site.kind else {
+        return None;
+    };
+    let (op, shift) = match m {
+        Mutation::Shift(d) => (*op, d),
+        Mutation::Op(op) => (op, 0),
+        _ => return None,
+    };
+    let (low, high) = operand?;
+    let (written, number, side) = match literal {
+        LiteralSide::Rhs(k) => (*k, k.checked_add(shift)?, 1),
+        LiteralSide::Lhs(k) => (*k, k.checked_sub(shift)?, -1),
+        LiteralSide::None => return None,
+    };
+    // A literal past the values of the type is another number there (`255i8`).
+    if written < low || written > high {
+        return None;
+    }
+    let at = |value: i128| op.eval_d(value.cmp(&number) as i128 * side);
+    let (least, greatest) = (at(low), at(high));
+    // `==` and `!=` have the same value at both ends, and another one between them if the
+    // number is there.
+    let reached = !op.is_ordering() && low <= number && number <= high;
+    (least == greatest && !reached).then_some(least)
+}
+
+/// [`describe`], with `true` or `false` for a comparison that the type of its operand
+/// leaves only one value. `operand` is the range of the type compared with a literal.
+pub fn describe_within(site: &Site, m: Mutation, operand: Option<(i128, i128)>) -> String {
+    describe(site, settled(site, m, operand).map_or(m, Mutation::Const))
 }
 
 /// Source-level form of a mutant.
@@ -2021,6 +2288,24 @@ fn observed_values(lhs: &str, rhs: &str, literal: LiteralSide, obs: &Obs) -> Opt
     Some(format!("nearest values the tests passed: {text}"))
 }
 
+/// The surviving mutants of the finding at `at`, each given as it is shown and as it was
+/// written before. Several can be shown alike, as thresholds that the type of the operand
+/// rules out: they are one survivor.
+pub(crate) fn name_survivors(at: &mut Location, mutants: Vec<(String, String)>) -> Vec<String> {
+    let mut shown: Vec<String> = mutants.iter().map(|(now, _)| now.clone()).collect();
+    distinct(&mut shown);
+    if mutants.iter().any(|(now, was)| now != was) {
+        at.origin.earlier = mutants;
+    }
+    shown
+}
+
+/// Drops the texts that are there already, and keeps the order of the rest.
+pub(crate) fn distinct(texts: &mut Vec<String>) {
+    let mut seen = std::collections::HashSet::new();
+    texts.retain(|text| seen.insert(text.clone()));
+}
+
 /// Builds the input-gap finding for a comparison site. `None` for gaps that are reported
 /// elsewhere (unreached code).
 pub fn input_gap_finding(
@@ -2029,6 +2314,18 @@ pub fn input_gap_finding(
     gap: &InputGap,
     obs: &Obs,
     verified: bool,
+) -> Option<Finding> {
+    input_gap_finding_within(file, site, gap, obs, verified, None)
+}
+
+/// [`input_gap_finding`] where the range of the type compared with a literal is known.
+pub fn input_gap_finding_within(
+    file: &str,
+    site: &Site,
+    gap: &InputGap,
+    obs: &Obs,
+    verified: bool,
+    operand: Option<(i128, i128)>,
 ) -> Option<Finding> {
     let SiteKind::Cmp {
         op,
@@ -2066,11 +2363,11 @@ pub fn input_gap_finding(
             None => crate::plan::float_shift_witness(*op, s, *range, *never_equal),
         }
     };
-    let survivors: Vec<String> = gap
+    let survivors: Vec<(String, String)> = gap
         .survivors()
         .into_iter()
         .filter(|m| !matches!(m, Mutation::ShiftF(s) if witness(*s).is_none()))
-        .map(|m| describe(site, m))
+        .map(|m| (describe_within(site, m, operand), describe(site, m)))
         .collect();
     let mut observed = observed_values(&lhs_text, &rhs_text, *literal, obs);
     let (survivor_count, add_tests) = match gap {
@@ -2203,8 +2500,10 @@ pub fn input_gap_finding(
             (((max_shift - min_shift) - (same.1 - same.0)) as u128, add)
         }
     };
+    let mut at = location(file, site);
+    let survivors = name_survivors(&mut at, survivors);
     Some(Finding::InputGap {
-        at: location(file, site),
+        at,
         survivors,
         survivor_count,
         add_tests,
@@ -2942,7 +3241,8 @@ fn sarif_uri_for(prefix: &str, file: &str, backslash_is_separator: bool) -> Opti
 }
 
 /// The fingerprints of a finding's SARIF result: its [`finding_id`] (`tmtFindingId/v2`,
-/// the name baselines know it by) and what tells it apart from the other findings of
+/// without what sets the findings of one place apart, so that a service keeps knowing the
+/// results of earlier versions) and what tells it apart from the other findings of
 /// the run (`tmtFindingId/v3`). A `weakened-test` result has the v3 fingerprint of the
 /// finding it is about, so v3 is unique among the results of one rule, not across rules.
 struct SarifFingerprints<'a> {
@@ -2964,11 +3264,12 @@ fn sarif_variant_fingerprints(findings: &[Finding]) -> Vec<Option<String>> {
     findings
         .iter()
         .map(|finding| {
-            let id = &finding.at().id;
+            let id = shared_finding_id(&finding.at().id);
             if id.is_empty() {
                 return None;
             }
-            let mut survivors: Vec<&str> = finding.survivors().iter().map(String::as_str).collect();
+            // In the wording they had when the fingerprint was introduced.
+            let mut survivors = finding.earlier_survivors();
             survivors.sort_unstable();
             let key = format!(
                 "{id}|{}",
@@ -3013,11 +3314,12 @@ fn sarif_weakened_fingerprints(
                 taken[i] = true;
                 return variants[i].clone();
             }
-            let count = unmatched.entry(at.id.as_str()).or_insert(0);
+            let id = shared_finding_id(&at.id);
+            let count = unmatched.entry(id).or_insert(0);
             let fingerprint = if *count == 0 {
-                at.id.clone()
+                id.to_string()
             } else {
-                format!("{}#{count}", at.id)
+                format!("{id}#{count}")
             };
             *count += 1;
             Some(fingerprint)
@@ -3051,6 +3353,11 @@ fn sarif_result(
         region.insert("startLine".to_string(), serde_json::json!(at.line));
         if at.column >= 1 {
             region.insert("startColumn".to_string(), serde_json::json!(at.column));
+            // The end column is the one after the last character, as in SARIF.
+            if let Some((line, column)) = at.end.filter(|end| *end > (at.line, at.column)) {
+                region.insert("endLine".to_string(), serde_json::json!(line));
+                region.insert("endColumn".to_string(), serde_json::json!(column));
+            }
         }
         result["locations"] = serde_json::json!([{
             "physicalLocation": {
@@ -3115,6 +3422,7 @@ fn sarif_finding_properties(finding: &Finding) -> serde_json::Value {
             tests,
             effects,
             effects_of,
+            effects_missing,
             witness,
             likely_equivalent,
             ..
@@ -3127,6 +3435,9 @@ fn sarif_finding_properties(finding: &Finding) -> serde_json::Value {
             }
             if let Some(of) = effects_of {
                 props.insert("effectsOf".to_string(), serde_json::json!(of));
+            }
+            if let Some(reason) = effects_missing {
+                props.insert("effectsMissing".to_string(), serde_json::json!(reason));
             }
             if let Some(w) = witness {
                 props.insert("witness".to_string(), serde_json::json!(w));
@@ -3162,6 +3473,7 @@ fn sarif_finding_properties(finding: &Finding) -> serde_json::Value {
 fn sarif_tool() -> serde_json::Value {
     serde_json::json!({ "driver": {
         "name": "tmt",
+        "version": env!("CARGO_PKG_VERSION"),
         "rules": [
             { "id": "input-gap", "shortDescription": { "text": "No test input tells this mutant from the original" } },
             { "id": "assertion-gap", "shortDescription": { "text": "Tests run the mutated code and still pass" } },
@@ -3205,7 +3517,7 @@ fn sarif_run(report: &Report) -> serde_json::Value {
                 finding_body(finding, false).join("; ")
             );
             let fingerprints = variant.map(|variant| SarifFingerprints {
-                id: &at.id,
+                id: shared_finding_id(&at.id),
                 variant,
             });
             sarif_result(
@@ -3232,7 +3544,7 @@ fn sarif_run(report: &Report) -> serde_json::Value {
     }
     for (at, variant) in report.weakened.iter().zip(weakened_variants) {
         let fingerprints = variant.map(|variant| SarifFingerprints {
-            id: &at.id,
+            id: shared_finding_id(&at.id),
             variant,
         });
         results.push(sarif_result(
@@ -3319,6 +3631,9 @@ fn sarif_run(report: &Report) -> serde_json::Value {
     }
     if report.failed_builds > 0 {
         properties["failed_builds"] = serde_json::json!(report.failed_builds);
+    }
+    if let Some(timings) = &report.timings {
+        properties["timings"] = serde_json::json!(timings);
     }
     let mut run = serde_json::json!({
         "tool": sarif_tool(),
@@ -3418,6 +3733,7 @@ fn finding_body(finding: &Finding, sanitize: bool) -> Vec<String> {
             tests,
             effects,
             effects_of,
+            effects_missing,
             witness,
             likely_equivalent,
             ..
@@ -3432,6 +3748,12 @@ fn finding_body(finding: &Finding, sanitize: bool) -> Vec<String> {
                 lines.push(format!("likely equivalent: {}", clean(&eq.reason)));
                 lines.push(format!("suppress with: {}", clean(&eq.ignore_comment)));
             } else if effects.is_empty() {
+                if let Some(reason) = effects_missing {
+                    lines.push(format!(
+                        "what the mutant changes is not known: {}",
+                        reason.describe()
+                    ));
+                }
                 lines.push("add an assertion on what this code is responsible for".to_string());
             } else {
                 // Which of several mutants was followed, so that what is said of "the
@@ -5789,6 +6111,285 @@ fn g(s: &str) -> Option<&str> {
         }
     }
 
+    /// For every value of a small type: a mutant is shown as a constant exactly where it is
+    /// one, and any other names a number the type has.
+    #[test]
+    fn a_threshold_the_type_rules_out_is_shown_as_the_constant_it_is() {
+        let written = site_of("fn f(x: u8) -> bool { x < 3 }");
+        let mut constants = 0;
+        for (low, high) in [(0i128, 7i128), (-4, 3)] {
+            for number in low..=high {
+                for literal in [LiteralSide::Rhs(number), LiteralSide::Lhs(number)] {
+                    for op in CmpOp::ALL {
+                        let mut site = written.clone();
+                        let SiteKind::Cmp {
+                            op: site_op,
+                            literal: site_literal,
+                            ..
+                        } = &mut site.kind
+                        else {
+                            unreachable!()
+                        };
+                        (*site_op, *site_literal) = (op, literal);
+                        let shifts = (-9..=9).map(|d| (op, d, Mutation::Shift(d)));
+                        let ops = CmpOp::ALL.map(|other| (other, 0, Mutation::Op(other)));
+                        for (op, shift, mutation) in shifts.chain(ops) {
+                            // `lhs op rhs + shift`, as the mutant is defined.
+                            let mut values = (low..=high).map(|x| match literal {
+                                LiteralSide::Lhs(k) => op.eval_d(k - (x + shift)),
+                                _ => op.eval_d(x - (number + shift)),
+                            });
+                            let first = values.next().unwrap();
+                            let constant = values.all(|value| value == first);
+                            let shown = describe_within(&site, mutation, Some((low, high)));
+                            if constant {
+                                constants += 1;
+                                assert_eq!(shown, format!("`{first}`"), "{literal:?} {mutation:?}");
+                            } else {
+                                assert_eq!(shown, describe(&site, mutation));
+                                let moved = match literal {
+                                    LiteralSide::Lhs(k) => k - shift,
+                                    _ => number + shift,
+                                };
+                                assert!((low..=high).contains(&moved), "{literal:?} {mutation:?}");
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert!(constants > 500, "{constants}");
+        // Nothing is said where the type is not known, or is not the one of the literal.
+        for operand in [None, Some((-128, 2))] {
+            assert_eq!(
+                describe_within(&written, Mutation::Shift(-4), operand),
+                "`x < -1`"
+            );
+        }
+    }
+
+    #[test]
+    fn thresholds_below_an_unsigned_type_are_one_survivor_that_compiles() {
+        for (source, range, expected) in [
+            // What the reports on `semver` and `smallvec` showed as `minor > -1`.
+            (
+                "fn f(x: u64) -> bool { x > 0 }",
+                (0, u64::MAX as i128),
+                vec!["`x > 1`", "`true`"],
+            ),
+            (
+                "fn f(x: i64) -> bool { x > 0 }",
+                (i64::MIN as i128, i64::MAX as i128),
+                vec!["`x > 1`", "`x > -1`", "`x > -2`"],
+            ),
+            (
+                "fn f(x: usize) -> bool { 0 < x }",
+                (0, u64::MAX as i128),
+                vec!["`true`", "`1 < x`"],
+            ),
+        ] {
+            let site = site_of(source);
+            let mut obs = Obs::of_d(-9);
+            obs.merge(&Obs::of_d(9));
+            let max_shift = if source.contains("0 < x") { 2 } else { 1 };
+            let gap = InputGap::Boundary {
+                min_shift: if max_shift == 2 { -1 } else { -2 },
+                max_shift,
+                missing: vec![0],
+                same: (0, 0),
+            };
+            let finding =
+                input_gap_finding_within("f.rs", &site, &gap, &obs, true, Some(range)).unwrap();
+            let mut shown = finding.survivors().to_vec();
+            shown.sort();
+            let mut expected: Vec<String> = expected.into_iter().map(String::from).collect();
+            expected.sort();
+            assert_eq!(shown, expected, "{source}");
+            // How many mutants pass does not change with how they are written.
+            assert_eq!(finding.survivor_count(), 3, "{source}");
+        }
+    }
+
+    #[test]
+    fn a_shared_id_is_what_comes_before_the_variant() {
+        for shared in [
+            "input_gap|src/lib.rs|f|x.clamp(a, b)|0",
+            "survivor|src/lib.rs||a | b|12",
+            "assertion_gap|src/lib.rs|f|x == '~'|3",
+            "assertion_gap|src/lib.rs|f|\"|0~00000000\"|0",
+        ] {
+            assert_eq!(shared_finding_id(shared), shared);
+            let first = finding_variant_id(shared, &["body|None|", ""]);
+            assert_eq!(first.len(), shared.len() + 9, "{first}");
+            assert_eq!(shared_finding_id(&first), shared);
+            // The parts are kept apart, and the same parts give the same id.
+            assert_ne!(first, finding_variant_id(shared, &["body|None", "|"]));
+            assert_eq!(first, finding_variant_id(shared, &["body|None|", ""]));
+        }
+        // Baselines keep these: another hash would lose them.
+        assert_eq!(
+            finding_variant_id("k|f|i|c|0", &["body|None|", ""]),
+            "k|f|i|c|0~58d6543e"
+        );
+        // An id of another making is left as it is.
+        for id in ["", "a~b", "legacy id", "x|y~z", "x|~1"] {
+            assert_eq!(shared_finding_id(id), id);
+        }
+    }
+
+    #[test]
+    fn missing_effects_are_explained_in_every_format() {
+        let finding = |effects_missing| Finding::AssertionGap {
+            at: Location {
+                file: "src/lib.rs".into(),
+                line: 3,
+                column: 5,
+                code: "x + 1".into(),
+                ..Location::default()
+            },
+            survivors: vec!["`x - 1`".into()],
+            tests: vec!["tests::t".into()],
+            effects: vec![],
+            effects_of: None,
+            effects_missing,
+            witness: None,
+            likely_equivalent: None,
+        };
+        let report = |finding| Report {
+            package: "p".into(),
+            findings: vec![finding],
+            ..Report::default()
+        };
+        for reason in EffectsMissing::ALL {
+            let report = report(finding(Some(reason)));
+            let value = serde_json::to_value(&report).unwrap();
+            assert_eq!(value["findings"][0]["effects_missing"], reason.as_str());
+            assert_eq!(value["findings"][0]["effects"], serde_json::json!([]));
+            let words = reason.describe();
+            let text = render_text(&report, false);
+            assert!(
+                text.contains(&format!("what the mutant changes is not known: {words}")),
+                "{text}"
+            );
+            assert!(text.contains("add an assertion on what"), "{text}");
+            assert!(render_markdown(&report, false).contains("is not known"));
+            let sarif: serde_json::Value = serde_json::from_str(&render_sarif(&report)).unwrap();
+            let result = &sarif["runs"][0]["results"][0];
+            assert_eq!(result["properties"]["effectsMissing"], reason.as_str());
+            let found = crate::explain::parse_findings(&value.to_string()).unwrap();
+            let explained = crate::explain::render_explanation_text(&found[0]);
+            assert!(explained.contains(words), "{explained}");
+        }
+        // Reports without a reason are what they were.
+        let report = report(finding(None));
+        let value = serde_json::to_value(&report).unwrap();
+        assert_eq!(value["findings"][0].get("effects_missing"), None);
+        assert!(!render_text(&report, false).contains("is not known"));
+    }
+
+    /// The names services know a result by keep the wording that mutants had before.
+    #[test]
+    fn a_reworded_survivor_keeps_its_fingerprint() {
+        let finding = |earlier: bool| {
+            let (now, was) = ("`true`".to_string(), "`x > -1`".to_string());
+            let mut at = Location {
+                id: "assertion_gap|src/lib.rs|f|x > 0|0".into(),
+                ..Location::default()
+            };
+            let survivors = if earlier {
+                name_survivors(&mut at, vec![(now.clone(), was), (now.clone(), now)])
+            } else {
+                vec![was]
+            };
+            Finding::Survivor {
+                at,
+                survivors,
+                advice: None,
+                change_since: None,
+                witness: None,
+                likely_equivalent: None,
+            }
+        };
+        let [now, was] = [true, false].map(finding);
+        assert_eq!(now.survivors(), ["`true`"]);
+        assert!(now.has_survivor("`x > -1`") && !now.has_survivor("`x > -2`"));
+        assert_eq!(now.earlier_survivors(), ["`x > -1`", "`true`"]);
+        assert_eq!(
+            sarif_variant_fingerprints(&[was]),
+            [Some(
+                "assertion_gap|src/lib.rs|f|x > 0|0|[\"`x > -1`\"]".to_string()
+            )]
+        );
+        assert_eq!(
+            sarif_variant_fingerprints(&[now]),
+            [Some(
+                "assertion_gap|src/lib.rs|f|x > 0|0|[\"`true`\",\"`x > -1`\"]".to_string()
+            )]
+        );
+    }
+
+    #[test]
+    fn sarif_names_the_version_and_where_the_code_ends() {
+        let at = |end| Location {
+            file: "src/lib.rs".into(),
+            line: 3,
+            column: 5,
+            code: "x".into(),
+            end,
+            ..Location::default()
+        };
+        let regions = [
+            (
+                Some((4, 2)),
+                serde_json::json!({"startLine": 3, "startColumn": 5, "endLine": 4, "endColumn": 2}),
+            ),
+            (
+                Some((3, 6)),
+                serde_json::json!({"startLine": 3, "startColumn": 5, "endLine": 3, "endColumn": 6}),
+            ),
+            // Not known, or no region.
+            (None, serde_json::json!({"startLine": 3, "startColumn": 5})),
+            (
+                Some((3, 5)),
+                serde_json::json!({"startLine": 3, "startColumn": 5}),
+            ),
+            (
+                Some((2, 9)),
+                serde_json::json!({"startLine": 3, "startColumn": 5}),
+            ),
+        ];
+        let report = Report {
+            unstable: regions.iter().map(|(end, _)| at(*end)).collect(),
+            timings: Some(Timings {
+                total_seconds: 1.5,
+                ..Timings::default()
+            }),
+            ..Report::default()
+        };
+        let sarif: serde_json::Value = serde_json::from_str(&render_sarif(&report)).unwrap();
+        let run = &sarif["runs"][0];
+        assert_eq!(run["tool"]["driver"]["version"], env!("CARGO_PKG_VERSION"));
+        assert_eq!(run["properties"]["timings"]["total_seconds"], 1.5);
+        for (result, (_, region)) in run["results"].as_array().unwrap().iter().zip(&regions) {
+            assert_eq!(
+                result["locations"][0]["physicalLocation"]["region"],
+                *region
+            );
+        }
+        // Neither is in the JSON report, whose locations are as they were.
+        let value = serde_json::to_value(&report).unwrap();
+        assert_eq!(
+            value["unstable"][0],
+            serde_json::json!({"file": "src/lib.rs", "line": 3, "column": 5, "code": "x"})
+        );
+        assert_eq!(
+            serde_json::to_value(Report::default())
+                .unwrap()
+                .get("timings"),
+            None
+        );
+    }
+
     #[test]
     fn boundary_finding_for_the_age_check() {
         let site = site_of("fn f(age: u32) -> bool { age >= 18 }");
@@ -5809,6 +6410,7 @@ fn g(s: &str) -> Option<&str> {
                     line: 1,
                     column: 26,
                     code: "age >= 18".into(),
+                    origin: finding.at().origin.clone(),
                     ..Location::default()
                 },
                 survivors: vec!["`age >= 19`".into(), "`age >= 20`".into()],
@@ -7061,6 +7663,7 @@ fn g(s: &str) -> Option<&str> {
                     tests: vec!["t".into()],
                     effects: vec![],
                     effects_of: None,
+                    effects_missing: None,
                     witness: None,
                     likely_equivalent: None,
                 },
@@ -7072,6 +7675,7 @@ fn g(s: &str) -> Option<&str> {
                         "with the mutant, `t` no longer runs `s.count = 0;` (src/lib.rs:12)".into(),
                     ],
                     effects_of: None,
+                    effects_missing: None,
                     witness: None,
                     likely_equivalent: None,
                 },
@@ -7251,6 +7855,7 @@ fn g(s: &str) -> Option<&str> {
                 tests: (0..7).map(|i| format!("tests::t{i}")).collect(),
                 effects: vec![],
                 effects_of: None,
+                effects_missing: None,
                 witness: None,
                 likely_equivalent: None,
             }],
@@ -7258,6 +7863,7 @@ fn g(s: &str) -> Option<&str> {
             unstable: vec![at],
             weakened: vec![],
             weakened_checks: None,
+            timings: None,
         };
         let text = render_text(&report, false);
         assert!(
@@ -7427,6 +8033,7 @@ fn g(s: &str) -> Option<&str> {
             tests: vec!["tests::t".into()],
             effects: vec!["with the mutant, `tests::t` now runs `x;` (src/lib.rs:2)".into()],
             effects_of: effects_of.map(str::to_string),
+            effects_missing: None,
             witness: None,
             likely_equivalent: None,
         };
@@ -7640,6 +8247,7 @@ fn g(s: &str) -> Option<&str> {
             tests: vec![],
             effects: vec![],
             effects_of: None,
+            effects_missing: None,
             witness: None,
             likely_equivalent: None,
         };
@@ -7909,6 +8517,7 @@ fn g(s: &str) -> Option<&str> {
             code: "x.clamp(lo, hi)".into(),
             item: "f".into(),
             id: "input_gap|src/lib.rs|f|x.clamp(lo, hi)|0".into(),
+            ..Default::default()
         };
         let gap = |survivor: &str| Finding::InputGap {
             at: at.clone(),
@@ -7967,6 +8576,7 @@ fn g(s: &str) -> Option<&str> {
             code: "x.clamp(lo, hi)".into(),
             item: "f".into(),
             id: "input_gap|src/lib.rs|f|x.clamp(lo, hi)|0".into(),
+            ..Default::default()
         };
         let gap = |survivor: &str| Finding::InputGap {
             at: at.clone(),
@@ -8200,6 +8810,7 @@ fn g(s: &str) -> Option<&str> {
                 tests: vec!["tests::\u{009b}31mspoof".into()],
                 effects: vec![],
                 effects_of: None,
+                effects_missing: None,
                 witness: None,
                 likely_equivalent: None,
             }],
@@ -8243,6 +8854,7 @@ fn g(s: &str) -> Option<&str> {
                 tests: vec!["t".into()],
                 effects: vec![],
                 effects_of: None,
+                effects_missing: None,
                 witness: None,
                 likely_equivalent: None,
             }],
@@ -8868,6 +9480,7 @@ fn g(s: &str) -> Option<&str> {
                 code: "len < cap".into(),
                 item: "fits".into(),
                 id: "input_gap|src/lib.rs|fits|len < cap|0".into(),
+                ..Default::default()
             },
             survivors: vec!["`len < cap + 1`".into(), "`len < cap + 2`".into()],
             survivor_count,
@@ -9073,6 +9686,7 @@ fn g(s: &str) -> Option<&str> {
             code: code.into(),
             item: "fee".into(),
             id: "survivor|src/lib.rs|fee|amount * rate|0".into(),
+            ..Default::default()
         };
         let pick = |name: &str, otherwise: &str| -> String {
             if field == name { text } else { otherwise }.to_string()
@@ -9112,6 +9726,7 @@ fn g(s: &str) -> Option<&str> {
                     tests: vec![pick("test_name", "tests::fee_runs")],
                     effects: vec![pick("effect", "`total` is 6 where the original has 5")],
                     effects_of: Some("`amount + rate`".into()),
+                    effects_missing: None,
                     witness: Some(witness.clone()),
                     likely_equivalent: None,
                 },
@@ -9280,11 +9895,13 @@ fn g(s: &str) -> Option<&str> {
                     code: "x >= 10".into(),
                     item: "alpha".into(),
                     id: "assertion_gap|src/lib.rs|alpha|x >= 10|0".into(),
+                    ..Default::default()
                 },
                 survivors: vec!["`>=` -> `>`".into()],
                 tests: vec!["tests::alpha".into()],
                 effects: vec![],
                 effects_of: None,
+                effects_missing: None,
                 witness: None,
                 likely_equivalent: None,
             }],
@@ -9295,6 +9912,7 @@ fn g(s: &str) -> Option<&str> {
                 code: "x >= 10".into(),
                 item: "alpha".into(),
                 id: "assertion_gap|src/lib.rs|alpha|x >= 10|0".into(),
+                ..Default::default()
             }],
             weakened_checks: Some(WeakenedChecks {
                 sites: 3,

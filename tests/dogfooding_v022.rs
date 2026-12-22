@@ -103,6 +103,7 @@ fn pict_v022_matrix() {
             code: "x.abs().floor()".into(),
             item: "compute".into(),
             id: format!("finding|{file}|compute|x.abs().floor()|0"),
+            ..Default::default()
         };
         let likely = LikelyEquivalent {
             reason: "receiver is statically non-negative".into(),
@@ -145,6 +146,7 @@ fn pict_v022_matrix() {
                     tests: vec!["t".into()],
                     effects: vec![],
                     effects_of: None,
+                    effects_missing: None,
                     witness: None,
                     likely_equivalent: None,
                 },
@@ -322,6 +324,7 @@ fn pict_v022_matrix() {
                     code: "y + 1".into(),
                     item: "compute".into(),
                     id: format!("survivor|{file}|compute|y + 1|0"),
+                    ..Default::default()
                 },
                 survivors: vec!["y - 1".into()],
                 witness: None,

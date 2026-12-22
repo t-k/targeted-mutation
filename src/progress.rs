@@ -48,11 +48,88 @@ fn div_duration_usize(duration: Duration, divisor: usize) -> Duration {
     Duration::new((q / 1_000_000_000) as u64, (q % 1_000_000_000) as u32)
 }
 
+/// What starting a test program costs, whatever few tests it is to run.
+const PROGRAM_START: Duration = Duration::from_millis(5);
+
+/// How long serial work takes, at least and at most.
+///
+/// A mutant that is found out stops at the first test that fails, in most cases in the
+/// quickest test program. One that survives runs all the tests that reach it. Which it
+/// will be is not known in advance, so neither end alone is a useful estimate. Mutants
+/// that run into their time limit are in neither.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Work {
+    pub(crate) least: Duration,
+    pub(crate) most: Duration,
+}
+
+impl Work {
+    /// `count` mutants that are built one by one, each run by the test programs (the time of
+    /// each) until one finds it out.
+    pub(crate) fn of_builds(count: usize, build: Duration, tests: &[Duration]) -> Self {
+        let quickest = tests.iter().min().copied().unwrap_or_default();
+        let all = (tests.iter()).fold(Duration::ZERO, |sum, test| sum.saturating_add(*test));
+        let of_all = |one: Duration| {
+            build
+                .saturating_add(one)
+                .saturating_mul(u32::try_from(count).unwrap_or(u32::MAX))
+        };
+        Self {
+            least: of_all(quickest),
+            most: of_all(all),
+        }
+    }
+
+    /// Work that takes the same time however the mutants come out.
+    #[cfg(test)]
+    pub(crate) fn exactly(time: Duration) -> Self {
+        Self {
+            least: time,
+            most: time,
+        }
+    }
+
+    /// The runs of one mutant: for each test program the time of its baseline, how many of
+    /// its tests are run and how many it has.
+    pub(crate) fn of_runs(runs: impl Iterator<Item = (Duration, usize, usize)>) -> Self {
+        let mut quickest: Option<(Duration, Duration)> = None;
+        let mut most = Duration::ZERO;
+        for (baseline, selected, tests) in runs {
+            // The tests are not timed one by one. The slow one may be among the selected,
+            // so only the least time is by their share.
+            let share = if selected < tests {
+                baseline
+                    .mul_f64(selected as f64 / tests as f64)
+                    .max(PROGRAM_START.min(baseline))
+            } else {
+                baseline
+            };
+            most = most.saturating_add(baseline);
+            // The programs are run by the time of their baselines, the quickest first.
+            if quickest.is_none_or(|(first, _)| baseline < first) {
+                quickest = Some((baseline, share));
+            }
+        }
+        Self {
+            least: quickest.map_or(Duration::ZERO, |(_, share)| share),
+            most,
+        }
+    }
+
+    pub(crate) fn saturating_add(self, other: Self) -> Self {
+        Self {
+            least: self.least.saturating_add(other.least),
+            most: self.most.saturating_add(other.most),
+        }
+    }
+}
+
 /// Formats the initial evaluation estimate emitted before running a batch of mutants.
 ///
 /// `total_work` is the estimated aggregate serial work across all `total` mutants
-/// (for probe evaluation, the sum of per-job test durations; for source rebuilds,
-/// `total * (baseline_build + baseline_test)`).
+/// (for probe evaluation, the sum of the [`Work`] of each job; for source rebuilds,
+/// [`Work::of_builds`]). It is shown as a range where its two ends
+/// are not written alike.
 /// Returns `None` when progress reporting is disabled or `total == 0`.
 pub(crate) fn format_initial_estimate(
     enabled: bool,
@@ -61,18 +138,23 @@ pub(crate) fn format_initial_estimate(
     jobs: usize,
     baseline_build: Duration,
     baseline_test: Duration,
-    total_work: Duration,
+    total_work: Work,
 ) -> Option<String> {
     if !enabled || total == 0 {
         return None;
     }
     let effective_jobs = jobs.max(1).min(total);
-    let est = div_duration_usize(total_work, effective_jobs);
+    let [least, most] = [total_work.least, total_work.most]
+        .map(|work| format_approx_duration(div_duration_usize(work, effective_jobs)));
+    let est = if least == most {
+        least
+    } else {
+        format!("{least} to {most}")
+    };
     Some(format!(
-        "evaluating {total} {label} (jobs={effective_jobs}, baseline build={}, test={}, est. ~{})...",
+        "evaluating {total} {label} (jobs={effective_jobs}, baseline build={}, test={}, est. ~{est})...",
         format_measured_duration(baseline_build),
         format_measured_duration(baseline_test),
-        format_approx_duration(est),
     ))
 }
 
@@ -180,6 +262,24 @@ pub(crate) fn track_baselines<T>(
             counts.failed
         );
     })
+}
+
+/// Progress of following the surviving mutants through the tests. `Unable` stands for a
+/// mutant whose recorded run could not be compared.
+pub(crate) fn track_effects<T>(enabled: bool, total: usize, run: impl FnOnce(&Progress) -> T) -> T {
+    let started = Instant::now();
+    track_with_reporter(enabled, total, UPDATE_INTERVAL, run, |counts| {
+        let eta = format_eta(counts.completed(), counts.cached, total, started.elapsed());
+        eprintln!("{}", effects_line(counts, total, &eta));
+    })
+}
+
+fn effects_line(counts: Counts, total: usize, eta: &str) -> String {
+    format!(
+        "tmt: tracing survivors: {}/{total} completed ({} without a usable trace{eta})",
+        counts.completed(),
+        counts.unable,
+    )
 }
 
 pub(crate) fn track_timeout_rechecks<T>(
@@ -404,6 +504,91 @@ mod tests {
     }
 
     #[test]
+    fn work_is_between_one_early_failure_and_every_test() {
+        let ms = Duration::from_millis;
+        let work = |runs: &[(u64, usize, usize)]| {
+            Work::of_runs(runs.iter().map(|&(time, some, all)| (ms(time), some, all)))
+        };
+        let between = |least, most| Work {
+            least: ms(least),
+            most: ms(most),
+        };
+        assert_eq!(work(&[]), Work::default());
+        // All the tests of one program: it cannot be told how early one fails.
+        assert_eq!(work(&[(800, 10, 10)]), between(800, 800));
+        // Some of them take their share, but the slow one can be among them.
+        assert_eq!(work(&[(800, 1, 10)]), between(80, 800));
+        // The program has to start, whatever few tests it runs.
+        assert_eq!(work(&[(800, 1, 1000)]), between(5, 800));
+        assert_eq!(work(&[(2, 1, 1000)]), between(2, 2));
+        // The quickest program first, which finds most mutants out. With one program for
+        // each test (`walkdir`), the sum was 38 times what the run took.
+        assert_eq!(
+            work(&[(300, 1, 1), (100, 1, 1), (600, 2, 4)]),
+            between(100, 1000)
+        );
+        assert_eq!(work(&[(100, 1, 1); 200]), between(100, 20_000));
+        // A program without a list of its tests (a harness of its own, doctests).
+        assert_eq!(work(&[(50, 0, 0)]), between(50, 50));
+        let sum = work(&[(800, 1, 10)]).saturating_add(Work::exactly(ms(20)));
+        assert_eq!(sum, between(100, 820));
+        assert_eq!(
+            Work::exactly(Duration::MAX).saturating_add(sum).most,
+            Duration::MAX
+        );
+    }
+
+    #[test]
+    fn mutants_built_one_by_one_are_found_out_by_the_first_program_or_by_none() {
+        let secs = Duration::from_secs;
+        let work = |count, build, tests: &[u64]| {
+            let tests: Vec<Duration> = tests.iter().map(|&s| secs(s)).collect();
+            let work = Work::of_builds(count, secs(build), &tests);
+            (work.least.as_secs(), work.most.as_secs())
+        };
+        assert_eq!(work(0, 2, &[30, 1]), (0, 0));
+        assert_eq!(work(10, 2, &[]), (20, 20));
+        assert_eq!(work(10, 2, &[4]), (60, 60));
+        assert_eq!(work(10, 2, &[30, 1]), (30, 330));
+        let long = Work::of_builds(usize::MAX, Duration::MAX, &[Duration::MAX; 2]);
+        assert_eq!(long, Work::exactly(Duration::MAX));
+    }
+
+    #[test]
+    fn initial_estimate_shows_both_ends_where_they_differ() {
+        let line = |least, most, jobs| {
+            let work = Work {
+                least: Duration::from_secs(least),
+                most: Duration::from_secs(most),
+            };
+            let second = Duration::from_secs(1);
+            format_initial_estimate(true, "mutant(s)", 100, jobs, second, second, work).unwrap()
+        };
+        assert!(
+            line(40, 480, 1).ends_with(", est. ~40s to 8m0s)..."),
+            "{}",
+            line(40, 480, 1)
+        );
+        assert!(line(40, 480, 4).ends_with(", est. ~10s to 2m0s)..."));
+        // Written alike they are one number.
+        assert!(line(40, 40, 1).ends_with(", est. ~40s)..."));
+        assert!(line(40, 41, 4).ends_with(", est. ~10s)..."));
+    }
+
+    #[test]
+    fn tracing_says_how_many_survivors_are_done() {
+        let counts = Counts {
+            survived: 5,
+            unable: 2,
+            ..Counts::default()
+        };
+        assert_eq!(
+            effects_line(counts, 87, ", ~40s remaining"),
+            "tmt: tracing survivors: 7/87 completed (2 without a usable trace, ~40s remaining)"
+        );
+    }
+
+    #[test]
     fn initial_estimate_handles_duration_max_without_panicking() {
         let msg = format_initial_estimate(
             true,
@@ -412,7 +597,7 @@ mod tests {
             1,
             Duration::from_secs(2),
             Duration::from_secs(3),
-            Duration::MAX,
+            Work::exactly(Duration::MAX),
         )
         .expect("non-empty estimate");
         assert!(
@@ -477,7 +662,7 @@ mod tests {
                 jobs,
                 baseline_build,
                 baseline_test,
-                total_work,
+                Work::exactly(total_work),
             );
             if !enabled || total == 0 {
                 assert_eq!(actual, None, "row {rows}: {line}");

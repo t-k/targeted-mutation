@@ -10,12 +10,16 @@ use crate::report::Finding;
 /// What identifies a finding across runs: its kind, file, code and surviving mutants.
 /// Line numbers are left out, so code that merely moves keeps its fingerprint.
 pub fn fingerprint(finding: &Finding) -> String {
+    fingerprint_of(finding, finding.survivors())
+}
+
+fn fingerprint_of(finding: &Finding, survivors: &[String]) -> String {
     // A mutant built on its own was an assertion gap when fingerprints were written.
     let kind = match finding {
         Finding::InputGap { .. } => "input_gap",
         Finding::AssertionGap { .. } | Finding::Survivor { .. } => "assertion_gap",
     };
-    let (at, survivors) = (finding.at(), finding.survivors());
+    let at = finding.at();
     format!(
         "{kind}\t{}\t{}\t{}",
         at.file,
@@ -33,6 +37,8 @@ pub struct BaselineGuard {
     pub item: String,
     pub code: String,
     pub survivors: Vec<String>,
+    /// See [`BaselineEntry::variants`].
+    pub variants: Variants,
 }
 
 impl BaselineGuard {
@@ -43,6 +49,7 @@ impl BaselineGuard {
             item: entry.item.clone(),
             code: entry.code.clone(),
             survivors: entry.survivors.clone(),
+            variants: entry.variants.clone(),
         }
     }
 
@@ -79,11 +86,19 @@ impl BaselineGuard {
                 crate::report::code_span(&at.code)
             ));
         }
+        if !is_for(&self.variants, finding) {
+            diffs.push("another mutant, in code that is cut to the same text".to_string());
+        }
         if !self.survivors.is_empty() {
             let unexpected: Vec<&str> = finding
                 .survivors()
                 .iter()
-                .filter(|s| !self.survivors.iter().any(|known| known == *s))
+                .filter(|s| {
+                    !self
+                        .survivors
+                        .iter()
+                        .any(|known| finding.is_shown_as(s, known))
+                })
                 .map(String::as_str)
                 .collect();
             if !unexpected.is_empty() {
@@ -146,6 +161,29 @@ fn check_guards(guards: &[BaselineGuard], finding: &Finding) -> BaselineMatch {
     }
 }
 
+/// What the entries under the finding's id say, `None` where there are none.
+///
+/// Earlier versions gave every finding at one place the same id, now that of the first of
+/// them, and wrote one entry for them all. It still accepts the survivors it lists, also
+/// where they are now a finding with an id of its own. An entry for the first alone does
+/// not list them: these entries know the place, and this finding is new there.
+fn check_ids(
+    ids: &BTreeMap<String, Vec<BaselineGuard>>,
+    finding: &Finding,
+) -> Option<BaselineMatch> {
+    let at = finding.at();
+    let under = |id: &str| ids.get(id).map(|guards| check_guards(guards, finding));
+    let own = under(&at.id);
+    if own == Some(BaselineMatch::Suppressed) {
+        return own;
+    }
+    match other_id(at).and_then(|id| under(&id)) {
+        Some(BaselineMatch::Suppressed) => Some(BaselineMatch::Suppressed),
+        Some(_) => own.or(Some(BaselineMatch::NotFound)),
+        None => own,
+    }
+}
+
 impl Baseline {
     /// Verifies that a single-package baseline file is not being applied to a different package.
     pub fn validate_for_package(&self, package: &str, path: &Path) -> Result<()> {
@@ -170,7 +208,8 @@ impl Baseline {
         let at = finding.at();
         match self {
             Baseline::Fingerprints(prints) => {
-                if prints.contains(&fingerprint(finding)) {
+                let earlier = fingerprint_of(finding, &finding.earlier_survivors());
+                if prints.contains(&fingerprint(finding)) || prints.contains(&earlier) {
                     BaselineMatch::Suppressed
                 } else {
                     BaselineMatch::NotFound
@@ -185,15 +224,12 @@ impl Baseline {
                 // The package's own entries decide where it has any: an entry without a
                 // package, kept for the other packages of a shared file, must not accept a
                 // survivor the package's entry (written by its own run) does not.
-                if !package.is_empty()
-                    && let Some(guards) = scoped.get(package).and_then(|ids| ids.get(&at.id))
-                {
-                    return check_guards(guards, finding);
-                }
-                match unscoped.get(&at.id) {
-                    Some(guards) => check_guards(guards, finding),
-                    None => BaselineMatch::NotFound,
-                }
+                (!package.is_empty())
+                    .then(|| scoped.get(package))
+                    .flatten()
+                    .and_then(|own| check_ids(own, finding))
+                    .or_else(|| check_ids(unscoped, finding))
+                    .unwrap_or(BaselineMatch::NotFound)
             }
         }
     }
@@ -237,7 +273,53 @@ pub struct BaselineEntry {
     pub survivors: Vec<String>,
     #[serde(default)]
     pub reason: String,
+    /// Set where the code is cut, so that another finding can have the same code and the
+    /// same survivors: what is accepted of which. Entries with the same package and id have
+    /// the same. In the file they are in [`FINDING_VARIANTS`].
+    #[serde(skip)]
+    pub variants: Variants,
 }
+
+/// The accepted survivors of each finding, by its [`Location::variant`].
+///
+/// [`Location::variant`]: crate::report::Location::variant
+pub type Variants = BTreeMap<String, BTreeSet<String>>;
+
+/// Whether an entry with these [`BaselineEntry::variants`] can be for the finding, and
+/// accept its survivors if it lists them.
+fn is_for(variants: &Variants, finding: &Finding) -> bool {
+    variants.is_empty()
+        || of_variant(variants, finding.at()).is_some_and(|accepted| {
+            (finding.survivors().iter()).all(|shown| {
+                accepted
+                    .iter()
+                    .any(|known| finding.is_shown_as(shown, known))
+            })
+        })
+}
+
+fn of_variant<'a>(
+    variants: &'a Variants,
+    at: &crate::report::Location,
+) -> Option<&'a BTreeSet<String>> {
+    variants.get(&at.variant()?)
+}
+
+/// The other id that the finding can have been accepted under. For one with an id of its
+/// own it is that which the findings of the place shared; for the first of them the one it
+/// had while there was another before it.
+fn other_id(at: &crate::report::Location) -> Option<String> {
+    let shared = crate::report::shared_finding_id(&at.id);
+    if shared != at.id {
+        return Some(shared.to_string());
+    }
+    at.variant().map(|variant| format!("{shared}~{variant}"))
+}
+
+/// The field of a baseline file with the [`BaselineEntry::variants`], by package and id. It
+/// is beside the entries because versions that do not know it
+/// refuse an entry with an unknown field; without it they read the file as before.
+const FINDING_VARIANTS: &str = "finding_variants";
 
 /// Scope filter describing which existing entries were evaluated by a partial run.
 pub struct PartialScope<'a> {
@@ -344,6 +426,7 @@ fn parse_full(text: &str) -> Result<ParsedBaseline> {
                     code: String::new(),
                     survivors: vec![],
                     reason: String::new(),
+                    variants: Variants::new(),
                 })
                 .collect();
             let mut scoped: BTreeMap<String, BTreeMap<String, Vec<BaselineGuard>>> =
@@ -378,6 +461,11 @@ fn parse_full(text: &str) -> Result<ParsedBaseline> {
             })
         }
         Some(VERSION) => {
+            let variants: BTreeMap<String, BTreeMap<String, Variants>> =
+                match value.get_mut(FINDING_VARIANTS) {
+                    Some(variants) => serde_json::from_value(variants.take())?,
+                    None => BTreeMap::new(),
+                };
             let raw_entries: Vec<RawBaselineEntry> =
                 serde_json::from_value(value["findings"].take())?;
             let mut scoped: BTreeMap<String, BTreeMap<String, Vec<BaselineGuard>>> =
@@ -413,6 +501,7 @@ fn parse_full(text: &str) -> Result<ParsedBaseline> {
                             code: String::new(),
                             survivors: vec![],
                             reason: String::new(),
+                            variants: Variants::new(),
                         });
                     }
                     RawBaselineEntry::Detailed(entry) => {
@@ -422,6 +511,11 @@ fn parse_full(text: &str) -> Result<ParsedBaseline> {
                         {
                             entry.package = pkg.clone();
                         }
+                        entry.variants = variants
+                            .get(&entry.package)
+                            .and_then(|ids| ids.get(&entry.id))
+                            .cloned()
+                            .unwrap_or_default();
                         if !entry.reason.is_empty() {
                             if !entry.package.is_empty() {
                                 reasons.insert(
@@ -827,6 +921,13 @@ fn write_scoped_unless(
         .cloned()
         .collect();
 
+    // What can have accepted a finding under its other id (see `other_id`).
+    let together: Vec<BaselineEntry> = existing_entries
+        .iter()
+        .filter(|e| e.package == package || e.package.is_empty())
+        .cloned()
+        .collect();
+
     // The IDs the package has entries of its own for: there those decide, and an entry
     // without a package under the same ID accepts nothing for the package.
     let own_ids: BTreeSet<String> = existing_entries
@@ -862,10 +963,13 @@ fn write_scoped_unless(
             && entry.file == at.file
             && entry.item == at.item
             && entry.code == at.code
+            && (entry.variants.is_empty() || of_variant(&entry.variants, at).is_some())
     };
     let mut written_entries: BTreeMap<(String, String), BaselineEntry> = BTreeMap::new();
     // Entries without a package found again and moved to this package.
     let mut moved: BTreeSet<String> = BTreeSet::new();
+    // Entries found again as findings with ids of their own.
+    let mut divided: BTreeSet<(String, String)> = BTreeSet::new();
     for finding in findings {
         let at = finding.at();
         let pkg = package.to_string();
@@ -926,6 +1030,21 @@ fn write_scoped_unless(
                         && same_site(entry, finding))))
             .then(|| entry.reason.clone())
         });
+        let other = other_id(at);
+        let was_together: Vec<&BaselineEntry> = together
+            .iter()
+            .filter(|entry| {
+                Some(&entry.id) == other.as_ref()
+                    // The package's own entries decide where it has any.
+                    && (entry.package == package || !own_ids.contains(&entry.id))
+                    && BaselineGuard::from_entry(entry).verify(finding).is_ok()
+            })
+            .collect();
+        // Those without a package may be another member's, and stay then.
+        let ours = |entry: &&&BaselineEntry| entry.package == package || unscoped_is_ours;
+        for entry in was_together.iter().filter(ours) {
+            divided.insert((entry.package.clone(), entry.id.clone()));
+        }
         // The reason of the entry for this place where one was kept; the file's reason
         // for the ID otherwise.
         let reason = replaced
@@ -934,6 +1053,11 @@ fn write_scoped_unless(
             .map(|prev| prev.reason.clone())
             .or_else(|| reasons.get(&key).filter(|_| !other_places).cloned())
             .or(matching_unscoped_reason)
+            .or_else(|| {
+                (was_together.iter())
+                    .find(|entry| !entry.reason.is_empty())
+                    .map(|entry| entry.reason.clone())
+            })
             .unwrap_or_default();
         // On partial updates, preserve previously accepted survivors for the same finding
         // (when its static metadata still matches) so a shard or filtered run does not drop
@@ -949,7 +1073,9 @@ fn write_scoped_unless(
                 .filter(|prev| same_site(prev, finding) && !hidden(prev))
             {
                 for s in &prev.survivors {
-                    if !merged.contains(s) {
+                    // The finding shows it, in the wording of today.
+                    let reworded = !survivors.contains(s) && finding.has_survivor(s);
+                    if !reworded && !merged.contains(s) {
                         merged.push(s.clone());
                     }
                 }
@@ -963,8 +1089,26 @@ fn write_scoped_unless(
                 survivors = merged;
             }
         }
-        // Two findings at one place have one ID (both bounds of a `clamp`): one entry
-        // accepts the survivors of both, or the later would replace the earlier.
+        // Code that is cut can be that of several findings at the place, and so can their
+        // survivors: the entry says which it is for. A partial run keeps what the entries
+        // it replaces were for, which is all of them where they do not say.
+        let cut = |text: &String| crate::report::is_cut(text);
+        let mut variants = Variants::new();
+        if let Some(variant) = at.variant()
+            && (cut(&at.code) || survivors.iter().any(cut))
+            && !(partial.is_some() && replaced.iter().any(|prev| prev.variants.is_empty()))
+        {
+            variants.insert(variant, finding.survivors().iter().cloned().collect());
+            for prev in replaced.iter().filter(|_| partial.is_some()) {
+                for (variant, accepted) in &prev.variants {
+                    let all = variants.entry(variant.clone()).or_default();
+                    all.extend(accepted.iter().cloned());
+                }
+            }
+        }
+        // Two findings with one ID (none of a report, but the caller may have merged
+        // some): one entry accepts the survivors of both, or the later would replace the
+        // earlier.
         if let Some(earlier) = written_entries.get_mut(&key) {
             for survivor in survivors {
                 if !earlier.survivors.contains(&survivor) {
@@ -989,6 +1133,7 @@ fn write_scoped_unless(
                 code: at.code.clone(),
                 survivors,
                 reason,
+                variants,
             },
         );
     }
@@ -997,7 +1142,7 @@ fn write_scoped_unless(
     // An entry without a package that was found again was moved, not removed.
     let removed = in_scope_keys
         .iter()
-        .filter(|key| !written_entries.contains_key(*key))
+        .filter(|key| !written_entries.contains_key(*key) && !divided.contains(*key))
         .filter(|(pkg, id)| !(pkg.is_empty() && moved.contains(id)))
         .count();
     let mut by_key = kept;
@@ -1118,6 +1263,7 @@ fn render(findings: &[Finding]) -> String {
                 code: at.code.clone(),
                 survivors: finding.survivors().to_vec(),
                 reason: String::new(),
+                variants: Variants::new(),
             }
         })
         .collect();
@@ -1130,12 +1276,34 @@ fn render_entries(entries: &[BaselineEntry], package: Option<&str>) -> String {
         #[serde(skip_serializing_if = "Option::is_none")]
         package: Option<&'a str>,
         findings: &'a [BaselineEntry],
+        #[serde(
+            rename = "finding_variants",
+            skip_serializing_if = "BTreeMap::is_empty"
+        )]
+        variants: BTreeMap<&'a str, BTreeMap<&'a str, Variants>>,
         version: u64,
+    }
+    // Not where one of the entries under the id is for all the findings there.
+    let for_all: BTreeSet<(&str, &str)> = (entries.iter())
+        .filter(|entry| entry.variants.is_empty())
+        .map(|entry| (entry.package.as_str(), entry.id.as_str()))
+        .collect();
+    let mut variants: BTreeMap<&str, BTreeMap<&str, Variants>> = BTreeMap::new();
+    for entry in entries {
+        if !for_all.contains(&(entry.package.as_str(), entry.id.as_str())) {
+            let of_package = variants.entry(&entry.package).or_default();
+            let of_id = of_package.entry(&entry.id).or_default();
+            for (variant, accepted) in &entry.variants {
+                let all = of_id.entry(variant.clone()).or_default();
+                all.extend(accepted.iter().cloned());
+            }
+        }
     }
 
     serde_json::to_string_pretty(&BaselineFile {
         package,
         findings: entries,
+        variants,
         version: VERSION,
     })
     .expect("baseline entries serialise")
@@ -1687,6 +1855,7 @@ mod tests {
             tests: vec!["tests::t".into()],
             effects: vec![],
             effects_of: None,
+            effects_missing: None,
             witness: None,
             likely_equivalent: None,
         }
@@ -3266,6 +3435,401 @@ fn f() {
                 "the last entry of {package} was lost"
             );
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Findings at one place had one id and one entry. Now each has its own id, and what
+    /// was accepted stays accepted, with its reason, and nothing else is.
+    #[test]
+    fn an_entry_for_all_findings_at_a_place_still_accepts_each_of_them() {
+        let shared = "assertion_gap|src/lib.rs|f|a > b|0";
+        let own = |variant: &str| crate::report::finding_variant_id(shared, &[variant]);
+        let named = |id: &str, survivor: &str| {
+            let mut finding = gap(10, "a > b", &[survivor]);
+            finding.at_mut().id = id.to_string();
+            finding.at_mut().item = "f".to_string();
+            finding
+        };
+        let (first, second) = (named(shared, "`None`"), named(&own("0"), "`Some(0)`"));
+        let new = named(&own("1"), "`Some(1)`");
+        let entry = |package: &str, survivors: &[&str], reason: &str| BaselineEntry {
+            id: shared.into(),
+            package: package.into(),
+            workspace_file: "src/lib.rs".into(),
+            kind: "assertion_gap".into(),
+            file: "src/lib.rs".into(),
+            line: Some(10),
+            item: "f".into(),
+            code: "a > b".into(),
+            survivors: survivors.iter().map(|s| s.to_string()).collect(),
+            reason: reason.into(),
+            variants: Variants::new(),
+        };
+        let dir = std::env::temp_dir().join(format!("tmt-baseline-divided-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("baseline.json");
+
+        for package in ["pkg", ""] {
+            let old = entry(package, &["`None`", "`Some(0)`"], "reviewed");
+            std::fs::write(&path, render_entries(&[old], None)).unwrap();
+            let baseline = load(&path).unwrap();
+            assert!(baseline.knows_in_package("pkg", &first), "{package}");
+            assert!(baseline.knows_in_package("pkg", &second), "{package}");
+            assert_eq!(
+                baseline.check_in_package("pkg", &new),
+                BaselineMatch::NotFound
+            );
+
+            // Written again it has an entry for each, and only the first can be taken out.
+            let target = WriteTarget {
+                single_package: Some("pkg"),
+                sole_member: true,
+            };
+            // The first was closed meanwhile: the entry is not gone, the second has it.
+            for findings in [&[second.clone()][..], &[first.clone(), second.clone()]] {
+                let old = entry(package, &["`None`", "`Some(0)`"], "reviewed");
+                std::fs::write(&path, render_entries(&[old], None)).unwrap();
+                let summary = write_scoped_for(&path, "pkg", "", findings, None, target).unwrap();
+                assert_eq!((summary.written, summary.removed), (findings.len(), 0));
+                let written = read_existing(&path).unwrap().unwrap().entries;
+                assert!(
+                    written.iter().all(|e| e.reason == "reviewed"),
+                    "{written:?}"
+                );
+                assert!(
+                    written.iter().all(|e| e.survivors.len() == 1),
+                    "{written:?}"
+                );
+                let baseline = load(&path).unwrap();
+                assert!(baseline.knows_in_package("pkg", &second));
+                assert_eq!(
+                    baseline.knows_in_package("pkg", &first),
+                    findings.len() == 2
+                );
+                assert!(!baseline.knows_in_package("pkg", &new));
+            }
+        }
+
+        // An entry of the package that knows the place decides, not one without a package.
+        let entries = [
+            entry("pkg", &["`None`"], ""),
+            entry("", &["`None`", "`Some(0)`"], ""),
+        ];
+        let baseline = parse(&render_entries(&entries, None)).unwrap();
+        assert!(!baseline.knows_in_package("pkg", &second));
+        assert!(baseline.knows_in_package("other", &second));
+        // An entry for one variant says nothing of the first.
+        let mut only_second = entry("pkg", &["`Some(0)`"], "");
+        only_second.id = second.at().id.clone();
+        let baseline = parse(&render_entries(&[only_second], None)).unwrap();
+        assert!(baseline.knows_in_package("pkg", &second));
+        assert!(!baseline.knows_in_package("pkg", &first));
+        // Ids alone (version 2) accepted whatever was at the place.
+        let v2 = parse(&serde_json::json!({"version": 2, "findings": [shared]}).to_string());
+        assert!(v2.unwrap().knows_in_package("pkg", &second));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Every way in which entries under the shared id, under a finding's own id, with a
+    /// package and without can meet: what they accept is told by a model that knows
+    /// nothing of ids.
+    #[test]
+    fn entries_accept_a_finding_by_its_own_id_or_the_shared_one() {
+        let shared = "assertion_gap|src/lib.rs|f|a > b|0";
+        let names = ["`None`", "`Some(0)`", "`Some(1)`"];
+        let id_of = |which: usize| match which {
+            0 => shared.to_string(),
+            _ => crate::report::finding_variant_id(shared, &[names[which]]),
+        };
+        let finding = |which: usize| {
+            let mut finding = gap(10, "a > b", &[names[which]]);
+            finding.at_mut().id = id_of(which);
+            finding.at_mut().item = "f".to_string();
+            finding
+        };
+        // An entry: the finding it is named for, and the survivors it lists (none of them
+        // where only the id was written down, which accepts all under it).
+        let accepted: [&[usize]; 5] = [&[], &[0], &[1], &[0, 1], &[0, 1, 2]];
+        let mut kinds: Vec<Option<(usize, &[usize])>> = vec![None];
+        for named in 0..names.len() {
+            kinds.extend(accepted.iter().map(|listed| Some((named, *listed))));
+        }
+        let entry = |package: &str, (named, listed): (usize, &[usize])| {
+            let survivors: Vec<&str> = listed.iter().map(|&which| names[which]).collect();
+            let mut entry = serde_json::json!({"id": id_of(named), "survivors": survivors});
+            if !package.is_empty() {
+                entry["package"] = package.into();
+            }
+            entry
+        };
+        // Whether an entry is about the finding, and if so whether it accepts it.
+        let says = |(named, listed): (usize, &[usize]), which: usize| {
+            let about = named == which || named == 0;
+            about.then_some(listed.is_empty() || listed.contains(&which))
+        };
+        let mut seen = 0;
+        for own in &kinds {
+            for other in &kinds {
+                let entries: Vec<serde_json::Value> = own
+                    .iter()
+                    .map(|kind| entry("pkg", *kind))
+                    .chain(other.iter().map(|kind| entry("", *kind)))
+                    .collect();
+                let file = serde_json::json!({"version": 3, "findings": entries});
+                let baseline = parse(&file.to_string()).unwrap();
+                for which in 0..names.len() {
+                    let expected = own
+                        .and_then(|kind| says(kind, which))
+                        .or_else(|| other.and_then(|kind| says(kind, which)))
+                        .unwrap_or(false);
+                    assert_eq!(
+                        baseline.knows_in_package("pkg", &finding(which)),
+                        expected,
+                        "{which}: {file:#}"
+                    );
+                    seen += 1;
+                }
+            }
+        }
+        assert_eq!(seen, 16 * 16 * 3);
+    }
+
+    /// Two long expressions can be cut to the same code with the same survivors. The entry
+    /// of the first is not for the second, but one that was written for both is.
+    #[test]
+    fn an_entry_for_code_that_is_cut_does_not_accept_what_only_looks_the_same() {
+        let shared = "assertion_gap|src/lib.rs|f|a_long_name(x)...|0";
+        let named = |id: &str, site: &str| {
+            let mut finding = gap(10, "a_long_name(x)...", &["`a_long_name(x)...`"]);
+            finding.at_mut().id = id.to_string();
+            finding.at_mut().item = "f".to_string();
+            finding.at_mut().origin.site = site.to_string();
+            finding
+        };
+        let later = |site: &str| {
+            let id = crate::report::finding_variant_id(shared, &[site, ""]);
+            named(&id, site)
+        };
+        let (first, second) = (named(shared, "first"), later("second"));
+        // Another expression around the first has the plain id once it is written.
+        let (around, first_inside) = (named(shared, "around"), later("first"));
+        let dir = std::env::temp_dir().join(format!("tmt-baseline-cut-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("baseline.json");
+        let partial = PartialScope {
+            scope: None,
+            exclude_files: &[],
+            exclude_base_dir: None,
+            exclude_allowed_root: None,
+            preserve_all_existing: true,
+        };
+        for package in ["", "pkg"] {
+            let _ = std::fs::remove_file(&path);
+            write_scoped(&path, package, "", std::slice::from_ref(&first), None, None).unwrap();
+            let baseline = load(&path).unwrap();
+            assert!(baseline.knows_in_package(package, &first));
+            assert!(!baseline.knows_in_package(package, &second));
+            assert!(!baseline.knows_in_package(package, &around));
+            assert!(baseline.knows_in_package(package, &first_inside));
+            // A part of the file is written again with the expression around the first: both
+            // are known then, and another one around them is not.
+            write_scoped(
+                &path,
+                package,
+                "",
+                std::slice::from_ref(&around),
+                Some(&partial),
+                None,
+            )
+            .unwrap();
+            for again in [false, true] {
+                let baseline = load(&path).unwrap();
+                assert!(baseline.knows_in_package(package, &around), "{again}");
+                assert!(baseline.knows_in_package(package, &first_inside), "{again}");
+                assert!(!baseline.knows_in_package(package, &named(shared, "third")));
+                write_scoped(
+                    &path,
+                    package,
+                    "",
+                    std::slice::from_ref(&around),
+                    Some(&partial),
+                    None,
+                )
+                .unwrap();
+            }
+            let _ = std::fs::remove_file(&path);
+            write_scoped(&path, package, "", std::slice::from_ref(&first), None, None).unwrap();
+            // The entries are as versions before this one read them.
+            let mut file: serde_json::Value =
+                serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+            assert_eq!(
+                file[FINDING_VARIANTS],
+                serde_json::json!({package: {shared: {
+                    first.at().variant().unwrap(): ["`a_long_name(x)...`"]
+                }}})
+            );
+            file.as_object_mut().unwrap().remove(FINDING_VARIANTS);
+            std::fs::write(&path, file.to_string()).unwrap();
+            let baseline = load(&path).unwrap();
+            assert!(baseline.knows_in_package(package, &second));
+
+            // A partial run that finds the first leaves what was accepted for both.
+            write_scoped(
+                &path,
+                package,
+                "",
+                std::slice::from_ref(&first),
+                Some(&partial),
+                None,
+            )
+            .unwrap();
+            assert!(load(&path).unwrap().knows_in_package(package, &second));
+            // One that finds both has an entry for each.
+            write_scoped(
+                &path,
+                package,
+                "",
+                &[first.clone(), second.clone()],
+                None,
+                None,
+            )
+            .unwrap();
+            let baseline = load(&path).unwrap();
+            assert!(baseline.knows_in_package(package, &first));
+            assert!(baseline.knows_in_package(package, &second));
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// An entry without a package is kept for the other members of a workspace, and its
+    /// reason is that of the entries which take its place here.
+    #[test]
+    fn a_member_takes_over_the_reason_of_a_shared_entry_without_a_package() {
+        let shared = "assertion_gap|src/lib.rs|f|a > b|0";
+        let mut second = gap(10, "a > b", &["`Some(0)`"]);
+        second.at_mut().id = crate::report::finding_variant_id(shared, &["second"]);
+        second.at_mut().item = "f".to_string();
+        let dir = std::env::temp_dir().join(format!("tmt-baseline-reason-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("baseline.json");
+        let old = serde_json::json!({"version": 3, "findings": [
+            {"id": shared, "survivors": ["`None`", "`Some(0)`"], "reason": "reviewed"},
+        ]});
+        std::fs::write(&path, old.to_string()).unwrap();
+        write_scoped(&path, "pkg", "", std::slice::from_ref(&second), None, None).unwrap();
+        let entries = read_existing(&path).unwrap().unwrap().entries;
+        let told: Vec<(&str, &str)> = (entries.iter())
+            .map(|entry| (entry.package.as_str(), entry.reason.as_str()))
+            .collect();
+        assert_eq!(told, [("", "reviewed"), ("pkg", "reviewed")]);
+
+        // Where the package has an entry of its own, that decides, and its reason counts.
+        let old = serde_json::json!({"version": 3, "findings": [
+            {"id": shared, "survivors": ["`None`", "`Some(0)`"], "reason": "of another"},
+            {"id": shared, "package": "pkg", "survivors": ["`Some(0)`"], "reason": "own"},
+        ]});
+        std::fs::write(&path, old.to_string()).unwrap();
+        write_scoped(&path, "pkg", "", &[second], None, None).unwrap();
+        let entries = read_existing(&path).unwrap().unwrap().entries;
+        let told: Vec<(&str, &str)> = (entries.iter())
+            .map(|entry| (entry.package.as_str(), entry.reason.as_str()))
+            .collect();
+        assert_eq!(told, [("", "of another"), ("pkg", "own")]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Every order in which partial runs can write two findings that are cut alike, each
+    /// under the plain id or its own as the code around them changes: what is accepted
+    /// afterwards is what was written for that finding, and nothing else.
+    #[test]
+    fn what_is_written_for_code_that_is_cut_is_accepted_of_that_code_alone() {
+        let shared = "assertion_gap|src/lib.rs|f|a_long_name(x)...|0";
+        let finding = |(site, plain): (&str, bool), survivors: &[&str]| {
+            let mut finding = gap(10, "a_long_name(x)...", survivors);
+            let at = finding.at_mut();
+            at.item = "f".to_string();
+            at.origin.site = site.to_string();
+            at.id = match plain {
+                true => shared.to_string(),
+                false => crate::report::finding_variant_id(shared, &[site, ""]),
+            };
+            finding
+        };
+        let names = [("a", true), ("a", false), ("b", true), ("b", false)];
+        let survivors: [&'static [&'static str]; 3] = [&["`x`"], &["`y`"], &["`x`", "`y`"]];
+        let steps: Vec<_> = (names.iter())
+            .flat_map(|name| survivors.iter().map(move |texts| (*name, *texts)))
+            .collect();
+        let partial = PartialScope {
+            scope: None,
+            exclude_files: &[],
+            exclude_base_dir: None,
+            exclude_allowed_root: None,
+            preserve_all_existing: true,
+        };
+        let dir = std::env::temp_dir().join(format!("tmt-baseline-orders-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let accepts_what_was_written = |path: &Path, written: &[(&str, &str)]| -> usize {
+            let baseline = load(path).unwrap();
+            let mut seen = 0;
+            for (site, plain) in names.iter().chain(&[("c", true), ("c", false)]) {
+                for text in ["`x`", "`y`"] {
+                    assert_eq!(
+                        baseline.knows_in_package("pkg", &finding((site, *plain), &[text])),
+                        written.contains(&(*site, text)),
+                        "{site} {plain} {text} after {written:?}: {}",
+                        std::fs::read_to_string(path).unwrap()
+                    );
+                    seen += 1;
+                }
+            }
+            seen
+        };
+        // The file after one step is where each of the next starts from.
+        let after = |path: &Path, from: Option<&Path>, step: &((&'static str, bool), &[&str])| {
+            let _ = std::fs::remove_file(path);
+            if let Some(from) = from {
+                std::fs::copy(from, path).unwrap();
+            }
+            let found = [finding(step.0, step.1)];
+            write_scoped(path, "pkg", "", &found, Some(&partial), None).unwrap();
+        };
+        let seen: usize = std::thread::scope(|scope| {
+            // The two findings are alike, and so are the two survivors: a first step with the
+            // others is one of these with the names exchanged.
+            let first_steps =
+                (steps.iter()).filter(|(name, texts)| name.0 == "a" && texts[0] == "`x`");
+            let runs: Vec<_> = (first_steps.enumerate())
+                .map(|(index, first)| {
+                    let [one, two, three] =
+                        [1, 2, 3].map(|step| dir.join(format!("{index}-{step}.json")));
+                    let (steps, after, check) = (&steps, &after, &accepts_what_was_written);
+                    scope.spawn(move || {
+                        let of = |step: &((&'static str, bool), &'static [&'static str])| {
+                            (step.1.iter().map(|text| (step.0.0, *text))).collect::<Vec<_>>()
+                        };
+                        after(&one, None, first);
+                        let mut seen = check(&one, &of(first));
+                        for second in steps {
+                            after(&two, Some(&one), second);
+                            let written = [of(first), of(second)].concat();
+                            seen += check(&two, &written);
+                            for third in steps {
+                                after(&three, Some(&two), third);
+                                seen += check(&three, &[written.clone(), of(third)].concat());
+                            }
+                        }
+                        seen
+                    })
+                })
+                .collect();
+            runs.into_iter().map(|run| run.join().unwrap()).sum()
+        });
+        assert_eq!(seen, 4 * (1 + 12 + 12 * 12) * 12);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

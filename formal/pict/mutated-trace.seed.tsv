@@ -4,3 +4,6 @@ ok	empty	pass
 ok	truncated_last_line	pass
 not_found	valid	pass
 ok	unterminated_last_line	pass
+ok	valid	timeout
+ok	truncated_last_line	timeout
+ok	valid	unable

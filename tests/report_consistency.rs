@@ -47,6 +47,7 @@ impl Candidate {
             code: self.code(),
             item: "f".into(),
             id: String::new(),
+            ..Default::default()
         };
         let finding = |at: Location| match self.kind % 3 {
             0 => Finding::InputGap {
@@ -65,6 +66,7 @@ impl Candidate {
                 tests: vec!["tests::t".into()],
                 effects: vec![],
                 effects_of: None,
+                effects_missing: None,
                 witness: None,
                 likely_equivalent: None,
             },

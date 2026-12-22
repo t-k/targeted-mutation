@@ -62,8 +62,16 @@ fn json(dir: &Path) -> (i32, Value) {
     (run.code, value)
 }
 
-/// A report without what it says about how it was asked for.
-fn but_how(mut report: Value) -> Value {
+/// A report without how long it took: all else is the same in every run.
+fn untimed(mut report: Value) -> Value {
+    let timings = report.as_object_mut().unwrap().remove("timings");
+    assert!(timings.is_some(), "{report:#}");
+    report
+}
+
+/// A report without what it says about how it was asked for and how long it took.
+fn but_how(report: Value) -> Value {
+    let mut report = untimed(report);
     report.as_object_mut().unwrap().remove("analysis");
     report
 }
@@ -378,7 +386,10 @@ fn awkward_constructs() {
     // The verdicts match after the extra timeout rechecks.
     let parallel = tmt(&dir, &["--json", "--quiet", "--rebuild", "--jobs", "4"]);
     let parallel: Value = serde_json::from_str(&parallel.stdout).unwrap();
-    assert_eq!(after_confirmed_timeouts(parallel, 3), report);
+    assert_eq!(
+        untimed(after_confirmed_timeouts(parallel, 3)),
+        untimed(report.clone())
+    );
     assert_eq!(
         report["unstable"].as_array().unwrap().len(),
         0,
@@ -498,7 +509,10 @@ fn endless_loop_mutant_is_killed_by_the_timeout() {
     // the two that never end run out of time again, with the same final verdicts.
     let run = tmt(&dir, &["--json", "--quiet", "--jobs", "3"]);
     let together: Value = serde_json::from_str(&run.stdout).unwrap();
-    assert_eq!(after_confirmed_timeouts(together, 2), report);
+    assert_eq!(
+        untimed(after_confirmed_timeouts(together, 2)),
+        untimed(report)
+    );
 }
 
 #[test]
@@ -1938,7 +1952,7 @@ fn only_changed_code_is_analysed_on_request() {
         git_output(&dir, &["config", setting[0], setting[1]]);
         let actual = tmt(&dir, &["--json", "--quiet", "--since", &base]);
         let actual: Value = serde_json::from_str(&actual.stdout).unwrap();
-        assert_eq!(actual, report, "{setting:?}");
+        assert_eq!(untimed(actual), untimed(report.clone()), "{setting:?}");
         git_output(&dir, &["config", "--unset", setting[0]]);
     }
 
@@ -3816,7 +3830,7 @@ fn shared_witness_builds_fall_back_to_individual_inputs_on_a_name_conflict() {
         run.stderr
     );
     let fallback: Value = serde_json::from_str(&run.stdout).unwrap();
-    assert_eq!(fallback, report);
+    assert_eq!(untimed(fallback), untimed(report));
 }
 
 #[test]
@@ -5314,7 +5328,7 @@ fn progress_stays_on_stderr_and_respects_quiet() {
     let dir = fixture("eligibility", "mutant-progress");
     let run = tmt(&dir, &["--json", "--rebuild"]);
     assert_ne!(run.code, 1, "{}", run.stderr);
-    let _: Value = serde_json::from_str(&run.stdout).unwrap();
+    let report: Value = serde_json::from_str(&run.stdout).unwrap();
     assert!(run.stderr.contains("mutants: ") && run.stderr.contains("completed ("));
     assert!(
         run.stderr.contains("failed")
@@ -5323,7 +5337,8 @@ fn progress_stays_on_stderr_and_respects_quiet() {
     );
     let quiet = tmt(&dir, &["--json", "--rebuild", "--quiet"]);
     assert_eq!(quiet.stderr, "");
-    assert_eq!(quiet.stdout, run.stdout);
+    let quiet: Value = serde_json::from_str(&quiet.stdout).unwrap();
+    assert_eq!(untimed(quiet), untimed(report));
 }
 
 #[test]

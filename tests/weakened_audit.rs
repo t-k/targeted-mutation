@@ -101,11 +101,13 @@ fn pict_weakened_audit_summary_reconciles_across_all_formats() {
                     code: "scoped_call()".into(),
                     item: "changed_fn".into(),
                     id: "assertion_gap|src/lib.rs|changed_fn|scoped_call()|0".into(),
+                    ..Default::default()
                 },
                 survivors: vec!["delete `scoped_call();`".into()],
                 tests: vec!["tests::scoped".into()],
                 effects: vec![],
                 effects_of: None,
+                effects_missing: None,
                 witness: None,
                 likely_equivalent: None,
             });
@@ -157,6 +159,7 @@ fn pict_weakened_audit_summary_reconciles_across_all_formats() {
                         code: "age >= 18".into(),
                         item: "unchanged_fn".into(),
                         id: "input_gap|src/lib.rs|unchanged_fn|age >= 18|0".into(),
+                        ..Default::default()
                     };
                     weakened.push(at.clone());
                     findings.push(Finding::InputGap {
@@ -205,6 +208,7 @@ fn pict_weakened_audit_summary_reconciles_across_all_formats() {
                         code: "age >= 18".into(),
                         item: "unchanged_fn".into(),
                         id: "input_gap|src/lib.rs|unchanged_fn|age >= 18|0".into(),
+                        ..Default::default()
                     };
                     weakened.push(at.clone());
                     findings.push(Finding::InputGap {

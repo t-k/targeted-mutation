@@ -338,6 +338,7 @@ mod repair_cache;
 mod runner;
 mod scope_blame;
 mod session;
+mod stages;
 mod witness_runner;
 mod workcopy;
 
@@ -347,6 +348,7 @@ use lint_cap::*;
 use runner::*;
 use scope_blame::*;
 use session::*;
+use stages::{Stage, StageClock};
 use witness_runner::*;
 use workcopy::*;
 
@@ -364,9 +366,9 @@ struct SourceFile {
     sites: Vec<Site>,
     /// Sites whose mutants are built one by one.
     rebuild_sites: Vec<Site>,
-    /// Where every site of the file is (line, column, code), also those a run of a part
-    /// leaves out: findings are numbered by these.
-    places: Vec<(usize, usize, String)>,
+    /// Where every site of the file is, also those a run of a part leaves out: findings
+    /// are numbered by these.
+    places: Vec<SitePlace>,
     rendered: Option<Rendered>,
 }
 
@@ -805,6 +807,7 @@ fn run_package_inner(
     workspace_shard: Option<WorkspaceShard>,
     resolved_package: &mut Option<String>,
 ) -> Result<Report> {
+    let mut clock = StageClock::start();
     let _leftovers = LeftoverNote(options.progress);
     let error_values = validate_package_options(options)?;
     let selection = &options.test_selection;
@@ -1602,7 +1605,7 @@ fn run_package_inner(
                         .sites
                         .iter()
                         .chain(&found.rebuild_sites)
-                        .map(|site| (site.line, site.column, report::one_line(&site.text)))
+                        .map(|site| SitePlace::of(report::location("", site)))
                         .collect()
                 };
                 files.push(SourceFile {
@@ -1832,7 +1835,7 @@ fn run_package_inner(
         for candidate in witness_candidates.iter().filter(|c| !c.existing) {
             if let Some(file) = files.iter_mut().find(|file| file.path == candidate.file) {
                 let at = witness_location(file, candidate);
-                file.places.push((at.line, at.column, at.code));
+                file.places.push(SitePlace::of(at));
             }
         }
     }
@@ -2251,6 +2254,7 @@ fn run_package_inner(
     };
 
     // 4. Build, disabling the sites whose probe does not compile (formal/tla/RepairLoop.tla).
+    clock.enter(Stage::Build);
     let mut disabled: HashSet<u32> = HashSet::new();
     let mut repairs = BTreeMap::new();
     let build_target = work_directory(&work, "target")?;
@@ -2573,6 +2577,7 @@ fn run_package_inner(
     }
 
     // 5. Trace run: what does each test observe?
+    clock.enter(Stage::Baseline);
     let mut session = Session {
         progress: options.progress,
         serial_timeout_rechecks: options.serial_timeout_rechecks,
@@ -3357,13 +3362,13 @@ fn run_package_inner(
     } else {
         Duration::ZERO
     };
-    let source_work = |count: usize| -> Duration {
-        baseline_build
-            .saturating_add(baseline_test)
-            .saturating_mul(u32::try_from(count).unwrap_or(u32::MAX))
+    let source_work = |count: usize| {
+        let tests: Vec<Duration> = session.binaries.iter().map(|b| b.baseline).collect();
+        progress::Work::of_builds(count, baseline_build, &tests)
     };
 
     // 6. Plan every site, run the mutants, and put the findings together.
+    clock.enter(Stage::Mutants);
     let mut disabled_beyond_skipped: Vec<(usize, bool)> = Vec::new();
     for file in &files {
         for site in &file.sites {
@@ -3578,7 +3583,11 @@ fn run_package_inner(
                 Planned::Unreached => {
                     // A function is one place, however many sites it is.
                     let at = report::location(&file.display, site);
-                    if report.unreached.last() != Some(&at) {
+                    if !report
+                        .unreached
+                        .last()
+                        .is_some_and(|last| last.same_place(&at))
+                    {
                         report.unreached.push(at);
                     }
                     continue;
@@ -3615,6 +3624,10 @@ fn run_package_inner(
                          survivors,
                          constant_expr,
                      }| {
+                        if let [mutation] = survivors[..] {
+                            finding.at_mut().origin.mutant =
+                                mutation.further_gap().unwrap_or_default();
+                        }
                         if let Finding::InputGap { ref mut tests, .. } = finding {
                             *tests = reached_tests.clone();
                         }
@@ -4214,7 +4227,7 @@ fn run_package_inner(
                 return Ok(());
             }
             let mut remaining = 0usize;
-            let mut total_work = Duration::ZERO;
+            let mut total_work = progress::Work::default();
             for (idx, job) in batch.iter().enumerate() {
                 let cached = cp
                     .map(|phase| phase.get::<JobResult>(idx))
@@ -4223,15 +4236,7 @@ fn run_package_inner(
                     .filter(|r| !r.unable);
                 if cached.is_none() {
                     remaining += 1;
-                    let job_time = job.tests.iter().fold(Duration::ZERO, |sum, (bin, _)| {
-                        sum.saturating_add(
-                            session
-                                .binaries
-                                .get(*bin)
-                                .map_or(Duration::ZERO, |b| b.baseline),
-                        )
-                    });
-                    total_work = total_work.saturating_add(job_time);
+                    total_work = total_work.saturating_add(session.job_work(job));
                 }
             }
             if let Some(msg) = progress::format_initial_estimate(
@@ -4537,6 +4542,7 @@ fn run_package_inner(
     if !report.interrupted
         && let Some(wanted) = options.audit
     {
+        clock.enter(Stage::Audit);
         match run_audit_phase(
             &session,
             &files,
@@ -4560,6 +4566,7 @@ fn run_package_inner(
             report.interrupted = true;
         }
     }
+    clock.enter(Stage::Mutants);
     // 6c fallback when `--audit` or doctest runners prevented `SavedExecutable` lazy precheck.
     let fallback_needed =
         !beyond_order.is_empty() && !can_preserve_binaries && weakened_skip_reason.is_none();
@@ -4905,7 +4912,7 @@ fn run_package_inner(
                             Some(EarlierVerdict::Killed) => {
                                 killed_by_old_count += 1;
                                 killed_descriptions
-                                    .push(report::describe(item.site, jobs[*job].mutation));
+                                    .push(session.describe(item.site, jobs[*job].mutation));
                             }
                             Some(EarlierVerdict::Survived) => {
                                 survived_old_count += 1;
@@ -4917,6 +4924,7 @@ fn run_package_inner(
                     }
                     report.survivor_breakdown.preexisting_unchanged += survived_old_count;
                     report.survivor_breakdown.unchanged_not_compared += unknown_old_count;
+                    report::distinct(&mut killed_descriptions);
                     let mut emitted = finding.clone();
                     if killed_by_old_count < confirm.len()
                         && let Finding::InputGap {
@@ -4926,7 +4934,7 @@ fn run_package_inner(
                         } = emitted
                     {
                         *survivors = killed_descriptions;
-                        *survivor_count = survivors.len() as u128;
+                        *survivor_count = killed_by_old_count as u128;
                     }
                     report.findings.push(emitted);
                     finding_run_survivors.push((killed_by_old_count, true));
@@ -5017,7 +5025,7 @@ fn run_package_inner(
                         }
                     }
                 }
-                survivors.push(report::describe(item.site, *mutation));
+                survivors.push(session.names_of(item.site, *mutation));
                 passing_tests.extend(tests.iter().cloned());
             }
         }
@@ -5032,12 +5040,15 @@ fn run_package_inner(
             let is_weak = beyond.contains(&item.site.id);
             effect_jobs.push((report.findings.len(), first.expect("a survivor").1));
             finding_run_survivors.push((survivors.len(), is_weak));
+            let mut at = at;
+            let survivors = report::name_survivors(&mut at, survivors);
             report.findings.push(Finding::AssertionGap {
                 at,
                 survivors,
                 tests: passing_tests.into_iter().collect(),
                 effects: vec![],
                 effects_of: None,
+                effects_missing: None,
                 witness: None,
                 likely_equivalent: None,
             });
@@ -5045,6 +5056,7 @@ fn run_package_inner(
     }
 
     // 7. What do the surviving mutants change in the tests that let them through?
+    clock.enter(Stage::Effects);
     if !report.interrupted && options.effects && !effect_jobs.is_empty() {
         match run_effects_phase(
             &session,
@@ -5069,6 +5081,7 @@ fn run_package_inner(
         }
     }
 
+    clock.enter(Stage::SourceMutants);
     // 7b. What a probe cannot be put in is mutated in the source, built and run: code in
     // a `const fn`, and the sites whose probe did not compile.
     // The last of the four: for an audit, the job that ran the same mutant as a probe.
@@ -5536,7 +5549,11 @@ fn run_package_inner(
                     }
                     let survived = outcome == Some(Outcome::Pass);
                     if survived {
-                        let at = report::location(&file.display, site);
+                        let mut at = report::location(&file.display, site);
+                        // All the values that a body is replaced by are one finding here.
+                        if let SiteKind::Body { .. } = site.kind {
+                            at.origin.site.clear();
+                        }
                         // Nothing but the line ends of what was there.
                         let removed = mutant.replacement.trim().is_empty();
                         let text = match (&site.kind, removed) {
@@ -5563,7 +5580,11 @@ fn run_package_inner(
                             _ => report::describe(site, mutation_of(site, mutant)),
                         };
                         match survivors.last_mut() {
-                            Some((last, texts)) if *last == at => texts.push(text),
+                            Some((last, texts))
+                                if last.same_place(&at) && last.origin.site == at.origin.site =>
+                            {
+                                texts.push(text)
+                            }
                             _ => survivors.push((at, vec![text])),
                         }
                     }
@@ -5606,6 +5627,7 @@ fn run_package_inner(
     report.mutants_not_evaluated += unevaluated_changes.len();
 
     // Each change since the revision, undone: do the tests tell it from what was there?
+    clock.enter(Stage::Changes);
     if !report.interrupted
         && let Some(revision) = options
             .since
@@ -5862,6 +5884,15 @@ fn run_package_inner(
                     line: change.line,
                     column: 1,
                     code: change.code.clone(),
+                    origin: report::Origin {
+                        // Without the line end that the range of whole lines has.
+                        end: report::SiteEnd::Offset(
+                            file.original[..change.range.1.min(file.original.len())]
+                                .trim_end()
+                                .len(),
+                        ),
+                        ..Default::default()
+                    },
                     ..Default::default()
                 };
                 // A change that does not build alone may be one part of several that belong
@@ -6001,6 +6032,7 @@ fn run_package_inner(
             witness_files.push(&candidate.file);
         }
     }
+    clock.enter(Stage::Witnesses);
     let witness_result = (|| -> Result<()> {
         for (file_idx, witness_file) in witness_files.iter().enumerate() {
             if report.interrupted || crate::interrupt::is_interrupted() {
@@ -6311,7 +6343,12 @@ fn run_package_inner(
                                     location.file == at.file
                                         && location.line == at.line
                                         && location.column == at.column
-                                        && finding.survivors().contains(&candidate.description)
+                                        && finding.has_survivor(&candidate.description)
+                                        && candidate.finding_at.as_ref().is_none_or(|found| {
+                                            // A body has one finding for all its values.
+                                            location.origin.site.is_empty()
+                                                || location.origin.site == found.site
+                                        })
                                         && (candidate.finding_at.is_none()
                                             || !matches!(finding, Finding::InputGap { .. }))
                                 })
@@ -6802,6 +6839,7 @@ fn run_package_inner(
     if crate::interrupt::is_interrupted() {
         report.interrupted = true;
     }
+    clock.enter(Stage::Report);
     report.failed_builds += failed_builds.get();
     report.record_evaluation();
     debug_assert_eq!(report.findings.len(), finding_run_survivors.len());
@@ -6827,6 +6865,15 @@ fn run_package_inner(
         })
         .collect();
     name_findings(&mut report.findings, &places);
+    let audited = report.audit.iter_mut().flat_map(|audit| {
+        let built = audit.source_disagreements.iter_mut().map(|d| &mut d.at);
+        audit.disagreements.iter_mut().chain(built)
+    });
+    for at in report.unstable.iter_mut().chain(audited) {
+        if let Some(file) = places.iter().find(|file| file.display == at.file) {
+            file.mark_end(at);
+        }
+    }
     report.weakened = report
         .findings
         .iter()
@@ -6870,6 +6917,7 @@ fn run_package_inner(
     )?;
     report.checkpoint_reused = checkpoint.as_ref().map_or(0, Checkpoint::applied);
     report.wrapper_grace_outcomes = wrapper_grace_counter.as_ref().map(|c| c.snapshot());
+    report.timings = Some(clock.timings());
     debug_assert!(
         report.counts_reconcile(),
         "report counts do not reconcile: {report:#?}"
@@ -7321,18 +7369,34 @@ fn run_effects_phase(
         .iter()
         .flat_map(|f| f.sites.iter().map(move |s| (s.id, (f.display.as_str(), s))))
         .collect();
-    let traced = run_pool(effect_jobs.len(), workers, |index| {
-        session.trace_job(
-            &jobs[effect_jobs[index].1],
-            scratch,
-            workers.clamp(1, effect_jobs.len()),
-        )
+    let traced = progress::track_effects(session.progress, effect_jobs.len(), |progress| {
+        run_pool(effect_jobs.len(), workers, |index| {
+            let traced = session.trace_job(
+                &jobs[effect_jobs[index].1],
+                scratch,
+                workers.clamp(1, effect_jobs.len()),
+            )?;
+            progress.complete(match &traced {
+                Ok(_) => progress::Outcome::Survived,
+                Err(_) => progress::Outcome::Unable,
+            });
+            Ok(traced)
+        })
     })?;
     for ((finding, job), changes) in effect_jobs.iter().zip(traced) {
         // A mutant whose traced run could not be compared gets no account of its effects
-        // (saying that the tests reach the same code would be a guess).
-        let Some(mut changes) = changes else {
-            continue;
+        // (saying that the tests reach the same code would be a guess), but the reason.
+        let mut changes = match changes {
+            Ok(changes) => changes,
+            Err(missing) => {
+                if let Finding::AssertionGap {
+                    effects_missing, ..
+                } = &mut findings[*finding]
+                {
+                    *effects_missing = Some(missing);
+                }
+                continue;
+            }
         };
         // What happens inside the mutated code itself is not an effect of it: deleting
         // a statement trivially stops the expressions in it from running.
@@ -7357,7 +7421,7 @@ fn run_effects_phase(
             *effects = describe_effects(&changes, &sites);
             *effects_of = sites
                 .get(&jobs[*job].site)
-                .map(|(_, site)| report::describe(site, jobs[*job].mutation));
+                .map(|(_, site)| session.describe(site, jobs[*job].mutation));
         }
     }
     Ok(())
@@ -7477,13 +7541,17 @@ fn apply_suppressions_and_finish(
         .zip(finding_run_survivors.iter().copied())
     {
         let at = finding.at();
+        let earlier = finding.earlier_survivors();
         if let Some((&file_key, parsed)) = parsed_ignores.get_key_value(at.file.as_str())
             && parsed.directives.get(&at.line).is_some_and(|ignore| {
                 ignore.matches_finding(finding.kind(), at.column, finding.survivors())
+                    || ignore.matches_finding(finding.kind(), at.column, &earlier)
             })
         {
             for entry in &parsed.entries {
-                if entry.matches_finding(at.line, finding.kind(), at.column, finding.survivors()) {
+                if entry.matches_finding(at.line, finding.kind(), at.column, finding.survivors())
+                    || entry.matches_finding(at.line, finding.kind(), at.column, &earlier)
+                {
                     matched_entries
                         .entry((file_key, entry.comment_line))
                         .or_default()
@@ -7802,19 +7870,61 @@ fn spread(count: usize, wanted: usize) -> Vec<usize> {
     (0..wanted).map(|nth| nth * count / wanted).collect()
 }
 
+/// A place in a file that findings can be at.
+struct SitePlace {
+    line: usize,
+    column: usize,
+    code: String,
+    /// See `report::Origin::site`.
+    site: String,
+}
+
+impl SitePlace {
+    fn of(at: report::Location) -> Self {
+        Self {
+            line: at.line,
+            column: at.column,
+            code: at.code,
+            site: at.origin.site,
+        }
+    }
+}
+
 /// What naming the findings of a file needs to know of it.
 struct FilePlaces<'a> {
     display: &'a str,
     source: &'a str,
     lines: &'a scope::LineIndex,
-    /// Every site of the file as (line, column, code), whatever part of it was analysed.
-    places: &'a [(usize, usize, String)],
+    /// Every site of the file, whatever part of it was analysed.
+    places: &'a [SitePlace],
 }
 
-/// Gives every finding the item it is in and its name (`report::finding_id`). Which of
-/// several places with the same code in one item a finding is at is counted over the
-/// sites of the file, not over the findings: a finding keeps its number when the one
-/// before it is closed.
+impl FilePlaces<'_> {
+    /// Notes where the code at `at` ends.
+    fn mark_end(&self, at: &mut report::Location) {
+        let offset = match at.origin.end {
+            report::SiteEnd::Unknown => return,
+            report::SiteEnd::Offset(offset) => Some(offset),
+            report::SiteEnd::Length(length) => self
+                .lines
+                .offset_of(self.source, at.line, at.column)
+                .map(|start| start + length),
+        };
+        at.end = offset
+            .filter(|offset| self.source.is_char_boundary(*offset))
+            .map(|offset| self.lines.position(self.source, offset));
+    }
+}
+
+/// Gives every finding the item it is in and its name (`report::finding_id`), another one
+/// for each. Which of several places with the same code in one item a finding is at is
+/// counted over the sites of the file, not over the findings: a finding keeps its number
+/// when the one before it is closed.
+///
+/// The same goes for the findings of one place (the values a body is replaced by, the
+/// bounds of a `clamp`, expressions that are cut to the same code): the first site and the
+/// first mutant there have the plain name, and the others one with a hash of what they are
+/// (`report::finding_variant_id`), whichever of them are findings.
 fn name_findings(findings: &mut [Finding], files: &[FilePlaces]) {
     let mut by_file: BTreeMap<String, Vec<&mut Finding>> = BTreeMap::new();
     for finding in findings {
@@ -7823,6 +7933,7 @@ fn name_findings(findings: &mut [Finding], files: &[FilePlaces]) {
             .or_default()
             .push(finding);
     }
+    let mut taken: HashSet<String> = HashSet::new();
     for file in files {
         let Some(findings) = by_file.remove(file.display) else {
             continue;
@@ -7835,25 +7946,69 @@ fn name_findings(findings: &mut [Finding], files: &[FilePlaces]) {
                 .map_or("", |offset| index.at(offset))
         };
         let mut positions: BTreeMap<(&str, &str), Vec<(usize, usize)>> = BTreeMap::new();
-        for (line, column, code) in file.places {
+        let mut sites: BTreeMap<(usize, usize, &str), Vec<&str>> = BTreeMap::new();
+        for place in file.places {
             positions
-                .entry((item_at(*line, *column), code))
+                .entry((item_at(place.line, place.column), &place.code))
                 .or_default()
-                .push((*line, *column));
+                .push((place.line, place.column));
+            let here = sites
+                .entry((place.line, place.column, &place.code))
+                .or_default();
+            if !place.site.is_empty() && !here.contains(&place.site.as_str()) {
+                here.push(&place.site);
+            }
         }
         for places in positions.values_mut() {
             places.sort_unstable();
             places.dedup();
         }
+        // Those that are not of a site, or not of one that is known: named last.
+        let mut others: Vec<(&mut Finding, String)> = vec![];
         for finding in findings {
             let kind = finding.kind();
             let at = finding.at_mut();
+            file.mark_end(at);
             let item = item_at(at.line, at.column);
             let nth = positions.get(&(item, &at.code)).map_or(0, |places| {
                 places.partition_point(|&place| place < (at.line, at.column))
             });
             at.item = item.to_string();
-            at.id = report::finding_id(kind, at, nth);
+            let shared = report::finding_id(kind, at, nth);
+            let which = sites
+                .get(&(at.line, at.column, at.code.as_str()))
+                .and_then(|here| here.iter().position(|site| *site == at.origin.site));
+            // `|` parts the pieces of a name: only one of the file itself could make the
+            // names of two files the same.
+            let parted = file.display.contains('|');
+            let id = match which {
+                Some(_) if parted => Some(report::finding_variant_id(
+                    &shared,
+                    &[file.display, &at.origin.site, &at.origin.mutant],
+                )),
+                Some(0) if at.origin.mutant.is_empty() => Some(shared.clone()),
+                Some(_) => Some(report::finding_variant_id(
+                    &shared,
+                    &[&at.origin.site, &at.origin.mutant],
+                )),
+                None => None,
+            };
+            match id.filter(|id| taken.insert(id.clone())) {
+                Some(id) => at.id = id,
+                None => others.push((finding, shared)),
+            }
+        }
+        for (finding, shared) in others {
+            let survivors = finding.survivors().join("\n");
+            let id = std::iter::once(shared.clone())
+                .chain((0usize..).map(|n| {
+                    let n = n.to_string();
+                    report::finding_variant_id(&shared, &[&survivors, &n])
+                }))
+                .find(|id| !taken.contains(id))
+                .expect("some number is free");
+            taken.insert(id.clone());
+            finding.at_mut().id = id;
         }
     }
 }

@@ -509,6 +509,9 @@ fn baseline() {{
                 .as_object_mut()
                 .unwrap()
                 .remove("baseline_jobs");
+            // How long it took is the one thing that two runs do not have in common.
+            let timings = report.as_object_mut().unwrap().remove("timings");
+            assert!(timings.is_some(), "{row}: {report}");
             let result = (code, report);
             if let Some(previous) = passing.insert(runner, result.clone()) {
                 assert_eq!(result, previous, "{row}");

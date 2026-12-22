@@ -12,8 +12,8 @@ use crate::instrument::{self, LiteralSide, Site, SiteKind};
 use crate::plan::{self, Mutation, Obs};
 use crate::progress;
 use crate::propagation::{self, Change};
-use crate::report::{self, Finding};
-use crate::trace::Trace;
+use crate::report::{self, EffectsMissing, Finding};
+use crate::trace::{Trace, TypeBounds};
 
 use super::*;
 
@@ -221,9 +221,15 @@ pub(super) struct SiteWork<'a> {
 /// lost observations, and comparing
 /// it would report every site the baseline saw as no longer run. The baseline's own
 /// trace is held to the same standard (`malformed_lines` fails it).
-pub(super) fn mutated_effects(outcome: Outcome, read: std::io::Result<String>) -> Option<Trace> {
-    if outcome != Outcome::Pass {
-        return None;
+pub(super) fn mutated_effects(
+    outcome: Outcome,
+    read: std::io::Result<String>,
+) -> std::result::Result<Trace, EffectsMissing> {
+    match outcome {
+        Outcome::Pass => {}
+        Outcome::Fail => return Err(EffectsMissing::TestFailed),
+        Outcome::Timeout => return Err(EffectsMissing::Timeout),
+        Outcome::Unable => return Err(EffectsMissing::Unable),
     }
     // An empty trace is also what a run leaves that reached nothing but the mutated
     // site (whose probe does not record): not comparing it can only leave a change
@@ -232,9 +238,13 @@ pub(super) fn mutated_effects(outcome: Outcome, read: std::io::Result<String>) -
     // where what is left of it parses (`12` cut to `1`).
     let text = read
         .ok()
-        .filter(|text| text.ends_with('\n') && !text.trim().is_empty())?;
+        .filter(|text| text.ends_with('\n') && !text.trim().is_empty())
+        .ok_or(EffectsMissing::IncompleteTrace)?;
     let trace = Trace::parse(&text);
-    (trace.malformed_lines == 0).then_some(trace)
+    if trace.malformed_lines > 0 {
+        return Err(EffectsMissing::IncompleteTrace);
+    }
+    Ok(trace)
 }
 
 impl Session {
@@ -242,6 +252,44 @@ impl Session {
         if self.progress {
             eprintln!("tmt: {}", report::sanitize_inline(text));
         }
+    }
+
+    /// The types of the operands of a comparison, where every binary that recorded them
+    /// agrees (a type can be another under `cfg(test)`).
+    fn operand_types(&self, site: u32) -> Option<&TypeBounds> {
+        let mut recorded = self
+            .binaries
+            .iter()
+            .filter_map(|b| b.trace.bounds.get(&site));
+        recorded
+            .next()
+            .filter(|first| recorded.all(|other| other == *first))
+    }
+
+    /// The least and the greatest value of what is compared with a literal.
+    fn compared_type(&self, site: &Site) -> Option<(i128, i128)> {
+        let SiteKind::Cmp { literal, .. } = &site.kind else {
+            return None;
+        };
+        let types = self.operand_types(site.id)?;
+        match literal {
+            LiteralSide::Rhs(_) => Some(types.lhs),
+            LiteralSide::Lhs(_) => Some(types.rhs),
+            LiteralSide::None => None,
+        }
+    }
+
+    /// A mutant as findings show it: see [`report::describe_within`].
+    pub(super) fn describe(&self, site: &Site, mutation: Mutation) -> String {
+        report::describe_within(site, mutation, self.compared_type(site))
+    }
+
+    /// A mutant as findings show it, and as the source alone describes it.
+    pub(super) fn names_of(&self, site: &Site, mutation: Mutation) -> (String, String) {
+        (
+            self.describe(site, mutation),
+            report::describe(site, mutation),
+        )
     }
 
     pub(super) fn merged<T: Default + Copy>(
@@ -506,12 +554,7 @@ impl Session {
                 for bin in &self.binaries {
                     merged.merge(&bin.trace.merged(id));
                 }
-                // The types of the operands, where every binary that recorded them
-                // agrees (a type can be another under `cfg(test)`).
-                let mut recorded = self.binaries.iter().filter_map(|b| b.trace.bounds.get(&id));
-                let bounds = recorded
-                    .next()
-                    .filter(|first| recorded.all(|other| other == *first));
+                let bounds = self.operand_types(id);
                 // Compared with a number, what cannot be every number has a gap only
                 // where a value it can be lies between the values the tests gave it,
                 // and another outcome only if a value it can be gives one.
@@ -605,9 +648,14 @@ impl Session {
                     Some(plan::InputGap::Unreached) => return Planned::Unreached,
                     Some(gap) => {
                         constant = matches!(gap, plan::InputGap::OneSided { .. });
-                        if let Some(finding) =
-                            report::input_gap_finding(file, site, gap, &merged, verify)
-                        {
+                        if let Some(finding) = report::input_gap_finding_within(
+                            file,
+                            site,
+                            gap,
+                            &merged,
+                            verify,
+                            self.compared_type(site),
+                        ) {
                             gaps.push(PlannedGap {
                                 finding,
                                 survivors: gap.survivors(),
@@ -939,6 +987,15 @@ impl Session {
         }
     }
 
+    /// How long the runs of a job take: at least, and at most (timeouts aside).
+    pub(super) fn job_work(&self, job: &Job) -> progress::Work {
+        progress::Work::of_runs(job.tests.iter().filter_map(|(index, filter)| {
+            let bin = self.binaries.get(*index)?;
+            let selected = filter.as_ref().map_or(bin.tests.len(), Vec::len);
+            Some((bin.baseline, selected, bin.tests.len()))
+        }))
+    }
+
     /// Runs one mutant against its tests, stopping at the first test that fails.
     /// Runs one mutant while `sharing` jobs run at the same time.
     pub(super) fn run_job(&self, job: &Job, sharing: usize) -> Result<JobResult> {
@@ -987,15 +1044,15 @@ impl Session {
     }
 
     /// Runs a surviving mutant once more with tracing on, and returns what it changed in
-    /// each test compared with the original run. `None` when the trace of one of its runs
-    /// could not be compared (not read whole, or the run did not pass): nothing can then
-    /// be said of the mutant, not even that it changed nothing.
+    /// each test compared with the original run. The reason instead when the trace of one
+    /// of its runs could not be compared (not read whole, or the run did not pass): nothing
+    /// can then be said of the mutant, not even that it changed nothing.
     pub(super) fn trace_job(
         &self,
         job: &Job,
         scratch: &Path,
         sharing: usize,
-    ) -> Result<Option<BTreeMap<String, BTreeSet<Change>>>> {
+    ) -> Result<std::result::Result<BTreeMap<String, BTreeSet<Change>>, EffectsMissing>> {
         let spec = format!("{}:{}", job.site, job.mutation.encode());
         let mut all: BTreeMap<String, BTreeSet<Change>> = BTreeMap::new();
         for (index, filter) in &job.tests {
@@ -1013,8 +1070,10 @@ impl Session {
             )?;
             let read = fs::read_to_string(&path);
             let _ = fs::remove_file(&path);
-            let Some(mutated) = mutated_effects(outcome, read) else {
-                return Ok(None); // say nothing rather than guess
+            let mutated = match mutated_effects(outcome, read) {
+                Ok(mutated) => mutated,
+                // Say why rather than guess.
+                Err(missing) => return Ok(Err(missing)),
             };
             let ran: Option<BTreeSet<String>> =
                 filter.as_ref().map(|names| names.iter().cloned().collect());
@@ -1025,7 +1084,7 @@ impl Session {
                 all.entry(test).or_default().extend(found);
             }
         }
-        Ok(Some(all))
+        Ok(Ok(all))
     }
 
     /// Runs every job exactly once on `workers` threads (formal/tla/JobPool.tla) and

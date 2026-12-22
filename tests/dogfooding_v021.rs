@@ -78,6 +78,7 @@ fn sample_report(state: &str, with_unreached_file: bool) -> Report {
                 code: "x >= 0".into(),
                 item: "check".into(),
                 id: "input_gap|src/lib.rs|check|x >= 0|0".into(),
+                ..Default::default()
             };
             rep.findings.push(Finding::InputGap {
                 at,
@@ -128,6 +129,7 @@ fn sample_report(state: &str, with_unreached_file: bool) -> Report {
             code: "a > b".into(),
             item: "unused".into(),
             id: String::new(),
+            ..Default::default()
         });
         rep.unreached_files.push("src/dead.rs".into());
     }
@@ -373,11 +375,13 @@ fn likely_equivalent_hides_generic_assertion_advice_and_formats_markdown() {
             code: "x.max(0)".into(),
             item: "clamp".into(),
             id: "assertion_gap|src/lib.rs|clamp|x.max(0)|0".into(),
+            ..Default::default()
         },
         survivors: vec!["x.min(0)".into()],
         tests: vec!["t1".into()],
         effects: vec![],
         effects_of: None,
+        effects_missing: None,
         witness: None,
         likely_equivalent: Some(LikelyEquivalent {
             reason: "clamped boundary is equivalent".into(),

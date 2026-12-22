@@ -3125,6 +3125,7 @@ mod tests {
                     code: "len < cap".into(),
                     item: "fits".into(),
                     id: "input_gap|src/lib.rs|fits|len < cap|0".into(),
+                    ..Default::default()
                 },
                 survivors: (1..=listed).map(|n| format!("`len < cap + {n}`")).collect(),
                 survivor_count: count,

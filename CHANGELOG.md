@@ -7,8 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **Phase timings in JSON.** `timings` has the seconds that setup, build, baseline, mutants, audit, effect tracing, source mutants, undone changes, witnesses and the report took, and their total. SARIF has it under `properties.timings`. These numbers differ from run to run: leave `timings` out where two reports are compared as a whole.
+- **Progress of effect tracing.** `tracing survivors: 7/87 completed` is printed every five seconds and at the end, with an estimate of the time that is left. Nothing was said for minutes before.
+- **Why a survivor has no traced effects.** When the traced run of a mutant timed out, failed or left an incomplete trace, the finding had no `with the mutant, ...` line and no reason. The text now says why, and JSON has `effects_missing` (`timeout`, `test_failed`, `unable`, `incomplete_trace`).
+- **SARIF has the tool version and where code ends.** `tool.driver.version`, and `endLine` and `endColumn` in regions.
+
 ### Changed
 
+- **Every finding of a package has an `id` of its own.** The values a function body is replaced by, the result and the body of a function, the bounds of a `clamp`, and expressions that differ only after the hundredth character shared one. The first keeps it, and the others end in `~` and eight hexadecimal digits, also where they are the only one reported. Baselines of earlier versions still accept what they list, and rewriting one keeps the reasons. Baseline files have a new optional field, `finding_variants`, for entries of code that is cut; earlier versions ignore it. `tmtFindingId/v2` and `v3` in SARIF are unchanged, so code scanning alerts stay the same, but for one case: mutants built from source in two long expressions that are cut alike were one finding, and are two now. `cargo tmt explain` with a full `id` shows that finding alone; with a place it still shows all findings there.
+- **The estimate before a run is a range,** `est. ~40s to 8m0s`: from every mutant being found out by the quickest test program to every mutant surviving all its tests. The same goes for mutants that are built one by one. It was the second number only, 10 to 38 times what runs took. Time limits that mutants run into are in neither.
 - **The trace of a test binary is written in blocks.** The runtime wrote every line of the trace by itself, which made tracing about a hundred times slower on a shared directory (a bind mount, a virtual machine). The test binary now writes a full buffer, every 20 ms, and when it exits. Programs that tests start still write each line at once, because they may be killed.
 
 - **With `--jobs N`, endless loops under quick tests hold a worker for a shorter time.** Where the tests take less than 0.2 s, a mutant first gets `1s + 5x` the baseline instead of `5s + 5x`. One that runs out of it is run again by itself, as before, with the whole limit, and that run decides. Runs with one worker, an explicit `--timeout` or `--timeout-recheck none` keep the limits as they were.
@@ -16,6 +25,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **No thresholds that a type does not have.** `minor > 0` on a `u64` was reported to pass every test as `minor > -1`, which does not compile, and `bound < 1` as `bound < 0`, which is never true. Such mutants, where they are switched on in the built tests, are now shown as `true` and `false`; mutants built from source are shown as the source that was built. Baseline entries and `// tmt:ignore[...]` comments with the earlier wording still accept them.
 - **Lints of the crate no longer refuse probes, the runtime or mutants.** `[lints.rust]`, `#![deny(warnings)]`, `#![forbid(..)]` and `RUSTFLAGS=-Dwarnings` could stop the run with a build error in `src/__tmt_rt.rs`, or silently drop sites whose probe had extra parentheses and count source mutants as not compiling. Builds in the working copy now run with `--cap-lints=allow`, added to the compiler flags that cargo already uses, including those of `.cargo/config.toml`. A cached list of sites that failed to compile is made anew.
 - **Probes keep `errno` (Unix).** A probe between a failed system call and `io::Error::last_os_error()` could change the error the code saw, so that tests failed now and then while being traced.
 - **Tests that limit their open files pass while being traced (Unix).** The trace file is opened before `main` instead of at the first probe, by when a test may have lowered `RLIMIT_NOFILE` to exactly what it needs.

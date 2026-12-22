@@ -355,6 +355,44 @@ pub enum SiteKind {
     },
 }
 
+impl SiteKind {
+    /// A word for the kind. The ids of findings are made with it: it must not change.
+    pub(crate) fn name(&self) -> &'static str {
+        match self {
+            SiteKind::Cmp { .. } => "cmp",
+            SiteKind::Logic { .. } => "logic",
+            SiteKind::Arith { .. } => "arith",
+            SiteKind::Not { .. } => "not",
+            SiteKind::Return { .. } => "return",
+            SiteKind::MinMax { .. } => "min_max",
+            SiteKind::SliceEnd { .. } => "slice_end",
+            SiteKind::StrAffix { .. } => "str_affix",
+            SiteKind::StrReplace { .. } => "str_replace",
+            SiteKind::Clamp { .. } => "clamp",
+            SiteKind::Rounding { .. } => "rounding",
+            SiteKind::Quantifier { .. } => "quantifier",
+            SiteKind::Position { .. } => "position",
+            SiteKind::SaturatingArith { .. } => "saturating_arith",
+            SiteKind::StrTrim { .. } => "str_trim",
+            SiteKind::StrCaseEq { .. } => "str_case_eq",
+            SiteKind::Abs { .. } => "abs",
+            SiteKind::IterLimit { .. } => "iter_limit",
+            SiteKind::EndianSwap { .. } => "endian_swap",
+            SiteKind::BitCount { .. } => "bit_count",
+            SiteKind::LoopCtrl { .. } => "loop_ctrl",
+            SiteKind::LiteralSet { .. } => "literal_set",
+            SiteKind::RangeContains { .. } => "range_contains",
+            SiteKind::Range { .. } => "range",
+            SiteKind::Arm { .. } => "arm",
+            SiteKind::Stmt => "stmt",
+            SiteKind::Neg { .. } => "neg",
+            SiteKind::Guard { .. } => "guard",
+            SiteKind::Field { .. } => "field",
+            SiteKind::Body { .. } => "body",
+        }
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RoundingOp {

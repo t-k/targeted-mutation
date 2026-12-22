@@ -382,6 +382,20 @@ pub enum Mutation {
 }
 
 impl Mutation {
+    /// Names the mutant among those of one site that each have an input gap of their own.
+    /// `None` for the first of them, and for mutants a site has one input gap for.
+    pub(crate) fn further_gap(&self) -> Option<String> {
+        match self {
+            Mutation::LogicDropLhs
+            | Mutation::ArithSwap2
+            | Mutation::ClampDropUpper
+            | Mutation::RoundAlt2
+            | Mutation::TrimAlt2 => Some(self.encode()),
+            Mutation::DropLiteralElem(index) if *index > 0 => Some(self.encode()),
+            _ => None,
+        }
+    }
+
     /// Wire format shared with the injected runtime (`TMT_MUTANT=<site>:<encoded>`).
     pub fn encode(&self) -> String {
         match self {

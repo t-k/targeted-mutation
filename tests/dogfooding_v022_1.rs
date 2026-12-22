@@ -124,6 +124,7 @@ fn pict_v022_1_empty_scope_diagnostics_matrix() {
                     code: String::new(),
                     item: String::new(),
                     id: String::new(),
+                    ..Default::default()
                 },
                 end_line: 1,
                 end_column: 1,

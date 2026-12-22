@@ -1897,20 +1897,16 @@ fn sync_copies_what_is_not_up_to_date_and_nothing_else() {
 fn a_finding_keeps_its_number_when_the_one_before_it_is_closed() {
     let source = "impl S {\n    fn f(a: u8, b: u8) -> u8 {\n        let x = if a > b { 1 } else { 0 };\n        let y = if a > b { 2 } else { 0 };\n        x + y\n    }\n}\nfn g(a: u8, b: u8) -> bool {\n    a > b\n}\n";
     let found = instrument::discover(source, 0).unwrap();
-    let mut all: Vec<(usize, usize, String)> = found
+    let mut all: Vec<SitePlace> = found
         .sites
         .iter()
-        .map(|site| {
-            let at = report::location("", site);
-            (at.line, at.column, at.code)
-        })
+        .map(|site| SitePlace::of(report::location("", site)))
         .collect();
-    all.push(
-        all.iter()
-            .find(|(line, _, code)| *line == 3 && code == "a > b")
-            .unwrap()
-            .clone(),
-    );
+    let again = found
+        .sites
+        .iter()
+        .find(|s| s.line == 3 && s.text == "a > b");
+    all.push(SitePlace::of(report::location("", again.unwrap())));
     all.reverse();
     let places = [FilePlaces {
         display: "src/lib.rs",
@@ -1969,6 +1965,213 @@ fn a_finding_keeps_its_number_when_the_one_before_it_is_closed() {
             "input_gap|src/lib.rs|S::f|a > b|2".to_string()
         )
     );
+}
+
+/// The findings of one place that were printed alike have ids of their own, which do not
+/// depend on which of the others are findings.
+#[test]
+fn findings_at_one_place_have_ids_of_their_own() {
+    let long = "a_rather_long_name_of_a_function";
+    let source = format!(
+        "fn size(n: usize) -> Option<usize> {{\n    let m = n;\n    m.checked_add(1)\n}}\n\
+         fn sum(x: u32) -> u32 {{\n    {long}(x) + {long}(x) + {long}(x) + x - 7\n}}\n\
+         fn bound(x: i32) -> i32 {{\n    x.clamp(1, 9)\n}}\n"
+    );
+    let found = instrument::discover(&source, 0).unwrap();
+    let places: Vec<SitePlace> = found
+        .sites
+        .iter()
+        .chain(&found.rebuild_sites)
+        .map(|site| SitePlace::of(report::location("", site)))
+        .collect();
+    let lines = scope::LineIndex::new(&source);
+    let places = [FilePlaces {
+        display: "src/lib.rs",
+        source: &source,
+        lines: &lines,
+        places: &places,
+    }];
+    let gap = |at: report::Location, survivor: &str| Finding::AssertionGap {
+        at,
+        survivors: vec![survivor.to_string()],
+        tests: vec![],
+        effects: vec![],
+        effects_of: None,
+        effects_missing: None,
+        witness: None,
+        likely_equivalent: None,
+    };
+    let mut all: Vec<Finding> = vec![];
+    for site in &found.sites {
+        let at = report::location("src/lib.rs", site);
+        let mutants = match site.kind {
+            SiteKind::Clamp { .. } => vec![Mutation::ClampDropLower, Mutation::ClampDropUpper],
+            _ => vec![Mutation::Delete],
+        };
+        for mutation in mutants {
+            let mut at = at.clone();
+            at.origin.mutant = mutation.further_gap().unwrap_or_default();
+            all.push(gap(at, &mutation.encode()));
+        }
+    }
+    // Changes undone since a revision, which are not at the place of a site.
+    for (line, what) in [(3, "one"), (3, "two"), (3, "two")] {
+        let at = report::Location {
+            file: "src/lib.rs".into(),
+            line,
+            column: 1,
+            code: "m.checked_add(1)".into(),
+            ..Default::default()
+        };
+        all.push(gap(at, what));
+    }
+    let ids = |findings: &[Finding]| -> Vec<String> {
+        findings.iter().map(|f| f.at().id.clone()).collect()
+    };
+    let named = |mut findings: Vec<Finding>| {
+        name_findings(&mut findings, &places);
+        findings
+    };
+    let together = named(all.clone());
+    let distinct: BTreeSet<String> = ids(&together).into_iter().collect();
+    assert_eq!(distinct.len(), all.len(), "{:#?}", ids(&together));
+
+    // Without what sets them apart they are fewer, by each of the ways they can meet.
+    let shared = |code: &str| {
+        let of_code: Vec<&Finding> = together
+            .iter()
+            .filter(|f| f.at().code.starts_with(code))
+            .collect();
+        let shared: BTreeSet<&str> = of_code
+            .iter()
+            .map(|f| report::shared_finding_id(&f.at().id))
+            .collect();
+        (of_code.len(), shared.len())
+    };
+    let (size, size_shared) = shared("fn size");
+    assert!(size > 2 && size_shared == 1, "result and values: {size}");
+    let (cut, cut_shared) = shared(long);
+    assert!(cut > cut_shared, "cut to the same code: {cut} {cut_shared}");
+    assert_eq!(shared("x.clamp"), (2, 1));
+    assert_eq!(shared("m.checked_add"), (3, 1));
+
+    // Alone, each finding of a site has the id it had among the others.
+    for (index, finding) in all.iter().enumerate() {
+        if !finding.at().origin.site.is_empty() {
+            let alone = named(vec![finding.clone()]);
+            assert_eq!(ids(&alone)[0], ids(&together)[index]);
+        }
+    }
+
+    // Where the code ends: a signature, and an expression.
+    let end_of = |code: &str| {
+        let finding = together.iter().find(|f| f.at().code.starts_with(code));
+        finding.unwrap().at().end
+    };
+    assert_eq!(end_of("fn size"), Some((1, 35)));
+    assert_eq!(end_of("x.clamp"), Some((9, 18)));
+}
+
+/// From where a finding is to where its code ends is the code it names, or the operator it
+/// is at in a chain. In every kind of site, also behind characters of several bytes.
+#[test]
+fn a_finding_ends_where_the_code_it_names_ends() {
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures");
+    let mut sources = vec![
+        "fn f(a: bool, b: bool, c: &str) -> bool {\n    c == \"\u{e9}\u{1f600}\" && a\n        || b\n}\n"
+            .to_string(),
+        // Kinds that no fixture has in its `src/lib.rs`.
+        "fn g(s: &str, x: f64, n: u32, i: i32, v: &[u32]) {\n\
+         let _ = (s.starts_with(\"\u{e9}\"), s.replace(\"\u{e9}\", \"e\"), i.clamp(1, 9));\n\
+         let _ = (x.floor(), v.iter().any(|y| *y > n), n.saturating_add(1), i.abs());\n\
+         let _ = (s.eq_ignore_ascii_case(\"a\"), v.iter().take(3).count(), n.leading_zeros());\n\
+         let _ = (matches!(n, 1 | 2 | 3), (1..=9).contains(&n), [\"a\", \"b\"].contains(&s));\n}\n"
+            .to_string(),
+    ];
+    for package in fs::read_dir(fixture).unwrap() {
+        sources.extend(fs::read_to_string(
+            package.unwrap().path().join("src/lib.rs"),
+        ));
+    }
+    let mut kinds = BTreeSet::new();
+    for source in &sources {
+        let found = instrument::discover(source, 0).unwrap();
+        let lines = scope::LineIndex::new(source);
+        let file = FilePlaces {
+            display: "src/lib.rs",
+            source,
+            lines: &lines,
+            places: &[],
+        };
+        for site in found.sites.iter().chain(&found.rebuild_sites) {
+            let mut at = report::location("src/lib.rs", site);
+            file.mark_end(&mut at);
+            let offset = |(line, column)| lines.offset_of(source, line, column).unwrap();
+            let code = &source[offset((at.line, at.column))..offset(at.end.unwrap())];
+            match site.kind {
+                SiteKind::Logic { and, .. } => assert_eq!(code, if and { "&&" } else { "||" }),
+                // The name of an arm leaves out what it does.
+                SiteKind::Arm { .. } => {
+                    assert!(code.starts_with(site.text.trim_end_matches("..")), "{code}")
+                }
+                _ => assert_eq!(code, site.text, "{:?}", site.kind),
+            }
+            kinds.insert(site.kind.name());
+        }
+    }
+    // All that `SiteKind::name` tells apart.
+    assert_eq!(kinds.len(), 30, "{kinds:?}");
+}
+
+/// `|` also parts the pieces of a name, and a file may have one in its own.
+#[test]
+fn findings_of_two_files_do_not_get_one_id() {
+    // `x.rs|g|y+1` in `f` of one, and `y+1` in `g` of the other.
+    let sources = [
+        (
+            "src/a.rs",
+            "fn f(x: P, g: u8, y: u8) -> u8 {\n    x.rs|g|y+1\n}\n",
+        ),
+        ("src/a.rs|f|x.rs", "fn g(y: u8) -> u8 {\n    y+1\n}\n"),
+    ];
+    let found = sources.map(|(_, source)| instrument::discover(source, 0).unwrap());
+    let lines = sources.map(|(_, source)| scope::LineIndex::new(source));
+    let places = found.each_ref().map(|found| {
+        (found.sites.iter())
+            .map(|site| SitePlace::of(report::location("", site)))
+            .collect::<Vec<_>>()
+    });
+    let files: Vec<FilePlaces> = (0..2)
+        .map(|i| FilePlaces {
+            display: sources[i].0,
+            source: sources[i].1,
+            lines: &lines[i],
+            places: &places[i],
+        })
+        .collect();
+    let gap = |i: usize, code: &str| {
+        let site = found[i].sites.iter().find(|site| site.text == code);
+        Finding::AssertionGap {
+            at: report::location(sources[i].0, site.unwrap()),
+            survivors: vec!["deleted".into()],
+            tests: vec![],
+            effects: vec![],
+            effects_of: None,
+            effects_missing: None,
+            witness: None,
+            likely_equivalent: None,
+        }
+    };
+    let named = |mut findings: Vec<Finding>| -> Vec<String> {
+        name_findings(&mut findings, &files);
+        findings.iter().map(|f| f.at().id.clone()).collect()
+    };
+    let both = named(vec![gap(0, "x.rs|g|y+1"), gap(1, "y+1")]);
+    assert_eq!(both[0], "assertion_gap|src/a.rs|f|x.rs|g|y+1|0");
+    assert_eq!(report::shared_finding_id(&both[1]), both[0]);
+    assert_ne!(both[0], both[1]);
+    // Whether the other file has a finding makes no difference.
+    assert_eq!(named(vec![gap(1, "y+1")]), both[1..]);
 }
 
 #[test]
@@ -6123,12 +6326,21 @@ fn a_mutated_trace_is_compared_only_when_it_was_read_whole() {
         let outcome = match outcome {
             "pass" => Outcome::Pass,
             "fail" => Outcome::Fail,
+            "timeout" => Outcome::Timeout,
+            "unable" => Outcome::Unable,
             _ => panic!("{line}"),
         };
         let compared = session::mutated_effects(outcome, read_back);
-        let whole = read == "ok" && content == "valid" && outcome == Outcome::Pass;
-        assert_eq!(compared.is_some(), whole, "{line}");
-        if let Some(mutated) = compared {
+        let whole = read == "ok" && content == "valid";
+        // How the run ended explains the trace, not the other way round.
+        let missing = match outcome {
+            Outcome::Fail => Some(report::EffectsMissing::TestFailed),
+            Outcome::Timeout => Some(report::EffectsMissing::Timeout),
+            Outcome::Unable => Some(report::EffectsMissing::Unable),
+            Outcome::Pass => (!whole).then_some(report::EffectsMissing::IncompleteTrace),
+        };
+        assert_eq!(compared.as_ref().err(), missing.as_ref(), "{line}");
+        if let Ok(mutated) = compared {
             assert!(
                 crate::propagation::changes(&baseline, &mutated, None, 9).is_empty(),
                 "{line}"
@@ -6136,7 +6348,7 @@ fn a_mutated_trace_is_compared_only_when_it_was_read_whole() {
         }
         rows += 1;
     }
-    assert_eq!(rows, 30);
+    assert_eq!(rows, 60);
 }
 
 /// Rows generated by

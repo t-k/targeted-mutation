@@ -220,8 +220,10 @@ pub fn parse_findings(text: &str) -> Result<Vec<ExplainedFinding>> {
     Ok(out)
 }
 
+/// The findings at one place that share a name but for what sets them apart count as one:
+/// a site or a prefix that names them all is not ambiguous.
 fn distinct_finding_key(f: &ExplainedFinding) -> (&str, Option<&str>, &str, usize, usize) {
-    let id = f.id();
+    let id = report::shared_finding_id(f.id());
     if id.is_empty() {
         (f.package.as_ref(), None, f.kind(), f.line(), f.column())
     } else {
@@ -230,8 +232,9 @@ fn distinct_finding_key(f: &ExplainedFinding) -> (&str, Option<&str>, &str, usiz
 }
 
 /// Resolves `query` against `findings` with strict precedence:
-/// 1. Exact `finding.id` match (returns all findings sharing that ID, e.g. multi-variant rounding/clamp sites)
-/// 2. Exact `file:line:column` site match (ambiguous if multiple distinct findings share the site)
+/// 1. Exact `finding.id` match (several findings only in a workspace report or in one of 0.29.0 or earlier)
+/// 2. Exact `file:line:column` site match (all variants of one finding, e.g. at rounding/clamp sites;
+///    ambiguous if multiple distinct findings share the site)
 /// 3. Exact `file:line` match (ambiguous if multiple distinct findings share the line)
 /// 4. Unique `finding.id` prefix match (ambiguous if multiple distinct findings match)
 pub fn resolve_findings<'a>(
@@ -429,6 +432,16 @@ pub fn render_explanation_text(finding: &ExplainedFinding) -> String {
         for effect in effects.iter().filter_map(Value::as_str) {
             out.push_str(&format!("  effect:  {}\n", report::sanitize_inline(effect)));
         }
+    }
+    if let Some(reason) = finding.raw.get("effects_missing").and_then(Value::as_str) {
+        let words = report::EffectsMissing::ALL
+            .into_iter()
+            .find(|known| known.as_str() == reason)
+            .map_or(reason, |known| known.describe());
+        out.push_str(&format!(
+            "  effects not known: {}\n",
+            report::sanitize_inline(words)
+        ));
     }
     if let Some(advice) = finding.raw.get("advice").and_then(Value::as_str) {
         out.push_str(&format!("  advice:  {}\n", report::sanitize_inline(advice)));

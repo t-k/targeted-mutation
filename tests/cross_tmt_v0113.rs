@@ -162,6 +162,7 @@ fn pict_cross_tmt_v0113_matrix() {
                 tests: vec!["tests::runs_check".into()],
                 effects: vec!["return value".into()],
                 effects_of: Some("`x > 10`".into()),
+                effects_missing: None,
                 witness: Some(VerifiedWitness {
                     call: "check(10)".into(),
                     original: "true".into(),

@@ -69,7 +69,7 @@ Combinatorial covering arrays generated from PICT models (with mandatory seed ro
 | `output-overlap.pict` | 2-way | Pairs of `--json-out`, `--emit-todos`, `--write-baseline` and baselines that name one file (`tests::output_overlap_pict_table` in `main.rs`) |
 | `baseline-write.pict` | 3-way | Rewriting a baseline for one package: full or partial scope, whose entry (own, another package's, without a package, with a reason), `-p` or `--workspace`, sole member or not, found again or not (`baseline::tests`) |
 | `readonly-source.pict` | 3-way | A read-only source file in the working copy by mode, what an earlier run left, and what the run does to it: instrument, restore, touch (`driver::tests`) |
-| `mutated-trace.pict` | 3-way | A surviving mutant's effect trace by how it was read, what it holds and how the run ended: compared only when read whole (`driver::tests`) |
+| `mutated-trace.pict` | 3-way | A surviving mutant's effect trace by how it was read, what it holds and how the run ended: compared only when read whole, and otherwise reported with the reason (`driver::tests`) |
 | `refusal_confirm.pict` | 2-way | A refused build whose errors carry no code: where they point, what the unchanged code and a second build of the mutant do, and what is remembered (`driver::tests`) |
 | `lint_cap.pict` | 2-way | Where cargo takes a crate's compiler flags from (variables, `build` and `target` tables, included files), and so where `--cap-lints=allow` is added; cargo itself is the oracle (`driver::lint_cap`) |
 | `fork-child-probes.pict` | 3-way | A probe in a child made by fork: which table, used before the fork or not, a new site or not (`fixtures/fork-allocator`, `tests/e2e.rs`) |
