@@ -753,6 +753,9 @@ pub enum SkipReason {
     ProbeCompileError,
     ProbeReplacedBySourceRebuild,
     RequiresSourceRebuild,
+    /// This build does not compile the code: it is under a `cfg` that is off, or in a file
+    /// that no built target reads. In the default mode it is neither in `unreached` nor
+    /// among the mutants that `--rebuild` runs.
     SourceNotBuilt,
     UnparseableSource,
     /// Under `--since`: a changed file (or submodule) that no analysis accounts for.
@@ -1228,6 +1231,20 @@ impl Report {
                 )
             });
         incomplete.then_some(Evaluation::Partial)
+    }
+
+    /// The code that this build leaves out (`source_not_built`), by file: how many places
+    /// of each, the files with the most first.
+    fn left_out_by_file(&self) -> Vec<(&str, usize)> {
+        let mut by_file: std::collections::BTreeMap<&str, usize> = Default::default();
+        for entry in &self.skipped {
+            if entry.reason == SkipReason::SourceNotBuilt {
+                *by_file.entry(&entry.at.file).or_default() += 1;
+            }
+        }
+        let mut by_file: Vec<_> = by_file.into_iter().collect();
+        by_file.sort_by_key(|&(_, count)| std::cmp::Reverse(count));
+        by_file
     }
 
     /// Under `--since`, the changed files that no analysis accounts for.
@@ -4141,7 +4158,13 @@ fn render_exclusions(report: &Report, out: &mut String) {
                 .clone()
                 .filter(|s| s.reason == SkipReason::ProbeReplacedBySourceRebuild),
         )
-        .chain(entries.filter(|s| !compile(s)));
+        .chain(
+            entries
+                .clone()
+                .filter(|s| !compile(s) && s.reason != SkipReason::SourceNotBuilt),
+        )
+        // Nothing can be done about these, and their files are named in the summary.
+        .chain(entries.filter(|s| s.reason == SkipReason::SourceNotBuilt));
     for skip in ordered.take(LIMIT) {
         let at = &skip.at;
         out.push_str(&format!(
@@ -4168,6 +4191,27 @@ fn render_exclusions(report: &Report, out: &mut String) {
     if more > 0 {
         out.push_str(&format!("  ({more} more in --json)\n"));
     }
+}
+
+/// The files with code that this build leaves out, `name` around each; `None` without any.
+fn left_out_note(report: &Report, name: impl Fn(&str) -> String) -> Option<String> {
+    const FILES: usize = 5;
+    let by_file = report.left_out_by_file();
+    let sites: usize = by_file.iter().map(|(_, count)| count).sum();
+    let named: Vec<String> = by_file
+        .iter()
+        .map(|(file, count)| {
+            let noun = if *count == 1 { "site" } else { "sites" };
+            format!("{} ({count} {noun})", name(file))
+        })
+        .collect();
+    (sites > 0).then(|| {
+        format!(
+            "{sites} {} not part of this build (a `cfg` or a feature that is off, or a file of another target): {}",
+            if sites == 1 { "site is" } else { "sites are" },
+            list(&named, FILES)
+        )
+    })
 }
 
 pub fn render_text(report: &Report, show_unreached: bool) -> String {
@@ -4354,6 +4398,9 @@ pub fn render_text(report: &Report, show_unreached: bool) -> String {
             }
         }
     }
+    if let Some(note) = left_out_note(report, sanitize_inline) {
+        out.push_str(&format!("({note})\n"));
+    }
     if report.mutants_not_compiled > 0 {
         out.push_str(&format!(
             "({} mutants not evaluated: their code is not part of this build (a `cfg` or a feature that is off, or a file of another target); other --features may build it)\n",
@@ -4446,9 +4493,11 @@ pub fn render_text(report: &Report, show_unreached: bool) -> String {
     }
     if report.evaluation == Some(Evaluation::NoMutantsExecuted) {
         if report.unreached.is_empty()
-            && report.mutants_not_evaluated == 0
+            && report.mutants_not_evaluated == report.mutants_not_compiled
             && report.mutants_not_built == 0
-            && (report.unviable_mutants > 0 || report.skipped_sites > 0)
+            && (report.unviable_mutants > 0
+                || report.skipped_sites > 0
+                || !report.left_out_by_file().is_empty())
         {
             out.push_str("No mutants executed. See any skipped entries in --json.\n");
         } else {
@@ -5142,6 +5191,7 @@ fn render_markdown_impl(report: &Report, show_unreached: bool, compact: bool) ->
     }
 
     let mut notes = Vec::new();
+    notes.extend(left_out_note(report, md_code));
     if report.mutants_not_compiled > 0 {
         notes.push(format!(
             "{} mutants not evaluated (not part of this build; try other `--features`)",

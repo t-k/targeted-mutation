@@ -1888,6 +1888,127 @@ fn replacement_values_by_return_type() {
     assert_eq!(body_values(&unit.sig.output), ["()"]);
 }
 
+/// The values that replace the body of `f`, those of a build of their own too.
+fn values_for_f(source: &str) -> Vec<String> {
+    let found = discover(source, 0).unwrap();
+    (found.sites.iter().chain(&found.rebuild_sites))
+        .filter_map(|site| match &site.kind {
+            SiteKind::Body { name, value, .. } if name == "f" => Some(value.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn an_associated_type_is_replaced_by_values_of_what_it_stands_for() {
+    let deref =
+        "impl Deref for Text { type Target = str; fn f(&self) -> &Self::Target { &self.0 } }";
+    assert_eq!(values_for_f(deref), ["\"\"", "\"xyzzy\""]);
+    let next = "impl Iterator for Count { type Item = u32; fn f(&mut self) -> Option<Self::Item> { self.go() } }";
+    assert_eq!(values_for_f(next), ["None", "Some(0)", "Some(1)"]);
+    // One that goes round in circles does not compile, and does not hang either.
+    let circle =
+        "impl T for S { type A = Vec<Self::B>; type B = Self::A; fn f(&self) -> Self::A { g() } }";
+    assert_eq!(values_for_f(circle), ["vec![]", "vec![Default::default()]"]);
+    // Nor do definitions that double at every step fill the memory: such a type stays.
+    let doubling = |steps: usize| {
+        let types: String = (1..=steps)
+            .map(|step| format!("type A{step} = (Self::A{0}, Self::A{0}); ", step - 1))
+            .collect();
+        values_for_f(&format!(
+            "impl T for S {{ type A0 = bool; {types} fn f(&self) -> Option<Self::A{steps}> {{ g() }} }}"
+        ))
+    };
+    assert_eq!(doubling(1).len(), 5);
+    for steps in [2, 5, 40] {
+        assert_eq!(doubling(steps), ["None", "Some(Default::default())"]);
+    }
+    // Neither does one wide definition that is named twice.
+    let wide = "impl T for S { type A = (bool, bool, bool, bool); fn f(&self) -> (Self::A, Self::A) { g() } }";
+    assert_eq!(
+        values_for_f(wide),
+        ["(Default::default(), Default::default())"]
+    );
+    // Nor one that multiplies the values without a tuple.
+    let map = (0..5).fold("bool".to_string(), |ty, _| format!("BTreeMap<{ty}, {ty}>"));
+    assert_eq!(
+        values_for_f(&format!(
+            "impl T for S {{ type A = {map}; fn f(&self) -> Option<Self::A> {{ g() }} }}"
+        )),
+        ["None", "Some(Default::default())"]
+    );
+}
+
+#[test]
+fn associated_types_pict_table() {
+    let mut rows = 0;
+    for line in include_str!("../../tests/data/associated_types.pict.tsv")
+        .lines()
+        .skip(1)
+    {
+        let row: Vec<&str> = line.trim_end().split('\t').collect();
+        let [wrap, alias, place] = row[..] else {
+            panic!("bad PICT row: {row:?}");
+        };
+        let (defined, used, stands_for) = match alias {
+            "number" => ("type Out = u8;", "Self::Out", "u8"),
+            "text" => ("type Out = str;", "Self::Out", "str"),
+            "chained" => (
+                "type Inner = u8; type Out = Vec<Self::Inner>;",
+                "Self::Out",
+                "Vec<u8>",
+            ),
+            "lifetime" => ("type Out<'a> = &'a str;", "Self::Out<'a>", "&'a str"),
+            "generic" => ("type Out<T> = Vec<T>;", "Self::Out<u8>", "Unknown<u8>"),
+            "twice" => (
+                "#[cfg(a)] type Out = u8; #[cfg(not(a))] type Out = bool;",
+                "Self::Out",
+                "Unknown",
+            ),
+            "missing" => ("type Other = u8;", "Self::Out", "Unknown"),
+            other => panic!("{other}"),
+        };
+        // A trait has no such definitions: nothing is known of the type.
+        let stands_for = match (place, alias) {
+            ("nested_trait", "generic") => "Unknown<u8>",
+            ("nested_trait", _) => "Unknown",
+            _ => stands_for,
+        };
+        let output = |ty: &str| match wrap {
+            "bare" => ty.to_string(),
+            "reference" => format!("&{ty}"),
+            "option" => format!("Option<{ty}>"),
+            "result" => format!("Result<{ty}, Self::Error>"),
+            "tuple" => format!("({ty}, bool)"),
+            "slice" => format!("&[{ty}]"),
+            "iterator" => format!("impl Iterator<Item = {ty}>"),
+            other => panic!("{other}"),
+        };
+        let method = |ty: &str| format!("fn f<'a>(&'a self) -> {} {{ go(self) }}", output(ty));
+        let within = |inner: String| {
+            format!(
+                "impl Outer for O {{ type Out = i64; type Inner = i64; fn g(&self) {{ {inner} }} }}"
+            )
+        };
+        let source = match place {
+            "method" => format!("impl T for S {{ {defined} {} }}", method(used)),
+            "nested_impl" => within(format!("impl T for S {{ {defined} {} }}", method(used))),
+            "nested_trait" => within(format!("trait T {{ {} }}", method(used))),
+            other => panic!("{other}"),
+        };
+        // The oracle: the type written out, where there is nothing to look up.
+        let written: Vec<String> =
+            values_for_f(&format!("impl T for S {{ {} }}", method(stands_for)))
+                .iter()
+                .map(|value| value.replace("Unknown", "Self::Out"))
+                .collect();
+        assert!(!written.is_empty(), "{row:?}");
+        assert_eq!(values_for_f(&source), written, "{row:?}\n{source}");
+        rows += 1;
+    }
+    assert!(rows > 40, "{rows}");
+}
+
 #[test]
 fn which_functions_get_their_body_replaced() {
     let src = r#"

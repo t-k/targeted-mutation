@@ -1651,6 +1651,10 @@ fn run_package_inner(
     // Files with a change that is tried undone: they are looked at even with no site.
     let mut undo_paths: HashSet<PathBuf> = HashSet::new();
     let mut not_built_reverts: usize = 0;
+    // Changed files that have nothing else to look at; only kept to tell whether the build
+    // compiles them.
+    let mut only_changed: Vec<SourceFile> = vec![];
+    let mut changed_paths: HashSet<PathBuf> = HashSet::new();
     let mut beyond_places: HashSet<(PathBuf, usize, usize)> = HashSet::new();
     // Only the requested lines, if any were requested.
     if let Some(scope) = &scope {
@@ -1668,7 +1672,7 @@ fn run_package_inner(
             };
             let mut of_file: Vec<scope::Hunk> = since_hunks
                 .iter()
-                .filter(|hunk| hunk.file == relative)
+                .filter(|hunk| hunk.file == relative.with_separators())
                 .cloned()
                 .collect();
             // The text that the changes are undone in is this one: it has to be the one
@@ -1696,6 +1700,9 @@ fn run_package_inner(
                 }
             } else {
                 not_built_reverts += changes_count;
+                if changes_count > 0 {
+                    changed_paths.insert(file.path.clone());
+                }
             }
             let of_tests = reverts::test_hunks(&file.original, &of_file);
             let file_tests_changed = !of_tests.is_empty()
@@ -1736,7 +1743,7 @@ fn run_package_inner(
                 file.rebuild_sites.clear();
             }
         }
-        files.retain(|f| {
+        let (kept, dropped): (Vec<_>, Vec<_>) = files.into_iter().partition(|f| {
             !f.sites.is_empty()
                 || !f.rebuild_sites.is_empty()
                 || f.path == root_file
@@ -1745,6 +1752,12 @@ fn run_package_inner(
                 || undo_paths.contains(&f.path)
                 || tests_changed.iter().any(|(p, _)| *p == f.path)
         });
+        files = kept;
+        only_changed.extend(
+            dropped
+                .into_iter()
+                .filter(|file| changed_paths.contains(&file.path)),
+        );
     }
     since_hunks.retain(|hunk| !since_misfits.contains(&hunk.file));
     // No change since the revision is passed over in silence: one that nothing above
@@ -2216,6 +2229,25 @@ fn run_package_inner(
         return Ok(report);
     }
 
+    // No test binary can come of the build: said without building anything.
+    let runs_doc_tests = options.doc
+        && test_packages
+            .iter()
+            .any(|p| p.targets.iter().any(|target| target.doctest));
+    if !runs_doc_tests && builds_no_tests(&test_packages, selection) {
+        state.settle(&workspace)?;
+        return Err(NothingToRun {
+            reason: NothingToRunReason::NoTestBinaries,
+            message: no_test_binaries(
+                package,
+                &metadata.packages,
+                options.doc,
+                options.dependents || options.test_workspace,
+            ),
+        }
+        .into());
+    }
+
     // The injected runtime indexes its per-thread arrays by probe ID. Number the
     // retained probes together so a narrow scope does not allocate slots for omitted sites.
     for (id, site) in files
@@ -2523,7 +2555,7 @@ fn run_package_inner(
             );
         }
     };
-    let built_sources = if options.rebuild || options.source_only || options.audit.is_some() {
+    let built_sources = {
         // A feature can also be turned on behind cargo's back: by compiler flags (in
         // the environment or a configuration file) and by a build script.
         // Every variable of flags for the compiler: also those of one target
@@ -2572,9 +2604,8 @@ fn run_package_inner(
                 .flatten(),
         };
         BuiltSources::from_artifacts(&build.artifacts, &build.features, &reported, &copy)
-    } else {
-        BuiltSources::default()
     };
+    let left_out = LeftOut::of(&built_sources);
     output_fixture::stage(&workspace, &work, &build_target, &options.output_fixtures)?;
     let checkpoint_path = report.analysis.checkpoint.as_deref();
     let checkpoint = checkpoint_path.map(Checkpoint::open).transpose()?;
@@ -3412,6 +3443,9 @@ fn run_package_inner(
     // 6. Plan every site, run the mutants, and put the findings together.
     clock.enter(Stage::Mutants);
     let mut disabled_beyond_skipped: Vec<(usize, bool)> = Vec::new();
+    // Where code that this build leaves out was named: a function is one place, however
+    // many sites it is.
+    let mut places_left_out: BTreeSet<(&PathBuf, usize, usize)> = BTreeSet::new();
     for file in &files {
         for site in &file.sites {
             if disabled.contains(&site.id) {
@@ -3442,14 +3476,21 @@ fn run_package_inner(
             }
         }
         if !options.rebuild && !options.source_only {
-            report.skipped.extend(file.rebuild_sites.iter().map(|site| {
-                report::SkippedSite::new(
+            for site in &file.rebuild_sites {
+                // What `--rebuild` would find nothing to build for is not told to need it.
+                if left_out.has_no_mutant(file, (site.start, site.end)) {
+                    if places_left_out.insert((&file.path, site.start, site.end)) {
+                        report.skipped.push(site_left_out(&left_out, file, site));
+                    }
+                    continue;
+                }
+                report.skipped.push(report::SkippedSite::new(
                     report::location(&file.display, site),
                     file.lines.position(&file.original, site.end),
                     report::SkipReason::RequiresSourceRebuild,
                     None,
-                )
-            }));
+                ));
+            }
         }
     }
     if options.source_only
@@ -3622,6 +3663,13 @@ fn run_package_inner(
                 // Code that did not change is not said to be unreached here: that takes
                 // a run of the whole.
                 Planned::Unreached if beyond.contains(&site.id) => continue,
+                Planned::Unreached if left_out.is_certain(file, (site.start, site.end)) => {
+                    // No test can reach it: that is not a matter of the tests.
+                    if places_left_out.insert((&file.path, site.start, site.end)) {
+                        report.skipped.push(site_left_out(&left_out, file, site));
+                    }
+                    continue;
+                }
                 Planned::Unreached => {
                     // A function is one place, however many sites it is.
                     let at = report::location(&file.display, site);
@@ -3652,7 +3700,7 @@ fn run_package_inner(
                 session
                     .binaries
                     .iter()
-                    .flat_map(|bin| (plan.reaching)(bin))
+                    .flat_map(|bin| bin.names_of((plan.reaching)(bin)))
                     .collect::<BTreeSet<_>>()
                     .into_iter()
                     .collect()
@@ -5206,13 +5254,32 @@ fn run_package_inner(
                     index += 1;
                     selected.then_some((file, site, mutant, None))
                 }));
+            } else if left_out.has_no_mutant(file, (site.start, site.end)) {
+                report.mutants_not_evaluated += mutants.len();
+                report.mutants_not_compiled += mutants.len();
             } else {
                 report.mutants_not_built += mutants.len();
             }
         }
     }
     if !build_regular_mutants {
-        report.mutants_not_built += not_built_witnesses;
+        let without_mutant = unbuilt_witness_candidates
+            .iter()
+            .filter(|candidate| !candidate.existing)
+            .filter(|candidate| {
+                files
+                    .iter()
+                    .find(|file| file.path == candidate.file)
+                    .is_some_and(|file| {
+                        (candidate.edits.iter()).any(|edit| {
+                            left_out.has_no_mutant(file, (edit.span.start, edit.span.end))
+                        })
+                    })
+            })
+            .count();
+        report.mutants_not_evaluated += without_mutant;
+        report.mutants_not_compiled += without_mutant;
+        report.mutants_not_built += not_built_witnesses - without_mutant;
     }
     // An audit also builds some of the mutants that were run as probes, from the source
     // as a person would write them, to see whether a probe and the real thing agree.
@@ -5333,17 +5400,9 @@ fn run_package_inner(
         };
         // The mutants of code that this build leaves out: there is nothing to run for them.
         // They are not counted among those that are.
-        let mut left_out: BTreeMap<&PathBuf, Vec<(usize, usize)>> = BTreeMap::new();
         let not_compiled: Vec<bool> = built
             .iter()
-            .map(|(file, site, _, _)| {
-                !built_sources.contains(file)
-                    || left_out
-                        .entry(&file.path)
-                        .or_insert_with(|| built_sources.left_out(file))
-                        .iter()
-                        .any(|(from, to)| *from <= site.start && site.end <= *to)
-            })
+            .map(|(file, site, _, _)| left_out.has_no_mutant(file, (site.start, site.end)))
             .collect();
         let to_run = not_compiled.iter().filter(|left_out| !**left_out).count();
         if options.progress {
@@ -5381,7 +5440,6 @@ fn run_package_inner(
         };
         // All tests are run against each of them; the quick ones first, since one
         // failure is enough.
-        let mut skipped_targets = BTreeSet::new();
         let mut error_expr_stats: BTreeMap<String, (usize, usize, Option<String>)> =
             BTreeMap::new();
         let mut survivors: Vec<(report::Location, Vec<String>)> = vec![];
@@ -5420,15 +5478,8 @@ fn run_package_inner(
                         if twin.is_none() {
                             report.mutants_not_evaluated += 1;
                             report.mutants_not_compiled += 1;
-                            if skipped_targets.insert((&file.path, site.start, site.end)) {
-                                report.skipped.push(report::SkippedSite::new(
-                                    report::location(&file.display, site),
-                                    file.lines.position(&file.original, site.end),
-                                    report::SkipReason::SourceNotBuilt,
-                                    built_sources.contains(file).then(|| {
-                                        "under a `cfg` that is off in this build".to_string()
-                                    }),
-                                ));
+                            if places_left_out.insert((&file.path, site.start, site.end)) {
+                                report.skipped.push(site_left_out(&left_out, file, site));
                             }
                         } else if let Some(audit) = report.audit.as_mut() {
                             audit.not_compared += 1;
@@ -5710,7 +5761,39 @@ fn run_package_inner(
         // The hunks taken when the run started, of the texts read then: not asked again,
         // whatever was committed or edited since.
         let hunks = &since_hunks;
+        let builds_changes = options.rebuild || options.source_only;
         let not_built_changes = std::cell::Cell::new(0usize);
+        if !builds_changes {
+            // `--rebuild` would find nothing to build for these either.
+            let of_file = |file: &SourceFile| -> usize {
+                let relative = file.path.strip_prefix(&copy).unwrap_or(&file.path);
+                let relative = relative.to_string_lossy().with_separators();
+                let of_file: Vec<_> = (hunks.iter())
+                    .filter(|hunk| hunk.file == relative)
+                    .cloned()
+                    .collect();
+                let changes = reverts::changes(&file.original, &of_file);
+                if !built_sources.contains(file) {
+                    return changes.len();
+                }
+                let same = |a: &str, b: &str| built_sources.same_program(file, a, b);
+                let (outside, others): (Vec<_>, Vec<_>) =
+                    changes.iter().cloned().partition(|change| {
+                        (change.undone.as_deref())
+                            .is_some_and(|undone| same(&file.original, undone))
+                    });
+                // Several that count only together are tried together: those do need it.
+                let count_together = match (
+                    reverts::all_undone(&file.original, &changes),
+                    reverts::all_undone(&file.original, &others),
+                ) {
+                    (Some(all), Some(without)) => !same(&all, &without),
+                    _ => true,
+                };
+                if count_together { 0 } else { outside.len() }
+            };
+            not_built_changes.set(files.iter().chain(&only_changed).map(of_file).sum());
+        }
         let changed: Vec<(&SourceFile, Vec<reverts::Change>)> = files
             .iter()
             .filter(|file| built_sources.contains(file) || !options.source_only && !options.rebuild)
@@ -5778,8 +5861,8 @@ fn run_package_inner(
                 "{mixed} changes are of the program and its tests in the same lines: they are not tried undone"
             ));
         }
-        if !(options.rebuild || options.source_only) {
-            report.mutants_not_built += not_built_reverts;
+        if !builds_changes {
+            report.mutants_not_built += not_built_reverts.saturating_sub(not_built_changes);
         } else if total > 0
             || changed.iter().any(|(_, changes)| {
                 changes.iter().filter(|change| !change.is_subhunk()).count() > 1
@@ -7647,7 +7730,11 @@ fn apply_suppressions_and_finish(
     // at least one site was evaluated (e.g. mutants are already killed or `@COL` missed),
     // or that matched a finding while also covering killed mutations at other columns.
     // Skip when interrupted, sharding, or when the run left mutants unevaluated/unbuilt.
-    if !report.interrupted && options.shard.is_none() && report.mutants_not_evaluated == 0 {
+    // Code that the build leaves out is no reason: its lines are not evaluated ones.
+    if !report.interrupted
+        && options.shard.is_none()
+        && report.mutants_not_evaluated == report.mutants_not_compiled
+    {
         let mut available_by_line: BTreeMap<(&str, usize), BTreeSet<String>> = BTreeMap::new();
         for (finding, _, _) in &after_inline {
             let at = finding.at();
@@ -8266,6 +8353,16 @@ fn distinct_changes(changes: Vec<UnevaluatedChange>) -> Vec<UnevaluatedChange> {
         .into_iter()
         .filter(|change| seen.insert(change.path.clone()))
         .collect()
+}
+
+/// The entry for code that this build leaves out.
+fn site_left_out(left_out: &LeftOut<'_>, file: &SourceFile, site: &Site) -> report::SkippedSite {
+    report::SkippedSite::new(
+        report::location(&file.display, site),
+        file.lines.position(&file.original, site.end),
+        report::SkipReason::SourceNotBuilt,
+        Some(left_out.why(file)),
+    )
 }
 
 /// Name the switches that were in a rejected probe. A source rebuild may

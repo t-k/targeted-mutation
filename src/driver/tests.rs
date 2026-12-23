@@ -46,6 +46,139 @@ fn code_is_left_out_only_where_every_build_leaves_it_out() {
     assert_eq!(left_out_of_all(&[vec![], with]), []);
 }
 
+/// Only what every target of a file is known not to have read is said to be left out: a
+/// target that was not built, or whose dependency list is missing, may have it.
+#[test]
+fn a_file_is_left_out_only_if_each_of_its_targets_says_so() {
+    let copy = std::env::temp_dir().join(format!("tmt-left-out-{}", std::process::id()));
+    let deps = copy.join("target/debug/deps");
+    fs::create_dir_all(&deps).unwrap();
+    let (lib, bin) = (copy.join("src/lib.rs"), copy.join("src/main.rs"));
+    let (read, unread) = (copy.join("src/read.rs"), copy.join("src/off.rs"));
+    fs::create_dir_all(copy.join("src")).unwrap();
+    for file in [&lib, &bin, &read, &unread] {
+        fs::write(file, "").unwrap();
+    }
+    let artifact = |name: &str| deps.join(format!("{name}-0123456789abcdef"));
+    for (name, root) in [("lib", &lib), ("bin", &bin)] {
+        fs::write(artifact(name), name).unwrap();
+        fs::write(
+            artifact(name).with_extension("d"),
+            // As rustc writes it: an empty rule for each file that it read.
+            format!("{}:\n{}:\n", root.display(), read.display()),
+        )
+        .unwrap();
+    }
+    let source = |path: &Path, owners: &[&PathBuf]| {
+        let owners: BTreeSet<PathBuf> = owners.iter().map(|root| root.to_path_buf()).collect();
+        SourceFile {
+            display: path.display().to_string(),
+            path: path.to_path_buf(),
+            compiled_by: owners.clone(),
+            owners,
+            lines: scope::LineIndex::new(""),
+            original: String::new(),
+            places: vec![],
+            sites: vec![],
+            rebuild_sites: vec![],
+            rendered: None,
+        }
+    };
+    let certain = |artifacts: &[(PathBuf, Vec<PathBuf>)], file: &Path, owners: &[&PathBuf]| {
+        let reported = Reported {
+            features: true,
+            debug_assertions: true,
+            target: None,
+        };
+        let built = BuiltSources::from_artifacts(artifacts, &[], &reported, &copy);
+        LeftOut::of(&built).is_certain(&source(file, owners), (0, 0))
+    };
+    let of_lib = (lib.clone(), vec![artifact("lib")]);
+    let of_bin = (bin.clone(), vec![artifact("bin")]);
+    // Of the same root, a second compilation that did not leave its list.
+    let without_list = (lib.clone(), vec![deps.join("lib-fedcba9876543210")]);
+    for (artifacts, file, owners, expected) in [
+        (vec![of_lib.clone()], &unread, vec![&lib], true),
+        (vec![of_lib.clone()], &read, vec![&lib], false),
+        (vec![of_lib.clone()], &unread, vec![&lib, &bin], false),
+        (
+            vec![of_lib.clone(), of_bin],
+            &unread,
+            vec![&lib, &bin],
+            true,
+        ),
+        (
+            vec![of_lib, without_list.clone()],
+            &unread,
+            vec![&lib],
+            false,
+        ),
+        (vec![without_list], &unread, vec![&lib], false),
+        (vec![], &unread, vec![&lib], false),
+        (vec![], &unread, vec![], false),
+    ] {
+        assert_eq!(
+            certain(&artifacts, file, &owners),
+            expected,
+            "{artifacts:?} {file:?} {owners:?}"
+        );
+    }
+    // Code under a `cfg` that is off in the one target known to compile the file: another
+    // may compile it with the feature, and a test may take the file in by its path.
+    let text = "#[cfg(feature = \"extra\")]\nfn off() {}\n";
+    let reported = Reported {
+        features: true,
+        debug_assertions: true,
+        target: None,
+    };
+    let features = [(lib.clone(), vec![], Some(true))];
+    let of_lib = (lib.clone(), vec![artifact("lib")]);
+    let bin_without_list = (bin.clone(), vec![deps.join("bin-fedcba9876543210")]);
+    for (artifacts, owners, consumers, expected) in [
+        (vec![of_lib.clone()], vec![&lib], vec![], true),
+        (
+            vec![of_lib.clone(), bin_without_list.clone()],
+            vec![&lib, &bin],
+            vec![],
+            false,
+        ),
+        (
+            vec![of_lib.clone(), bin_without_list],
+            vec![&lib],
+            vec![&bin],
+            false,
+        ),
+        (vec![of_lib], vec![&lib], vec![&bin], false),
+    ] {
+        let built = BuiltSources::from_artifacts(&artifacts, &features, &reported, &copy);
+        let mut file = source(&read, &owners);
+        file.original = text.to_string();
+        file.compiled_by.extend(consumers.into_iter().cloned());
+        let range = (text.find("fn").unwrap(), text.len() - 1);
+        let left_out = LeftOut::of(&built);
+        let told = format!("{artifacts:?} {owners:?}");
+        assert_eq!(left_out.is_certain(&file, range), expected, "{told}");
+        // A mutant of it is only passed over if no build can have it: a target that was
+        // not built has none.
+        let may_be_read = artifacts.len() > 1;
+        assert_eq!(left_out.has_no_mutant(&file, range), !may_be_read, "{told}");
+    }
+    // Read by a target that nothing in the source leads from: a macro may do that.
+    fs::write(
+        artifact("macro").with_extension("d"),
+        format!("{}:\n{}:\n", bin.display(), unread.display()),
+    )
+    .unwrap();
+    let of_lib = (lib.clone(), vec![artifact("lib")]);
+    let of_macro = (bin.clone(), vec![artifact("macro")]);
+    assert!(!certain(&[of_lib.clone(), of_macro], &unread, &[&lib]));
+    // One that has no part in the file, and whose list is not found (an example), does not
+    // keep the others from being believed.
+    let silent = (bin.clone(), vec![deps.join("bin-fedcba9876543210")]);
+    assert!(certain(&[of_lib, silent], &unread, &[&lib]));
+    fs::remove_dir_all(&copy).unwrap();
+}
+
 #[test]
 fn a_configuration_that_passes_a_feature_to_the_compiler_is_seen() {
     let dir = scratch("config-feature");

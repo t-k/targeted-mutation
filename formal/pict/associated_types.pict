@@ -1,0 +1,12 @@
+# The values a function body is replaced by when its return type names an associated type
+# (src/instrument/discover.rs, `resolved_output`): those of the type written in its place.
+#   Wrap:  where `Self::Out` is in the return type
+#   Alias: how the `impl` defines it. chained goes through another one (`Self::Inner`),
+#          lifetime has a lifetime parameter, generic a type parameter, twice is defined
+#          under two `cfg`s, missing is not in the `impl`
+#   Place: a method of the `impl`, of an `impl` within a method of another that defines the
+#          same name, a default method of a trait written within such a method
+# Replayed by `instrument::tests::associated_types_pict_table`.
+Wrap:  bare, reference, option, result, tuple, slice, iterator
+Alias: number, text, chained, lifetime, generic, twice, missing
+Place: method, nested_impl, nested_trait

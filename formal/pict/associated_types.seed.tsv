@@ -1,0 +1,11 @@
+Wrap	Alias	Place
+reference	text	method
+option	number	method
+bare	number	method
+bare	chained	method
+bare	twice	method
+bare	missing	method
+bare	generic	method
+option	lifetime	method
+bare	missing	nested_impl
+bare	missing	nested_trait

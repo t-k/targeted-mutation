@@ -1,0 +1,15 @@
+# Code that no test reaches, by whether the build compiles it at all
+# (src/driver/cargo.rs, `LeftOut`; src/driver/mod.rs).
+#   Setting: what the code is under. feature, target and assertions are off and known to be;
+#            custom is a `--cfg` of one's own, off, which cargo does not report; on is a
+#            `cfg` that is on.
+#   Place:   a file of its own (`mod x;` under the setting), an inline module, one function,
+#            one statement of a function that is built
+#   Kind:    probed (switched on in the built tests) or constant (a `const fn`, which only a
+#            build of its own can mutate)
+#   Mode:    probes (the default) or rebuild (`--rebuild`)
+# Replayed by `tests/dogfooding_batch_d.rs`.
+Setting: feature, target, assertions, custom, on
+Place:   file, module, function, statement
+Kind:    probed, constant
+Mode:    probes, rebuild

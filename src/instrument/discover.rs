@@ -85,6 +85,7 @@ pub(crate) fn discover_parsed(
         shadowed_prims,
         allocators,
         ne_guards: Vec::new(),
+        associated_types: HashMap::new(),
     };
     finder.visit_file(file);
     finder.found
@@ -159,9 +160,158 @@ struct Finder<'s> {
     /// Active `(lhs_tokens, rhs_tokens)` pairs guaranteed unequal by an enclosing pure
     /// `if lhs != rhs { return ...; }` guard.
     ne_guards: Vec<(String, String)>,
+    /// The types that the innermost `impl` block gives names to (`type Target = str;`).
+    associated_types: HashMap<String, syn::Type>,
+}
+
+/// The associated types an `impl` block defines, by name. Not one that is defined twice
+/// (each under a `cfg`: it depends on the build which holds), nor one with type
+/// parameters. Lifetime parameters do not matter to the values of a type.
+fn associated_types(items: &[syn::ImplItem]) -> HashMap<String, syn::Type> {
+    let mut defined: HashMap<String, Option<syn::Type>> = HashMap::new();
+    for item in items {
+        let syn::ImplItem::Type(item) = item else {
+            continue;
+        };
+        let only_lifetimes = (item.generics.params.iter())
+            .all(|param| matches!(param, syn::GenericParam::Lifetime(_)));
+        defined
+            .entry(item.ident.to_string())
+            .and_modify(|ty| *ty = None)
+            .or_insert_with(|| only_lifetimes.then(|| item.ty.clone()));
+    }
+    (defined.into_iter())
+        .filter_map(|(name, ty)| Some((name, ty?)))
+        .collect()
+}
+
+/// The most associated types that are written out in one return type, and the most types it
+/// may then be made of. Those of a tuple or a map multiply the values, and definitions that
+/// name each other twice (`type B = (Self::A, Self::A);`) double them at every step.
+const MOST_WRITTEN_OUT: usize = 6;
+
+/// How many types without arguments of their own a type is made of: 3 for
+/// `HashMap<String, (u8, u8)>`.
+fn innermost_types(ty: &syn::Type) -> usize {
+    struct Innermost(usize);
+    impl<'ast> Visit<'ast> for Innermost {
+        fn visit_type_path(&mut self, node: &'ast syn::TypePath) {
+            let before = self.0;
+            visit::visit_type_path(self, node);
+            self.0 += usize::from(self.0 == before);
+        }
+    }
+    let mut innermost = Innermost(0);
+    innermost.visit_type(ty);
+    innermost.0
+}
+
+/// What is being written out: the names whose types are being looked into, for a definition
+/// that goes round in circles, and how many were written out so far.
+#[derive(Default)]
+struct WrittenOut {
+    within: Vec<String>,
+    count: usize,
+}
+
+/// Puts the types that `known` has for `Self::<Name>` in the place of those paths.
+fn expand_associated(
+    ty: &mut syn::Type,
+    known: &HashMap<String, syn::Type>,
+    written: &mut WrittenOut,
+) {
+    fn in_arguments(
+        path: &mut syn::Path,
+        known: &HashMap<String, syn::Type>,
+        written: &mut WrittenOut,
+    ) {
+        for segment in &mut path.segments {
+            let syn::PathArguments::AngleBracketed(list) = &mut segment.arguments else {
+                continue;
+            };
+            for argument in &mut list.args {
+                match argument {
+                    syn::GenericArgument::Type(ty) => expand_associated(ty, known, written),
+                    syn::GenericArgument::AssocType(item) => {
+                        expand_associated(&mut item.ty, known, written);
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    match ty {
+        syn::Type::Paren(inner) => expand_associated(&mut inner.elem, known, written),
+        syn::Type::Group(inner) => expand_associated(&mut inner.elem, known, written),
+        syn::Type::Reference(inner) => expand_associated(&mut inner.elem, known, written),
+        syn::Type::Slice(inner) => expand_associated(&mut inner.elem, known, written),
+        syn::Type::Array(inner) => expand_associated(&mut inner.elem, known, written),
+        syn::Type::Tuple(tuple) => {
+            for elem in &mut tuple.elems {
+                expand_associated(elem, known, written);
+            }
+        }
+        syn::Type::ImplTrait(opaque) => {
+            for bound in &mut opaque.bounds {
+                if let syn::TypeParamBound::Trait(bound) = bound {
+                    in_arguments(&mut bound.path, known, written);
+                }
+            }
+        }
+        syn::Type::Path(path) => {
+            if let Some(name) = associated_name(path)
+                && let Some(definition) = known.get(&name)
+                && !written.within.contains(&name)
+                && written.count <= MOST_WRITTEN_OUT
+            {
+                let mut definition = definition.clone();
+                written.count += 1;
+                written.within.push(name);
+                expand_associated(&mut definition, known, written);
+                written.within.pop();
+                *ty = definition;
+            } else {
+                in_arguments(&mut path.path, known, written);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// `Name` for the type `Self::Name`, also with lifetimes (`Self::Name<'a>`).
+fn associated_name(ty: &syn::TypePath) -> Option<String> {
+    let mut segments = ty.path.segments.iter();
+    let (Some(of), Some(name), None) = (segments.next(), segments.next(), segments.next()) else {
+        return None;
+    };
+    let plain = match &name.arguments {
+        syn::PathArguments::None => true,
+        syn::PathArguments::AngleBracketed(list) => {
+            (list.args.iter()).all(|argument| matches!(argument, syn::GenericArgument::Lifetime(_)))
+        }
+        syn::PathArguments::Parenthesized(_) => false,
+    };
+    (ty.qself.is_none() && of.ident == "Self" && plain).then(|| name.ident.to_string())
 }
 
 impl Finder<'_> {
+    /// The return type with the associated types of the `impl` block written out
+    /// (`&Self::Target` as `&str`): the values to return in its place go by the type.
+    /// As it was where that would be more than `MOST_WRITTEN_OUT`.
+    fn resolved_output(&self, output: &syn::ReturnType) -> syn::ReturnType {
+        let mut resolved = output.clone();
+        let mut written = WrittenOut::default();
+        if let syn::ReturnType::Type(_, ty) = &mut resolved {
+            expand_associated(ty, &self.associated_types, &mut written);
+            if written.count > 0
+                && (written.count > MOST_WRITTEN_OUT || innermost_types(ty) > MOST_WRITTEN_OUT)
+            {
+                return output.clone();
+            }
+        }
+        resolved
+    }
+
     /// Registers the sites of a function as a whole: its result (for `bool` and
     /// `Option<T>`), and its body replaced by each value its return type suggests.
     fn function_sites(
@@ -246,9 +396,9 @@ impl Finder<'_> {
             self.found.single_statement_bodies.push(name);
             return;
         }
+        let output = self.resolved_output(&sig.output);
         let values = |extended| {
-            let of =
-                |names| body_values_with_errors(&sig.output, self.error_values, extended, names);
+            let of = |names| body_values_with_errors(&output, self.error_values, extended, names);
             of(Names::Prelude)
                 .into_iter()
                 .zip(of(Names::Path))
@@ -2022,7 +2172,10 @@ impl<'ast> Visit<'ast> for Finder<'_> {
     }
     fn visit_item_trait(&mut self, node: &'ast syn::ItemTrait) {
         if !is_test_only(&node.attrs) && !is_skipped(&node.attrs) {
+            // `Self` in a trait written within a method is not that of the method.
+            let outer = std::mem::take(&mut self.associated_types);
             visit::visit_item_trait(self, node);
+            self.associated_types = outer;
         }
     }
     fn visit_item_type(&mut self, node: &'ast syn::ItemType) {
@@ -2209,7 +2362,10 @@ impl<'ast> Visit<'ast> for Finder<'_> {
             // `const fn`, the code of a global allocator is mutated by building.
             let allocator = self.allocators.is_allocator_impl(node) as usize;
             self.allocator_depth += allocator;
+            let own = associated_types(&node.items);
+            let outer = std::mem::replace(&mut self.associated_types, own);
             visit::visit_item_impl(self, node);
+            self.associated_types = outer;
             self.allocator_depth -= allocator;
         }
     }

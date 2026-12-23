@@ -1069,10 +1069,7 @@ impl Session {
                 None if matches!(bin.runner, Runner::Isolated { .. }) => {
                     passed.push(bin.name.clone())
                 }
-                None => passed.push(format!(
-                    "all tests of {}",
-                    crate::report::code_span(&bin.name)
-                )),
+                None => passed.push(all_tests_of(&bin.name)),
             }
         }
         Ok(JobResult {

@@ -207,6 +207,16 @@ pub(super) fn no_test_binaries(
     text
 }
 
+/// Whether no test binary can come of a build for `packages`, by what cargo says of their
+/// targets: none has tests of its own, and none is named by a selector, which overrides
+/// `test = false`. A target behind a feature that is off counts as one that may be built.
+pub(super) fn builds_no_tests(packages: &[&Package], selection: &TestSelection) -> bool {
+    !packages
+        .iter()
+        .flat_map(|package| &package.targets)
+        .any(|target| target.test || named_by_a_selector(target, selection))
+}
+
 #[derive(Deserialize)]
 pub(super) struct Dependency {
     pub(super) name: String,
@@ -260,14 +270,18 @@ impl Target {
     }
 }
 
+/// Whether `--lib`, `--bins` or `--test` ask cargo for the target, with tests or without.
+fn named_by_a_selector(target: &Target, selection: &TestSelection) -> bool {
+    (selection.lib && target.is_lib())
+        || (selection.bins && target.is_bin())
+        || (target.is_integration_test() && selection.integration_tests.contains(&target.name))
+}
+
 pub(super) fn target_selected(target: &Target, selection: &TestSelection) -> bool {
     if !selection.has_target_filters() {
         return true;
     }
-    (selection.lib && target.is_lib())
-        || (selection.bins && target.is_bin())
-        || (target.is_integration_test() && selection.integration_tests.contains(&target.name))
-        || selection.targets.contains(&target.name)
+    named_by_a_selector(target, selection) || selection.targets.contains(&target.name)
 }
 
 pub(super) fn artifact_target_selected(
@@ -449,10 +463,8 @@ pub(super) fn test_build_flags(
         return None;
     }
     let selected = |target: &Target| {
-        let explicit_cargo_selector = (selection.lib && target.is_lib())
-            || (selection.bins && target.is_bin())
-            || (target.is_integration_test() && selection.integration_tests.contains(&target.name));
-        (target.test || explicit_cargo_selector) && target_selected(target, selection)
+        (target.test || named_by_a_selector(target, selection))
+            && target_selected(target, selection)
     };
     let mut selectors = BTreeSet::new();
     for package in packages {
@@ -1669,6 +1681,9 @@ pub(super) struct BuiltSources {
     /// and a target build may differ). A root without an entry was built by a cargo that
     /// did not say, or with flags that may turn features on behind cargo's back.
     pub(super) settings: BTreeMap<PathBuf, Vec<KnownCfg>>,
+    /// Roots with a compilation whose dependency list could not be read: what is not among
+    /// their files may be compiled all the same.
+    unread: BTreeSet<PathBuf>,
 }
 
 /// The ranges that every build leaves out: those of one build that lie within a range
@@ -1802,7 +1817,16 @@ impl BuiltSources {
         artifacts: &[(PathBuf, Vec<PathBuf>)],
         copy: &Path,
     ) -> BTreeMap<PathBuf, BTreeSet<PathBuf>> {
+        Self::files_and_unread(artifacts, copy).0
+    }
+
+    /// The same, and the roots of which one of the dependency lists could not be read.
+    fn files_and_unread(
+        artifacts: &[(PathBuf, Vec<PathBuf>)],
+        copy: &Path,
+    ) -> (BTreeMap<PathBuf, BTreeSet<PathBuf>>, BTreeSet<PathBuf>) {
         let mut built: BTreeMap<PathBuf, BTreeSet<PathBuf>> = BTreeMap::new();
+        let mut unread = BTreeSet::new();
         let copy_key = comparable_path(copy);
         for (root, artifacts) in artifacts {
             let root_key = comparable_path(root);
@@ -1810,16 +1834,18 @@ impl BuiltSources {
                 continue;
             }
             let files = built.entry(root_key.clone()).or_default();
-            files.insert(root_key);
+            files.insert(root_key.clone());
             if let Some(inputs) = artifacts
                 .iter()
                 .map(|file| artifact_inputs(file, root, copy))
                 .find(|inputs| !inputs.is_empty())
             {
                 files.extend(inputs);
+            } else {
+                unread.insert(root_key);
             }
         }
-        built
+        (built, unread)
     }
 
     pub(super) fn from_artifacts(
@@ -1840,17 +1866,42 @@ impl BuiltSources {
                 sets.push(set);
             }
         }
-        built.files = Self::files_of(artifacts, copy);
+        (built.files, built.unread) = Self::files_and_unread(artifacts, copy);
         built
+    }
+
+    /// The roots that may compile the file: also those of tests that take it in by its
+    /// path (`#[path = "../src/shared.rs"] mod shared;`).
+    fn roots_of(source: &SourceFile) -> BTreeSet<PathBuf> {
+        (source.owners.iter().chain(&source.compiled_by))
+            .map(|root| comparable_path(root))
+            .collect()
     }
 
     pub(super) fn contains(&self, source: &SourceFile) -> bool {
         let source_key = comparable_path(&source.path);
-        source.owners.iter().any(|root| {
+        Self::roots_of(source).iter().any(|root| {
             self.files
-                .get(&comparable_path(root))
+                .get(root)
                 .is_some_and(|files| files.contains(&source_key))
         })
+    }
+
+    /// Whether it is known of each of the file's targets if it compiled the file: it was
+    /// built, and named the file or all that it read. Of a target that was not built (a
+    /// binary without tests) nothing is known. Nor where a target that is not known as one
+    /// of the file's names it: a macro may declare its module.
+    fn is_known_of_each_target(&self, source: &SourceFile) -> bool {
+        let source_key = comparable_path(&source.path);
+        let roots = Self::roots_of(source);
+        !roots.is_empty()
+            && roots.iter().all(|root| {
+                self.files
+                    .get(root)
+                    .is_some_and(|files| files.contains(&source_key) || !self.unread.contains(root))
+            })
+            && (self.files.iter())
+                .all(|(root, files)| roots.contains(root) || !files.contains(&source_key))
     }
 
     /// The parts of a built file that no build of it compiled: code under a `cfg` that is
@@ -1862,17 +1913,19 @@ impl BuiltSources {
     }
 
     /// The settings of the builds that compiled the file. `None` when one of them
-    /// did not say its features.
+    /// did not say its features, or one that may have compiled it not what it read.
     pub(super) fn builds_of(&self, source: &SourceFile) -> Option<Vec<&KnownCfg>> {
         let source_key = comparable_path(&source.path);
         let mut builds: Vec<&KnownCfg> = vec![];
-        for root in &source.owners {
-            let root_key = comparable_path(root);
+        for root_key in Self::roots_of(source) {
             if !self
                 .files
                 .get(&root_key)
                 .is_some_and(|files| files.contains(&source_key))
             {
+                if self.unread.contains(&root_key) {
+                    return None;
+                }
                 continue;
             }
             builds.extend(self.settings.get(&root_key)?);
@@ -1921,6 +1974,52 @@ impl BuiltSources {
                     &apart(b, &parsed_b, features),
                 )
             })
+    }
+}
+
+/// What the build leaves out of the analysed files; each file is looked into once.
+pub(super) struct LeftOut<'a> {
+    built: &'a BuiltSources,
+    ranges: RefCell<BTreeMap<PathBuf, Vec<(usize, usize)>>>,
+}
+
+impl<'a> LeftOut<'a> {
+    pub(super) fn of(built: &'a BuiltSources) -> Self {
+        Self {
+            built,
+            ranges: RefCell::default(),
+        }
+    }
+
+    fn under_a_cfg_that_is_off(&self, file: &SourceFile, (from, to): (usize, usize)) -> bool {
+        self.ranges
+            .borrow_mut()
+            .entry(file.path.clone())
+            .or_insert_with(|| self.built.left_out(file))
+            .iter()
+            .any(|(start, end)| *start <= from && to <= *end)
+    }
+
+    /// Whether a mutant of this code has nothing to run: with its file changed there, the
+    /// build is the same. `--rebuild` does not build such a mutant.
+    pub(super) fn has_no_mutant(&self, file: &SourceFile, range: (usize, usize)) -> bool {
+        !self.built.contains(file) || self.under_a_cfg_that_is_off(file, range)
+    }
+
+    /// Whether code that no test reached is certain to be left out by a `cfg`, and so says
+    /// nothing of the tests. Where that is not known it counts as unreached.
+    pub(super) fn is_certain(&self, file: &SourceFile, range: (usize, usize)) -> bool {
+        self.built.is_known_of_each_target(file) && self.has_no_mutant(file, range)
+    }
+
+    /// Why the code is not part of the build, for the report.
+    pub(super) fn why(&self, file: &SourceFile) -> String {
+        if self.built.contains(file) {
+            "under a `cfg` that is off in this build"
+        } else {
+            "in a file that this build does not compile"
+        }
+        .to_string()
     }
 }
 

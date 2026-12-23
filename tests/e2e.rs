@@ -4280,18 +4280,28 @@ fn the_features_asked_for_are_the_ones_analysed() {
             report,
         )
     };
-    // By default `extra` is not compiled: nothing runs it.
-    let (findings, unreached, _) = run(&[]);
+    let left_out = |report: &Value, code: &str| {
+        report["skipped"].as_array().is_some_and(|skipped| {
+            skipped
+                .iter()
+                .any(|site| site["code"] == code && site["reason"] == "source_not_built")
+        })
+    };
+    // By default `extra` is not compiled: no test could run it, so it is not unreached.
+    let (findings, unreached, report) = run(&[]);
     assert!(findings.is_empty(), "{findings:?}");
-    assert!(unreached.contains(&"n > 10".to_string()), "{unreached:?}");
+    assert!(!unreached.contains(&"n > 10".to_string()), "{unreached:?}");
+    assert!(left_out(&report, "n > 10"), "{report:#}");
     // With the feature its test runs, and is found to be far from the limit.
     let (findings, unreached, report) = run(&["--features", "extra"]);
     assert!(findings.contains(&"n > 10".to_string()), "{findings:?}");
     assert!(!unreached.contains(&"n > 10".to_string()), "{unreached:?}");
+    assert!(!left_out(&report, "n > 10"), "{report:#}");
     assert_eq!(report["analysis"]["cargo"]["features"][0], "extra");
     // Without the default features `basic` is gone.
     let (_, unreached, report) = run(&["--no-default-features", "--features", "extra"]);
-    assert!(unreached.contains(&"n > 5".to_string()), "{unreached:?}");
+    assert!(!unreached.contains(&"n > 5".to_string()), "{unreached:?}");
+    assert!(left_out(&report, "n > 5"), "{report:#}");
     assert_eq!(report["analysis"]["cargo"]["no_default_features"], true);
     let (findings, unreached, _) = run(&["--all-features"]);
     assert!(findings.contains(&"n > 10".to_string()), "{findings:?}");

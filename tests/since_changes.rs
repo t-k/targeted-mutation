@@ -391,13 +391,22 @@ fn a_module_declared_through_a_macro_is_analysed_and_a_file_nothing_leads_to_is_
             .all(|finding| finding["file"] != "src/windows.rs"),
         "{rebuilt:#}"
     );
-    // Like a module under a `cfg` outside of a macro: nothing reaches its code.
-    assert_eq!(
-        rebuilt["unreached_files"],
-        serde_json::json!(["src/windows.rs"]),
+    // Like a module under a `cfg` outside of a macro: this build does not compile it, which
+    // says nothing of the tests.
+    assert!(
+        rebuilt["unreached_files"]
+            .as_array()
+            .is_none_or(Vec::is_empty),
         "{rebuilt:#}"
     );
     let skipped = rebuilt["skipped"].as_array().unwrap();
+    assert!(
+        skipped
+            .iter()
+            .any(|entry| entry["file"] == "src/windows.rs"
+                && entry["reason"] == "source_not_built"),
+        "{rebuilt:#}"
+    );
     assert!(
         skipped
             .iter()

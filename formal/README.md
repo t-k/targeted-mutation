@@ -34,6 +34,9 @@ Combinatorial covering arrays generated from PICT models (with mandatory seed ro
 | `campaign-phases.pict` | 3-way | Baseline and mutant worker counts, recheck mode, and what a mutant that times out does (computes, waits, is slow) beside another: which are confirmed two at a time and which alone (`driver::tests`) |
 | `timeout-recheck-entry.pict` | 3-way | Whether a mutant that timed out is run again beside another, and whether its timeout counts there: cores for its test threads, time computed, time that a processor was wanted, memory, and whose limit it is (`driver::tests::timeout_recheck_entry_matches_the_coverage_table`) |
 | `test_harness.pict` | 3-way | How a test target is started, by what the manifest says of its harness, what it makes of `--list` and of names of tests, and the selection of tests (`driver::harness::tests`) |
+| `cfg_left_out.pict` | 3-way | Code no test reaches, by the `cfg` it is under (known to be off, unknown, on), where it is written, whether it is probed or built, and the mode: unreached, waiting for a rebuild, or not part of the build (`tests/dogfooding_batch_d.rs`) |
+| `no_test_binaries.pict` | 2-way | Whether anything is built for a package, by its targets, the other tests asked for and `--lib`; cargo itself is the oracle (`tests/dogfooding_batch_d.rs`) |
+| `associated_types.pict` | 2-way | Body replacements for return types that name an associated type, by how it is defined, where it is used and what encloses the `impl` (`instrument::tests`) |
 | `workspace_members.pict` | 2-way | Members there is nothing to run for beside tested, failing and gap-ridden ones, by output format and by `--workspace` or `-p` (`tests/dogfooding_batch_b.rs`) |
 | `timeout-baseline.pict` | 3-way | Timeout diagnostics by explicit limit, baseline state, and test selection (`driver::tests`) |
 | `thread-budget.pict` | 2-way | Available cores and concurrent baseline and mutant jobs (`concurrent_baselines_budget_for_both_phases`) |

@@ -219,7 +219,28 @@ pub(super) struct TestBinary {
     pub(super) effects_baseline: std::sync::OnceLock<propagation::BaselineIndex>,
 }
 
+/// What is said of a test program that ran whole: which of its tests did is not known.
+pub(super) fn all_tests_of(binary: &str) -> String {
+    format!("all tests of {}", crate::report::code_span(binary))
+}
+
 impl TestBinary {
+    /// What a finding calls the tests that reached its code. A program with a harness of
+    /// its own, and one whose trace names no test (only threads of none), is named itself,
+    /// as it is where a mutant passes all its tests.
+    pub(super) fn names_of(&self, mut reaching: BTreeSet<String>) -> BTreeSet<String> {
+        if reaching.is_empty() {
+            return reaching;
+        }
+        reaching.remove(crate::trace::UNKNOWN_TEST);
+        match &self.runner {
+            Runner::Custom { .. } => BTreeSet::from([all_tests_of(&self.name)]),
+            _ if !reaching.is_empty() => reaching,
+            Runner::Isolated { test, .. } => BTreeSet::from([test.clone()]),
+            _ => BTreeSet::from([all_tests_of(&self.name)]),
+        }
+    }
+
     pub(super) fn with_executable(&self, new_exe: PathBuf) -> Self {
         let runner = match &self.runner {
             Runner::Exe(_) => Runner::Exe(new_exe),

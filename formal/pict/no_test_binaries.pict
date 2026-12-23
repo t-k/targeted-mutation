@@ -1,0 +1,13 @@
+# Whether anything is built for a package (src/driver/cargo.rs, `builds_no_tests`): not if
+# no test binary can come of it. Cargo itself is the oracle.
+#   Lib:    `[lib]` with its own tests (the default) or `test = false`
+#   Other:  what else the package has: nothing, an integration test, one behind a feature
+#           that is off (`required-features`), a binary with `test = false`
+#   Ask:    whose tests are asked for besides
+#   Target: --lib names the library, also one with `test = false`; refused with --doc
+# Replayed by `tests/dogfooding_batch_d.rs`.
+Lib:    tested, untested
+Other:  none, test, gated_test, untested_bin
+Ask:    nothing, doc, dependents, also_test, test_workspace
+Target: none, lib
+IF [Ask] = "doc" THEN [Target] = "none";
