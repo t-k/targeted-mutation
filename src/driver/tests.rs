@@ -1369,6 +1369,163 @@ fn a_run_spent_its_limit_only_if_the_limit_was_long_enough_for_a_run_beside_anot
     assert!(!bin.spent_its_limit(limit, used(10.0)));
 }
 
+/// Which mutants are run again beside another, and which timeouts count there.
+#[test]
+fn timeout_recheck_entry_matches_the_coverage_table() {
+    let limit = Duration::from_secs(10);
+    let part = |name: &str| match name {
+        "unknown" => None,
+        "none" => Some(limit.mul_f64(0.02)),
+        "third" => Some(limit.mul_f64(0.33)),
+        "most" => Some(limit.mul_f64(0.6)),
+        "all" => Some(limit.mul_f64(0.95)),
+        _ => panic!("invalid part: {name}"),
+    };
+    let rows = include_str!("../../tests/data/timeout-recheck-entry.pict.tsv");
+    for line in rows.lines().skip(1) {
+        let columns: Vec<_> = line.split('\t').collect();
+        let &[run, room, computed, wanted, memory, whose] = columns.as_slice() else {
+            panic!("invalid PICT row: {line}");
+        };
+        // Every run has two test threads at least.
+        let (cores, sharing) = match room {
+            "plenty" => (8, 4),
+            "shared" => (4, 4),
+            "crowded" => (4, 32),
+            "too-few" => (2, 4),
+            _ => panic!("invalid cores: {room}"),
+        };
+        let usage = cpu_time::Usage {
+            computed: part(computed),
+            wanted: part(if wanted == "same" { computed } else { wanted }),
+            resident: match memory {
+                "unknown" => None,
+                "little" => Some(MUCH_MEMORY - 1),
+                "much" => Some(MUCH_MEMORY),
+                _ => panic!("invalid memory: {memory}"),
+            },
+        };
+        let mut bin = quick_binary(Runner::Exe(PathBuf::from("/nonexistent/tests")));
+        bin.timeout = (whose == "user").then_some(limit);
+        let first = run == "first";
+        let attempt = if first {
+            Attempt::first(sharing)
+        } else {
+            Attempt::confirming(2)
+        };
+        let enough = match (first, room, wanted) {
+            // What confirms goes by the time computed alone, and so does a first run where
+            // two mutants do not have the cores.
+            (false, ..) | (_, "too-few", _) => computed == "all",
+            (_, _, "same" | "all") => wanted == "all",
+            (_, "plenty", _) => computed == "all",
+            (_, "shared", _) => matches!(computed, "most" | "all"),
+            _ => matches!(computed, "third" | "most" | "all"),
+        };
+        assert_eq!(
+            bin.computed_all_along(attempt, limit, &usage, cores),
+            enough && whose == "ours" && !(first && memory == "much"),
+            "{line}"
+        );
+    }
+}
+
+#[test]
+fn a_test_thread_has_its_share_of_the_cores() {
+    let exe = || PathBuf::from("/nonexistent/tests");
+    let limit = Duration::from_secs(10);
+    let runs_beside = |bin: &TestBinary, cores, sharing, part: f64| {
+        let usage = cpu_time::Usage {
+            computed: Some(limit.mul_f64(part)),
+            ..Default::default()
+        };
+        bin.computed_all_along(Attempt::first(sharing), limit, &usage, cores)
+    };
+    let mut bin = quick_binary(Runner::Exe(exe()));
+    // Eight threads on four cores: nine tenths of the half.
+    assert!(runs_beside(&bin, 4, 4, 0.46));
+    assert!(!runs_beside(&bin, 4, 4, 0.44));
+    // Six cores for eight threads.
+    assert!(runs_beside(&bin, 6, 4, 0.68));
+    assert!(!runs_beside(&bin, 6, 4, 0.67));
+    // Never less than a quarter.
+    assert!(runs_beside(&bin, 4, 64, 0.26));
+    assert!(!runs_beside(&bin, 4, 64, 0.24));
+    // A core for each: as when it runs alone.
+    assert!(runs_beside(&bin, 8, 4, 0.91));
+    assert!(!runs_beside(&bin, 8, 4, 0.89));
+    // The number of threads that concurrent baselines set: sixteen on eight cores.
+    bin.baseline_threads = Some(4);
+    assert!(runs_beside(&bin, 8, 4, 0.46));
+    // A run of one test has one thread.
+    let test = "one".to_owned();
+    let bin = quick_binary(Runner::Isolated {
+        exe: exe(),
+        test,
+        ignored: false,
+        wrapper: None,
+    });
+    assert!(!runs_beside(&bin, 4, 4, 0.89));
+    assert!(runs_beside(&bin, 4, 8, 0.46));
+}
+
+/// As many jobs as cores: endless loops had half of the processor in the first run. They are
+/// confirmed two at a time all the same, by the time they compute there; what waits, or
+/// holds much memory, is only run alone.
+#[test]
+fn loops_that_shared_the_cores_are_confirmed_two_at_a_time() {
+    let bin = quick_binary(Runner::Exe(PathBuf::from("/nonexistent/tests")));
+    let limit = Duration::from_secs(10);
+    let part = |part: f64| Some(limit.mul_f64(part));
+    // The time computed in the first run, with that of waiting for a processor, the time
+    // computed beside one other, and the memory.
+    let mutants = [
+        (0.5, 0.98, 0.97, 10 << 20),
+        (0.7, 1.0, 0.95, 10 << 20),
+        // Beside the other it waits, for a lock or for a processor.
+        (0.6, 0.97, 0.6, 10 << 20),
+        // It sleeps.
+        (0.02, 0.03, 0.02, 10 << 20),
+        (0.6, 0.98, 0.97, 4 << 30),
+    ];
+    // Linux says how long a thread waited for a processor. macOS does not.
+    for says_wanted in [true, false] {
+        let runs = std::sync::Mutex::new(vec![]);
+        let run = |index: usize, attempt: Attempt| {
+            if attempt.confirming {
+                runs.lock().unwrap().push((index, attempt.sharing));
+            }
+            let (first, wanted, beside, resident) = mutants[index];
+            let usage = cpu_time::Usage {
+                computed: part(if attempt.confirming { beside } else { first }),
+                wanted: part(wanted).filter(|_| says_wanted),
+                resident: Some(resident),
+            };
+            Ok(JobResult {
+                timed_out: true,
+                unable: false,
+                spent: bin.computed_all_along(attempt, limit, &usage, 4),
+                ..JobResult::not_evaluated()
+            })
+        };
+        let results = evaluate_jobs(5, 4, true, false, "test", None, &run).unwrap();
+        for result in &results {
+            assert!(
+                result.timed_out && !result.unconfirmed_timeout,
+                "{result:?}"
+            );
+        }
+        let mut runs = runs.into_inner().unwrap();
+        // The pairs come first, in either order.
+        runs[..3].sort_unstable();
+        assert_eq!(
+            runs,
+            [(0, 2), (1, 2), (2, 2), (2, 1), (3, 1), (4, 1)],
+            "{says_wanted}"
+        );
+    }
+}
+
 /// The program of `only_a_thread_that_computed_all_the_time_spent_the_limit`: this test in a
 /// process of its own, with as many threads as it is told, each of which computes for as
 /// long as it is told and then waits.
@@ -1466,6 +1623,173 @@ fn only_a_thread_that_computed_all_the_time_spent_the_limit() {
             });
         }
     });
+}
+
+/// Two threads that share one processor compute for half of the time each, and wait for it
+/// the other half. One that sleeps waits for none.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_wait_for_a_shared_processor_is_known() {
+    use std::io::BufRead as _;
+    use std::os::unix::process::CommandExt as _;
+    struct Stopped(std::process::Child);
+    impl Drop for Stopped {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+    unsafe extern "C" {
+        fn sched_getcpu() -> std::ffi::c_int;
+        fn sched_setaffinity(
+            pid: std::ffi::c_int,
+            size: usize,
+            set: *const std::ffi::c_ulong,
+        ) -> std::ffi::c_int;
+    }
+    let start = |told: &str| {
+        let mut command = Command::new(std::env::current_exe().unwrap());
+        command
+            .args(["--exact", "--nocapture"])
+            .arg("driver::tests::threads_that_compute_and_then_wait")
+            .env("TMT_TEST_THREADS_THAT_COMPUTE", told)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped());
+        // SAFETY: two system calls, and nothing that allocates or locks.
+        unsafe {
+            command.pre_exec(|| {
+                const BITS: usize = std::ffi::c_ulong::BITS as usize;
+                let mut set = [0; 1024 / BITS];
+                let cpu = usize::try_from(sched_getcpu()).unwrap_or(0);
+                set[cpu / BITS % set.len()] = 1 << (cpu % BITS);
+                match sched_setaffinity(0, size_of_val(&set), set.as_ptr()) {
+                    0 => Ok(()),
+                    _ => Err(std::io::Error::last_os_error()),
+                }
+            });
+        }
+        Stopped(command.spawn().unwrap())
+    };
+    let mut busy = start("2x1000");
+    let said = std::io::BufReader::new(busy.0.stdout.take().unwrap());
+    let mut lines = said.lines().map(Result::unwrap);
+    assert!(lines.any(|line| line.ends_with("all computed")));
+    let usage = cpu_time::Usage::of(busy.0.id());
+    let computed = usage.computed.unwrap();
+    // A kernel may not count it. Then there is nothing to be right about.
+    let Some(wanted) = usage.wanted else { return };
+    assert!(computed < Duration::from_millis(1100), "{usage:?}");
+    // The one that ended last waited while the other computed.
+    assert!(wanted >= Duration::from_millis(1800), "{usage:?}");
+
+    let idle = start("1x0");
+    std::thread::sleep(Duration::from_secs(2));
+    let usage = cpu_time::Usage::of(idle.0.id());
+    assert!(
+        usage.wanted.unwrap() < Duration::from_millis(1000),
+        "{usage:?}"
+    );
+}
+
+/// The program of `a_loop_that_holds_much_memory_is_confirmed_alone`: this test in a process
+/// of its own, which takes as many bytes as it is told and then computes for ever.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn a_loop_that_holds_memory() {
+    let Ok(told) = std::env::var("TMT_TEST_LOOP_HOLDS_MIB") else {
+        return;
+    };
+    let held = vec![1u8; told.parse::<usize>().unwrap() << 20];
+    loop {
+        std::hint::black_box(&held);
+    }
+}
+
+/// Endless loops, the first of which holds more memory than two at a time may: it is never
+/// run beside another when it is confirmed, and times out all the same.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn a_loop_that_holds_much_memory_is_confirmed_alone() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let dir = scratch("memory-recheck");
+    let exe = dir.join("tests.sh");
+    fs::write(
+        &exe,
+        format!(
+            "#!/bin/sh\ncase \"$TMT_MUTANT\" in\n0:*) TMT_TEST_LOOP_HOLDS_MIB=320 exec '{}' \
+             --exact driver::tests::a_loop_that_holds_memory ;;\nesac\nwhile :; do :; done\n",
+            std::env::current_exe().unwrap().display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&exe, fs::Permissions::from_mode(0o755)).unwrap();
+    let mut bin = quick_binary(Runner::Custom { exe, wrapper: None });
+    bin.cwd = dir.clone();
+    bin.marks = dir.clone();
+    bin.git_ceiling = dir.clone();
+    // Two seconds to take the memory in, on a busy machine.
+    bin.baseline = Duration::from_millis(199);
+    let limit = bin.limit_under_mutant(None, 4, true);
+    let jobs: Vec<Job> = (0..3)
+        .map(|site| Job {
+            site,
+            mutation: Mutation::Const(true),
+            tests: vec![(0, None)],
+        })
+        .collect();
+    let mut usage = cpu_time::Usage::default();
+    let spec = format!("0:{}", jobs[0].mutation.encode());
+    let outcome = run_binary_timed(
+        &bin,
+        None,
+        &[("TMT_MUTANT", &spec)],
+        limit,
+        RunOutput::FirstFailure,
+        4,
+        &mut usage,
+    )
+    .unwrap();
+    assert_eq!(outcome, Outcome::Timeout);
+    assert!(
+        usage.resident.is_some_and(|bytes| bytes >= 320 << 20),
+        "{usage:?}"
+    );
+    // The memory alone makes the difference, however long it could compute here.
+    for (resident, beside) in [(usage.resident, false), (Some(0), true)] {
+        let usage = cpu_time::Usage {
+            computed: Some(limit),
+            wanted: Some(limit),
+            resident,
+        };
+        assert_eq!(
+            bin.computed_all_along(Attempt::first(4), limit, &usage, 4),
+            beside,
+            "{resident:?}"
+        );
+    }
+
+    let session = Session {
+        progress: false,
+        serial_timeout_rechecks: true,
+        package_dir: dir.clone(),
+        binaries: vec![bin],
+    };
+    let alone = std::sync::Mutex::new(vec![]);
+    let run = |index: usize, attempt: Attempt| {
+        if attempt.confirming && index == 0 {
+            alone.lock().unwrap().push(attempt.sharing);
+        }
+        session.run_job(&jobs[index], attempt)
+    };
+    let results = evaluate_jobs(3, 4, true, false, "test", None, &run).unwrap();
+    for result in &results {
+        assert!(
+            result.timed_out && !result.unconfirmed_timeout,
+            "{result:?}"
+        );
+    }
+    assert_eq!(alone.into_inner().unwrap(), [1]);
+    fs::remove_dir_all(dir).unwrap();
 }
 
 /// Four endless loops: with four workers they are confirmed two at a time, to the same

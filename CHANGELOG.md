@@ -5,6 +5,16 @@ All notable changes to `targeted-mutation` (`cargo tmt`) are documented in this 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Changed
+
+- **Endless loops are confirmed two at a time also with as many jobs as cores.** `--jobs 4` on four cores runs eight test threads or more, so that an endless loop computes for half of its first limit. It was asked for nine tenths, and all such mutants were run again one by one. The time that a thread waited for a processor now counts too (Linux). Where that is not known (macOS, or a kernel that does not count it), the part asked for goes by the cores there are for each test thread, but is never less than a quarter of the limit. This only chooses what is run beside another: a timeout there still counts only if one thread computed for nine tenths of the whole limit, and any other is settled by a run alone. Where two mutants have more test threads than there are cores (two or three cores), the choice is as before.
+
+### Fixed
+
+- **Mutants that fill the memory are not run again beside another (Linux and macOS).** An endless loop that also collects something can take gigabytes until its limit, and two at a time could use up the memory of the machine. A mutant whose test program held 256 MiB or more when its first run was stopped is now confirmed alone. The memory of programs that the tests start is not counted.
+
 ## [0.30.0] - 2026-12-23
 
 ### Added

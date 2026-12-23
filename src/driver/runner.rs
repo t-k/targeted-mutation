@@ -313,6 +313,56 @@ impl TestBinary {
         self.limit_is_ours() && used.is_some_and(|used| used >= limit.mul_f64(SPENT))
     }
 
+    /// Whether a mutant that was stopped at `limit` is taken for one that computes for ever.
+    ///
+    /// Of a run that confirms, this decides whether the timeout counts:
+    /// [`Self::spent_its_limit`], and nothing less.
+    ///
+    /// Of a first run, it only says whether the mutant is run again beside one other instead
+    /// of alone, so being wrong costs time and no verdict. That run shared `cores` with the
+    /// others of the campaign: with as many jobs as cores there are two test threads for each,
+    /// and an endless loop computes for half of the time. So the time it waited for a
+    /// processor counts too, and where that is not known, less than the whole limit is asked
+    /// for. One that holds much memory is run alone in any case.
+    pub(super) fn computed_all_along(
+        &self,
+        attempt: Attempt,
+        limit: Duration,
+        usage: &cpu_time::Usage,
+        cores: usize,
+    ) -> bool {
+        if attempt.confirming {
+            return self.spent_its_limit(limit, usage.computed);
+        }
+        if usage.resident.is_some_and(|bytes| bytes >= MUCH_MEMORY) {
+            return false;
+        }
+        // Where two mutants have too few cores as well, one that computed for less now would
+        // not compute all the time then either, and would have to be run a third time.
+        if self.processor_share(cores, 2) < 1.0 {
+            return self.spent_its_limit(limit, usage.computed);
+        }
+        if usage.wanted.is_some() {
+            return self.spent_its_limit(limit, usage.wanted);
+        }
+        let part = (SPENT * self.processor_share(cores, attempt.sharing)).max(LEAST_SPENT);
+        self.limit_is_ours()
+            && usage
+                .computed
+                .is_some_and(|computed| computed >= limit.mul_f64(part))
+    }
+
+    /// The part of a core that there is for each test thread while `sharing` mutants run.
+    fn processor_share(&self, cores: usize, sharing: usize) -> f64 {
+        let threads = match self.runner {
+            Runner::Isolated { .. } => 1,
+            _ => self
+                .baseline_threads
+                .unwrap_or_else(|| test_threads(cores, sharing)),
+        };
+        (cores as f64 / (threads * sharing).max(1) as f64).min(1.0)
+    }
+
     pub(super) fn warn_timeout_conflict(&self, filter: Option<&[String]>) {
         // The initial timing can include tracing or tests outside this filter.
         let Some(limit) = explicit_timeout_conflict(
@@ -875,6 +925,15 @@ pub(super) fn mutant_timeout(baseline: Duration) -> Duration {
 /// little of the time.
 const SPENT: f64 = 0.9;
 
+/// The least part of its limit that a first run has to compute for, however many share the
+/// cores, to be taken for one that computed whenever it could.
+const LEAST_SPENT: f64 = 0.25;
+
+/// A test program that holds this much memory (in bytes) when its first run is stopped is not
+/// run again beside another. An endless loop that also collects something goes on to fill the
+/// memory of the machine, which two of them do in half the time.
+pub(super) const MUCH_MEMORY: u64 = 256 << 20;
+
 /// Tests quicker than this are stopped early under a mutant that is run again if it times
 /// out.
 pub(super) const QUICK_BASELINE: Duration = Duration::from_millis(200);
@@ -969,11 +1028,18 @@ pub(super) fn run_binary(
     output: RunOutput<'_>,
     sharing: usize,
 ) -> Result<Outcome> {
-    run_binary_timed(bin, tests, env, timeout, output, sharing, &mut None)
+    run_binary_timed(
+        bin,
+        tests,
+        env,
+        timeout,
+        output,
+        sharing,
+        &mut cpu_time::Usage::default(),
+    )
 }
 
-/// `used`: the processor time of the busiest thread of a run that is stopped at its limit,
-/// where it is known.
+/// `used`: what a run that is stopped at its limit has used by then, where it is known.
 pub(super) fn run_binary_timed(
     bin: &TestBinary,
     tests: Option<&[String]>,
@@ -981,7 +1047,7 @@ pub(super) fn run_binary_timed(
     timeout: Duration,
     output: RunOutput<'_>,
     sharing: usize,
-    used: &mut Option<Duration>,
+    used: &mut cpu_time::Usage,
 ) -> Result<Outcome> {
     crate::interrupt::check()?;
     let cores = std::thread::available_parallelism().map_or(2, |n| n.get());
@@ -1234,7 +1300,7 @@ pub(super) fn run_binary_timed(
         }
         // tmt:ignore at exactly the limit either is right, and no test can stop the clock there
         if elapsed >= timeout {
-            *used = cpu_time::max_thread_cpu_time(group);
+            *used = cpu_time::Usage::of(group);
             if cfg!(unix) && !bin.wrapper_grace.is_zero() && bin.runner.wrapper().is_some() {
                 signal_test_group(group, 15);
                 let began = Instant::now();

@@ -48,8 +48,8 @@ pub(super) struct JobResult {
     pub(super) timed_out: bool,
     /// The mutant could not be run as what it is: neither found out nor passed.
     pub(super) unable: bool,
-    /// The run that timed out computed for the whole of its limit: see
-    /// [`TestBinary::spent_its_limit`]. Only of use until the timeout is confirmed.
+    /// The run that timed out is taken for one that computes for ever: see
+    /// [`TestBinary::computed_all_along`]. Only of use until the timeout is confirmed.
     #[serde(skip)]
     pub(super) spent: bool,
 }
@@ -1041,7 +1041,7 @@ impl Session {
             } else {
                 bin.limit_under_mutant(filter.as_deref(), sharing, self.serial_timeout_rechecks)
             };
-            let mut used = None;
+            let mut used = cpu_time::Usage::default();
             let outcome = run_binary_timed(
                 bin,
                 filter.as_deref(),
@@ -1058,7 +1058,10 @@ impl Session {
                     survived: None,
                     timed_out: outcome == Outcome::Timeout,
                     unable: outcome == Outcome::Unable,
-                    spent: outcome == Outcome::Timeout && bin.spent_its_limit(limit, used),
+                    spent: outcome == Outcome::Timeout && {
+                        let cores = std::thread::available_parallelism().map_or(2, |n| n.get());
+                        bin.computed_all_along(attempt, limit, &used, cores)
+                    },
                 });
             }
             match filter {
@@ -1485,13 +1488,14 @@ pub(super) fn recheck_workers(workers: usize) -> usize {
 
 /// Runs the mutants that timed out beside others again, each with its whole limit, and
 /// returns what that came to; fewer of them if the run is interrupted. `pending` says of
-/// each whether it spent its limit computing (formal/tla/CampaignPhases.tla).
+/// each whether it computed whenever it could, without holding much memory
+/// (formal/tla/CampaignPhases.tla).
 ///
 /// Those that did are most likely endless loops, and run two at a time where there is room.
-/// A timeout there counts only if the mutant computed for the whole limit once more: it was
-/// kept from nothing by the other. Any other timeout can be a wait for something that the
-/// other has (a lock, a port), and is settled by a run alone, like all that did not compute
-/// in the first place.
+/// A timeout there counts only if the mutant computed for the whole limit: it was kept from
+/// nothing by the other. Any other timeout can be a wait for something that the other has (a
+/// lock, a port), and is settled by a run alone, like all that did not compute in the first
+/// place.
 fn recheck_timeouts(
     pending: &[(usize, bool)],
     workers: usize,
