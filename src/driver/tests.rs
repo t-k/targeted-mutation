@@ -1568,6 +1568,7 @@ fn a_dependency_and_a_build_script_are_compiled_once() {
 }
 
 /// The estimate of the mutants still to be built goes by the builds there were.
+#[cfg(unix)]
 #[test]
 fn the_time_of_a_rebuild_is_the_mean_of_those_that_ended() {
     let disk = OnDisk {
