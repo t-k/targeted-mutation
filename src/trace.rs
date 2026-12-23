@@ -12,6 +12,7 @@
 //! - `S <site> <test> <bits>`: observations at a literal set `[a, b, ..].contains(&x)`
 //!   (cumulative): `1 << i` for `i` in `0..8` says that element `i` matched, 256 that the
 //!   site ran, 512 that the value could not be compared element by element
+//! - `Z <site> <test> 1`: the operands of a comparison are arrays without elements or `()`
 //! - `T <site> <lhs_min> <lhs_max> <rhs_min> <rhs_max>`: integer type bounds of the operands
 //! - `C <site> <slot> <min|-> <max|->`: source type bounds of the operand in `slot` of a cast
 //!   or `T::from` inside `|` / `^`; `- -` when it is not a primitive integer. Different
@@ -46,6 +47,8 @@ pub struct Trace {
     /// Ranges `a..b` that some test ran with `b` at the largest value of its type.
     pub ranges_at_top: BTreeSet<u32>,
     pub bounds: BTreeMap<u32, TypeBounds>,
+    /// Comparisons of operands whose types hold no data (`[u8; 0]`).
+    pub no_data: BTreeSet<u32>,
     /// `(site, slot)` -> observed source type bounds for a cast/`from` operand inside `|`/`^`,
     /// or `None` when observed as non-primitive or polymorphically across distinct types.
     pub cast_bounds: BTreeMap<(u32, u32), Option<(i128, i128)>>,
@@ -376,6 +379,10 @@ impl Trace {
                     tests.insert(test.to_owned(), obs);
                 }
             }
+            ["Z", site, test, "1"] => {
+                (!test.is_empty()).then_some(())?;
+                self.no_data.insert(parse_u32_ascii(site)?);
+            }
             ["T", site, lhs_min, lhs_max, rhs_min, rhs_max] => {
                 let bounds = TypeBounds {
                     lhs: (lhs_min.parse().ok()?, lhs_max.parse().ok()?),
@@ -517,6 +524,7 @@ mod tests {
             "T\t3\t0\t255\t0\t255",
             "C\t3\t0\t0\t255",
             "C\t3\t1\t-\t-",
+            "Z\t3\ttests::a\t1",
         ] {
             let (short, _) = record.rsplit_once('\t').unwrap();
             let long = format!("{record}\t");
@@ -1219,7 +1227,9 @@ mod tests {
             "A\t1\t\t1\n",
             "R\t1\tt\n",
             "L\tx\tt\t1\n",
-            "Z\t1\tt\t1\n",
+            "Z\t1\tt\t0\n",
+            "Z\t1\t\t1\n",
+            "Y\t1\tt\t1\n",
         ] {
             assert_eq!(Trace::parse(bad).malformed_lines, 1, "{bad:?}");
         }

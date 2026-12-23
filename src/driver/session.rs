@@ -8,7 +8,7 @@ use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
 use crate::checkpoint::Phase;
-use crate::instrument::{self, LiteralSide, Site, SiteKind};
+use crate::instrument::{self, Fixed, LiteralSide, Site, SiteKind};
 use crate::plan::{self, Mutation, Obs};
 use crate::progress;
 use crate::propagation::{self, Change};
@@ -294,6 +294,37 @@ impl Session {
         recorded
             .next()
             .filter(|first| recorded.all(|other| other == *first))
+    }
+
+    /// Why the operands of a site can only be what the tests gave it, if that is so.
+    /// `known` is what its file says, which cannot tell a `static mut` or a `size_of` that
+    /// another file defines (`not_constant`) from a constant or the standard library's.
+    pub(super) fn fixed_operands(
+        &self,
+        site: &Site,
+        known: Option<Fixed>,
+        not_constant: &BTreeSet<String>,
+    ) -> Option<Fixed> {
+        match known {
+            Some(Fixed::Bits | Fixed::Sizes) => {
+                // `mem::size_of` is not one that a file imports with `*`, unless `mem` is.
+                let text =
+                    (site.text.replace("mem::size_of", "mem ")).replace("mem::align_of", "mem ");
+                let changes = text
+                    .split(|c: char| !c.is_alphanumeric() && c != '_')
+                    .any(|name| not_constant.contains(name));
+                known.filter(|_| !changes)
+            }
+            Some(Fixed::OpenTypes | Fixed::NoData) => None,
+            None => {
+                let mut reached = (self.binaries.iter())
+                    .filter(|bin| bin.trace.cmp.contains_key(&site.id))
+                    .peekable();
+                (reached.peek().is_some()
+                    && reached.all(|bin| bin.trace.no_data.contains(&site.id)))
+                .then_some(Fixed::NoData)
+            }
+        }
     }
 
     /// The least and the greatest value of what is compared with a literal.
@@ -1083,27 +1114,37 @@ impl Session {
     }
 
     /// Runs a surviving mutant once more with tracing on, and returns what it changed in
-    /// each test compared with the original run. The reason instead when the trace of one
-    /// of its runs could not be compared (not read whole, or the run did not pass): nothing
+    /// the tests compared with the original run, as far as `counts` says that a change is an
+    /// effect. The quick tests are run first, and the others only as long as there is no
+    /// effect ([`effects::effect_runs`]). The reason instead when no run showed one and the
+    /// trace of one could not be compared (not read whole, or the run did not pass): nothing
     /// can then be said of the mutant, not even that it changed nothing.
     pub(super) fn trace_job(
         &self,
         job: &Job,
         scratch: &Path,
         sharing: usize,
-    ) -> Result<std::result::Result<BTreeMap<String, BTreeSet<Change>>, EffectsMissing>> {
+        counts: &dyn Fn(&Change) -> bool,
+    ) -> Result<std::result::Result<effects::Changes, EffectsMissing>> {
         let spec = format!("{}:{}", job.site, job.mutation.encode());
-        let mut all: BTreeMap<String, BTreeSet<Change>> = BTreeMap::new();
-        for (index, filter) in &job.tests {
-            let bin = &self.binaries[*index];
-            let path = scratch.join(format!("effects-{}-{index}.tsv", job.site));
+        let runs = effects::effect_runs(job, &self.binaries);
+        effects::first_effects(&runs, |run| {
+            let tests = run.tests.as_deref();
+            let bin = &self.binaries[run.bin];
+            let path = scratch.join(format!("effects-{}-{}.tsv", job.site, run.bin));
             let _ = fs::remove_file(&path);
             let trace_env = path.to_string_lossy().into_owned();
+            let measured = run.all.map(|all| bin.mutant_limit(all));
+            let limit = match measured {
+                // Not worth a run to time them.
+                Some(limit) if !run.last => limit,
+                _ => (bin.filtered_limit(tests, true, sharing)).max(measured.unwrap_or_default()),
+            };
             let outcome = run_binary(
                 bin,
-                filter.as_deref(),
+                tests,
                 &[("TMT_MUTANT", &spec), ("TMT_TRACE", &trace_env)],
-                bin.filtered_limit(filter.as_deref(), true, sharing),
+                limit,
                 RunOutput::Quiet,
                 sharing,
             )?;
@@ -1114,16 +1155,17 @@ impl Session {
                 // Say why rather than guess.
                 Err(missing) => return Ok(Err(missing)),
             };
-            let ran: Option<BTreeSet<String>> =
-                filter.as_ref().map(|names| names.iter().cloned().collect());
+            let ran: Option<BTreeSet<String>> = tests.map(|names| names.iter().cloned().collect());
             let baseline = bin
                 .effects_baseline
                 .get_or_init(|| propagation::BaselineIndex::new(&bin.trace));
-            for (test, found) in baseline.changes(&mutated, ran.as_ref(), job.site) {
-                all.entry(test).or_default().extend(found);
+            let mut changes = baseline.changes(&mutated, ran.as_ref(), job.site);
+            for found in changes.values_mut() {
+                found.retain(counts);
             }
-        }
-        Ok(Ok(all))
+            changes.retain(|_, found| !found.is_empty());
+            Ok(Ok(changes))
+        })
     }
 
     /// Runs every job exactly once on `workers` threads (formal/tla/JobPool.tla) and

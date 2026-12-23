@@ -739,3 +739,57 @@ fn a_program_started_by_a_test_loses_no_line_however_it_ends() {
         assert_eq!(lines_of(&recorded, "R", 3).len(), 1, "{how}");
     }
 }
+
+/// Comparisons as the instrumenter renders them, at a site for each pair of types.
+const COMPARED_TYPES: &str = r#"
+use crate::__tmt_rt::{ValAny, ValNum};
+
+macro_rules! alike {
+    ($site:expr, $a:expr, $b:expr) => {
+        (match (&$a, &$b) { (__tmt_l, __tmt_r) => {
+            #[allow(unused_imports)] use crate::__tmt_rt::{ValAny as _, ValNum as _};
+            crate::__tmt_rt::eq($site, 4u8, __tmt_l, __tmt_r, (&crate::__tmt_rt::W(__tmt_l)).tmt_val(), (&crate::__tmt_rt::W(__tmt_r)).tmt_val()) } })
+    };
+}
+
+/// Without data, but what it equals goes by something else.
+struct Flag;
+static SET: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+impl PartialEq for Flag {
+    fn eq(&self, _: &Flag) -> bool {
+        SET.load(std::sync::atomic::Ordering::Relaxed)
+    }
+}
+
+fn main() {
+    let empty: &[u8] = &[];
+    assert!(alike!(1, [0u8; 0], [0u8; 0]));
+    assert!(alike!(2, (), ()));
+    // The types of these have other values.
+    assert!(alike!(3, *empty, *empty));
+    assert!(alike!(4, *"", *""));
+    assert!(alike!(5, *empty, [0u8; 0]));
+    assert!(alike!(6, [0u8; 1], [0u8; 1]));
+    assert!(alike!(7, empty, empty));
+    assert!(alike!(8, Vec::<u8>::new(), [0u8; 0]));
+    assert!(alike!(9, Flag, Flag));
+    assert!(alike!(10, [Flag], [Flag]));
+}
+"#;
+
+/// An empty array and an empty slice look the same to a test, but only the slice can be
+/// longer in another one.
+#[test]
+fn only_types_without_data_are_noted_as_such() {
+    let dir = work_dir("no-data");
+    let exe = build(&dir, "no-data", &[], COMPARED_TYPES);
+    let trace = dir.join("trace.tsv");
+    let ended = run(&exe, &[], &[("TMT_TRACE", &trace)], LIMIT).unwrap();
+    assert_eq!(ended.code, Some(0), "{}", ended.stderr);
+    let trace = fs::read_to_string(&trace).unwrap();
+    for site in 1..=10 {
+        assert!(!lines_of(&trace, "O", site).is_empty(), "{site}: {trace}");
+        let noted = !lines_of(&trace, "Z", site).is_empty();
+        assert_eq!(noted, site <= 2, "{site}: {trace}");
+    }
+}

@@ -5489,3 +5489,234 @@ fn a_negated_operand_of_unknown_type_is_not_ruled_out_by_a_guard() {
         assert_eq!(counted, Some(counts), "{operand}");
     }
 }
+
+/// The operands of the one site of `source` whose code is `text`.
+fn fixed_of(source: &str, text: &str) -> Option<super::Fixed> {
+    syn::parse_file(source).unwrap_or_else(|err| panic!("{err}\n{source}"));
+    let found = discover(source, 0).unwrap();
+    let site = (found.sites.iter().chain(&found.rebuild_sites))
+        .find(|site| {
+            site.text == text && matches!(site.kind, SiteKind::Cmp { .. } | SiteKind::Arith { .. })
+        })
+        .unwrap_or_else(|| panic!("no site `{text}` in\n{source}"));
+    found.fixed.get(&(site.start, site.end)).copied()
+}
+
+#[test]
+fn fixed_operands_match_the_coverage_table() {
+    use super::Fixed;
+    let table = include_str!("../../tests/data/fixed_operands.pict.tsv");
+    let mut rows = 0;
+    for line in table.lines().skip(1) {
+        rows += 1;
+        let [operator, left, right, place] = line.trim_end().split('\t').collect::<Vec<_>>()[..]
+        else {
+            panic!("{line}");
+        };
+        let code = |kind: &str| match kind {
+            "literal" => "8",
+            "constant" => "FLAG_A",
+            "module_constant" => "flags::FLAG_A",
+            "computed" => "((1 << 3) | !FLAG_A as usize)",
+            "own_constant" => "Self::FLAG_A",
+            "size" => "size_of::<usize>()",
+            "own_size" => "core::mem::size_of::<Self>()",
+            "size_of_variable" => "mem::size_of_val(&word)",
+            "target" => "usize::BITS",
+            "variable" => "flags",
+            "loud_variable" => "LOUD",
+            "field" => "self.flags",
+            "call" => "current()",
+            "static_mut" => "STATE",
+            "const_param" => "N",
+            "param_constant" => "T::FLAG_A",
+            "param_size" => "size_of::<T>()",
+            "slice_size" => "mem::size_of_val(bytes)",
+            other => panic!("{other}"),
+        };
+        let symbol = match operator {
+            "bitor" => "|",
+            "compare" => "<",
+            _ => "+",
+        };
+        let text = format!("{} {symbol} {}", code(left), code(right));
+        let args = "word: u32, bytes: &[u8], flags: usize, LOUD: usize";
+        let body = format!("let _ = {text};");
+        let of_place = match place {
+            "function" => format!("fn f({args}) {{ {body} }}"),
+            "generic_function" => {
+                format!("fn f<T: Flags, const N: usize>({args}) {{ {body} }}")
+            }
+            "method" => format!("impl Holder {{ fn f(&self, {args}) {{ {body} }} }}"),
+            "generic_impl" => {
+                format!(
+                    "impl<T: Flags, const N: usize> Many<T, N> {{ fn f(&self, {args}) {{ {body} }} }}"
+                )
+            }
+            _ => format!("trait Flags {{ const FLAG_A: usize; fn f({args}) {{ {body} }} }}"),
+        };
+        let source = format!(
+            "use std::mem;\nconst FLAG_A: usize = 1;\nstatic mut STATE: usize = 0;\n{of_place}\n"
+        );
+
+        let generic = !matches!(place, "function" | "method");
+        // Whether it is the same in every run, and whether it goes by the target.
+        let fixed = |kind: &str| match kind {
+            "literal" | "constant" | "module_constant" | "computed" => Some(false),
+            "own_constant" => (place == "method").then_some(false),
+            "size" | "target" => Some(true),
+            "own_size" => (place == "method").then_some(true),
+            "size_of_variable" => (!generic).then_some(true),
+            _ => None,
+        };
+        let both = fixed(left).zip(fixed(right));
+        let expected = match (operator, both) {
+            ("bitor", Some(_)) => Some(Fixed::Bits),
+            ("compare", Some((true, _) | (_, true))) => Some(Fixed::Sizes),
+            ("compare", _) => generic.then_some(Fixed::OpenTypes),
+            _ => None,
+        };
+        assert_eq!(fixed_of(&source, &text), expected, "{line}\n{source}");
+    }
+    assert!(rows >= 120, "{rows}");
+}
+
+#[test]
+fn a_name_like_a_constant_is_not_one_where_the_file_says_otherwise() {
+    use super::Fixed;
+    let or = |rest: &str, body: &str| {
+        fixed_of(&format!("{rest}\nfn f(x: u32) {{ {body} }}"), "OPEN | LOCK")
+    };
+    let plain = "let _ = OPEN | LOCK;";
+    // Imported by name, by `*`, or not at all: nothing speaks against it.
+    for rest in [
+        "",
+        "use libc::*;",
+        "use libc::{OPEN, LOCK};",
+        "const OPEN: u32 = 1;",
+        "static OPEN: u32 = 1;",
+    ] {
+        assert_eq!(or(rest, plain), Some(Fixed::Bits), "{rest}");
+    }
+    for (rest, body) in [
+        ("static mut OPEN: u32 = 1;", plain),
+        ("extern \"C\" { static OPEN: u32; }", plain),
+        ("", "let OPEN = x; let _ = OPEN | LOCK;"),
+        ("", "let (OPEN, _) = (x, x); let _ = OPEN | LOCK;"),
+        ("", "for LOCK in 0..x { let _ = OPEN | LOCK; }"),
+        ("", "let _ = |OPEN: u32| OPEN | LOCK;"),
+        ("", "match x { OPEN => { let _ = OPEN | LOCK; } }"),
+        ("", "if let Some(LOCK) = Some(x) { let _ = OPEN | LOCK; }"),
+        ("fn g<const OPEN: u32>() {}", plain),
+        // What it was called before is not looked up.
+        ("use crate::state::NOW as OPEN;", plain),
+        (
+            "mod other { const OPEN: u32 = 1; }",
+            "match x { OPEN => { let _ = OPEN | LOCK; } }",
+        ),
+    ] {
+        assert_eq!(or(rest, body), None, "{rest} {body}");
+    }
+    // A pattern that names a constant compares with it, but which one is in scope there is
+    // not looked up.
+    let matched = "match x { OPEN => {} _ => { let _ = OPEN | LOCK; } }";
+    assert_eq!(or("const OPEN: u32 = 1;", matched), None);
+
+    let size = |rest: &str, text: &str| {
+        fixed_of(&format!("{rest}\nfn f(x: u32) {{ let _ = {text}; }}"), text)
+    };
+    for (rest, text) in [
+        ("", "size_of::<usize>() < 8"),
+        ("", "8 > std::mem::size_of::<*const u8>()"),
+        ("use std::mem;", "mem::align_of::<[u8; 4]>() == 4"),
+        (
+            "use core::{mem::{self, size_of}};",
+            "size_of::<usize>() * 8 == 64",
+        ),
+        (
+            "use std::mem::size_of;",
+            "size_of::<(u8, u32)>() as u32 <= LIMIT",
+        ),
+        ("", "isize::MAX as u64 > 0xffff"),
+    ] {
+        assert_eq!(size(rest, text), Some(Fixed::Sizes), "{rest} {text}");
+    }
+    for (rest, text) in [
+        (
+            "fn size_of<T>() -> usize { now() }",
+            "size_of::<usize>() < 8",
+        ),
+        ("use crate::sizes::size_of;", "size_of::<usize>() < 8"),
+        ("mod mem;", "mem::size_of::<usize>() < 8"),
+        ("use crate::mem;", "mem::size_of::<usize>() < 8"),
+        (
+            "use std::mem::align_of as size_of;",
+            "size_of::<usize>() < 8",
+        ),
+        ("", "other::size_of::<usize>() < 8"),
+        ("", "size_of::<_>() < 8"),
+        ("", "size_of::<usize>() < x as usize"),
+        ("", "size_of_val(&x.0) < 8"),
+        // Fixed, but not a matter of the target: as before.
+        ("", "LIMIT < 8"),
+    ] {
+        assert_eq!(size(rest, text), None, "{rest} {text}");
+    }
+}
+
+#[test]
+fn a_body_that_only_calls_default_is_not_replaced_by_default() {
+    let bodies = |source: &str| {
+        let found = discover(source, 0).unwrap();
+        let name = |site: &Site| match &site.kind {
+            SiteKind::Body { value, .. } => Some(value.clone()),
+            _ => None,
+        };
+        (found.sites.iter().chain(&found.rebuild_sites))
+            .filter_map(name)
+            .collect::<Vec<_>>()
+    };
+    let none: [&str; 0] = [];
+    for source in [
+        "impl Foo { fn new() -> Self { Self::default() } }",
+        "impl Foo { fn new() -> Foo { Foo::default() } }",
+        "impl Foo { fn new() -> Self { Foo::default() } }",
+        "impl Foo { fn new() -> Foo { Self::default() } }",
+        "impl Foo { fn new() -> Self { Default::default() } }",
+        "impl Foo { fn new() -> Self { <Self as Default>::default() } }",
+        "impl Foo { fn new() -> Self { (Self::default()) } }",
+        "impl<T> Map<T> { pub fn new(_size: usize) -> Self { Map::<T>::default() } }",
+        "impl Request { fn builder() -> Builder { Builder::default() } }",
+        "fn f() -> crate::Foo { Foo::default() }",
+        "fn f() -> Foo { ::std::default::Default::default() }",
+        "trait Make { fn make() -> Self { Self::default() } }",
+        "impl Tr for Foo { type Out = Bar; fn f() -> Self::Out { Bar::default() } }",
+    ] {
+        assert_eq!(bodies(source), none, "{source}");
+    }
+    for source in [
+        // Something else comes with it, or it is of another type.
+        "impl Foo { fn new() -> Self { log(); Self::default() } }",
+        "impl Foo { fn new() -> Self { Self::default().sized() } }",
+        "impl Foo { fn new() -> Self { Self::default_with(1) } }",
+        "impl Foo { fn new() -> Self { Self { a: 1 } } }",
+        "impl Foo { fn new() -> Foo { Bar::default() } }",
+        "impl Foo { fn new() -> Self { Self::new_in(Default::default()) } }",
+        // Not the trait's `default`.
+        "impl Foo { fn default() -> Self { Self { a: 1 } } } fn f() -> Bar { Bar { a: 1 } }",
+        "type Alias = Foo; fn f() -> Alias { Alias::default() }",
+        "use crate::Foo as Alias; fn f() -> Alias { Alias::default() }",
+    ] {
+        assert_eq!(
+            bodies(source)
+                .iter()
+                .filter(|v| *v == "Default::default()")
+                .count(),
+            source.matches("fn ").count(),
+            "{source}"
+        );
+    }
+    let own =
+        "impl Foo { fn default() -> Self { Self { a: 1 } } fn new() -> Self { Self::default() } }";
+    assert_eq!(bodies(own), ["Default::default()", "Default::default()"]);
+}

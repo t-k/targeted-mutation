@@ -1,0 +1,14 @@
+# Which tests of a surviving mutant are recorded, and what is said of its effects
+# (driver::effects). Two tests reach the mutant, one much slower than the other.
+# Quick, Slow: what recording the test comes to. `nothing` is a whole trace without a
+#   change. `empty`: the test does nothing else that is recorded, so its trace is empty; with
+#   the other test in the same run it is not.
+# Place: where they are. `slow_first`: in two binaries, the slow one built first.
+# Selection: the tests are selected by name, or the whole binary is run (too many tests, or
+#   one that goes by no name).
+# Times: whether the output of libtest told how long each test took.
+Quick: effect, nothing, empty, timeout
+Slow: effect, nothing, empty, timeout
+Place: one_binary, quick_first, slow_first
+Selection: names, whole
+Times: known, unknown

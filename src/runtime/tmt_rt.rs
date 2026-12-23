@@ -1580,6 +1580,9 @@ pub fn ord<A: ?Sized + PartialOrd<B>, B: ?Sized>(
     if idle(site) {
         return fast_ord(op, a, b);
     }
+    if no_data(a) && no_data(b) {
+        record_no_data(site);
+    }
     ord_busy(site, op, a, b, av, bv)
 }
 
@@ -1602,6 +1605,27 @@ pub fn ord_busy<A: ?Sized + PartialOrd<B>, B: ?Sized>(
     finish(site, op, eval_rel(op, rel), rel, av, bv, d)
 }
 
+/// Whether `value` is an array without elements (`[u8; 0]`) or `()`: all values of its type
+/// are one, and a comparison looks at nothing. Not an empty slice or `str`, whose type says
+/// nothing of its length, nor another type without data, whose `eq` may go by something
+/// else (a global variable).
+#[inline(always)]
+pub fn no_data<T: ?Sized>(value: &T) -> bool {
+    std::mem::size_of_val(value) == 0 && {
+        let name = std::any::type_name::<T>();
+        name == "()" || (name.starts_with('[') && name.ends_with("; 0]"))
+    }
+}
+
+/// Notes that the operands at a site have no data: its value is a matter of their types.
+#[inline(never)]
+fn record_no_data(site: u32) {
+    // The mutated site does not record.
+    if mutant_at(site).is_none() {
+        record_bits(b'Z', site, 1);
+    }
+}
+
 /// `a == b`, `a != b`.
 #[inline(always)]
 pub fn eq<A: ?Sized + PartialEq<B>, B: ?Sized>(
@@ -1615,6 +1639,9 @@ pub fn eq<A: ?Sized + PartialEq<B>, B: ?Sized>(
     let orig = fast_eq(op, a, b);
     if idle(site) {
         return orig;
+    }
+    if no_data(a) && no_data(b) {
+        record_no_data(site);
     }
     eq_busy(site, op, orig, av, bv)
 }

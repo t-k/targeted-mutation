@@ -5,7 +5,7 @@
 //! `<target dir>/tmt/`.
 
 use std::cell::RefCell;
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, anyhow, bail};
 
 use crate::checkpoint::{Checkpoint, Phase};
-use crate::instrument::{self, RUNTIME_MOD, Rendered, Site, SiteKind, TargetCfg};
+use crate::instrument::{self, Fixed, RUNTIME_MOD, Rendered, Site, SiteKind, TargetCfg};
 use crate::output_fixture::{self, Fixture};
 use crate::plan::{self, Mutation};
 use crate::propagation::Change;
@@ -333,6 +333,7 @@ const MAX_TEST_FILTERS: usize = 200;
 
 mod cargo;
 mod cpu_time;
+mod effects;
 mod harness;
 mod lint_cap;
 mod repair_cache;
@@ -1528,6 +1529,11 @@ fn run_package_inner(
         !want_witnesses && root_target.test_build_arg() == Some(("--lib", None));
     let mut witness_candidates = vec![];
     let mut unbuilt_witness_candidates = vec![];
+    // What the source says of operands that cannot change, by file and range.
+    let mut fixed_operands: BTreeMap<PathBuf, HashMap<(usize, usize), Fixed>> = BTreeMap::new();
+    let mut not_constant: BTreeSet<String> = BTreeSet::new();
+    // The files that are not looked at otherwise, for the names they define.
+    let mut left_out: Vec<String> = vec![];
     for (path, owners) in paths {
         let Some(original) = state.original(&path, &workspace)? else {
             continue; // left by an earlier run; gone or rewritten before the build
@@ -1540,6 +1546,7 @@ fn run_package_inner(
             Some(&copy),
         ) {
             excluded_any = true;
+            left_out.push(original);
             continue;
         }
         let selected_file = scope.as_ref().is_none_or(|scope| {
@@ -1549,6 +1556,7 @@ fn run_package_inner(
         let keep_for_external_unit_tests =
             external_unit_tests_changed && owners.production.contains(&root_file);
         if !selected_file && path != root_file && !keep_for_external_unit_tests {
+            left_out.push(original);
             continue;
         }
         match instrument::parse_source(&original) {
@@ -1596,6 +1604,8 @@ fn run_package_inner(
                     }
                 }
                 next_id += found.sites.len() as u32;
+                fixed_operands.insert(path.clone(), std::mem::take(&mut found.fixed));
+                not_constant.append(&mut found.not_constant);
                 if owners.consumers.len() != 1 || !owners.consumers.contains(&root_file) {
                     found.rebuild_sites.append(&mut found.sites);
                 }
@@ -1640,6 +1650,16 @@ fn run_package_inner(
                         Some(diagnostic),
                     ));
                 }
+            }
+        }
+    }
+
+    let names_matter = (fixed_operands.values().flat_map(HashMap::values))
+        .any(|fixed| matches!(fixed, Fixed::Bits | Fixed::Sizes));
+    if names_matter {
+        for original in &left_out {
+            if let Ok(parsed) = instrument::parse_source(original) {
+                not_constant.append(&mut instrument::not_constant(&parsed));
             }
         }
     }
@@ -3032,6 +3052,7 @@ fn run_package_inner(
                     disable_proptest_persistence,
                     baseline_threads,
                     filtered_timings: Default::default(),
+                    test_times: Default::default(),
                     trace: Trace::default(),
                     effects_baseline: std::sync::OnceLock::new(),
                 };
@@ -3705,6 +3726,15 @@ fn run_package_inner(
                     .into_iter()
                     .collect()
             };
+            // Not where the tests are said to be weaker than they were: what earlier tests
+            // found out is no equivalent mutant.
+            let fixed = (!plan.gaps.is_empty() && !beyond.contains(&site.id))
+                .then(|| {
+                    let of_file = fixed_operands.get(&file.path)?;
+                    let known = of_file.get(&(site.start, site.end)).copied();
+                    session.fixed_operands(site, known, &not_constant)
+                })
+                .flatten();
             let gaps = plan
                 .gaps
                 .into_iter()
@@ -3720,6 +3750,9 @@ fn run_package_inner(
                         }
                         if let Finding::InputGap { ref mut tests, .. } = finding {
                             *tests = reached_tests.clone();
+                        }
+                        if let Some(fixed) = fixed {
+                            report::mark_fixed(&mut finding, site, fixed);
                         }
                         // The trace says no test can notice. Confirm by running every test
                         // that reaches the site against the listed survivors.
@@ -4078,6 +4111,7 @@ fn run_package_inner(
                         disable_proptest_persistence,
                         baseline_threads,
                         filtered_timings: Default::default(),
+                        test_times: Default::default(),
                         trace: Trace::default(),
                         effects_baseline: std::sync::OnceLock::new(),
                     });
@@ -4159,6 +4193,7 @@ fn run_package_inner(
                         disable_proptest_persistence,
                         baseline_threads,
                         filtered_timings: Default::default(),
+                        test_times: Default::default(),
                         trace: Trace::default(),
                         effects_baseline: std::sync::OnceLock::new(),
                     });
@@ -7531,11 +7566,20 @@ fn run_effects_phase(
         .collect();
     let traced = progress::track_effects(session.progress, effect_jobs.len(), |progress| {
         run_pool(effect_jobs.len(), workers, |index| {
-            let traced = session.trace_job(
-                &jobs[effect_jobs[index].1],
-                scratch,
-                workers.clamp(1, effect_jobs.len()),
-            )?;
+            let job = &jobs[effect_jobs[index].1];
+            // What happens inside the mutated code itself is not an effect of it: deleting
+            // a statement trivially stops the expressions in it from running.
+            let mutated = sites.get(&job.site);
+            let outside = |change: &Change| {
+                let (Some((mutated_file, mutated)), Some((file, site))) =
+                    (mutated, sites.get(&change.site()))
+                else {
+                    return true;
+                };
+                file != mutated_file || site.end <= mutated.start || mutated.end <= site.start
+            };
+            let traced =
+                session.trace_job(job, scratch, workers.clamp(1, effect_jobs.len()), &outside)?;
             progress.complete(match &traced {
                 Ok(_) => progress::Outcome::Survived,
                 Err(_) => progress::Outcome::Unable,
@@ -7546,7 +7590,7 @@ fn run_effects_phase(
     for ((finding, job), changes) in effect_jobs.iter().zip(traced) {
         // A mutant whose traced run could not be compared gets no account of its effects
         // (saying that the tests reach the same code would be a guess), but the reason.
-        let mut changes = match changes {
+        let changes = match changes {
             Ok(changes) => changes,
             Err(missing) => {
                 if let Finding::AssertionGap {
@@ -7558,20 +7602,6 @@ fn run_effects_phase(
                 continue;
             }
         };
-        // What happens inside the mutated code itself is not an effect of it: deleting
-        // a statement trivially stops the expressions in it from running.
-        if let Some((mutated_file, mutated)) = sites.get(&jobs[*job].site) {
-            for found in changes.values_mut() {
-                found.retain(|change| {
-                    sites.get(&change.site()).is_none_or(|(file, site)| {
-                        file != mutated_file
-                            || site.end <= mutated.start
-                            || mutated.end <= site.start
-                    })
-                });
-            }
-            changes.retain(|_, found| !found.is_empty());
-        }
         if let Finding::AssertionGap {
             effects,
             effects_of,

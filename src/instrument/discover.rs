@@ -17,8 +17,9 @@ use super::cfg::{
     infer_bit_value_type, is_assign_op, is_prim_type_name, is_skipped, is_test_only,
     parse_local_bit_type,
 };
+use super::fixed;
 use super::model::{
-    ArithOp, ArmGuard, BitCountOp, Discovery, EndianOp, LiteralSide, LocalBitType, NO_ID,
+    ArithOp, ArmGuard, BitCountOp, Discovery, EndianOp, Fixed, LiteralSide, LocalBitType, NO_ID,
     RangeIndex, RangeIndexMode, RoundingOp, SaturatingOp, Site, SiteKind, TestModule, TrimOp,
 };
 
@@ -86,8 +87,11 @@ pub(crate) fn discover_parsed(
         allocators,
         ne_guards: Vec::new(),
         associated_types: HashMap::new(),
+        names: fixed::Names::of(file),
+        context: fixed::Context::default(),
     };
     finder.visit_file(file);
+    finder.found.not_constant = finder.names.not_constant;
     finder.found
 }
 
@@ -162,6 +166,10 @@ struct Finder<'s> {
     ne_guards: Vec<(String, String)>,
     /// The types that the innermost `impl` block gives names to (`type Target = str;`).
     associated_types: HashMap<String, syn::Type>,
+    /// Which names of the file stand for something that never changes.
+    names: fixed::Names,
+    /// What `Self` and the types are where the visitor is.
+    context: fixed::Context,
 }
 
 /// The associated types an `impl` block defines, by name. Not one that is defined twice
@@ -365,11 +373,6 @@ impl Finder<'_> {
         };
         let name = sig.ident.to_string();
         let written = sole_expr.map(|(from, to)| tokens_of(&self.source[from..to]));
-        let is_written = |value: &str| {
-            written
-                .as_deref()
-                .is_some_and(|text| text == tokens_of(value))
-        };
         let is_constant_result = sig.inputs.is_empty()
             && written
                 .as_deref()
@@ -397,6 +400,15 @@ impl Finder<'_> {
             return;
         }
         let output = self.resolved_output(&sig.output);
+        // `fn new() -> Self { Self::default() }`: the same program as `Default::default()`.
+        let is_default = matches!(&body.stmts[..], [syn::Stmt::Expr(expr, None)]
+            if self.names.is_default_of(expr, &output, &self.context));
+        let is_written = |value: &str| {
+            is_default && value == "Default::default()"
+                || written
+                    .as_deref()
+                    .is_some_and(|text| text == tokens_of(value))
+        };
         let values = |extended| {
             let of = |names| body_values_with_errors(&output, self.error_values, extended, names);
             of(Names::Prelude)
@@ -2174,7 +2186,9 @@ impl<'ast> Visit<'ast> for Finder<'_> {
         if !is_test_only(&node.attrs) && !is_skipped(&node.attrs) {
             // `Self` in a trait written within a method is not that of the method.
             let outer = std::mem::take(&mut self.associated_types);
+            let outer_context = std::mem::replace(&mut self.context, fixed::Context::of_trait());
             visit::visit_item_trait(self, node);
+            self.context = outer_context;
             self.associated_types = outer;
         }
     }
@@ -2305,7 +2319,10 @@ impl<'ast> Visit<'ast> for Finder<'_> {
             self.function_sites(&node.attrs, &node.sig, &node.block);
             self.push_type_scope();
             self.bind_sig_inputs(&node.sig);
+            let context = self.context.within(&node.sig);
+            let outer_context = std::mem::replace(&mut self.context, context);
             visit::visit_item_fn(self, node);
+            self.context = outer_context;
             self.pop_type_scope();
             self.const_depth = outer_const_depth;
             self.in_loop = prev_in_loop;
@@ -2325,7 +2342,10 @@ impl<'ast> Visit<'ast> for Finder<'_> {
             self.function_sites(&node.attrs, &node.sig, &node.block);
             self.push_type_scope();
             self.bind_sig_inputs(&node.sig);
+            let context = self.context.within(&node.sig);
+            let outer_context = std::mem::replace(&mut self.context, context);
             visit::visit_impl_item_fn(self, node);
+            self.context = outer_context;
             self.pop_type_scope();
             self.const_depth = outer_const_depth;
             self.in_loop = prev_in_loop;
@@ -2346,7 +2366,10 @@ impl<'ast> Visit<'ast> for Finder<'_> {
             }
             self.push_type_scope();
             self.bind_sig_inputs(&node.sig);
+            let context = self.context.within(&node.sig);
+            let outer_context = std::mem::replace(&mut self.context, context);
             visit::visit_trait_item_fn(self, node);
+            self.context = outer_context;
             self.pop_type_scope();
             self.const_depth = outer_const_depth;
             self.in_loop = prev_in_loop;
@@ -2364,7 +2387,10 @@ impl<'ast> Visit<'ast> for Finder<'_> {
             self.allocator_depth += allocator;
             let own = associated_types(&node.items);
             let outer = std::mem::replace(&mut self.associated_types, own);
+            let context = fixed::Context::of_impl(node);
+            let outer_context = std::mem::replace(&mut self.context, context);
             visit::visit_item_impl(self, node);
+            self.context = outer_context;
             self.associated_types = outer;
             self.allocator_depth -= allocator;
         }
@@ -3620,6 +3646,17 @@ impl<'ast> Visit<'ast> for Finder<'_> {
                 && is_pure_guard_operand(&node.left)
                 && is_pure_guard_operand(&node.right)
                 && self.is_guarded_ne(&lhs_text, &rhs_text);
+            let fixed = if self
+                .names
+                .compares_sizes(&node.left, &node.right, &self.context)
+            {
+                Some(Fixed::Sizes)
+            } else {
+                self.context.is_generic().then_some(Fixed::OpenTypes)
+            };
+            if let Some(fixed) = fixed {
+                self.found.fixed.insert((start, end), fixed);
+            }
             let guarded_ne = under_guard && self.compares_primitives(&node.left, &node.right);
             let kind = SiteKind::Cmp {
                 op,
@@ -3662,6 +3699,11 @@ impl<'ast> Visit<'ast> for Finder<'_> {
                 let literals = is_literal(&node.left) && is_literal(&node.right);
                 let is_disjoint_candidate =
                     !assign && matches!(op, ArithOp::BitOr | ArithOp::BitXor);
+                if is_disjoint_candidate
+                    && (self.names).both_fixed(&node.left, &node.right, &self.context)
+                {
+                    self.found.fixed.insert((start, end), Fixed::Bits);
+                }
                 let (local_types, shadowed_prims) = if is_disjoint_candidate {
                     (
                         self.referenced_local_types(&node.left, &node.right),

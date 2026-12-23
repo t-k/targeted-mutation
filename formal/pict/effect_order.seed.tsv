@@ -1,0 +1,14 @@
+Quick	Slow	Place	Selection	Times
+effect	effect	one_binary	names	known
+nothing	effect	one_binary	names	known
+effect	timeout	one_binary	names	known
+effect	timeout	slow_first	names	known
+empty	effect	one_binary	names	known
+empty	nothing	one_binary	names	known
+nothing	nothing	one_binary	names	known
+nothing	timeout	one_binary	names	known
+timeout	effect	slow_first	names	known
+effect	effect	one_binary	whole	known
+nothing	effect	one_binary	whole	known
+effect	effect	one_binary	names	unknown
+empty	empty	one_binary	names	known

@@ -73,6 +73,7 @@ pub(super) fn observe_witness(
         disable_proptest_persistence: baseline.disable_proptest_persistence,
         baseline_threads: None,
         filtered_timings: Default::default(),
+        test_times: Default::default(),
         trace: Trace::default(),
         effects_baseline: std::sync::OnceLock::new(),
     };

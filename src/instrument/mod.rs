@@ -10,6 +10,7 @@
 mod body_values;
 mod cfg;
 mod discover;
+mod fixed;
 mod items;
 mod model;
 mod render;
@@ -29,12 +30,13 @@ pub(crate) use cfg::{
 pub use discover::discover;
 #[allow(unused_imports)]
 pub(crate) use discover::{discover_parsed, discover_with_errors, parse_source};
+pub(crate) use fixed::not_constant;
 pub(crate) use items::ItemIndex;
 pub use items::{NamedItem, enclosing_item, named_items, offset_of};
 pub use model::{
-    ArithOp, ArmGuard, BitCountOp, BitValueType, Discovery, EndianOp, LiteralSide, LocalBitType,
-    NO_ID, RUNTIME_MOD, RangeIndex, RangeIndexMode, RoundingOp, SaturatingOp, Site, SiteKind,
-    TestModule, TrimOp,
+    ArithOp, ArmGuard, BitCountOp, BitValueType, Discovery, EndianOp, Fixed, LiteralSide,
+    LocalBitType, NO_ID, RUNTIME_MOD, RangeIndex, RangeIndexMode, RoundingOp, SaturatingOp, Site,
+    SiteKind, TestModule, TrimOp,
 };
 pub use render::{Rendered, blame, render};
 pub(crate) use runtime::runtime_source;

@@ -4,7 +4,7 @@
 use serde::Serialize;
 use std::path::PathBuf;
 
-use crate::instrument::{ArithOp, LiteralSide, Site, SiteKind};
+use crate::instrument::{ArithOp, Fixed, LiteralSide, Site, SiteKind};
 use crate::plan::{CmpOp, InputGap, LogicGap, Mutation, Obs};
 
 /// Top-level JSON/JSONL schema version emitted by `tmt`.
@@ -2529,6 +2529,65 @@ pub fn input_gap_finding_within(
         verified,
         likely_equivalent: None,
     })
+}
+
+/// Marks an input gap at a site whose operands cannot be other than what the tests gave it:
+/// every input is like those, and the mutants that passed them pass all.
+pub(crate) fn mark_fixed(finding: &mut Finding, site: &Site, fixed: Fixed) {
+    let Finding::InputGap {
+        survivors,
+        add_tests,
+        likely_equivalent,
+        ..
+    } = finding
+    else {
+        return;
+    };
+    let (reason, comment) = match (&site.kind, fixed) {
+        (SiteKind::Arith { op, lhs, rhs, .. }, Fixed::Bits) => {
+            let other = match op {
+                ArithOp::BitOr => ArithOp::BitXor,
+                ArithOp::BitXor => ArithOp::BitOr,
+                _ => return,
+            };
+            // Not `&`: that it agreed says nothing of common bits.
+            let swapped = describe(site, Mutation::ArithSwap2);
+            if op.second(false) != Some(other) || *survivors != [swapped] {
+                return;
+            }
+            (
+                format!(
+                    "{} and {} are constants without a common bit, for which {} and {} agree",
+                    code_span(&one_line(lhs)),
+                    code_span(&one_line(rhs)),
+                    code_span(op.symbol()),
+                    code_span(other.symbol())
+                ),
+                format!(":{}] constants without a common bit", other.symbol()),
+            )
+        }
+        (SiteKind::Cmp { .. }, Fixed::Sizes) => (
+            format!(
+                "{} compares sizes that are constants of the build target",
+                code_span(&one_line(&site.text))
+            ),
+            "] constant for the build target".to_string(),
+        ),
+        (SiteKind::Cmp { .. }, Fixed::NoData) => (
+            format!(
+                "the operands of {} are arrays without elements, or `()`, in this build",
+                code_span(&one_line(&site.text))
+            ),
+            "] operands without data".to_string(),
+        ),
+        _ => return,
+    };
+    // There is no input to ask for.
+    add_tests.clear();
+    *likely_equivalent = Some(LikelyEquivalent {
+        reason,
+        ignore_comment: format!("// tmt:ignore[input_gap@{}{comment}", site.column),
+    });
 }
 
 /// Input gap at `a && b` / `a || b`: one operand never decides the result in any test.

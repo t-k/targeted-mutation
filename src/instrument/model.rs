@@ -1,5 +1,7 @@
 //! Data types describing discovered mutation sites.
 
+use std::collections::{BTreeSet, HashMap};
+
 use serde::Serialize;
 
 use crate::plan::CmpOp;
@@ -874,6 +876,26 @@ pub struct Discovery {
     pub single_statement_bodies: Vec<String>,
     /// Out-of-line modules that only exist under `cfg(test)` (`#[cfg(test)] mod tests;`).
     pub test_modules: Vec<TestModule>,
+    /// What the source alone says of the operands of a site, by the byte range of the site.
+    pub fixed: HashMap<(usize, usize), Fixed>,
+    /// Names of statics that can change while the program runs. A file that imports one
+    /// cannot tell it from a constant.
+    pub not_constant: BTreeSet<String>,
+}
+
+/// Whether the operands of a site can be other than what the tests gave it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Fixed {
+    /// Both operands of `|` or `^` are constants (`O_CREAT | O_TRUNC`).
+    Bits,
+    /// A comparison of constants with the size of something in it
+    /// (`size_of::<usize>() < 8`): its value goes by the target alone.
+    Sizes,
+    /// A comparison in code with type parameters: the types of its operands may be others
+    /// than those the tests used.
+    OpenTypes,
+    /// A comparison of arrays without elements (`[u8; 0]`). The trace says so, not the source.
+    NoData,
 }
 
 /// The number of a site that has none.

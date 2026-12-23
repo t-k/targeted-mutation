@@ -1,0 +1,22 @@
+# Which operands are the same in every run of a build, so that a mutant that agreed with the
+# original in the tests is marked as likely equivalent (instrument::fixed, Discovery::fixed).
+# Operator: `|` with a mutant `^`, a comparison, and an operator whose gaps are not marked.
+# Left, Right: what is written there.
+#   literal, constant (`FLAG_A`), module_constant (`flags::FLAG_A`), computed
+#   (`(1 << 3) | !FLAG_A as u32`), own_constant (`Self::FLAG_A`): fixed (the last one only
+#   if `Self` is one type).
+#   size (`size_of::<usize>()`), own_size (`size_of::<Self>()`), size_of_variable
+#   (`size_of_val(&word)`), target (`usize::BITS`): fixed, and a matter of the target.
+#   variable (`flags`), loud_variable (`LOUD`, a parameter), field, call, static_mut,
+#   const_param, param_constant (`T::FLAG_A`), param_size (`size_of::<T>()`), slice_size
+#   (`size_of_val(bytes)`): can change.
+# Place: the function they are in.
+Operator: bitor, compare, add
+Left: literal, constant, module_constant, computed, own_constant, size, own_size, size_of_variable, target, variable, loud_variable, field, call, static_mut, const_param, param_constant, param_size, slice_size
+Right: literal, constant, own_constant, size, target, variable, static_mut
+Place: function, method, generic_function, generic_impl, trait_method
+
+IF [Place] = "function" THEN [Left] NOT IN {"own_constant", "own_size", "field", "const_param", "param_constant", "param_size"} AND [Right] <> "own_constant";
+IF [Place] IN {"generic_function", "trait_method"} THEN [Left] <> "field";
+IF [Place] = "generic_function" THEN [Left] NOT IN {"own_constant", "own_size"} AND [Right] <> "own_constant";
+IF [Place] IN {"method", "trait_method"} THEN [Left] NOT IN {"const_param", "param_constant", "param_size"};

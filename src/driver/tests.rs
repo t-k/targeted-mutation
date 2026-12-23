@@ -463,6 +463,7 @@ fn mutant_timeout_uses_the_measured_filter_and_an_explicit_override_wins() {
         disable_proptest_persistence: false,
         baseline_threads: None,
         filtered_timings: Default::default(),
+        test_times: Default::default(),
         trace: Trace::default(),
         effects_baseline: std::sync::OnceLock::new(),
     };
@@ -2075,6 +2076,7 @@ fn quick_binary(runner: Runner) -> TestBinary {
         disable_proptest_persistence: false,
         baseline_threads: None,
         filtered_timings: Default::default(),
+        test_times: Default::default(),
         trace: Trace::default(),
         effects_baseline: std::sync::OnceLock::new(),
     }
@@ -2190,6 +2192,7 @@ fn a_descendant_cannot_keep_the_completed_runner_output_open() {
         disable_proptest_persistence: false,
         baseline_threads: None,
         filtered_timings: Default::default(),
+        test_times: Default::default(),
         trace: Trace::default(),
         effects_baseline: std::sync::OnceLock::new(),
     };
@@ -2261,6 +2264,7 @@ fn main() {
         disable_proptest_persistence: false,
         baseline_threads: None,
         filtered_timings: Default::default(),
+        test_times: Default::default(),
         trace: Trace::default(),
         effects_baseline: std::sync::OnceLock::new(),
     };
@@ -3794,6 +3798,7 @@ fn script_binary(dir: &Path, body: &str) -> TestBinary {
         disable_proptest_persistence: false,
         baseline_threads: None,
         filtered_timings: Default::default(),
+        test_times: Default::default(),
         trace: Trace::default(),
         effects_baseline: std::sync::OnceLock::new(),
     }
@@ -5255,6 +5260,7 @@ fn shared_witness_preserves_original_binary_across_mutant_overwrite() {
         disable_proptest_persistence: false,
         baseline_threads: None,
         filtered_timings: Default::default(),
+        test_times: Default::default(),
         trace: Trace::default(),
         effects_baseline: std::sync::OnceLock::new(),
     };

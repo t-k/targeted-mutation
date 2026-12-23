@@ -215,6 +215,8 @@ pub(super) struct TestBinary {
     /// Concurrent baselines set a fixed libtest thread count for all later runs.
     pub(super) baseline_threads: Option<usize>,
     pub(super) filtered_timings: FilteredTimings,
+    /// How long each test took while recording, where the output of libtest told.
+    pub(super) test_times: std::sync::OnceLock<BTreeMap<String, Duration>>,
     pub(super) trace: Trace,
     pub(super) effects_baseline: std::sync::OnceLock<propagation::BaselineIndex>,
 }
@@ -285,6 +287,7 @@ impl TestBinary {
             disable_proptest_persistence: self.disable_proptest_persistence,
             baseline_threads: self.baseline_threads,
             filtered_timings: std::sync::Mutex::new(cached_timings),
+            test_times: Default::default(),
             trace: Trace::default(),
             effects_baseline: std::sync::OnceLock::new(),
         }
@@ -421,6 +424,13 @@ impl TestBinary {
         });
     }
 
+    /// The test threads that libtest is given while `sharing` binaries run.
+    fn libtest_threads(&self, sharing: usize) -> usize {
+        let cores = std::thread::available_parallelism().map_or(2, |n| n.get());
+        self.baseline_threads
+            .unwrap_or_else(|| test_threads(cores, sharing))
+    }
+
     pub(super) fn filtered_limit(
         &self,
         filter: Option<&[String]>,
@@ -437,10 +447,7 @@ impl TestBinary {
         {
             return self.mutant_limit(baseline);
         }
-        let cores = std::thread::available_parallelism().map_or(2, |n| n.get());
-        let threads = self
-            .baseline_threads
-            .unwrap_or_else(|| test_threads(cores, sharing));
+        let threads = self.libtest_threads(sharing);
         let timed = {
             let mut groups = self
                 .filtered_timings
@@ -1071,10 +1078,7 @@ pub(super) fn run_binary_timed(
     used: &mut cpu_time::Usage,
 ) -> Result<Outcome> {
     crate::interrupt::check()?;
-    let cores = std::thread::available_parallelism().map_or(2, |n| n.get());
-    let threads = bin
-        .baseline_threads
-        .unwrap_or_else(|| test_threads(cores, sharing));
+    let threads = bin.libtest_threads(sharing);
     static RUNS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     let unable_mark = reserve_file(&bin.marks, "unable", &RUNS)?;
 
@@ -2305,14 +2309,31 @@ pub(super) fn run_baseline(
         }
     };
     let started = Instant::now();
-    let result =
-        run_binary(bin, None, env, timeout, RunOutput::Capture(&log), 1).with_context(|| {
-            format!(
-                "running baseline for `{}`; output: {}",
-                bin.name,
-                path.display()
-            )
-        })?;
+    let run = || run_binary(bin, None, env, timeout, RunOutput::Capture(&log), 1);
+    let recording = env.iter().any(|(name, _)| *name == "TMT_TRACE");
+    let result = if recording && matches!(bin.runner, Runner::Exe(_)) {
+        let done = std::sync::atomic::AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            let watch = scope.spawn(|| effects::watch_tests(&path, started, &done));
+            let result = {
+                let _done = effects::DoneOnDrop(&done);
+                run()
+            };
+            // Without the times the tests are recorded in no particular order.
+            let ends = watch.join().unwrap_or_default();
+            let _ = (bin.test_times).set(effects::times_from_ends(&ends, bin.libtest_threads(1)));
+            result
+        })
+    } else {
+        run()
+    }
+    .with_context(|| {
+        format!(
+            "running baseline for `{}`; output: {}",
+            bin.name,
+            path.display()
+        )
+    })?;
     let elapsed = started.elapsed();
     if result == Outcome::Pass {
         drop(log);
