@@ -310,6 +310,102 @@ fn a_harness_that_never_ends_is_left_to_the_limit_of_the_baseline() {
     );
 }
 
+/// Lists its tests as libtest does, whatever it is asked, and takes its first argument for
+/// the name of the one to run: given `--exact`, it runs nothing and reports success. Also
+/// where tests are selected, a list alone does not make it a libtest program.
+#[test]
+fn a_harness_that_only_lists_like_libtest_is_not_given_names_for_a_selection() {
+    let harness = r#"
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.iter().any(|arg| arg == "--list") {
+        if !args.iter().any(|arg| arg == "--ignored") { println!("below: test\nedge: test"); }
+        return;
+    }
+    for (name, age, expected) in [("below", 17, false), ("edge", 18, true)] {
+        if args.first().is_none_or(|wanted| wanted == name) {
+            assert_eq!(subject::is_adult(age), expected, "{name}");
+        }
+    }
+}
+"#;
+    let dir = package(
+        "lists-only",
+        "[[test]]\nname = \"own\"\nharness = false\n",
+        &[("src/lib.rs", ADULT), ("tests/own.rs", harness)],
+    );
+    std::thread::scope(|scope| {
+        for args in [
+            &["--json", "--isolate-tests"][..],
+            // Of another program: this one is run all the same.
+            &["--json", "--exclude-test", "elsewhere"],
+            &["--json", "--include-ignored"],
+        ] {
+            let dir = &dir;
+            scope.spawn(move || {
+                let run = tmt_apart(dir, args);
+                let report = json(&run);
+                assert_eq!(run.status.code(), Some(0), "{report:#}\n{}", stderr(&run));
+                assert_eq!(findings(&report), [""; 0], "{args:?}: {report:#}");
+                assert!(report["mutants_killed"].as_u64().unwrap() > 0, "{report:#}");
+                let whole = report["analysis"]["custom_harnesses"].as_array().unwrap();
+                assert_eq!(whole.len(), 1, "{args:?}: {report:#}");
+            });
+        }
+        // It cannot run the one that is asked for.
+        for args in [
+            &["--json", "--include-test", "edge"],
+            &["--json", "--test-filter", "edge"],
+        ] {
+            let dir = &dir;
+            scope.spawn(move || {
+                let run = tmt_apart(dir, args);
+                assert_eq!(run.status.code(), Some(1), "{}", stderr(&run));
+                assert!(stderr(&run).contains("it is not run"), "{}", stderr(&run));
+            });
+        }
+    });
+}
+
+/// A harness can answer to one list and hang on the other: listing its tests has the limit
+/// of the baseline, whether tests are selected or not.
+#[test]
+fn a_list_of_ignored_tests_that_never_ends_is_stopped() {
+    let harness = r#"
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.iter().any(|arg| arg == "--ignored") {
+        std::thread::sleep(std::time::Duration::from_secs(600));
+    }
+    let names: Vec<&String> = args.iter().filter(|arg| !arg.starts_with("--") && *arg != "terse").collect();
+    for (name, age, expected) in [("below", 17, false), ("edge", 18, true)] {
+        if !names.is_empty() && !names.iter().any(|wanted| *wanted == name) { continue; }
+        if args.iter().any(|arg| arg == "--list") { println!("{name}: test"); continue; }
+        assert_eq!(subject::is_adult(age), expected, "{name}");
+    }
+}
+"#;
+    let dir = package(
+        "ignored-list-hangs",
+        "[[test]]\nname = \"own\"\nharness = false\n",
+        &[("src/lib.rs", ADULT), ("tests/own.rs", harness)],
+    );
+    std::thread::scope(|scope| {
+        for args in [
+            &["--json", "--baseline-timeout", "3"][..],
+            &["--json", "--baseline-timeout", "3", "--isolate-tests"],
+        ] {
+            let dir = &dir;
+            scope.spawn(move || {
+                let run = tmt_apart(dir, args);
+                let said = stderr(&run) + &String::from_utf8_lossy(&run.stdout);
+                assert_eq!(run.status.code(), Some(1), "{said}");
+                assert!(said.contains("did not end within 3s"), "{said}");
+            });
+        }
+    });
+}
+
 /// One test waits for the other: it passes only where libtest runs both at once.
 #[test]
 fn a_libtest_program_beside_it_keeps_its_threads() {

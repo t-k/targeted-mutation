@@ -84,6 +84,59 @@ fn a_configuration_that_passes_a_feature_to_the_compiler_is_seen() {
     assert!(!asks(&home));
 }
 
+/// Cargo reads the files that `include` names, and those that they name.
+#[test]
+fn what_a_configuration_includes_is_part_of_it() {
+    let dir = scratch("config-include");
+    let (inner, home) = (dir.join("a/b"), dir.join("home"));
+    fs::create_dir_all(&inner).unwrap();
+    fs::create_dir_all(home.join("more")).unwrap();
+    fs::create_dir_all(dir.join("a/.cargo")).unwrap();
+    let feature = "[build]\nrustflags = [\"--cfg\", 'feature=\"extra\"']\n";
+    let target = "[build]\nrustflags = [\"--cfg\", 'target_os=\"other\"']\n";
+    let neither = "[build]\nrustflags = [\"-Dwarnings\"]\n";
+    for place in [dir.join("a/.cargo"), home.clone()] {
+        fs::create_dir_all(place.join("more")).unwrap();
+        for include in [
+            "include = \"more/flags.toml\"\n",
+            "include = [\"more/flags.toml\"]\n",
+            "include = [{ path = \"more/flags.toml\", optional = true }]\n",
+            "[[include]]\npath = \"more/flags.toml\"\n",
+            // By way of another file, whose directory the path starts from.
+            "include = [\"more/next.toml\"]\n",
+        ] {
+            fs::write(place.join("config.toml"), include).unwrap();
+            fs::write(place.join("more/next.toml"), "include = [\"flags.toml\"]\n").unwrap();
+            for (flags, names_feature, names_target) in [
+                (feature, true, false),
+                (target, false, true),
+                (neither, false, false),
+            ] {
+                fs::write(place.join("more/flags.toml"), flags).unwrap();
+                assert_eq!(
+                    configuration_names_a_feature(&inner, Some(home.clone())),
+                    names_feature,
+                    "{include}{flags}"
+                );
+                assert_eq!(
+                    configured_flags_name(&inner, Some(home.clone()), adds_target_cfg),
+                    names_target,
+                    "{include}{flags}"
+                );
+            }
+        }
+        // A file that is not there, and one that includes itself, are cargo's to report.
+        fs::write(
+            place.join("config.toml"),
+            "include = [\"missing.toml\", \"config.toml\"]\n",
+        )
+        .unwrap();
+        assert!(!configuration_names_a_feature(&inner, Some(home.clone())));
+        fs::remove_file(place.join("config.toml")).unwrap();
+    }
+    fs::remove_dir_all(dir).unwrap();
+}
+
 #[test]
 fn flags_that_may_name_a_feature_make_the_features_unknown() {
     let flag = |text: &str| Some(std::ffi::OsString::from(text));
@@ -1316,6 +1369,105 @@ fn a_run_spent_its_limit_only_if_the_limit_was_long_enough_for_a_run_beside_anot
     assert!(!bin.spent_its_limit(limit, used(10.0)));
 }
 
+/// The program of `only_a_thread_that_computed_all_the_time_spent_the_limit`: this test in a
+/// process of its own, with as many threads as it is told, each of which computes for as
+/// long as it is told and then waits.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn threads_that_compute_and_then_wait() {
+    let Ok(told) = std::env::var("TMT_TEST_THREADS_THAT_COMPUTE") else {
+        return;
+    };
+    #[repr(C)]
+    struct Timespec {
+        seconds: std::ffi::c_long,
+        nanos: std::ffi::c_long,
+    }
+    unsafe extern "C" {
+        fn clock_gettime(clock: std::ffi::c_int, time: *mut Timespec) -> std::ffi::c_int;
+    }
+    const CLOCK_THREAD_CPUTIME_ID: std::ffi::c_int = if cfg!(target_os = "macos") { 16 } else { 3 };
+    let computed = || {
+        let mut time = Timespec {
+            seconds: 0,
+            nanos: 0,
+        };
+        // SAFETY: given a structure of the layout it writes, alive for the call.
+        assert_eq!(
+            unsafe { clock_gettime(CLOCK_THREAD_CPUTIME_ID, &mut time) },
+            0
+        );
+        Duration::new(time.seconds as u64, time.nanos as u32)
+    };
+    let (threads, millis) = told.split_once('x').unwrap();
+    let (threads, each): (usize, _) = (
+        threads.parse().unwrap(),
+        Duration::from_millis(millis.parse().unwrap()),
+    );
+    let done = std::sync::Barrier::new(threads + 1);
+    std::thread::scope(|scope| {
+        for _ in 0..threads {
+            scope.spawn(|| {
+                while computed() < each {
+                    std::hint::spin_loop();
+                }
+                done.wait();
+                // The test stops this program long before.
+                std::thread::sleep(Duration::from_secs(60));
+            });
+        }
+        done.wait();
+        println!("all computed");
+    });
+}
+
+/// Two threads that compute for half of the limit and then wait for a lock have used all of
+/// it together. Beside another mutant that is no sign of an endless loop.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn only_a_thread_that_computed_all_the_time_spent_the_limit() {
+    use std::io::BufRead as _;
+    struct Stopped(std::process::Child);
+    impl Drop for Stopped {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+    let bin = quick_binary(Runner::Exe(PathBuf::from("/nonexistent/tests")));
+    let limit = Duration::from_secs(3);
+    std::thread::scope(|scope| {
+        for (threads, millis, spent) in [(2, 1500, false), (1, 3000, true), (3, 3000, true)] {
+            let bin = &bin;
+            scope.spawn(move || {
+                let mut command = Command::new(std::env::current_exe().unwrap());
+                command
+                    .args(["--exact", "--nocapture"])
+                    .arg("driver::tests::threads_that_compute_and_then_wait")
+                    .env(
+                        "TMT_TEST_THREADS_THAT_COMPUTE",
+                        format!("{threads}x{millis}"),
+                    )
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::piped());
+                let mut child = Stopped(command.spawn().unwrap());
+                let said = std::io::BufReader::new(child.0.stdout.take().unwrap());
+                let mut lines = said.lines().map(Result::unwrap);
+                assert!(lines.any(|line| line.ends_with("all computed")));
+                let used = cpu_time::max_thread_cpu_time(child.0.id());
+                let each = Duration::from_millis(millis);
+                let near = each.mul_f64(0.95)..each.mul_f64(1.1);
+                assert!(used.is_some_and(|used| near.contains(&used)), "{used:?}");
+                assert_eq!(
+                    bin.spent_its_limit(limit, used),
+                    spent,
+                    "{threads}: {used:?}"
+                );
+            });
+        }
+    });
+}
+
 /// Four endless loops: with four workers they are confirmed two at a time, to the same
 /// verdicts as one after the other, in about half the time.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -1372,36 +1524,46 @@ fn endless_loops_are_confirmed_two_at_a_time() {
     fs::remove_dir_all(dir).unwrap();
 }
 
-/// What a mutant makes cargo compile again is the package, not what it depends on.
+/// What a mutant makes cargo compile again is the package and what depends on it, not what
+/// it depends on.
 #[test]
 fn a_dependency_and_a_build_script_are_compiled_once() {
-    let dir = Path::new("/copy/member");
-    let line = |kind: &str, root: &str, fresh: bool| {
+    let repeated: BTreeSet<PathBuf> = ["/copy/Cargo.toml", "/copy/user/Cargo.toml"]
+        .iter()
+        .map(|manifest| comparable_path(Path::new(manifest)))
+        .collect();
+    let line = |kind: &str, package: &str, fresh: bool| {
         serde_json::json!({
             "reason": "compiler-artifact",
-            "target": {"name": "t", "kind": [kind], "src_path": root},
+            "manifest_path": format!("{package}/Cargo.toml"),
+            "target": {"name": "t", "kind": [kind], "src_path": format!("{package}/src/lib.rs")},
             "fresh": fresh,
         })
         .to_string()
     };
-    for (kind, root, fresh, once) in [
-        ("lib", "/registry/syn/src/lib.rs", false, true),
-        ("lib", "/copy/other/src/lib.rs", false, true),
-        ("custom-build", "/copy/member/build.rs", false, true),
-        ("lib", "/registry/syn/src/lib.rs", true, false),
-        ("lib", "/copy/member/src/lib.rs", false, false),
-        ("test", "/copy/member/tests/t.rs", false, false),
+    for (kind, package, fresh, once) in [
+        ("lib", "/registry/syn", false, true),
+        // Below the mutated package, but one of its own.
+        ("lib", "/copy/other", false, true),
+        ("custom-build", "/copy", false, true),
+        ("custom-build", "/copy/user", false, true),
+        ("lib", "/registry/syn", true, false),
+        ("lib", "/copy", false, false),
+        ("test", "/copy", false, false),
+        // The tests of `--also-test` and `--dependents`.
+        ("lib", "/copy/user", false, false),
+        ("test", "/copy/user", false, false),
     ] {
         assert_eq!(
-            compiled_only_once(&line(kind, root, fresh), dir),
+            compiled_only_once(&line(kind, package, fresh), &repeated),
             once,
-            "{kind} {root}"
+            "{kind} {package}"
         );
     }
-    assert!(!compiled_only_once("warning: not JSON", dir));
+    assert!(!compiled_only_once("warning: not JSON", &repeated));
     assert!(!compiled_only_once(
         r#"{"reason":"build-finished","success":true}"#,
-        dir
+        &repeated
     ));
 }
 
@@ -4675,6 +4837,7 @@ fn shared_witness_preserves_original_binary_across_mutant_overwrite() {
         &survivors,
         None,
         true,
+        DEFAULT_BASELINE_TIMEOUT,
         |_edits| {
             let n = build_count.get();
             build_count.set(n + 1);
@@ -4705,6 +4868,7 @@ fn shared_witness_preserves_original_binary_across_mutant_overwrite() {
         &shared.name,
         true,
         true,
+        DEFAULT_BASELINE_TIMEOUT,
     )
     .unwrap()
     .expect("mutant observation");
@@ -4719,6 +4883,7 @@ fn shared_witness_preserves_original_binary_across_mutant_overwrite() {
         &shared.name,
         true,
         true,
+        DEFAULT_BASELINE_TIMEOUT,
     )
     .unwrap()
     .expect("preserved original observation");
@@ -6306,6 +6471,17 @@ fn a_command_whose_output_a_helper_keeps_open_still_ends() {
         "{:?}",
         started.elapsed()
     );
+
+    // One that does not end is stopped at its limit, where it has one, with what it started.
+    let mut cmd = Command::new("/bin/sh");
+    cmd.args(["-c", "echo listed; sleep 60 & wait"]);
+    let started = Instant::now();
+    let err = output_within(&mut cmd, Some(Duration::from_millis(300))).unwrap_err();
+    assert!(
+        format!("{err:#}").contains("did not end within 0.3s"),
+        "{err:#}"
+    );
+    assert!(started.elapsed() < Duration::from_secs(10));
 
     // A command whose output ends with it is read whole.
     let mut cmd = Command::new("/bin/sh");

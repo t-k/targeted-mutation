@@ -15,6 +15,7 @@ use crate::witness;
 
 use super::*;
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn observe_witness(
     baseline: &TestBinary,
     exe: PathBuf,
@@ -23,6 +24,7 @@ pub(super) fn observe_witness(
     name: &str,
     compares: bool,
     in_root: bool,
+    listing_limit: Duration,
 ) -> Result<Option<witness::Observation>> {
     use std::io::Read as _;
     let test_name = scenario.test_name(name);
@@ -39,6 +41,7 @@ pub(super) fn observe_witness(
             false,
             false,
             baseline.work_lock.as_deref(),
+            listing_limit,
         )?;
         let mut named = listed.into_iter().filter(|test| test.ends_with(&inner));
         match (named.next(), named.next()) {
@@ -426,6 +429,7 @@ pub(super) fn shared_witnesses(
     survivors: &[WitnessSurvivor<'_>],
     wrapper: Option<&Path>,
     in_root: bool,
+    listing_limit: Duration,
     compile: impl Fn(&[witness::Edit]) -> Result<Option<PathBuf>>,
     note: impl Fn(&str),
 ) -> Result<Vec<Option<SharedWitness>>> {
@@ -465,10 +469,18 @@ pub(super) fn shared_witnesses(
         let observed: Vec<_> = batch
             .iter()
             .filter_map(|(index, scenario, runner, name)| {
-                let value =
-                    observe_witness(runner, exe.clone(), wrapper, scenario, name, false, in_root)
-                        .ok()??
-                        .value;
+                let value = observe_witness(
+                    runner,
+                    exe.clone(),
+                    wrapper,
+                    scenario,
+                    name,
+                    false,
+                    in_root,
+                    listing_limit,
+                )
+                .ok()??
+                .value;
                 witness::is_expected_literal(&value)
                     .then_some((*index, *scenario, *runner, name, value))
             })
@@ -502,6 +514,7 @@ pub(super) fn shared_witnesses(
                 name,
                 true,
                 in_root,
+                listing_limit,
             );
             if checked.is_ok_and(|value_read| {
                 value_read

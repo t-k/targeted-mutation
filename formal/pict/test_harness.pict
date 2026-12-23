@@ -1,12 +1,13 @@
 # How a test target is started (src/driver/harness.rs, `plan`). A target with
 # `harness = false` is given the arguments of libtest if it lists its tests as libtest does
-# and also goes by several names and a number of threads (or, where tests are selected one by
-# one, if it lists them); otherwise it runs whole, without arguments.
+# and also goes by a number of threads and by names: by several of them, or by one where
+# tests are selected, and so run, one by one. Otherwise it runs whole, without arguments, or
+# not at all where tests are selected by name (include, filter).
 #   Manifest: libtest (the default), own (`harness = false`)
 #   Answer:   what the program makes of `--list --format terse`. The first three take names
 #             as libtest does; ignores_names lists everything whatever it is asked for,
 #             single_name fails on two names (`libtest-mimic`), first_name leaves out all but
-#             the first; the others give no list of tests.
+#             the first name; the others give no list of tests.
 #   Target:   none, test (`--test t`), isolate (`--isolate-tests`)
 #   Name:     none, include (`--include-test`), filter (`--test-filter`), exclude (`--exclude-test`)
 #   Ignored:  `--include-ignored`

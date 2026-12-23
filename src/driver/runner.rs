@@ -304,9 +304,11 @@ impl TestBinary {
         bare && self.timeout.is_none()
     }
 
-    /// Whether a run that was stopped at `limit`, after computing for `used`, had what a
-    /// run by itself would have had. It did not wait, for a lock or a port that another
-    /// mutant holds or for a processor: it computed for (nearly) the whole time.
+    /// Whether a run that was stopped at `limit`, one thread of which had computed for
+    /// `used`, had what a run by itself would have had. That thread did not wait, for a lock
+    /// or a port that another mutant holds or for a processor: it computed for (nearly) the
+    /// whole time. The time of all threads together would not tell: two that compute for
+    /// half of the time and then wait have the same sum.
     pub(super) fn spent_its_limit(&self, limit: Duration, used: Option<Duration>) -> bool {
         self.limit_is_ours() && used.is_some_and(|used| used >= limit.mul_f64(SPENT))
     }
@@ -455,6 +457,15 @@ pub(super) fn parse_test_list(stdout: &str) -> BTreeSet<String> {
 /// remaining responsive to `SIGINT` / `SIGTERM`. If interrupted, stops and reaps the child
 /// process group before returning [`crate::interrupt::Interrupted`].
 pub(crate) fn output_interruptible(command: &mut Command) -> Result<std::process::Output> {
+    output_within(command, None)
+}
+
+/// [`output_interruptible`], for a command that is stopped, and has failed, if it runs for
+/// longer than `limit`.
+pub(super) fn output_within(
+    command: &mut Command,
+    limit: Option<Duration>,
+) -> Result<std::process::Output> {
     crate::interrupt::check()?;
     command
         .stdin(Stdio::null())
@@ -469,6 +480,7 @@ pub(crate) fn output_interruptible(command: &mut Command) -> Result<std::process
     let mut stdout = PipeReader::spawn(child.stdout.take());
     let mut stderr = PipeReader::spawn(child.stderr.take());
     let mut exited: Option<(std::process::ExitStatus, Instant)> = None;
+    let started = Instant::now();
     loop {
         if crate::interrupt::is_interrupted() {
             // Once the command was reaped, its number may be another process's: only
@@ -482,6 +494,15 @@ pub(crate) fn output_interruptible(command: &mut Command) -> Result<std::process
         stderr.receive(Duration::ZERO, |_| {})?;
         if exited.is_none() {
             exited = child.try_wait()?.map(|status| (status, Instant::now()));
+        }
+        if let Some(limit) = limit.filter(|limit| exited.is_none() && started.elapsed() >= *limit) {
+            kill_test_group(group);
+            let _ = child.kill();
+            let _ = child.wait();
+            bail!(
+                "it did not end within {}s (`--baseline-timeout`)",
+                limit.as_secs_f64()
+            );
         }
         if let Some((status, at)) = exited {
             if stdout.ended && stderr.ended {
@@ -666,7 +687,8 @@ impl PipeReader {
 
 /// The names of the tests a libtest binary has (`--list --format terse`), the ignored
 /// ones with `ignored`. With `strict`, a listing that fails is an error; otherwise it is
-/// no tests.
+/// no tests. One that does not end within `limit` is an error either way: a harness that is
+/// not libtest's may answer to one list and hang on the other.
 pub(super) fn list_tests(
     exe: &Path,
     cwd: &Path,
@@ -674,6 +696,7 @@ pub(super) fn list_tests(
     ignored: bool,
     strict: bool,
     lock: Option<&WorkLock>,
+    limit: Duration,
 ) -> Result<BTreeSet<String>> {
     let mut command = Command::new(exe);
     isolate_copy_command(&mut command, work);
@@ -685,7 +708,7 @@ pub(super) fn list_tests(
         command.arg("--ignored");
     }
     command.current_dir(cwd).env("CARGO_MANIFEST_DIR", cwd);
-    let listing = output_interruptible(&mut command)
+    let listing = output_within(&mut command, Some(limit))
         .with_context(|| format!("listing tests of {}", exe.display()))?;
     if !listing.status.success() {
         if !strict {
@@ -949,7 +972,8 @@ pub(super) fn run_binary(
     run_binary_timed(bin, tests, env, timeout, output, sharing, &mut None)
 }
 
-/// `used`: the processor time of a run that is stopped at its limit, where it is known.
+/// `used`: the processor time of the busiest thread of a run that is stopped at its limit,
+/// where it is known.
 pub(super) fn run_binary_timed(
     bin: &TestBinary,
     tests: Option<&[String]>,
@@ -1210,7 +1234,7 @@ pub(super) fn run_binary_timed(
         }
         // tmt:ignore at exactly the limit either is right, and no test can stop the clock there
         if elapsed >= timeout {
-            *used = cpu_time::used(group);
+            *used = cpu_time::max_thread_cpu_time(group);
             if cfg!(unix) && !bin.wrapper_grace.is_zero() && bin.runner.wrapper().is_some() {
                 signal_test_group(group, 15);
                 let began = Instant::now();

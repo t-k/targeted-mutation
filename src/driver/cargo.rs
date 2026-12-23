@@ -811,21 +811,22 @@ pub(super) fn built_units(stdout: &str) -> Vec<BuiltUnit> {
         .collect()
 }
 
-/// Whether this line of cargo's output says that something was compiled which a changed
-/// file of the package in `dir` does not make cargo compile again: a dependency, or a
-/// build script.
-pub(super) fn compiled_only_once(line: &str, dir: &Path) -> bool {
+/// Whether this line of cargo's output says that something was compiled which cargo does
+/// not compile again for a mutant: a build script, or a package whose manifest is not among
+/// `repeated` (as [`comparable_path`] has them), those of the mutated package, of what
+/// depends on it and of the tests that are run.
+pub(super) fn compiled_only_once(line: &str, repeated: &BTreeSet<PathBuf>) -> bool {
     let Ok(message) = serde_json::from_str::<CargoMessage>(line) else {
         return false;
     };
     message.reason == "compiler-artifact"
         && !message.fresh
-        && message.target.is_some_and(|target| {
-            target.kind.iter().any(|kind| kind == "custom-build")
-                || target
-                    .src_path
-                    .is_some_and(|root| !comparable_path(&root).starts_with(comparable_path(dir)))
-        })
+        && (message
+            .target
+            .is_some_and(|target| target.kind.iter().any(|kind| kind == "custom-build"))
+            || message
+                .manifest_path
+                .is_some_and(|manifest| !repeated.contains(&comparable_path(&manifest))))
 }
 
 /// What deciding whether a build is of the present source needs of the filesystem. A
@@ -1724,6 +1725,8 @@ pub(super) fn names_debug_assertions(flags: &str) -> bool {
         .any(|flag| flags.contains(flag))
 }
 
+/// Whether `says` holds for one of the files that cargo reads its configuration from,
+/// those they include among them (`include`, from cargo 1.90; an earlier cargo reads less).
 fn configuration_says(
     dir: &Path,
     cargo_home: Option<PathBuf>,
@@ -1735,8 +1738,11 @@ fn configuration_says(
         .map(|dir| dir.join(".cargo"))
         .chain(home)
         .flat_map(|dir| [dir.join("config.toml"), dir.join("config")])
-        .filter_map(|file| fs::read_to_string(file).ok())
-        .any(|text| says(&text))
+        .any(|file| {
+            let mut said = false;
+            lint_cap::each_included(&file, 0, &mut |text, _| said |= says(text));
+            said
+        })
 }
 
 /// The description of the target of a build, from the compiler that `dir` selects. `None`

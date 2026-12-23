@@ -205,27 +205,21 @@ impl Configuration {
                 .into_iter()
                 .find(|file| file.is_file());
             if let Some(file) = file {
-                configuration.add_file(&file, 0);
+                configuration.add_file(&file);
             }
         }
         configuration
     }
 
-    /// Adds a file after those it includes. One that cannot be read says nothing here:
-    /// cargo reports it.
-    fn add_file(&mut self, file: &Path, depth: u8) {
-        let Ok(text) = fs::read_to_string(file) else {
-            return;
-        };
-        let Ok(document) = text.parse::<toml_edit::DocumentMut>() else {
-            return;
-        };
-        if let Some(include) = document.get("include").filter(|_| depth < 16) {
-            let base = file.parent().unwrap_or(Path::new(""));
-            for path in included(include) {
-                self.add_file(&base.join(path), depth + 1);
+    fn add_file(&mut self, file: &Path) {
+        each_included(file, 0, &mut |_, document| {
+            if let Some(document) = document {
+                self.add_document(document);
             }
-        }
+        });
+    }
+
+    fn add_document(&mut self, document: &toml_edit::DocumentMut) {
         if let Some(build) = document.get("build").and_then(|item| item.as_table_like()) {
             self.build_rustflags
                 .extend(build.get("rustflags").map(strings).unwrap_or_default());
@@ -287,6 +281,30 @@ impl Configuration {
             .map(|host| env_triple(String::from_utf8_lossy(host).trim()))
             .collect()
     }
+}
+
+/// Calls `visit` with the text of a configuration file, and what it says if it is TOML,
+/// after the files that it includes, each with those it includes. A file that cannot be
+/// read is left out: cargo reports it.
+pub(super) fn each_included(
+    file: &Path,
+    depth: u8,
+    visit: &mut dyn FnMut(&str, Option<&toml_edit::DocumentMut>),
+) {
+    let Ok(text) = fs::read_to_string(file) else {
+        return;
+    };
+    let document = text.parse::<toml_edit::DocumentMut>().ok();
+    let include = document
+        .as_ref()
+        .and_then(|document| document.get("include"));
+    if let Some(include) = include.filter(|_| depth < 16) {
+        let base = file.parent().unwrap_or(Path::new(""));
+        for path in included(include) {
+            each_included(&base.join(path), depth + 1, visit);
+        }
+    }
+    visit(&text, document.as_ref());
 }
 
 /// A list of flags: an array, or a string that cargo splits at white space.

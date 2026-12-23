@@ -1,23 +1,33 @@
-//! How much processor time a running process has used.
+//! How much processor time a running process has used on one thread.
+//!
+//! Not on all of them together: that sum passes the time that went by where threads compute
+//! side by side, also if each of them then waits. A thread that computed for 90% of the time
+//! waited for no more than the rest.
 
 use std::time::Duration;
 
-/// The time that `pid` has computed so far, on all its threads: not that of programs it
-/// started. `None` where the system does not say.
+/// The time that the busiest of the threads of `pid` has computed so far, of those that have
+/// not ended. `None` where the system does not say.
 #[cfg(target_os = "linux")]
-pub(super) fn used(pid: u32) -> Option<Duration> {
+pub(super) fn max_thread_cpu_time(pid: u32) -> Option<Duration> {
     unsafe extern "C" {
         fn sysconf(name: std::ffi::c_int) -> std::ffi::c_long;
     }
     const SC_CLK_TCK: std::ffi::c_int = 2;
     // SAFETY: reads a constant of the system.
     let ticks = u64::try_from(unsafe { sysconf(SC_CLK_TCK) }).ok()?;
-    let used = ticks_in_stat(&std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?)?;
+    // A thread can end while they are looked at: it is not the one that goes on.
+    let used = std::fs::read_dir(format!("/proc/{pid}/task"))
+        .ok()?
+        .filter_map(|thread| {
+            ticks_in_stat(&std::fs::read_to_string(thread.ok()?.path().join("stat")).ok()?)
+        })
+        .max()?;
     (ticks > 0).then(|| Duration::from_secs_f64(used as f64 / ticks as f64))
 }
 
-/// `utime + stime` of `/proc/<pid>/stat`. The name of the program, in parentheses, can have
-/// spaces and parentheses of its own.
+/// `utime + stime` of `/proc/<pid>/task/<tid>/stat`. The name of the thread, in parentheses,
+/// can have spaces and parentheses of its own.
 #[cfg(any(target_os = "linux", test))]
 fn ticks_in_stat(stat: &str) -> Option<u64> {
     let mut fields = stat.rsplit_once(')')?.1.split_whitespace().skip(11);
@@ -27,46 +37,84 @@ fn ticks_in_stat(stat: &str) -> Option<u64> {
 }
 
 #[cfg(target_os = "macos")]
-pub(super) fn used(pid: u32) -> Option<Duration> {
-    use std::ffi::c_int;
+pub(super) fn max_thread_cpu_time(pid: u32) -> Option<Duration> {
+    use std::ffi::{c_int, c_void};
 
-    /// `struct rusage_info_v0` of `<sys/resource.h>`.
+    /// `struct proc_threadinfo` of `<sys/proc_info.h>`.
     #[repr(C)]
-    #[derive(Default)]
-    struct Usage {
-        uuid: [u8; 16],
+    struct ThreadInfo {
+        /// In nanoseconds.
         user_time: u64,
         system_time: u64,
-        others: [u64; 8],
-    }
-    #[repr(C)]
-    #[derive(Default)]
-    struct Timebase {
-        numer: u32,
-        denom: u32,
+        others: [i32; 8],
+        name: [u8; 64],
     }
     unsafe extern "C" {
-        fn proc_pid_rusage(pid: c_int, flavor: c_int, buffer: *mut Usage) -> c_int;
-        fn mach_timebase_info(info: *mut Timebase) -> c_int;
+        fn proc_pidinfo(
+            pid: c_int,
+            flavor: c_int,
+            arg: u64,
+            buffer: *mut c_void,
+            size: c_int,
+        ) -> c_int;
     }
-    const RUSAGE_INFO_V0: c_int = 0;
+    const PROC_PIDTHREADINFO: c_int = 5;
+    const PROC_PIDLISTTHREADS: c_int = 6;
+    /// More threads than a process may have.
+    const MOST: usize = 1 << 16;
+
     let pid = c_int::try_from(pid).ok()?;
-    let (mut usage, mut base) = (Usage::default(), Timebase::default());
-    // SAFETY: both are given a structure of the layout they write, alive for the call.
-    let failed = unsafe {
-        proc_pid_rusage(pid, RUSAGE_INFO_V0, &mut usage) != 0 || mach_timebase_info(&mut base) != 0
-    };
-    if failed || base.denom == 0 {
-        return None;
+    let mut threads = vec![0u64; 256];
+    loop {
+        let size = c_int::try_from(size_of_val(&threads[..])).ok()?;
+        // SAFETY: the buffer is alive for the call, and as long as `size` says.
+        let written = unsafe {
+            proc_pidinfo(
+                pid,
+                PROC_PIDLISTTHREADS,
+                0,
+                threads.as_mut_ptr().cast(),
+                size,
+            )
+        };
+        let listed = usize::try_from(written).ok()? / size_of::<u64>();
+        if listed == 0 {
+            return None;
+        }
+        // A list that fills the buffer may have been cut short.
+        if listed < threads.len() || threads.len() >= MOST {
+            threads.truncate(listed);
+            break;
+        }
+        threads = vec![0; threads.len() * 2];
     }
-    // In ticks of the clock of the processor, not in nanoseconds.
-    let ticks = u128::from(usage.user_time) + u128::from(usage.system_time);
-    let nanos = ticks * u128::from(base.numer) / u128::from(base.denom);
-    u64::try_from(nanos).ok().map(Duration::from_nanos)
+    let used = |thread: u64| -> Option<u64> {
+        let mut info = std::mem::MaybeUninit::<ThreadInfo>::uninit();
+        let size = size_of::<ThreadInfo>() as c_int;
+        // SAFETY: given a structure of the layout it writes, alive for the call.
+        let written = unsafe {
+            proc_pidinfo(
+                pid,
+                PROC_PIDTHREADINFO,
+                thread,
+                info.as_mut_ptr().cast(),
+                size,
+            )
+        };
+        if written != size {
+            return None;
+        }
+        // SAFETY: all of it was written, and every value of its fields is one.
+        let info = unsafe { info.assume_init() };
+        info.user_time.checked_add(info.system_time)
+    };
+    // A thread can end while they are looked at: it is not the one that goes on.
+    let most = threads.into_iter().filter_map(used).max()?;
+    Some(Duration::from_nanos(most))
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-pub(super) fn used(_pid: u32) -> Option<Duration> {
+pub(super) fn max_thread_cpu_time(_pid: u32) -> Option<Duration> {
     None
 }
 
@@ -104,7 +152,7 @@ mod tests {
         };
         let (busy, idle) = (start("while :; do :; done"), start("exec sleep 60"));
         let enough = Duration::from_millis(500);
-        while used(busy.0.id()).unwrap() < enough {
+        while max_thread_cpu_time(busy.0.id()).unwrap() < enough {
             assert!(
                 started.elapsed() < Duration::from_secs(30),
                 "not in the unit it is in"
@@ -112,9 +160,9 @@ mod tests {
             std::thread::sleep(Duration::from_millis(20));
         }
         // One thread computes for no longer than it exists (and a tick).
-        let computed = used(busy.0.id()).unwrap();
+        let computed = max_thread_cpu_time(busy.0.id()).unwrap();
         assert!(computed <= started.elapsed() + Duration::from_millis(20));
-        assert!(used(idle.0.id()).unwrap() < Duration::from_millis(250));
-        assert_eq!(used(u32::MAX), None);
+        assert!(max_thread_cpu_time(idle.0.id()).unwrap() < Duration::from_millis(250));
+        assert_eq!(max_thread_cpu_time(u32::MAX), None);
     }
 }

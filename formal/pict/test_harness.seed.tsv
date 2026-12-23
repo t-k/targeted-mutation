@@ -16,3 +16,9 @@ own	tests	test	include	no
 own	single_name	none	include	no
 libtest	tests	none	none	no
 libtest	nothing	none	none	no
+own	ignores_names	none	include	no
+own	ignores_names	none	filter	no
+own	ignores_names	none	exclude	no
+own	ignores_names	isolate	none	no
+own	ignores_names	none	none	yes
+own	single_name	isolate	none	no

@@ -14,14 +14,21 @@
    the time once more; any other is settled by a run alone. With PairIsFinal every timeout
    of a pair counts.
 
+   To compute all the time is said of one thread: the busiest one of the test program
+   computed for (nearly) the whole limit (max_thread_cpu_time in src/driver/cpu_time.rs), so
+   it waited for next to nothing. With SumsThreads it is said of the time of all threads
+   together. Two that compute for half of the limit and then wait for what the other mutant
+   holds have that sum as well, so a mutant that only waits can seem to compute.
+
    `kind` is what a mutant does: it ends, unless it is starved of a processor or waits for
    what another mutant holds; it is slow and ends within the whole limit only; it waits for
-   ever (asleep); or it computes for ever (endless). A mutant that computed for the whole
-   limit beside one other would not have ended alone either: the limit is five times the
-   baseline and five seconds more, and one other halves the speed at most. *)
+   ever (asleep); or it computes for ever (endless). A mutant with a thread that computed for
+   the whole limit beside one other would not have ended alone either: the limit is five
+   times the baseline and five seconds more, and one other halves the speed at most. *)
 EXTENDS Naturals, FiniteSets
 
-CONSTANT Baselines, Mutants, WorkerLimits, BaselineLimit, RoomForPairs, ShortIsFinal, PairIsFinal
+CONSTANT Baselines, Mutants, WorkerLimits, BaselineLimit, RoomForPairs, ShortIsFinal, PairIsFinal,
+         SumsThreads
 VARIABLES base, jobs, phase, policy, recorded, workers, quick, hasty, spent, kind
 
 finalStates == {"pass", "fail", "timeout", "unconfirmed", "unable"}
@@ -45,13 +52,13 @@ Init ==
 ShortLimit == quick /\ policy = "serial" /\ workers > 1
 PairLimit == IF workers >= RoomForPairs THEN 2 ELSE 1
 
-\* How a run of m can come to its limit, by whether it computed all the time (none: it
-\* ends before), and what else it can come to.
+\* How a run of m can come to its limit, by whether it is found to have computed all the time
+\* (none: it ends before), and what else it can come to.
 Timeouts(m, short, beside) ==
     CASE kind[m] = "endless" -> {TRUE, FALSE}
       [] kind[m] = "asleep" -> {FALSE}
       [] kind[m] = "slow" /\ short -> {TRUE, FALSE}
-      [] OTHER -> IF beside THEN {FALSE} ELSE {}
+      [] OTHER -> IF ~beside THEN {} ELSE IF SumsThreads THEN {TRUE, FALSE} ELSE {FALSE}
 Ends(m) == IF kind[m] \in {"ends", "slow"} THEN {"pass", "fail"} ELSE {}
 
 BaselineBegin ==

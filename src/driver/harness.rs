@@ -89,9 +89,6 @@ pub(super) enum Plan {
 }
 
 const LIST: [&str; 3] = ["--list", "--format", "terse"];
-/// What a mutant's run gives a test program besides the names of tests. How many threads
-/// is of no matter where nothing is run.
-const CHOOSE: [&str; 2] = ["--test-threads=2", "--exact"];
 /// No test has this name: a harness that lists one for it does not go by names.
 const NO_SUCH_TEST: &str = "tmt::no_such_test";
 
@@ -108,31 +105,36 @@ pub(super) fn plan<E>(
     }
     let listing = ask(&LIST)?;
     let tests = listing.as_deref().and_then(listed_tests);
-    let Some(tests) = tests.filter(|tests| !tests.is_empty()) else {
-        // `--exclude-test` names a test of another binary. Leaving this one out for it
-        // would hide what it checks.
-        let named = !selection.include.is_empty() || !selection.filter.is_empty();
-        return Ok(if named { Plan::LeftOut } else { Plan::Whole });
-    };
-    // Tests that are selected one by one are also run one by one, each by its name.
-    if selection.picks_tests() || takes_names(&tests, ask)? {
-        Ok(Plan::Libtest)
-    } else {
-        Ok(Plan::Whole)
+    if let Some(tests) = tests.filter(|tests| !tests.is_empty())
+        && takes_names(&tests, selection.picks_tests(), ask)?
+    {
+        return Ok(Plan::Libtest);
     }
+    // `--exclude-test` names a test of another binary. Leaving this one out for it would
+    // hide what it checks.
+    let named = !selection.include.is_empty() || !selection.filter.is_empty();
+    Ok(if named { Plan::LeftOut } else { Plan::Whole })
 }
 
 /// Whether a harness that lists its tests also takes the arguments a mutant is run with:
-/// a number of threads and several names. One that takes `--test-threads=4` for a name
-/// runs nothing, and every mutant survives; one that allows a single name fails, and
-/// every mutant is found out. Asked by what it lists for them, which runs no test.
+/// a number of threads and names, several of them unless each test is run by itself
+/// (`one_by_one`, where tests are selected one by one). One that takes `--test-threads=4`
+/// for a name runs nothing, and every mutant survives; one that allows a single name fails
+/// for several, and every mutant is found out. Asked by what it lists for them, which runs
+/// no test.
 fn takes_names<E>(
     tests: &BTreeSet<&str>,
+    one_by_one: bool,
     mut ask: impl FnMut(&[&str]) -> Result<Option<String>, E>,
 ) -> Result<bool, E> {
-    let some: Vec<&str> = tests.iter().take(2).copied().collect();
+    let (flags, at_once): (&[&str], usize) = if one_by_one {
+        (&["--exact", "--test-threads=1"], 1)
+    } else {
+        (&["--test-threads=2", "--exact"], 2)
+    };
+    let some: Vec<&str> = tests.iter().take(at_once).copied().collect();
     for names in [some.as_slice(), &[NO_SUCH_TEST]] {
-        let answer = ask(&[&LIST[..], &CHOOSE[..], names].concat())?;
+        let answer = ask(&[&LIST[..], flags, names].concat())?;
         if answer.as_deref().and_then(listed_tests) != Some(names_listed(tests, names)) {
             return Ok(false);
         }
@@ -267,8 +269,8 @@ harness = false
                     _ => {}
                 }
                 assert_eq!(args[..3], LIST);
-                let names = args.get(3..).unwrap_or_default();
-                if names.is_empty() {
+                let choice = args.get(3..).unwrap_or_default();
+                if choice.is_empty() {
                     let benchmark = "\nc: benchmark\n";
                     let more = if *answer == "tests_and_benchmarks" {
                         benchmark
@@ -277,13 +279,26 @@ harness = false
                     };
                     return Some(list(all) + more);
                 }
-                assert_eq!(names[..2], CHOOSE);
-                let names = &names[2..];
+                // As a mutant is run: one test by one, or several and on more threads.
+                let by_itself = *target == "isolate" || *name != "none" || *ignored == "yes";
+                let expected = if by_itself {
+                    ["--exact", "--test-threads=1"]
+                } else {
+                    ["--test-threads=2", "--exact"]
+                };
+                assert_eq!(choice[..2], expected);
+                let names = &choice[2..];
+                assert!(names.len() == 1 || !by_itself, "{names:?}");
                 match *answer {
                     "ignores_names" => Some(list(all)),
                     // As `libtest-mimic`.
                     "single_name" if names.len() > 1 => None,
-                    "first_name" => Some(list(&names[..1])),
+                    "first_name" => Some(list(
+                        &all.iter()
+                            .filter(|test| **test == names[0])
+                            .copied()
+                            .collect::<Vec<_>>(),
+                    )),
                     _ => Some(list(
                         &all.iter()
                             .filter(|test| names.contains(test))
@@ -302,19 +317,20 @@ harness = false
             // `--test` chooses the program, not what it runs.
             let selected = *target == "isolate" || *name != "none" || *ignored == "yes";
             let takes_names = matches!(*answer, "tests" | "one_test" | "tests_and_benchmarks");
-            let lists =
-                takes_names || matches!(*answer, "ignores_names" | "single_name" | "first_name");
+            // Enough where each test is run by itself.
+            let takes_a_name = takes_names || matches!(*answer, "single_name" | "first_name");
+            let lists = takes_a_name || *answer == "ignores_names";
             let expected = match *manifest {
                 "libtest" => Plan::Libtest,
-                _ if takes_names || (lists && selected) => Plan::Libtest,
-                _ if !lists && matches!(*name, "include" | "filter") => Plan::LeftOut,
+                _ if takes_names || (takes_a_name && selected) => Plan::Libtest,
+                _ if matches!(*name, "include" | "filter") => Plan::LeftOut,
                 _ => Plan::Whole,
             };
             assert_eq!(got, expected, "{row}");
             // Each question starts the program, and the first may run every test it has.
             let questions = match *manifest {
                 "libtest" => 0..=0,
-                _ if lists && !selected => 2..=3,
+                _ if lists => 2..=3,
                 _ => 1..=1,
             };
             assert!(questions.contains(&asked.get()), "{row}: {}", asked.get());

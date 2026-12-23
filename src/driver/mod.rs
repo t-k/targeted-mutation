@@ -2301,6 +2301,15 @@ fn run_package_inner(
     let changed_sources = ChangedSources::new(&source_disk).within(&copy);
     let lint_cap = LintCap::for_directory(&copy);
     let repeated = std::cell::Cell::new(Duration::ZERO);
+    // What a mutant makes cargo compile again, or may: its package, what depends on it (also
+    // between it and the tests of another package), and all whose tests are run.
+    let dependents = dependents_of(&package.name, &metadata.packages);
+    let repeated_manifests: BTreeSet<PathBuf> = metadata
+        .packages
+        .iter()
+        .filter(|p| dependents.contains(&p.name) || test_packages.iter().any(|t| t.name == p.name))
+        .filter_map(|p| Some(comparable_path(&in_copy(&p.manifest_path).ok()?)))
+        .collect();
     let build_test_binaries =
         |observer: bool, limit: Option<Duration>| -> Result<std::process::Output> {
             let mut command = Command::new("cargo");
@@ -2325,7 +2334,7 @@ fn run_package_inner(
             let mut once = Duration::ZERO;
             let progress = options.progress && !observer;
             let output = run_cargo_with_progress(&mut command, progress, limit, |line| {
-                if progress && compiled_only_once(line, &package_dir) {
+                if progress && compiled_only_once(line, &repeated_manifests) {
                     once = started.elapsed();
                 }
             })?;
@@ -2680,7 +2689,7 @@ fn run_package_inner(
                 };
                 if planned == harness::Plan::LeftOut {
                     note(&format!(
-                        "`{full}` has a harness of its own (`harness = false`) and lists no tests to select by name; it is not run"
+                        "`{full}` has a harness of its own (`harness = false`) and does not list and select its tests by name as libtest does; it is not run"
                     ));
                     continue;
                 }
@@ -2699,11 +2708,27 @@ fn run_package_inner(
                 continue;
             }
             if selection.enabled() {
-                let all = list_tests(&exe, &cwd, &work, false, true, work_lock.as_deref())?;
+                let all = list_tests(
+                    &exe,
+                    &cwd,
+                    &work,
+                    false,
+                    true,
+                    work_lock.as_deref(),
+                    baseline_budget,
+                )?;
                 if all.is_empty() && kind.first().map(String::as_str) == Some("bin") {
                     empty_bin_targets.push((owner.clone(), name.clone()));
                 }
-                let ignored = list_tests(&exe, &cwd, &work, true, true, work_lock.as_deref())?;
+                let ignored = list_tests(
+                    &exe,
+                    &cwd,
+                    &work,
+                    true,
+                    true,
+                    work_lock.as_deref(),
+                    baseline_budget,
+                )?;
                 for test in all {
                     let was_ignored = ignored.contains(&test);
                     if (!was_ignored || selection.include_ignored)
@@ -3168,34 +3193,36 @@ fn run_package_inner(
                 }
                 match &bin.runner {
                     Runner::Exe(exe) => {
-                        let all = match list_tests(
-                            exe,
-                            &bin.cwd,
-                            &work,
-                            false,
-                            false,
-                            work_lock.as_deref(),
-                        ) {
-                            Ok(tests) => tests,
-                            Err(err)
-                                if crate::interrupt::is_interrupted()
-                                    || crate::interrupt::is_interrupted_err(&err) =>
-                            {
-                                return Err(err);
-                            }
-                            Err(err) => {
-                                return Err(make_baseline_failure(
-                                    baseline_stage,
-                                    "failed to list baseline tests",
-                                    exe.clone(),
-                                    format!("{err:#}"),
-                                )
-                                .into());
-                            }
+                        let list = |ignored: bool| {
+                            list_tests(
+                                exe,
+                                &bin.cwd,
+                                &work,
+                                ignored,
+                                false,
+                                work_lock.as_deref(),
+                                baseline_budget,
+                            )
                         };
-                        let ignored =
-                            list_tests(exe, &bin.cwd, &work, true, false, work_lock.as_deref())
-                                .unwrap_or_default();
+                        let (all, ignored) =
+                            match list(false).and_then(|all| Ok((all, list(true)?))) {
+                                Ok(tests) => tests,
+                                Err(err)
+                                    if crate::interrupt::is_interrupted()
+                                        || crate::interrupt::is_interrupted_err(&err) =>
+                                {
+                                    return Err(err);
+                                }
+                                Err(err) => {
+                                    return Err(make_baseline_failure(
+                                        baseline_stage,
+                                        "failed to list baseline tests",
+                                        exe.clone(),
+                                        format!("{err:#}"),
+                                    )
+                                    .into());
+                                }
+                            };
                         bin.tests = all.difference(&ignored).cloned().collect();
                     }
                     Runner::Nextest {
@@ -3948,9 +3975,24 @@ fn run_package_inner(
                         },
                     )),
                     harness::Plan::Libtest => {
-                        let all = list_tests(&exe, &cwd, &work, false, true, work_lock.as_deref())?;
-                        let ignored =
-                            list_tests(&exe, &cwd, &work, true, true, work_lock.as_deref())?;
+                        let all = list_tests(
+                            &exe,
+                            &cwd,
+                            &work,
+                            false,
+                            true,
+                            work_lock.as_deref(),
+                            baseline_budget,
+                        )?;
+                        let ignored = list_tests(
+                            &exe,
+                            &cwd,
+                            &work,
+                            true,
+                            true,
+                            work_lock.as_deref(),
+                            baseline_budget,
+                        )?;
                         for test in all {
                             let was_ignored = ignored.contains(&test);
                             if selection.matches_test(&test, was_ignored) {
@@ -4018,10 +4060,26 @@ fn run_package_inner(
                     let exe = exe.clone();
                     (Runner::Custom { exe, wrapper: None }, BTreeSet::new())
                 } else {
-                    let all = list_tests(&exe, &cwd, &work, false, false, work_lock.as_deref())
-                        .unwrap_or_default();
-                    let ignored = list_tests(&exe, &cwd, &work, true, false, work_lock.as_deref())
-                        .unwrap_or_default();
+                    let all = list_tests(
+                        &exe,
+                        &cwd,
+                        &work,
+                        false,
+                        false,
+                        work_lock.as_deref(),
+                        baseline_budget,
+                    )
+                    .unwrap_or_default();
+                    let ignored = list_tests(
+                        &exe,
+                        &cwd,
+                        &work,
+                        true,
+                        false,
+                        work_lock.as_deref(),
+                        baseline_budget,
+                    )
+                    .unwrap_or_default();
                     (
                         Runner::Exe(exe.clone()),
                         all.difference(&ignored).cloned().collect(),
@@ -5782,6 +5840,7 @@ fn run_package_inner(
                                                     false,
                                                     false,
                                                     bin.work_lock.as_deref(),
+                                                    baseline_budget,
                                                 )?;
                                                 let current_ignored = list_tests(
                                                     exe,
@@ -5790,6 +5849,7 @@ fn run_package_inner(
                                                     true,
                                                     false,
                                                     bin.work_lock.as_deref(),
+                                                    baseline_budget,
                                                 )
                                                 .unwrap_or_default();
                                                 for t in &bin.tests {
@@ -5810,6 +5870,7 @@ fn run_package_inner(
                                                     *ignored,
                                                     false,
                                                     bin.work_lock.as_deref(),
+                                                    baseline_budget,
                                                 )?;
                                                 if !current.contains(test) {
                                                     removed_tests.push(test.clone());
@@ -6093,6 +6154,7 @@ fn run_package_inner(
                         true,
                         false,
                         bin.work_lock.as_deref(),
+                        baseline_budget,
                     )),
                     _ => None,
                 })
@@ -6238,6 +6300,7 @@ fn run_package_inner(
                     witness::TEST_NAME,
                     expected.is_some(),
                     in_root,
+                    baseline_budget,
                 )
             };
             let witness_checkpoint = if checkpoint.is_some() {
@@ -6562,6 +6625,7 @@ fn run_package_inner(
                 &survivors,
                 wrapper.as_deref(),
                 in_root,
+                baseline_budget,
                 compile_observer,
                 note,
             );
@@ -6639,6 +6703,7 @@ fn run_package_inner(
                                             &shared.name,
                                             true,
                                             in_root,
+                                            baseline_budget,
                                         ) {
                                             Ok(obs) => obs,
                                             Err(err)
@@ -6664,6 +6729,7 @@ fn run_package_inner(
                                                 &shared.name,
                                                 true,
                                                 in_root,
+                                                baseline_budget,
                                             ) {
                                                 Ok(obs) => obs,
                                                 Err(err)
