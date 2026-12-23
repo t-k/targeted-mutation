@@ -67,7 +67,7 @@ fn e2e_initial_eta_emits_for_probe_and_source_only_and_respects_quiet() {
     assert!(line.contains("(jobs=1, baseline build="), "line: {line}");
     assert!(line.contains(", test="), "line: {line}");
     assert!(line.contains(", est. ~"), "line: {line}");
-    assert!(line.ends_with(")..."), "line: {line}");
+    assert!(line.ends_with(", excluding timeouts)..."), "line: {line}");
 
     // Parse mutant count from `tmt: evaluating N mutant(s) ...` to verify `-j` clamping.
     let total: usize = line
@@ -232,4 +232,59 @@ fn e2e_source_only_eta_excludes_disabled_cfg_candidates() {
     );
 
     let _ = fs::remove_dir_all(&dir);
+}
+
+/// A dependency is compiled once, not for every mutant: its time is not part of what the
+/// mutants are estimated to take.
+#[test]
+fn e2e_source_only_eta_leaves_out_what_only_the_first_build_compiles() {
+    let dir = temp_crate("dependency");
+    let slow = dir.with_file_name(format!("tmt-initial-eta-slow-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&slow);
+    fs::create_dir_all(slow.join("src")).unwrap();
+    fs::write(
+        slow.join("Cargo.toml"),
+        "[package]\nname = \"slow\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    fs::write(slow.join("src/lib.rs"), "").unwrap();
+    fs::write(
+        slow.join("build.rs"),
+        "fn main() {\n    std::thread::sleep(std::time::Duration::from_secs(20));\n}\n",
+    )
+    .unwrap();
+    let manifest = dir.join("Cargo.toml");
+    let text = fs::read_to_string(&manifest).unwrap();
+    fs::write(
+        &manifest,
+        format!("{text}\n[dependencies]\nslow = {{ path = {slow:?} }}\n"),
+    )
+    .unwrap();
+
+    let (code, _, stderr) = run_tmt(&dir, &["--source-only", "--lines", "src/lib.rs:3"]);
+    assert_eq!(code, 0, "stderr:\n{stderr}");
+    let line = find_estimate_line(&stderr, "source mutant(s)")
+        .unwrap_or_else(|| panic!("expected source mutant initial ETA line in stderr:\n{stderr}"));
+    assert!(line.ends_with(", excluding timeouts)..."), "line: {line}");
+    let after = |text: &str| line.split_once(text).unwrap().1.to_string();
+    let seconds = |text: &str| -> f64 {
+        let word = text.split([' ', ',', ')']).next().unwrap();
+        let (minutes, rest) = word
+            .trim_start_matches('<')
+            .split_once('m')
+            .unwrap_or(("0", word.trim_start_matches('<')));
+        minutes.parse::<f64>().unwrap() * 60.0 + rest.trim_end_matches('s').parse::<f64>().unwrap()
+    };
+    let count: f64 = after("evaluating ")
+        .split(' ')
+        .next()
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert!(seconds(&after("baseline build=")) >= 20.0, "line: {line}");
+    // With the first build for each of them it would be more.
+    assert!(seconds(&after("est. ~")) < 20.0 * count, "line: {line}");
+
+    let _ = fs::remove_dir_all(&dir);
+    let _ = fs::remove_dir_all(&slow);
 }

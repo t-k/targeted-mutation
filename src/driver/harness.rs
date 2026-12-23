@@ -4,6 +4,7 @@
 //! libtest is its own affair: one that takes `--test-threads=4` for the name of a test runs
 //! nothing and ends well, and every mutant "survives".
 
+use std::collections::BTreeSet;
 use std::path::Path;
 
 use serde::Deserialize;
@@ -62,24 +63,24 @@ impl Harnesses {
     }
 }
 
-/// Whether what a program answered to `--list --format terse` is libtest's list of tests:
-/// at least one test, and nothing else than tests and benchmarks.
-pub(super) fn is_libtest_listing(stdout: &str) -> bool {
-    let mut tests = 0;
+/// The tests in what a program answered to `--list --format terse`, if the answer is
+/// libtest's: nothing else than tests and benchmarks.
+fn listed_tests(stdout: &str) -> Option<BTreeSet<&str>> {
+    let mut tests = BTreeSet::new();
     for line in stdout.lines().filter(|line| !line.trim().is_empty()) {
-        if line.ends_with(": test") {
-            tests += 1;
+        if let Some(test) = line.strip_suffix(": test") {
+            tests.insert(test);
         } else if !line.ends_with(": benchmark") {
-            return false;
+            return None;
         }
     }
-    tests > 0
+    Some(tests)
 }
 
 /// How a test target is run.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Plan {
-    /// By libtest's arguments, or those of a harness that lists its tests like libtest.
+    /// By libtest's arguments, or those of a harness that takes them like libtest.
     Libtest,
     /// Whole and without arguments, as `cargo test` runs it.
     Whole,
@@ -87,26 +88,65 @@ pub(super) enum Plan {
     LeftOut,
 }
 
-/// `lists_like_libtest` is asked only where the tests are selected one by one: a harness
-/// that ignores its arguments answers by running everything.
+const LIST: [&str; 3] = ["--list", "--format", "terse"];
+/// What a mutant's run gives a test program besides the names of tests. How many threads
+/// is of no matter where nothing is run.
+const CHOOSE: [&str; 2] = ["--test-threads=2", "--exact"];
+/// No test has this name: a harness that lists one for it does not go by names.
+const NO_SUCH_TEST: &str = "tmt::no_such_test";
+
+/// `ask` runs the program with arguments, and gives what it printed if it succeeded. The
+/// first question may cost a whole run: a harness that ignores its arguments answers it by
+/// running everything. The others are put only to one that answered with a list.
 pub(super) fn plan<E>(
     custom: bool,
     selection: &super::TestSelection,
-    lists_like_libtest: impl FnOnce() -> Result<bool, E>,
+    mut ask: impl FnMut(&[&str]) -> Result<Option<String>, E>,
 ) -> Result<Plan, E> {
-    Ok(if !custom {
-        Plan::Libtest
-    } else if !selection.picks_tests() {
-        Plan::Whole
-    } else if lists_like_libtest()? {
-        Plan::Libtest
-    } else if selection.include.is_empty() && selection.filter.is_empty() {
+    if !custom {
+        return Ok(Plan::Libtest);
+    }
+    let listing = ask(&LIST)?;
+    let tests = listing.as_deref().and_then(listed_tests);
+    let Some(tests) = tests.filter(|tests| !tests.is_empty()) else {
         // `--exclude-test` names a test of another binary. Leaving this one out for it
         // would hide what it checks.
-        Plan::Whole
+        let named = !selection.include.is_empty() || !selection.filter.is_empty();
+        return Ok(if named { Plan::LeftOut } else { Plan::Whole });
+    };
+    // Tests that are selected one by one are also run one by one, each by its name.
+    if selection.picks_tests() || takes_names(&tests, ask)? {
+        Ok(Plan::Libtest)
     } else {
-        Plan::LeftOut
-    })
+        Ok(Plan::Whole)
+    }
+}
+
+/// Whether a harness that lists its tests also takes the arguments a mutant is run with:
+/// a number of threads and several names. One that takes `--test-threads=4` for a name
+/// runs nothing, and every mutant survives; one that allows a single name fails, and
+/// every mutant is found out. Asked by what it lists for them, which runs no test.
+fn takes_names<E>(
+    tests: &BTreeSet<&str>,
+    mut ask: impl FnMut(&[&str]) -> Result<Option<String>, E>,
+) -> Result<bool, E> {
+    let some: Vec<&str> = tests.iter().take(2).copied().collect();
+    for names in [some.as_slice(), &[NO_SUCH_TEST]] {
+        let answer = ask(&[&LIST[..], &CHOOSE[..], names].concat())?;
+        if answer.as_deref().and_then(listed_tests) != Some(names_listed(tests, names)) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// What libtest lists for these names.
+fn names_listed<'a>(tests: &BTreeSet<&'a str>, names: &[&str]) -> BTreeSet<&'a str> {
+    tests
+        .iter()
+        .filter(|test| names.contains(test))
+        .copied()
+        .collect()
 }
 
 #[cfg(test)]
@@ -210,34 +250,74 @@ harness = false
                 "exclude" => selection.exclude.push("a".into()),
                 other => panic!("unknown name: {other}"),
             }
-            let listing = match *answer {
-                "tests" => "a: test\nb: test\n",
-                "tests_and_benchmarks" => "a: test\n\nb: benchmark\n",
-                "benchmarks" => "b: benchmark\n",
-                "nothing" => "",
-                "own_text" => "running everything\na: test\n",
-                other => panic!("unknown answer: {other}"),
+            let all: &[&str] = match *answer {
+                "one_test" => &["a"],
+                _ => &["a", "b"],
             };
-            let asked = std::cell::Cell::new(false);
-            let got = plan(*manifest == "own", &selection, || {
-                asked.set(true);
-                Ok::<_, ()>(is_libtest_listing(listing))
+            let list = |names: &[&str]| -> String {
+                names.iter().map(|name| format!("{name}: test\n")).collect()
+            };
+            // What the harness prints, or `None` where it fails.
+            let answered = |args: &[&str]| -> Option<String> {
+                match *answer {
+                    "benchmarks" => return Some("b: benchmark\n".into()),
+                    "nothing" => return Some(String::new()),
+                    "own_text" => return Some("running everything\na: test\n".into()),
+                    "fails" => return None,
+                    _ => {}
+                }
+                assert_eq!(args[..3], LIST);
+                let names = args.get(3..).unwrap_or_default();
+                if names.is_empty() {
+                    let benchmark = "\nc: benchmark\n";
+                    let more = if *answer == "tests_and_benchmarks" {
+                        benchmark
+                    } else {
+                        ""
+                    };
+                    return Some(list(all) + more);
+                }
+                assert_eq!(names[..2], CHOOSE);
+                let names = &names[2..];
+                match *answer {
+                    "ignores_names" => Some(list(all)),
+                    // As `libtest-mimic`.
+                    "single_name" if names.len() > 1 => None,
+                    "first_name" => Some(list(&names[..1])),
+                    _ => Some(list(
+                        &all.iter()
+                            .filter(|test| names.contains(test))
+                            .copied()
+                            .collect::<Vec<_>>(),
+                    )),
+                }
+            };
+            let asked = std::cell::Cell::new(0);
+            let got = plan(*manifest == "own", &selection, |args| {
+                asked.set(asked.get() + 1);
+                Ok::<_, ()>(answered(args))
             })
             .unwrap();
 
             // `--test` chooses the program, not what it runs.
             let selected = *target == "isolate" || *name != "none" || *ignored == "yes";
-            let like_libtest = matches!(*answer, "tests" | "tests_and_benchmarks");
-            let expected = match (*manifest, selected) {
-                ("libtest", _) => Plan::Libtest,
-                (_, false) => Plan::Whole,
-                _ if like_libtest => Plan::Libtest,
-                _ if matches!(*name, "include" | "filter") => Plan::LeftOut,
+            let takes_names = matches!(*answer, "tests" | "one_test" | "tests_and_benchmarks");
+            let lists =
+                takes_names || matches!(*answer, "ignores_names" | "single_name" | "first_name");
+            let expected = match *manifest {
+                "libtest" => Plan::Libtest,
+                _ if takes_names || (lists && selected) => Plan::Libtest,
+                _ if !lists && matches!(*name, "include" | "filter") => Plan::LeftOut,
                 _ => Plan::Whole,
             };
             assert_eq!(got, expected, "{row}");
-            // Asking may run every test the harness has.
-            assert_eq!(asked.get(), *manifest == "own" && selected, "{row}");
+            // Each question starts the program, and the first may run every test it has.
+            let questions = match *manifest {
+                "libtest" => 0..=0,
+                _ if lists && !selected => 2..=3,
+                _ => 1..=1,
+            };
+            assert!(questions.contains(&asked.get()), "{row}: {}", asked.get());
             rows += 1;
         }
         assert!(rows >= 30, "{rows}");
@@ -245,14 +325,16 @@ harness = false
 
     #[test]
     fn a_listing_is_told_from_other_text_by_the_end_of_its_lines() {
-        for (text, listing) in [
-            ("a: test\n  \n\t\nb: test\n", true),
-            ("a: test\nb: benchmark\n", true),
-            ("a: test of time\n", false),
-            ("a: test\nb: benchmarked in 3 s\n", false),
-            ("b: benchmark\n", false),
+        for (text, tests) in [
+            ("a: test\n  \n\t\nb: test\n", Some(&["a", "b"][..])),
+            ("a: test\nb: benchmark\n", Some(&["a"])),
+            ("a: test of time\n", None),
+            ("a: test\nb: benchmarked in 3 s\n", None),
+            ("b: benchmark\n", Some(&[])),
+            ("", Some(&[])),
         ] {
-            assert_eq!(is_libtest_listing(text), listing, "{text:?}");
+            let tests = tests.map(|tests| tests.iter().copied().collect());
+            assert_eq!(listed_tests(text), tests, "{text:?}");
         }
     }
 }

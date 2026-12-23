@@ -332,6 +332,7 @@ const MAX_REPAIR_ROUNDS: usize = 40;
 const MAX_TEST_FILTERS: usize = 200;
 
 mod cargo;
+mod cpu_time;
 mod harness;
 mod lint_cap;
 mod repair_cache;
@@ -2299,36 +2300,45 @@ fn run_package_inner(
     let source_disk = OnDisk { copy: &copy };
     let changed_sources = ChangedSources::new(&source_disk).within(&copy);
     let lint_cap = LintCap::for_directory(&copy);
-    let build_test_binaries = |observer: bool,
-                               limit: Option<Duration>|
-     -> Result<std::process::Output> {
-        let mut command = Command::new("cargo");
-        isolate_copy_command(&mut command, &work);
-        if let Some(lock) = &work_lock {
-            lock.retain_for(&mut command);
-        }
-        command
-            .args(["test", "--no-run", "--message-format=json"])
-            .args(test_package_specs.iter().flat_map(|p| ["-p", p.as_str()]))
-            .args(target_flags.as_deref().unwrap_or_default())
-            .args((observer && can_build_only_observer).then_some("--lib"))
-            .args(options.cargo.flags())
-            .current_dir(&copy)
-            .env("CARGO_TARGET_DIR", &build_target)
-            .env("CARGO_BUILD_BUILD_DIR", &build_target)
-            .envs(profile_env(options.opt_level));
-        lint_cap.apply(&mut command);
-        let started = Instant::now();
-        let output = run_cargo_with_progress(&mut command, options.progress && !observer, limit)?;
-        if output.status.success() {
-            changed_sources.timed(
-                &String::from_utf8_lossy(&output.stdout),
-                &root_file,
-                started.elapsed(),
-            );
-        }
-        Ok(output)
-    };
+    let repeated = std::cell::Cell::new(Duration::ZERO);
+    let build_test_binaries =
+        |observer: bool, limit: Option<Duration>| -> Result<std::process::Output> {
+            let mut command = Command::new("cargo");
+            isolate_copy_command(&mut command, &work);
+            if let Some(lock) = &work_lock {
+                lock.retain_for(&mut command);
+            }
+            command
+                .args(["test", "--no-run", "--message-format=json"])
+                .args(test_package_specs.iter().flat_map(|p| ["-p", p.as_str()]))
+                .args(target_flags.as_deref().unwrap_or_default())
+                .args((observer && can_build_only_observer).then_some("--lib"))
+                .args(options.cargo.flags())
+                .current_dir(&copy)
+                .env("CARGO_TARGET_DIR", &build_target)
+                .env("CARGO_BUILD_BUILD_DIR", &build_target)
+                .envs(profile_env(options.opt_level));
+            lint_cap.apply(&mut command);
+            let started = Instant::now();
+            // When the last of what is compiled only once was done: the rest of the build is
+            // what a mutant repeats.
+            let mut once = Duration::ZERO;
+            let progress = options.progress && !observer;
+            let output = run_cargo_with_progress(&mut command, progress, limit, |line| {
+                if progress && compiled_only_once(line, &package_dir) {
+                    once = started.elapsed();
+                }
+            })?;
+            repeated.set(started.elapsed().saturating_sub(once));
+            if output.status.success() {
+                changed_sources.timed(
+                    &String::from_utf8_lossy(&output.stdout),
+                    &root_file,
+                    started.elapsed(),
+                );
+            }
+            Ok(output)
+        };
     let cargo_build = || build_test_binaries(false, None);
     // A build that a verdict is taken from: of the changed source or of nothing, and
     // within a limit (formal/tla/SourceRebuild.tla). Every such build goes through here:
@@ -2404,7 +2414,7 @@ fn run_package_inner(
     }
     let mut rounds = 0;
     let mut newly_disabled = HashSet::new();
-    let (build, baseline_build) = loop {
+    let (build, baseline_build, first_rebuild) = loop {
         for file in &mut files {
             let suffix = if file.path == root_file {
                 root_suffix.as_str()
@@ -2451,7 +2461,7 @@ fn run_package_inner(
                     .collect();
                 let _ = repair_cache::save(&work, fingerprint, &cached_entries);
             }
-            break (build, build_elapsed);
+            break (build, build_elapsed, repeated.get());
         }
         let diagnostics = || {
             [
@@ -2581,7 +2591,7 @@ fn run_package_inner(
     let mut session = Session {
         progress: options.progress,
         serial_timeout_rechecks: options.serial_timeout_rechecks,
-        package_dir,
+        package_dir: package_dir.clone(),
         binaries: vec![],
     };
     let wrapper = selection
@@ -2600,6 +2610,15 @@ fn run_package_inner(
         })
         .transpose()?;
     let mut runners: Vec<(String, Runner, PathBuf)> = vec![];
+    // Of a harness that is not libtest's. It may run its tests for an answer: it has the
+    // time their baseline has.
+    let baseline_budget = options
+        .baseline_timeout_seconds
+        .map(Duration::from_secs)
+        .unwrap_or(DEFAULT_BASELINE_TIMEOUT);
+    let ask = |exe: &Path, args: &[&str], cwd: &Path| {
+        ask_harness(exe, args, cwd, &work, work_lock.as_deref(), baseline_budget)
+    };
     let root_test_exe = |built: &BuildOutput| {
         built
             .test_binaries
@@ -2650,9 +2669,7 @@ fn run_package_inner(
                     .expect("manifest has a parent"),
             )?;
             let custom = Harnesses::of_manifest(&cwd.join("Cargo.toml")).is_custom(&name, &kind);
-            let planned = harness::plan(custom, selection, || {
-                lists_like_libtest(&exe, &cwd, &work, work_lock.as_deref())
-            })?;
+            let planned = harness::plan(custom, selection, |args| ask(&exe, args, &cwd))?;
             if planned != harness::Plan::Libtest {
                 let full = if selection.enabled() {
                     format!("{owner}::{}::{name}", kind.join("+"))
@@ -2891,10 +2908,6 @@ fn run_package_inner(
         );
     }
 
-    let baseline_budget = options
-        .baseline_timeout_seconds
-        .map(Duration::from_secs)
-        .unwrap_or(DEFAULT_BASELINE_TIMEOUT);
     let baseline_stage = if options.source_only {
         "baseline_untraced"
     } else {
@@ -3364,7 +3377,9 @@ fn run_package_inner(
     };
     let source_work = |count: usize| {
         let tests: Vec<Duration> = session.binaries.iter().map(|b| b.baseline).collect();
-        progress::Work::of_builds(count, baseline_build, &tests)
+        // As the builds of mutants took so far; before the first of them, a guess.
+        let build = changed_sources.mean_rebuild().unwrap_or(first_rebuild);
+        progress::Work::of_builds(count, build, &tests)
     };
 
     // 6. Plan every site, run the mutants, and put the findings together.
@@ -3923,9 +3938,7 @@ fn run_package_inner(
                 let custom =
                     Harnesses::of_manifest(&cwd.join("Cargo.toml")).is_custom(&name, &kind);
                 let mut selected: Vec<(String, Runner)> = vec![];
-                match harness::plan(custom, selection, || {
-                    lists_like_libtest(&exe, &cwd, &work, work_lock.as_deref())
-                })? {
+                match harness::plan(custom, selection, |args| ask(&exe, args, &cwd))? {
                     harness::Plan::LeftOut => {}
                     harness::Plan::Whole => selected.push((
                         format!("{owner}::{}::{name}", kind.join("+")),
@@ -3998,7 +4011,10 @@ fn run_package_inner(
                 } else {
                     format!("{owner}::{name}")
                 };
-                let (runner, known_tests): (Runner, BTreeSet<String>) = if custom {
+                // Asked anew: the harness is a test file too, and may have been another.
+                let planned = harness::plan(custom, selection, |args| ask(&exe, args, &cwd))?;
+                let whole = planned != harness::Plan::Libtest;
+                let (runner, known_tests): (Runner, BTreeSet<String>) = if whole {
                     let exe = exe.clone();
                     (Runner::Custom { exe, wrapper: None }, BTreeSet::new())
                 } else {
@@ -4011,7 +4027,9 @@ fn run_package_inner(
                         all.difference(&ignored).cloned().collect(),
                     )
                 };
-                if let Some(curr) = session.binaries.iter().find(|b| b.name == bin_name) {
+                let current = session.binaries.iter().find(|b| b.name == bin_name);
+                let as_now = |b: &&TestBinary| matches!(b.runner, Runner::Custom { .. }) == whole;
+                if let Some(curr) = current.filter(as_now) {
                     let mut cloned = curr.with_executable(exe);
                     cloned.tests = known_tests;
                     earlier_binaries.push(cloned);
@@ -5255,18 +5273,25 @@ fn run_package_inner(
         } else {
             None
         };
-        // Per file, the code its builds leave out.
+        // The mutants of code that this build leaves out: there is nothing to run for them.
+        // They are not counted among those that are.
         let mut left_out: BTreeMap<&PathBuf, Vec<(usize, usize)>> = BTreeMap::new();
-        if options.progress {
-            let mut remaining = 0usize;
-            for (index, (file, site, _, twin)) in built.iter().enumerate() {
-                let is_left_out = !built_sources.contains(file)
+        let not_compiled: Vec<bool> = built
+            .iter()
+            .map(|(file, site, _, _)| {
+                !built_sources.contains(file)
                     || left_out
                         .entry(&file.path)
                         .or_insert_with(|| built_sources.left_out(file))
                         .iter()
-                        .any(|(from, to)| *from <= site.start && site.end <= *to);
-                if is_left_out {
+                        .any(|(from, to)| *from <= site.start && site.end <= *to)
+            })
+            .collect();
+        let to_run = not_compiled.iter().filter(|left_out| !**left_out).count();
+        if options.progress {
+            let mut remaining = 0usize;
+            for (index, (_, _, _, twin)) in built.iter().enumerate() {
+                if not_compiled[index] {
                     continue;
                 }
                 let cached = match (source_checkpoint.as_ref(), source_cp_index[index]) {
@@ -5305,7 +5330,7 @@ fn run_package_inner(
         progress::track(
             options.progress,
             "source mutants",
-            built.len(),
+            to_run,
             |progress| -> Result<()> {
                 for (index, (file, site, mutant, twin)) in built.iter().enumerate() {
                     if crate::interrupt::is_interrupted() {
@@ -5328,12 +5353,7 @@ fn run_package_inner(
                         _ => None,
                     };
                     let was_cached = cached.is_some();
-                    let left_out = left_out
-                        .entry(&file.path)
-                        .or_insert_with(|| built_sources.left_out(file))
-                        .iter()
-                        .any(|(from, to)| *from <= site.start && site.end <= *to);
-                    if left_out || !built_sources.contains(file) {
+                    if not_compiled[index] {
                         if let (Some(phase), Some(ci)) = (source_checkpoint.as_ref(), cp_idx)
                             && cached.is_none()
                         {
@@ -5347,18 +5367,13 @@ fn run_package_inner(
                                     report::location(&file.display, site),
                                     file.lines.position(&file.original, site.end),
                                     report::SkipReason::SourceNotBuilt,
-                                    left_out.then(|| {
+                                    built_sources.contains(file).then(|| {
                                         "under a `cfg` that is off in this build".to_string()
                                     }),
                                 ));
                             }
                         } else if let Some(audit) = report.audit.as_mut() {
                             audit.not_compared += 1;
-                        }
-                        if was_cached {
-                            progress.complete_cached(progress::Outcome::Unable);
-                        } else {
-                            progress.complete(progress::Outcome::Unable);
                         }
                         continue;
                     }
@@ -6249,15 +6264,23 @@ fn run_package_inner(
             let mut survivors = vec![];
             let mut claimed = BTreeSet::new();
             let mut witness_loop_interrupted = false;
-            if options.progress && built_sources.contains(file) {
+            // Code this build leaves out has no mutant to run.
+            let not_compiled: Vec<bool> = witness_candidates
+                .iter()
+                .map(|candidate| {
+                    !built_sources.contains(file)
+                        || candidate.edits.iter().any(|edit| {
+                            left_out_here
+                                .iter()
+                                .any(|(from, to)| *from <= edit.span.start && edit.span.end <= *to)
+                        })
+                })
+                .collect();
+            let to_run = not_compiled.iter().filter(|left_out| !**left_out).count();
+            if options.progress {
                 let mut remaining = 0usize;
-                for (index, candidate) in witness_candidates.iter().copied().enumerate() {
-                    let is_left_out = candidate.edits.iter().any(|edit| {
-                        left_out_here
-                            .iter()
-                            .any(|(from, to)| *from <= edit.span.start && edit.span.end <= *to)
-                    });
-                    if is_left_out {
+                for (index, left_out) in not_compiled.iter().enumerate() {
+                    if *left_out {
                         continue;
                     }
                     let cached = witness_checkpoint
@@ -6285,7 +6308,7 @@ fn run_package_inner(
             progress::track(
                 options.progress,
                 "source witness mutants",
-                witness_candidates.len(),
+                to_run,
                 |progress| -> Result<()> {
                     for (index, candidate) in witness_candidates.iter().copied().enumerate() {
                         if crate::interrupt::is_interrupted() {
@@ -6304,14 +6327,7 @@ fn run_package_inner(
                             .flatten();
                         let was_cached = cached.is_some();
                         let at = witness_location(file, candidate);
-                        // Code this build leaves out has no mutant to run.
-                        if !built_sources.contains(file)
-                            || candidate.edits.iter().any(|edit| {
-                                left_out_here.iter().any(|(from, to)| {
-                                    *from <= edit.span.start && edit.span.end <= *to
-                                })
-                            })
-                        {
+                        if not_compiled[index] {
                             if let Some(phase) =
                                 witness_checkpoint.as_ref().filter(|_| cached.is_none())
                             {
@@ -6327,11 +6343,6 @@ fn run_package_inner(
                                     report::SkipReason::SourceNotBuilt,
                                     Some("under a `cfg` that is off in this build".to_string()),
                                 ));
-                            }
-                            if was_cached {
-                                progress.complete_cached(progress::Outcome::Unable);
-                            } else {
-                                progress.complete(progress::Outcome::Unable);
                             }
                             continue;
                         }

@@ -275,7 +275,7 @@ impl TestBinary {
 
     /// The time limit of a run of a mutant while `sharing` of them run at the same time.
     ///
-    /// Beside others a timeout is no verdict: the mutant is run again by itself, with the
+    /// The first timeout beside others is no verdict: the mutant is run again with the
     /// whole limit, if timeouts are rechecked. The first run of quick tests can therefore
     /// be given up early. Not with a limit of the user's, nor with a runner whose own work
     /// (cargo's, a wrapper's) is part of the time.
@@ -285,17 +285,30 @@ impl TestBinary {
         sharing: usize,
         rechecks: bool,
     ) -> Duration {
+        let confirmed_later = sharing > 1 && rechecks;
+        if confirmed_later && self.limit_is_ours() && self.baseline < QUICK_BASELINE {
+            return provisional_timeout(self.baseline);
+        }
+        self.filtered_limit(filter, false, sharing)
+    }
+
+    /// Whether the time limit is this program's to set and all of it is the tests' own: it
+    /// is not the user's, and no work of cargo or of a wrapper is part of the time.
+    fn limit_is_ours(&self) -> bool {
         let bare = match self.runner {
             Runner::Exe(_) | Runner::Isolated { .. } | Runner::Custom { .. } => {
                 self.runner.wrapper().is_none()
             }
             Runner::Doc { .. } | Runner::Nextest { .. } => false,
         };
-        let confirmed_later = sharing > 1 && rechecks;
-        if confirmed_later && bare && self.timeout.is_none() && self.baseline < QUICK_BASELINE {
-            return provisional_timeout(self.baseline);
-        }
-        self.filtered_limit(filter, false, sharing)
+        bare && self.timeout.is_none()
+    }
+
+    /// Whether a run that was stopped at `limit`, after computing for `used`, had what a
+    /// run by itself would have had. It did not wait, for a lock or a port that another
+    /// mutant holds or for a processor: it computed for (nearly) the whole time.
+    pub(super) fn spent_its_limit(&self, limit: Duration, used: Option<Duration>) -> bool {
+        self.limit_is_ours() && used.is_some_and(|used| used >= limit.mul_f64(SPENT))
     }
 
     pub(super) fn warn_timeout_conflict(&self, filter: Option<&[String]>) {
@@ -671,7 +684,7 @@ pub(super) fn list_tests(
     if ignored {
         command.arg("--ignored");
     }
-    command.current_dir(cwd);
+    command.current_dir(cwd).env("CARGO_MANIFEST_DIR", cwd);
     let listing = output_interruptible(&mut command)
         .with_context(|| format!("listing tests of {}", exe.display()))?;
     if !listing.status.success() {
@@ -687,26 +700,85 @@ pub(super) fn list_tests(
     Ok(parse_test_list(&String::from_utf8_lossy(&listing.stdout)))
 }
 
-/// Whether a program with a harness of its own lists its tests as libtest does, so that
-/// they can be run one by one.
-pub(super) fn lists_like_libtest(
+/// What a program with a harness of its own prints for these arguments, if it succeeds
+/// within `limit`. It may run its tests instead, so it is stopped and cleaned up after
+/// like a run of them. One that does not end leaves the verdict to the baseline.
+pub(super) fn ask_harness(
     exe: &Path,
+    args: &[&str],
     cwd: &Path,
     work: &Path,
     lock: Option<&WorkLock>,
-) -> Result<bool> {
+    limit: Duration,
+) -> Result<Option<String>> {
+    static ASKED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    crate::interrupt::check()?;
     let mut command = Command::new(exe);
     isolate_copy_command(&mut command, work);
     if let Some(lock) = lock {
         lock.retain_for(&mut command);
     }
     command
-        .args(["--list", "--format", "terse"])
-        .current_dir(cwd);
-    let listing = output_interruptible(&mut command)
-        .with_context(|| format!("listing tests of {}", exe.display()))?;
-    Ok(listing.status.success()
-        && harness::is_libtest_listing(&String::from_utf8_lossy(&listing.stdout)))
+        .args(args)
+        .current_dir(cwd)
+        .env("CARGO_MANIFEST_DIR", cwd)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    #[cfg(unix)]
+    std::os::unix::process::CommandExt::process_group(&mut command, 0);
+    die_with_parent(&mut command);
+    let mut watch = leftovers::Watch::new(reserve_file(&marks_dir(work)?, "asked", &ASKED)?);
+    let mut child = match watch.spawn(&mut command) {
+        Ok(child) => child,
+        Err(error) => {
+            watch.finish(true);
+            return Err(error).with_context(|| format!("listing tests of {}", exe.display()));
+        }
+    };
+    let group = child.id();
+    let mut stdout = PipeReader::spawn(child.stdout.take());
+    let started = Instant::now();
+    let mut interrupted = false;
+    let ended: Result<bool> = loop {
+        if crate::interrupt::is_interrupted() {
+            stop_for_interrupt(&mut child, group, false, crate::interrupt::INTERRUPT_GRACE);
+            interrupted = true;
+            break Err(crate::interrupt::Interrupted.into());
+        }
+        if let Err(error) = stdout.receive(Duration::from_millis(5), |_| {}) {
+            break Err(error.into());
+        }
+        match try_reap_child(&mut child, group, true) {
+            Ok(Some(status)) => break Ok(status.success()),
+            Ok(None) if started.elapsed() < limit => {}
+            Ok(None) => {
+                kill_test_group(group);
+                let _ = child.kill();
+                let _ = child.wait();
+                break Ok(false);
+            }
+            Err(error) => break Err(error.into()),
+        }
+    };
+    if ended.is_err() && !interrupted {
+        kill_test_group(group);
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+    leftovers::count(&watch.finish(!interrupted && leftovers::leave()));
+    if !ended? {
+        return Ok(None);
+    }
+    // What it wrote is in the pipe. A process it left may hold the pipe open: then what it
+    // wrote is not known to be all.
+    let since = Instant::now();
+    while !stdout.ended && since.elapsed() < PIPE_GRACE {
+        stdout.receive(Duration::from_millis(5), |_| {})?;
+    }
+    Ok(stdout
+        .ended
+        .then(|| String::from_utf8_lossy(&stdout.bytes).into_owned()))
 }
 
 /// Lists the runnable tests selected by `cargo nextest list` (excluding ignored tests).
@@ -774,6 +846,11 @@ pub(super) const SLOW_TRACE: Duration = Duration::from_secs(2);
 pub(super) fn mutant_timeout(baseline: Duration) -> Duration {
     Duration::from_secs(5) + baseline * 5
 }
+
+/// The part of its limit that a run has to compute for, to be stopped for nothing else than
+/// not coming to an end. Starting the program and being looked at now and then takes a
+/// little of the time.
+const SPENT: f64 = 0.9;
 
 /// Tests quicker than this are stopped early under a mutant that is run again if it times
 /// out.
@@ -868,6 +945,19 @@ pub(super) fn run_binary(
     timeout: Duration,
     output: RunOutput<'_>,
     sharing: usize,
+) -> Result<Outcome> {
+    run_binary_timed(bin, tests, env, timeout, output, sharing, &mut None)
+}
+
+/// `used`: the processor time of a run that is stopped at its limit, where it is known.
+pub(super) fn run_binary_timed(
+    bin: &TestBinary,
+    tests: Option<&[String]>,
+    env: &[(&str, &str)],
+    timeout: Duration,
+    output: RunOutput<'_>,
+    sharing: usize,
+    used: &mut Option<Duration>,
 ) -> Result<Outcome> {
     crate::interrupt::check()?;
     let cores = std::thread::available_parallelism().map_or(2, |n| n.get());
@@ -1120,6 +1210,7 @@ pub(super) fn run_binary(
         }
         // tmt:ignore at exactly the limit either is right, and no test can stop the clock there
         if elapsed >= timeout {
+            *used = cpu_time::used(group);
             if cfg!(unix) && !bin.wrapper_grace.is_zero() && bin.runner.wrapper().is_some() {
                 signal_test_group(group, 15);
                 let began = Instant::now();

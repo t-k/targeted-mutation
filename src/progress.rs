@@ -152,7 +152,7 @@ pub(crate) fn format_initial_estimate(
         format!("{least} to {most}")
     };
     Some(format!(
-        "evaluating {total} {label} (jobs={effective_jobs}, baseline build={}, test={}, est. ~{est})...",
+        "evaluating {total} {label} (jobs={effective_jobs}, baseline build={}, test={}, est. ~{est}, excluding timeouts)...",
         format_measured_duration(baseline_build),
         format_measured_duration(baseline_test),
     ))
@@ -284,6 +284,7 @@ fn effects_line(counts: Counts, total: usize, eta: &str) -> String {
 
 pub(crate) fn track_timeout_rechecks<T>(
     enabled: bool,
+    label: &str,
     total: usize,
     run: impl FnOnce(&Progress) -> T,
 ) -> T {
@@ -291,7 +292,7 @@ pub(crate) fn track_timeout_rechecks<T>(
     track_with_reporter(enabled, total, UPDATE_INTERVAL, run, |counts| {
         let eta = format_eta(counts.completed(), counts.cached, total, started.elapsed());
         eprintln!(
-            "tmt: serial timeout rechecks: {}/{} completed ({} pending, {} confirmed, {} recovered, {} unevaluated{eta})",
+            "tmt: {label}: {}/{} completed ({} pending, {} confirmed, {} recovered, {} unevaluated{eta})",
             counts.completed(),
             total,
             total - counts.completed(),
@@ -565,14 +566,14 @@ mod tests {
             format_initial_estimate(true, "mutant(s)", 100, jobs, second, second, work).unwrap()
         };
         assert!(
-            line(40, 480, 1).ends_with(", est. ~40s to 8m0s)..."),
+            line(40, 480, 1).ends_with(", est. ~40s to 8m0s, excluding timeouts)..."),
             "{}",
             line(40, 480, 1)
         );
-        assert!(line(40, 480, 4).ends_with(", est. ~10s to 2m0s)..."));
+        assert!(line(40, 480, 4).ends_with(", est. ~10s to 2m0s, excluding timeouts)..."));
         // Written alike they are one number.
-        assert!(line(40, 40, 1).ends_with(", est. ~40s)..."));
-        assert!(line(40, 41, 4).ends_with(", est. ~10s)..."));
+        assert!(line(40, 40, 1).ends_with(", est. ~40s, excluding timeouts)..."));
+        assert!(line(40, 41, 4).ends_with(", est. ~10s, excluding timeouts)..."));
     }
 
     #[test]
@@ -671,7 +672,7 @@ mod tests {
             let effective_jobs = jobs.max(1).min(total);
             let expected_est = total_work.div_f64(effective_jobs as f64);
             let expected = format!(
-                "evaluating {total} {label} (jobs={effective_jobs}, baseline build={}, test={}, est. ~{})...",
+                "evaluating {total} {label} (jobs={effective_jobs}, baseline build={}, test={}, est. ~{}, excluding timeouts)...",
                 format_measured_duration(baseline_build),
                 format_measured_duration(baseline_test),
                 format_approx_duration(expected_est),

@@ -48,6 +48,35 @@ pub(super) struct JobResult {
     pub(super) timed_out: bool,
     /// The mutant could not be run as what it is: neither found out nor passed.
     pub(super) unable: bool,
+    /// The run that timed out computed for the whole of its limit: see
+    /// [`TestBinary::spent_its_limit`]. Only of use until the timeout is confirmed.
+    #[serde(skip)]
+    pub(super) spent: bool,
+}
+
+/// How a mutant is run.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Attempt {
+    /// How many run at the same time.
+    pub(super) sharing: usize,
+    /// It is run again because it timed out: with the whole limit, whatever runs beside it.
+    pub(super) confirming: bool,
+}
+
+impl Attempt {
+    pub(super) fn first(sharing: usize) -> Self {
+        Self {
+            sharing,
+            confirming: false,
+        }
+    }
+
+    pub(super) fn confirming(sharing: usize) -> Self {
+        Self {
+            sharing,
+            confirming: true,
+        }
+    }
 }
 
 /// What the re-runs say of a survivor the trace predicted.
@@ -99,6 +128,7 @@ impl JobResult {
             survived: None,
             timed_out: false,
             unable: true,
+            spent: false,
         }
     }
 
@@ -997,8 +1027,8 @@ impl Session {
     }
 
     /// Runs one mutant against its tests, stopping at the first test that fails.
-    /// Runs one mutant while `sharing` jobs run at the same time.
-    pub(super) fn run_job(&self, job: &Job, sharing: usize) -> Result<JobResult> {
+    pub(super) fn run_job(&self, job: &Job, attempt: Attempt) -> Result<JobResult> {
+        let sharing = attempt.sharing;
         let spec = format!("{}:{}", job.site, job.mutation.encode());
         let mut passed = vec![];
         // One failure is enough: the quick binaries first.
@@ -1006,13 +1036,20 @@ impl Session {
         tests.sort_by_key(|(index, _)| self.binaries[*index].baseline);
         for (index, filter) in tests {
             let bin = &self.binaries[*index];
-            let outcome = run_binary(
+            let limit = if attempt.confirming {
+                bin.filtered_limit(filter.as_deref(), false, sharing)
+            } else {
+                bin.limit_under_mutant(filter.as_deref(), sharing, self.serial_timeout_rechecks)
+            };
+            let mut used = None;
+            let outcome = run_binary_timed(
                 bin,
                 filter.as_deref(),
                 &[("TMT_MUTANT", &spec)],
-                bin.limit_under_mutant(filter.as_deref(), sharing, self.serial_timeout_rechecks),
+                limit,
                 RunOutput::FirstFailure,
                 sharing,
+                &mut used,
             )?;
             if outcome != Outcome::Pass {
                 return Ok(JobResult {
@@ -1021,6 +1058,7 @@ impl Session {
                     survived: None,
                     timed_out: outcome == Outcome::Timeout,
                     unable: outcome == Outcome::Unable,
+                    spent: outcome == Outcome::Timeout && bin.spent_its_limit(limit, used),
                 });
             }
             match filter {
@@ -1040,6 +1078,7 @@ impl Session {
             survived: Some(passed),
             timed_out: false,
             unable: false,
+            spent: false,
         })
     }
 
@@ -1090,8 +1129,8 @@ impl Session {
     /// Runs every job exactly once on `workers` threads (formal/tla/JobPool.tla) and
     /// returns the results in job order.
     /// Runs the mutants, `workers` at a time. A mutant that ran out of time while others
-    /// were running may only have been slowed down by them: it gets a second run on its
-    /// own, and that one counts.
+    /// were running may only have been slowed down by them: it gets a second run, and that
+    /// one counts ([`recheck_timeouts`]).
     pub(super) fn run_jobs(
         &self,
         jobs: &[Job],
@@ -1163,7 +1202,7 @@ impl Session {
                 }
             }
         }
-        let run = |index: usize, sharing| self.run_job(&jobs[index], sharing);
+        let run = |index: usize, attempt| self.run_job(&jobs[index], attempt);
         evaluate_jobs(
             jobs.len(),
             workers,
@@ -1276,13 +1315,14 @@ impl Session {
                     }
                     return Ok((cached, false));
                 }
-                let mut result = self.run_job(&jobs[index], sharing)?;
+                let mut result = self.run_job(&jobs[index], Attempt::first(sharing))?;
                 if sharing > 1 && result.timed_out {
                     result.first_pass_timeout = true;
                     result.unconfirmed_timeout = true;
                 }
                 let pending = result.unconfirmed_timeout && self.serial_timeout_rechecks;
                 if !pending {
+                    result.spent = false;
                     if !result.unable
                         && let Some(phase) = checkpoint
                     {
@@ -1313,56 +1353,30 @@ impl Session {
 
         let mut pending_indices = Vec::new();
         for (index, (result, pending)) in partial {
+            let spent = result.spent;
             slots[index] = Some(result);
             if pending && !crate::interrupt::is_interrupted() {
-                pending_indices.push(index);
+                pending_indices.push((index, spent));
             }
         }
         if crate::interrupt::is_interrupted() {
             return Ok(());
         }
-        // Always finish serial rechecks for candidates that already timed out in the parallel
+        // Always finish the rechecks for candidates that already timed out in the parallel
         // pass so no started candidate is stranded in `None` with an unrecorded first-pass timeout.
         if !pending_indices.is_empty() && self.serial_timeout_rechecks {
-            if self.progress {
-                eprintln!(
-                    "tmt: {label}: {} first-pass timeouts, {} pending serial rechecks",
-                    pending_indices.len(),
-                    pending_indices.len()
-                );
-            }
-            progress::track_timeout_rechecks(
+            let run = |index: usize, attempt| self.run_job(&jobs[index], attempt);
+            let confirmed = recheck_timeouts(
+                &pending_indices,
+                workers,
                 self.progress,
-                pending_indices.len(),
-                |progress| -> Result<()> {
-                    for index in pending_indices {
-                        if crate::interrupt::is_interrupted() {
-                            break;
-                        }
-                        let mut confirmed = match self.run_job(&jobs[index], 1) {
-                            Ok(confirmed) => confirmed,
-                            Err(err) if crate::interrupt::is_interrupted_err(&err) => break,
-                            Err(err) => return Err(err),
-                        };
-                        confirmed.first_pass_timeout = true;
-                        let outcome = if confirmed.timed_out {
-                            progress::Outcome::TimedOut
-                        } else if confirmed.unable {
-                            progress::Outcome::Unable
-                        } else {
-                            progress::Outcome::Survived
-                        };
-                        if !confirmed.unable
-                            && let Some(phase) = checkpoint
-                        {
-                            phase.record(index, &confirmed)?;
-                        }
-                        slots[index] = Some(confirmed);
-                        progress.complete(outcome);
-                    }
-                    Ok(())
-                },
+                label,
+                checkpoint,
+                &run,
             )?;
+            for (index, result) in confirmed {
+                slots[index] = Some(result);
+            }
         }
         Ok(())
     }
@@ -1375,7 +1389,7 @@ pub(super) fn evaluate_jobs(
     progress_enabled: bool,
     label: &str,
     checkpoint: Option<&Phase<'_>>,
-    run: &(impl Fn(usize, usize) -> Result<JobResult> + Sync),
+    run: &(impl Fn(usize, Attempt) -> Result<JobResult> + Sync),
 ) -> Result<Vec<JobResult>> {
     let sharing = workers.clamp(1, count.max(1));
     let mut results = progress::track(progress_enabled, label, count, |progress| {
@@ -1394,13 +1408,14 @@ pub(super) fn evaluate_jobs(
                 progress.complete_cached(cached.progress_outcome());
                 return Ok((cached, false));
             }
-            let mut result = run(index, sharing)?;
+            let mut result = run(index, Attempt::first(sharing))?;
             if sharing > 1 && result.timed_out {
                 result.first_pass_timeout = true;
                 result.unconfirmed_timeout = true;
             }
             let pending = result.unconfirmed_timeout && serial_rechecks;
             if !pending {
+                result.spent = false;
                 if !result.unable
                     && let Some(phase) = checkpoint
                 {
@@ -1425,51 +1440,16 @@ pub(super) fn evaluate_jobs(
         .enumerate()
         .filter_map(|(index, slot)| {
             slot.as_ref()
-                .and_then(|(_, pending)| pending.then_some(index))
+                .and_then(|(result, pending)| pending.then_some((index, result.spent)))
         })
         .collect();
-    if !pending.is_empty() && progress_enabled {
-        eprintln!(
-            "tmt: {label}: {} first-pass timeouts, {} pending serial rechecks",
-            pending.len(),
-            if serial_rechecks { pending.len() } else { 0 }
-        );
-    }
     if serial_rechecks {
-        let mut interrupted = false;
-        progress::track_timeout_rechecks(progress_enabled, pending.len(), |progress| {
-            for index in pending {
-                if crate::interrupt::is_interrupted() {
-                    interrupted = true;
-                    break;
-                }
-                let mut confirmed = match run(index, 1) {
-                    Ok(confirmed) => confirmed,
-                    Err(err) if crate::interrupt::is_interrupted_err(&err) => {
-                        interrupted = true;
-                        break;
-                    }
-                    Err(err) => return Err(err),
-                };
-                confirmed.first_pass_timeout = true;
-                let outcome = if confirmed.timed_out {
-                    progress::Outcome::TimedOut
-                } else if confirmed.unable {
-                    progress::Outcome::Unable
-                } else {
-                    progress::Outcome::Survived
-                };
-                if !confirmed.unable
-                    && let Some(phase) = checkpoint
-                {
-                    phase.record(index, &confirmed)?;
-                }
-                results[index] = Some((confirmed, false));
-                progress.complete(outcome);
-            }
-            Ok::<_, anyhow::Error>(())
-        })?;
-        if interrupted || crate::interrupt::is_interrupted() {
+        let confirmed =
+            recheck_timeouts(&pending, workers, progress_enabled, label, checkpoint, run)?;
+        for (index, result) in confirmed {
+            results[index] = Some((result, false));
+        }
+        if crate::interrupt::is_interrupted() {
             return Ok(results
                 .into_iter()
                 .map(|slot| match slot {
@@ -1478,6 +1458,11 @@ pub(super) fn evaluate_jobs(
                 })
                 .collect());
         }
+    } else if !pending.is_empty() && progress_enabled {
+        eprintln!(
+            "tmt: {label}: {} first-pass timeouts, 0 pending serial rechecks",
+            pending.len()
+        );
     }
     if let Some(phase) = checkpoint {
         phase.finish_if_complete()?;
@@ -1489,6 +1474,113 @@ pub(super) fn evaluate_jobs(
             None => JobResult::not_evaluated(),
         })
         .collect())
+}
+
+/// How many mutants that timed out are run again at the same time, when the campaign runs
+/// `workers`. Two, and only where there is room for four: a run beside one other is slowed
+/// down to half its speed at most, and has the time of five.
+pub(super) fn recheck_workers(workers: usize) -> usize {
+    if workers >= 4 { 2 } else { 1 }
+}
+
+/// Runs the mutants that timed out beside others again, each with its whole limit, and
+/// returns what that came to; fewer of them if the run is interrupted. `pending` says of
+/// each whether it spent its limit computing (formal/tla/CampaignPhases.tla).
+///
+/// Those that did are most likely endless loops, and run two at a time where there is room.
+/// A timeout there counts only if the mutant computed for the whole limit once more: it was
+/// kept from nothing by the other. Any other timeout can be a wait for something that the
+/// other has (a lock, a port), and is settled by a run alone, like all that did not compute
+/// in the first place.
+fn recheck_timeouts(
+    pending: &[(usize, bool)],
+    workers: usize,
+    progress_enabled: bool,
+    label: &str,
+    checkpoint: Option<&Phase<'_>>,
+    run: &(impl Fn(usize, Attempt) -> Result<JobResult> + Sync),
+) -> Result<Vec<(usize, JobResult)>> {
+    if pending.is_empty() {
+        return Ok(vec![]);
+    }
+    let together = recheck_workers(workers);
+    let (mut paired, mut alone): (Vec<_>, Vec<_>) = pending.iter().partition(|(_, spent)| *spent);
+    if together == 1 || paired.len() < 2 {
+        alone = pending.to_vec();
+        paired.clear();
+    }
+    if progress_enabled {
+        let how = if paired.is_empty() {
+            format!("{} pending serial rechecks", pending.len())
+        } else {
+            format!(
+                "{} pending rechecks ({} of them {together} at a time)",
+                pending.len(),
+                paired.len()
+            )
+        };
+        eprintln!("tmt: {label}: {} first-pass timeouts, {how}", pending.len());
+    }
+    let kind = if paired.is_empty() {
+        "serial timeout rechecks"
+    } else {
+        "timeout rechecks"
+    };
+    progress::track_timeout_rechecks(progress_enabled, kind, pending.len(), |progress| {
+        let settle = |index: usize, mut confirmed: JobResult| -> Result<(usize, JobResult)> {
+            confirmed.first_pass_timeout = true;
+            confirmed.spent = false;
+            if !confirmed.unable
+                && let Some(phase) = checkpoint
+            {
+                phase.record(index, &confirmed)?;
+            }
+            progress.complete(if confirmed.timed_out {
+                progress::Outcome::TimedOut
+            } else if confirmed.unable {
+                progress::Outcome::Unable
+            } else {
+                progress::Outcome::Survived
+            });
+            Ok((index, confirmed))
+        };
+        let beside = run_pool_partial(paired.len(), together, |nth| {
+            let index = paired[nth].0;
+            let confirmed = run(index, Attempt::confirming(together))?;
+            if confirmed.timed_out && !confirmed.spent {
+                return Ok(Err(index));
+            }
+            settle(index, confirmed).map(Ok)
+        })?;
+        let mut settled = vec![];
+        let mut waited = 0;
+        for result in beside.into_iter().flatten() {
+            match result {
+                Ok(result) => settled.push(result),
+                Err(index) => {
+                    waited += 1;
+                    alone.push((index, false));
+                }
+            }
+        }
+        if waited > 0 && progress_enabled {
+            eprintln!(
+                "tmt: {label}: {waited} timed out beside another without computing all the time: run alone"
+            );
+        }
+        alone.sort_unstable();
+        for (index, _) in alone {
+            if crate::interrupt::is_interrupted() {
+                break;
+            }
+            match run(index, Attempt::confirming(1)) {
+                Ok(confirmed) => settled.push(settle(index, confirmed)?),
+                Err(err) if crate::interrupt::is_interrupted_err(&err) => break,
+                Err(err) => return Err(err),
+            }
+        }
+        Ok(settled)
+    })
 }
 
 /// Tests that reached a `match` guard (either returning a bool or exiting early).

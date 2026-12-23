@@ -5783,7 +5783,7 @@ fn g(s: &str) -> Option<&str> {
         let header = lines.next().expect("header");
         assert_eq!(
             header,
-            "sites\tmutants_run\tskipped_entries\tskipped_sites\tunparseable_source\tmutants_not_built\tmutants_not_evaluated\tunconfirmed_timeouts\tsource_only_timeout\thas_gaps\tsource_only\tchange_not_evaluated\tfailed_builds\tweakened_scope"
+            "sites\tmutants_run\tskipped_entries\tskipped_sites\tunparseable_source\tmutants_not_built\tmutants_not_evaluated\tunconfirmed_timeouts\tsource_only_timeout\thas_gaps\tsource_only\tchange_not_evaluated\tfailed_builds\tweakened_scope\tnot_compiled"
         );
         let dummy = || Location {
             file: "src/lib.rs".into(),
@@ -5796,7 +5796,7 @@ fn g(s: &str) -> Option<&str> {
         for line in lines.filter(|line| !line.trim().is_empty()) {
             rows += 1;
             let cols: Vec<&str> = line.split('\t').collect();
-            assert_eq!(cols.len(), 14, "row: {line}");
+            assert_eq!(cols.len(), 15, "row: {line}");
             let weakened_checks = match cols[13] {
                 "none" => None,
                 "narrowed_out" => Some(WeakenedChecks {
@@ -5861,7 +5861,9 @@ fn g(s: &str) -> Option<&str> {
                 // The driver counts a change it did not evaluate among the mutants not
                 // evaluated; `cols[6]` is about mutants.
                 mutants_not_evaluated: usize::from(cols[6] == "nonzero")
+                    + usize::from(cols[14] == "some")
                     + usize::from(change_not_evaluated),
+                mutants_not_compiled: usize::from(cols[14] != "none"),
                 failed_builds,
                 weakened_checks,
                 timeout_rechecks: TimeoutRechecks {

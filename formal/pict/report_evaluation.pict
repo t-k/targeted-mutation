@@ -12,6 +12,8 @@ source_only: false, true
 change_not_evaluated: false, true
 failed_builds: zero, nonzero
 weakened_scope: none, narrowed_out, capped, baseline_failed
+# How many of the mutants not evaluated are of code that the build leaves out.
+not_compiled: none, some, all
 
 IF [skipped_sites] = "nonzero" THEN [skipped_entries] = "nonempty";
 IF [unparseable_source] = "true" THEN [skipped_entries] = "nonempty";
@@ -21,3 +23,5 @@ IF [failed_builds] = "nonzero" THEN [mutants_not_evaluated] = "nonzero" AND [mut
 IF [source_only] = "true" THEN [weakened_scope] = "none";
 IF [weakened_scope] = "capped" THEN [sites] = "nonzero";
 IF [weakened_scope] = "capped" AND [mutants_run] = "zero" THEN [mutants_not_evaluated] = "nonzero";
+IF [not_compiled] <> "none" THEN [mutants_not_evaluated] = "nonzero";
+IF [failed_builds] = "nonzero" THEN [not_compiled] <> "all";

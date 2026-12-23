@@ -146,6 +146,170 @@ fn a_test_program_with_a_harness_of_its_own_finds_mutants() {
     });
 }
 
+/// What each start of a test program was given, one line for each: `mutant` or `other`,
+/// then the arguments.
+fn arguments_given(log: &Path) -> Vec<(bool, Vec<String>)> {
+    fs::read_to_string(log)
+        .unwrap()
+        .lines()
+        .map(|line| {
+            let mut words = line.split('\t').map(str::to_string);
+            (words.next().unwrap() == "mutant", words.collect())
+        })
+        .collect()
+}
+
+/// The start of a harness that writes down its arguments.
+fn logging(log: &Path) -> String {
+    format!(
+        r#"
+fn log(args: &[String]) {{
+    use std::io::Write;
+    let who = if std::env::var_os("TMT_MUTANT").is_some() {{ "mutant" }} else {{ "other" }};
+    let line = std::iter::once(who.to_string()).chain(args.iter().cloned()).collect::<Vec<_>>();
+    let mut file = std::fs::OpenOptions::new().create(true).append(true).open({log:?}).unwrap();
+    file.write_all((line.join("\t") + "\n").as_bytes()).unwrap();
+}}
+"#
+    )
+}
+
+/// `idna` runs its 12,818 cases through `tester::test_main`, which takes the arguments of
+/// libtest: a mutant is run against the tests that reach it, not against all of them.
+#[test]
+fn a_harness_that_takes_the_arguments_of_libtest_runs_only_the_tests_that_reach_a_mutant() {
+    let harness = r#"
+fn below() { assert!(!subject::is_adult(17)); }
+fn edge() { assert!(subject::is_adult(18)); }
+fn other() { assert_eq!(subject::twice(4), 8); }
+
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    log(&args);
+    let names: Vec<&String> = args.iter().filter(|arg| !arg.starts_with("--") && *arg != "terse").collect();
+    let exact = args.iter().any(|arg| arg == "--exact");
+    let all: [(&str, fn()); 3] = [("below", below), ("edge", edge), ("other", other)];
+    let mut failed = false;
+    for (name, test) in all {
+        let wanted = |arg: &&String| if exact { *arg == name } else { name.contains(arg.as_str()) };
+        if !names.is_empty() && !names.iter().any(wanted) { continue; }
+        if args.iter().any(|arg| arg == "--list") {
+            if !args.iter().any(|arg| arg == "--ignored") { println!("{name}: test"); }
+            continue;
+        }
+        // As libtest does: a test runs on a thread of its name.
+        let run = std::thread::Builder::new().name(name.into()).spawn(test).unwrap().join();
+        println!("test {name} ... {}", if run.is_ok() { "ok" } else { "FAILED" });
+        failed |= run.is_err();
+    }
+    if failed { std::process::exit(101); }
+}
+"#;
+    let source = format!("{ADULT}\npub fn twice(n: u32) -> u32 {{\n    n * 2\n}}\n");
+    let log = fresh("like-libtest-log").join("arguments");
+    let dir = package(
+        "like-libtest",
+        "[[test]]\nname = \"own\"\nharness = false\n",
+        &[
+            ("src/lib.rs", &source),
+            ("tests/own.rs", &(logging(&log) + harness)),
+        ],
+    );
+    let run = tmt(&dir, &["--json"]);
+    let report = json(&run);
+    assert_eq!(run.status.code(), Some(0), "{report:#}\n{}", stderr(&run));
+    assert_eq!(findings(&report), [""; 0], "{report:#}");
+    assert!(report["mutants_killed"].as_u64().unwrap() > 0, "{report:#}");
+    // Not one that is run whole.
+    assert!(
+        report["analysis"]["custom_harnesses"].is_null(),
+        "{report:#}"
+    );
+    let given = arguments_given(&log);
+    let mutants: Vec<&Vec<String>> = given.iter().filter(|(m, _)| *m).map(|(_, a)| a).collect();
+    assert!(!mutants.is_empty(), "{given:?}");
+    for args in mutants {
+        assert!(args[0].starts_with("--test-threads="), "{args:?}");
+        assert_eq!(args[1], "--exact", "{args:?}");
+        assert!(args.len() < 5, "all tests: {args:?}");
+    }
+}
+
+/// `url_wpt` takes whatever it is given for a filter and has no list to give. It is asked
+/// once, and otherwise started as `cargo test` starts it.
+#[test]
+fn a_harness_without_a_list_of_tests_is_asked_once_and_run_without_arguments() {
+    let harness = r#"
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    log(&args);
+    for (name, age, expected) in [("below", 17, false), ("edge", 18, true)] {
+        if args.is_empty() || args.iter().any(|arg| arg == name) {
+            assert_eq!(subject::is_adult(age), expected, "{name}");
+        }
+    }
+    println!("all passed");
+}
+"#;
+    let log = fresh("no-list-log").join("arguments");
+    let dir = package(
+        "no-list",
+        "[[test]]\nname = \"own\"\nharness = false\n",
+        &[
+            ("src/lib.rs", ADULT),
+            ("tests/own.rs", &(logging(&log) + harness)),
+        ],
+    );
+    let run = tmt(&dir, &["--json"]);
+    let report = json(&run);
+    assert_eq!(run.status.code(), Some(0), "{report:#}\n{}", stderr(&run));
+    assert_eq!(findings(&report), [""; 0], "{report:#}");
+    assert!(report["mutants_killed"].as_u64().unwrap() > 0, "{report:#}");
+    assert_eq!(
+        report["analysis"]["custom_harnesses"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1,
+        "{report:#}"
+    );
+    let given = arguments_given(&log);
+    let with_arguments: Vec<_> = given.iter().filter(|(_, args)| !args.is_empty()).collect();
+    assert_eq!(
+        with_arguments,
+        [&(
+            false,
+            ["--list", "--format", "terse"].map(String::from).to_vec()
+        )],
+        "{given:?}"
+    );
+    assert!(given.iter().any(|(mutant, _)| *mutant), "{given:?}");
+}
+
+/// A harness that ignores its arguments and does not end is stopped, not waited for: the
+/// baseline says what is wrong with it.
+#[test]
+fn a_harness_that_never_ends_is_left_to_the_limit_of_the_baseline() {
+    let dir = package(
+        "no-end",
+        "[[test]]\nname = \"own\"\nharness = false\n",
+        &[
+            ("src/lib.rs", ADULT),
+            (
+                "tests/own.rs",
+                "fn main() {\n    loop {\n        std::thread::sleep(std::time::Duration::from_secs(1));\n    }\n}\n",
+            ),
+        ],
+    );
+    let run = tmt(&dir, &["--json", "--baseline-timeout", "1"]);
+    assert_eq!(run.status.code(), Some(1), "{}", stderr(&run));
+    assert!(
+        stderr(&run).contains("baseline timeout"),
+        "{}",
+        stderr(&run)
+    );
+}
+
 /// One test waits for the other: it passes only where libtest runs both at once.
 #[test]
 fn a_libtest_program_beside_it_keeps_its_threads() {
@@ -901,7 +1065,7 @@ pub fn halve(mut n: u32) -> u32 {
         let report = json(&run);
         let timed_out = report["mutants_timed_out"].as_u64().unwrap();
         assert!(timed_out > 0, "{report:#}");
-        // Beside others no timeout is final before the mutant was run by itself.
+        // Beside others no timeout is final before the mutant was run again.
         let rechecks = &report["timeout_rechecks"];
         if jobs == "1" {
             assert!(rechecks.is_null(), "{report:#}");
@@ -914,20 +1078,27 @@ pub fn halve(mut n: u32) -> u32 {
                 .unwrap_or(0),
             0
         );
-        (
+        let verdicts = (
             run.status.code(),
             findings(&report),
             report["mutants_killed"].clone(),
             report["mutants_timed_out"].clone(),
-        )
+        );
+        let seconds = report["timings"]["mutants_seconds"].as_f64().unwrap();
+        (verdicts, seconds, stderr(&run))
     };
-    let (alone, side_by_side) = std::thread::scope(|scope| {
+    let ((alone, one_by_one, _), (side_by_side, in_pairs, said)) = std::thread::scope(|scope| {
         let alone = scope.spawn(|| run_with("1"));
         let side_by_side = scope.spawn(|| run_with("4"));
         (alone.join().unwrap(), side_by_side.join().unwrap())
     });
     assert_eq!(alone, side_by_side);
     assert_eq!(alone.1, [""; 0]);
+    // The timeouts are most of the time. On a machine that has no processor left for them,
+    // they are confirmed one by one again.
+    if said.contains("2 at a time") && !said.contains("run alone") {
+        assert!(in_pairs < one_by_one, "{in_pairs} {one_by_one}\n{said}");
+    }
 }
 
 /// The mutant that waits is slow, not endless: where the short limit stops it, the run by
@@ -948,4 +1119,62 @@ fn a_mutant_slower_than_the_first_limit_is_not_taken_for_killed() {
     if !rechecks.is_null() {
         assert_eq!(rechecks["recovered"], rechecks["first_pass"], "{report:#}");
     }
+}
+
+/// Code under a `cfg` that is off has no mutant to run: `--source-only` ends as it does
+/// for the rest of the code, like `--rebuild`.
+#[test]
+fn code_that_the_build_leaves_out_does_not_decide_how_a_source_only_run_ends() {
+    let source = "pub fn limit() -> u32 {\n    7\n}\n\n#[cfg(debug_assertions)]\npub fn over(n: u32) -> bool {\n    n > limit()\n}\n\n#[cfg(not(debug_assertions))]\npub fn over(n: u32) -> bool {\n    n >= limit() + 1\n}\n";
+    let exact = "#[test]\nfn edge() {\n    assert_eq!(subject::limit(), 7);\n    assert!(!subject::over(6));\n    assert!(!subject::over(7));\n    assert!(subject::over(8));\n}\n";
+    let far = "#[test]\nfn far() {\n    assert_eq!(subject::limit(), 7);\n    assert!(!subject::over(0));\n    assert!(subject::over(90));\n}\n";
+    std::thread::scope(|scope| {
+        for (name, tests, lines, code, reason) in [
+            ("cfg-exact", exact, "src/lib.rs", 0, "ok"),
+            ("cfg-far", far, "src/lib.rs", 2, "gaps_found"),
+            // Nothing else is there: nothing was run.
+            (
+                "cfg-only",
+                exact,
+                "src/lib.rs:11-13",
+                3,
+                "no_mutants_executed",
+            ),
+        ] {
+            scope.spawn(move || {
+                let dir = package(name, "", &[("src/lib.rs", source), ("tests/t.rs", tests)]);
+                for mode in ["--source-only", "--rebuild"] {
+                    let run = tmt(&dir, &["--json", mode, "--lines", lines]);
+                    let (report, said) = (json(&run), stderr(&run));
+                    if mode == "--source-only" || code != 3 {
+                        assert_eq!(run.status.code(), Some(code), "{mode}\n{report:#}\n{said}");
+                        assert_eq!(report["gate"]["reason"], reason, "{mode}\n{report:#}");
+                    }
+                    if mode == "--rebuild" {
+                        continue;
+                    }
+                    // Still said, and still no complete evaluation.
+                    let left_out = report["mutants_not_compiled"].as_u64().unwrap();
+                    assert!(left_out > 0, "{report:#}");
+                    assert_eq!(report["mutants_not_evaluated"], left_out, "{report:#}");
+                    let evaluation = if code == 3 {
+                        "no_mutants_executed"
+                    } else {
+                        "partial"
+                    };
+                    assert_eq!(report["evaluation"], evaluation, "{report:#}");
+                    // The progress counts what is run, as the estimate before it.
+                    let count = |before: &str, after: &str| -> Option<String> {
+                        let line = said.lines().rfind(|line| line.starts_with(before))?;
+                        Some(line[before.len()..].split_once(after)?.0.to_string())
+                    };
+                    let evaluated = count("tmt: evaluating ", " source mutant(s)");
+                    let done = count("tmt: source mutants: ", " completed");
+                    let expected = evaluated.as_ref().map(|n| format!("{n}/{n}"));
+                    assert_eq!(done, expected, "{said}");
+                    assert_eq!(evaluated.is_some(), code != 3, "{said}");
+                }
+            });
+        }
+    });
 }

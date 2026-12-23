@@ -811,6 +811,23 @@ pub(super) fn built_units(stdout: &str) -> Vec<BuiltUnit> {
         .collect()
 }
 
+/// Whether this line of cargo's output says that something was compiled which a changed
+/// file of the package in `dir` does not make cargo compile again: a dependency, or a
+/// build script.
+pub(super) fn compiled_only_once(line: &str, dir: &Path) -> bool {
+    let Ok(message) = serde_json::from_str::<CargoMessage>(line) else {
+        return false;
+    };
+    message.reason == "compiler-artifact"
+        && !message.fresh
+        && message.target.is_some_and(|target| {
+            target.kind.iter().any(|kind| kind == "custom-build")
+                || target
+                    .src_path
+                    .is_some_and(|root| !comparable_path(&root).starts_with(comparable_path(dir)))
+        })
+}
+
 /// What deciding whether a build is of the present source needs of the filesystem. A
 /// test has its own, with the timestamps of a filesystem that keeps whole seconds.
 pub(super) trait SourceDisk {
@@ -1004,6 +1021,9 @@ pub(super) struct ChangedSources<'a> {
     pending: RefCell<BTreeMap<PathBuf, (BTreeSet<PathBuf>, bool)>>,
     /// The longest build so far in which the mutated target was compiled.
     longest_rebuild: std::cell::Cell<Option<std::time::Duration>>,
+    /// How long the builds of everything the tests run took together, each of a changed
+    /// source, and how many there were.
+    rebuilds: std::cell::Cell<(std::time::Duration, u32)>,
     /// The workspace root of the work copy, for errors in files named by absolute path.
     root: Option<PathBuf>,
     /// The errors that a refusal rested on alone and that the code without the change
@@ -1018,6 +1038,7 @@ impl<'a> ChangedSources<'a> {
             disk,
             pending: RefCell::default(),
             longest_rebuild: std::cell::Cell::new(None),
+            rebuilds: std::cell::Cell::default(),
             root: None,
             environment_errors: RefCell::default(),
         }
@@ -1098,6 +1119,12 @@ impl<'a> ChangedSources<'a> {
         }
     }
 
+    /// How long a build of a changed source takes, by those that ended so far.
+    pub(super) fn mean_rebuild(&self) -> Option<std::time::Duration> {
+        let (time, builds) = self.rebuilds.get();
+        time.checked_div(builds)
+    }
+
     pub(super) fn build_limit(&self) -> std::time::Duration {
         mutant_build_limit(self.longest_rebuild.get())
     }
@@ -1169,7 +1196,17 @@ impl<'a> ChangedSources<'a> {
         settles: bool,
         mut build: impl FnMut(std::time::Duration) -> Result<std::process::Output>,
     ) -> Result<(SourceBuild, Option<std::process::Output>)> {
-        let mut limited = || match build(self.build_limit()) {
+        let mut timed = |limit| {
+            let started = std::time::Instant::now();
+            let output = build(limit)?;
+            if settles {
+                let (time, builds) = self.rebuilds.get();
+                self.rebuilds
+                    .set((time.saturating_add(started.elapsed()), builds + 1));
+            }
+            Ok(output)
+        };
+        let mut limited = || match timed(self.build_limit()) {
             Ok(output) => Ok(Ok(output)),
             Err(err) => match (build_timed_out(&err), super::runner::output_kept_open(&err)) {
                 (Some(stopped), _) => Ok(Err(SourceBuild::Failed(format!(
@@ -1925,23 +1962,42 @@ impl BuildProgressState {
 const BUILD_PROGRESS_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// `limit`: the build is stopped, with all it started, when it takes longer, and the
-/// error is a [`BuildTimedOut`].
+/// error is a [`BuildTimedOut`]. `each` is given the lines that cargo prints as they come.
 pub(super) fn run_cargo_with_progress(
     command: &mut Command,
     progress: bool,
     limit: Option<std::time::Duration>,
+    each: impl FnMut(&str),
 ) -> Result<std::process::Output> {
-    run_cargo_with_progress_interval(command, progress, BUILD_PROGRESS_INTERVAL, limit, |line| {
-        eprintln!("tmt: {line}");
-    })
+    let emit = |line: &str| eprintln!("tmt: {line}");
+    run_cargo_watched(
+        command,
+        progress,
+        BUILD_PROGRESS_INTERVAL,
+        limit,
+        emit,
+        each,
+    )
 }
 
+#[cfg(test)]
 pub(super) fn run_cargo_with_progress_interval(
     command: &mut Command,
     progress: bool,
     interval: std::time::Duration,
     limit: Option<std::time::Duration>,
+    emit: impl FnMut(&str) + Send,
+) -> Result<std::process::Output> {
+    run_cargo_watched(command, progress, interval, limit, emit, |_| {})
+}
+
+fn run_cargo_watched(
+    command: &mut Command,
+    progress: bool,
+    interval: std::time::Duration,
+    limit: Option<std::time::Duration>,
     mut emit: impl FnMut(&str) + Send,
+    mut each: impl FnMut(&str),
 ) -> Result<std::process::Output> {
     crate::interrupt::check()?;
     #[cfg(unix)]
@@ -1991,8 +2047,10 @@ pub(super) fn run_cargo_with_progress_interval(
         }
         let read = stdout
             .receive(poll_step, |line| {
+                let line = String::from_utf8_lossy(line);
+                each(&line);
                 if progress {
-                    state.observe_line(&String::from_utf8_lossy(line));
+                    state.observe_line(&line);
                 }
             })
             .and_then(|()| stderr.receive(std::time::Duration::ZERO, |_| {}));

@@ -1,37 +1,47 @@
-sites	mutants_run	skipped_entries	skipped_sites	unparseable_source	mutants_not_built	mutants_not_evaluated	unconfirmed_timeouts	source_only_timeout	has_gaps	source_only	change_not_evaluated	failed_builds	weakened_scope
-zero	zero	empty	zero	false	zero	zero	zero	false	false	false	false	zero	none
-zero	zero	empty	zero	false	zero	zero	zero	false	false	false	false	zero	narrowed_out
-zero	zero	empty	zero	false	zero	zero	zero	false	false	false	false	zero	baseline_failed
-zero	zero	empty	zero	false	zero	nonzero	zero	false	false	false	false	zero	narrowed_out
-nonzero	zero	empty	zero	false	zero	zero	zero	false	false	false	false	zero	narrowed_out
-nonzero	zero	empty	zero	false	zero	nonzero	zero	false	false	false	false	zero	capped
-nonzero	nonzero	empty	zero	false	zero	zero	zero	false	false	false	false	zero	none
-nonzero	nonzero	empty	zero	false	zero	zero	zero	false	false	false	false	zero	narrowed_out
-nonzero	nonzero	empty	zero	false	zero	zero	zero	false	false	false	false	zero	capped
-nonzero	nonzero	empty	zero	false	zero	zero	zero	false	false	false	false	zero	baseline_failed
-nonzero	nonzero	nonempty	zero	false	nonzero	zero	zero	false	false	false	false	zero	none
-nonzero	nonzero	nonempty	zero	false	nonzero	zero	zero	false	true	false	false	zero	none
-nonzero	zero	empty	zero	false	zero	zero	zero	false	false	false	false	zero	none
-zero	zero	empty	zero	false	nonzero	zero	zero	false	false	false	false	zero	none
-zero	zero	empty	zero	false	zero	nonzero	zero	false	false	false	false	zero	none
-nonzero	nonzero	nonempty	zero	true	zero	zero	zero	false	false	false	false	zero	none
-nonzero	nonzero	empty	zero	false	zero	zero	nonzero	false	false	false	false	zero	none
-nonzero	nonzero	empty	zero	false	zero	nonzero	zero	false	false	true	false	zero	none
-nonzero	nonzero	empty	zero	false	zero	zero	zero	true	false	true	false	zero	none
-nonzero	nonzero	nonempty	zero	false	zero	nonzero	zero	false	false	false	true	zero	none
-nonzero	nonzero	nonempty	zero	false	zero	nonzero	zero	false	true	false	true	zero	none
-zero	zero	nonempty	zero	false	zero	zero	zero	false	false	false	true	zero	none
-nonzero	nonzero	nonempty	zero	false	zero	nonzero	zero	false	false	true	true	zero	none
-nonzero	nonzero	nonempty	zero	false	nonzero	nonzero	zero	false	false	false	true	zero	none
-nonzero	nonzero	nonempty	zero	false	zero	nonzero	nonzero	false	false	false	true	zero	none
-nonzero	nonzero	nonempty	zero	false	zero	zero	zero	false	false	true	true	zero	none
-nonzero	nonzero	nonempty	zero	false	zero	zero	zero	false	true	true	true	zero	none
-nonzero	nonzero	empty	zero	false	zero	nonzero	zero	false	false	false	false	nonzero	none
-nonzero	nonzero	empty	zero	false	zero	nonzero	zero	false	true	false	false	nonzero	none
-zero	nonzero	nonempty	nonzero	true	nonzero	nonzero	nonzero	false	true	false	true	nonzero	narrowed_out
-nonzero	nonzero	nonempty	nonzero	true	nonzero	nonzero	nonzero	false	true	false	true	nonzero	baseline_failed
-nonzero	nonzero	nonempty	nonzero	true	nonzero	nonzero	nonzero	false	true	false	true	nonzero	capped
-zero	nonzero	nonempty	nonzero	true	nonzero	nonzero	nonzero	true	true	true	true	nonzero	none
-zero	zero	nonempty	nonzero	false	zero	zero	zero	false	false	false	false	zero	narrowed_out
-zero	zero	nonempty	nonzero	true	zero	nonzero	nonzero	false	true	false	false	zero	baseline_failed
-nonzero	zero	nonempty	nonzero	true	zero	nonzero	zero	false	false	true	false	zero	none
+sites	mutants_run	skipped_entries	skipped_sites	unparseable_source	mutants_not_built	mutants_not_evaluated	unconfirmed_timeouts	source_only_timeout	has_gaps	source_only	change_not_evaluated	failed_builds	weakened_scope	not_compiled
+zero	zero	empty	zero	false	zero	zero	zero	false	false	false	false	zero	none	none
+zero	zero	empty	zero	false	zero	zero	zero	false	false	false	false	zero	narrowed_out	none
+zero	zero	empty	zero	false	zero	zero	zero	false	false	false	false	zero	baseline_failed	none
+zero	zero	empty	zero	false	zero	nonzero	zero	false	false	false	false	zero	narrowed_out	none
+nonzero	zero	empty	zero	false	zero	zero	zero	false	false	false	false	zero	narrowed_out	none
+nonzero	zero	empty	zero	false	zero	nonzero	zero	false	false	false	false	zero	capped	none
+nonzero	nonzero	empty	zero	false	zero	zero	zero	false	false	false	false	zero	none	none
+nonzero	nonzero	empty	zero	false	zero	zero	zero	false	false	false	false	zero	narrowed_out	none
+nonzero	nonzero	empty	zero	false	zero	zero	zero	false	false	false	false	zero	capped	none
+nonzero	nonzero	empty	zero	false	zero	zero	zero	false	false	false	false	zero	baseline_failed	none
+nonzero	nonzero	nonempty	zero	false	nonzero	zero	zero	false	false	false	false	zero	none	none
+nonzero	nonzero	nonempty	zero	false	nonzero	zero	zero	false	true	false	false	zero	none	none
+nonzero	zero	empty	zero	false	zero	zero	zero	false	false	false	false	zero	none	none
+zero	zero	empty	zero	false	nonzero	zero	zero	false	false	false	false	zero	none	none
+zero	zero	empty	zero	false	zero	nonzero	zero	false	false	false	false	zero	none	none
+nonzero	nonzero	nonempty	zero	true	zero	zero	zero	false	false	false	false	zero	none	none
+nonzero	nonzero	empty	zero	false	zero	zero	nonzero	false	false	false	false	zero	none	none
+nonzero	nonzero	empty	zero	false	zero	nonzero	zero	false	false	true	false	zero	none	none
+nonzero	nonzero	empty	zero	false	zero	zero	zero	true	false	true	false	zero	none	none
+nonzero	nonzero	nonempty	zero	false	zero	nonzero	zero	false	false	false	true	zero	none	none
+nonzero	nonzero	nonempty	zero	false	zero	nonzero	zero	false	true	false	true	zero	none	none
+zero	zero	nonempty	zero	false	zero	zero	zero	false	false	false	true	zero	none	none
+nonzero	nonzero	nonempty	zero	false	zero	nonzero	zero	false	false	true	true	zero	none	none
+nonzero	nonzero	nonempty	zero	false	nonzero	nonzero	zero	false	false	false	true	zero	none	none
+nonzero	nonzero	nonempty	zero	false	zero	nonzero	nonzero	false	false	false	true	zero	none	none
+nonzero	nonzero	nonempty	zero	false	zero	zero	zero	false	false	true	true	zero	none	none
+nonzero	nonzero	nonempty	zero	false	zero	zero	zero	false	true	true	true	zero	none	none
+nonzero	nonzero	empty	zero	false	zero	nonzero	zero	false	false	false	false	nonzero	none	none
+nonzero	nonzero	empty	zero	false	zero	nonzero	zero	false	true	false	false	nonzero	none	none
+nonzero	nonzero	nonempty	zero	false	zero	nonzero	zero	false	false	true	false	zero	none	all
+nonzero	nonzero	nonempty	zero	false	zero	nonzero	zero	false	true	true	false	zero	none	all
+nonzero	nonzero	nonempty	zero	false	zero	nonzero	zero	false	false	true	false	zero	none	some
+nonzero	nonzero	nonempty	zero	false	zero	nonzero	zero	false	true	true	false	zero	none	some
+nonzero	zero	nonempty	zero	false	zero	nonzero	zero	false	false	true	false	zero	none	all
+nonzero	nonzero	nonempty	zero	false	zero	nonzero	zero	false	false	false	false	zero	none	all
+nonzero	nonzero	nonempty	zero	false	zero	nonzero	zero	false	false	true	true	zero	none	all
+zero	nonzero	nonempty	nonzero	true	nonzero	nonzero	nonzero	false	true	false	true	nonzero	narrowed_out	some
+nonzero	nonzero	nonempty	nonzero	true	nonzero	nonzero	nonzero	false	true	false	true	nonzero	capped	some
+nonzero	zero	nonempty	nonzero	true	nonzero	nonzero	nonzero	false	true	false	false	zero	capped	all
+zero	nonzero	nonempty	nonzero	true	nonzero	nonzero	nonzero	false	true	false	true	zero	baseline_failed	all
+nonzero	nonzero	nonempty	nonzero	false	zero	nonzero	zero	false	true	false	true	nonzero	baseline_failed	some
+zero	nonzero	empty	zero	false	nonzero	nonzero	nonzero	true	false	true	false	nonzero	none	some
+nonzero	nonzero	nonempty	nonzero	true	nonzero	zero	zero	true	false	true	true	zero	none	none
+nonzero	nonzero	nonempty	nonzero	false	nonzero	nonzero	zero	true	true	true	true	zero	none	all
+nonzero	zero	empty	zero	false	nonzero	nonzero	zero	false	false	false	false	zero	narrowed_out	all
+zero	zero	empty	zero	false	zero	nonzero	nonzero	false	false	false	false	zero	baseline_failed	some

@@ -143,10 +143,15 @@ fn campaign_phase_combinations() {
     let rows = include_str!("../../tests/data/campaign-phases.pict.tsv");
     for line in rows.lines().skip(1) {
         let columns: Vec<_> = line.split('\t').collect();
-        let &[baselines, workers, policy, verdict] = columns.as_slice() else {
+        let &[baselines, workers, policy, verdict, other] = columns.as_slice() else {
             panic!("invalid PICT row: {line}");
         };
-        let count = |value| if value == "one" { 1 } else { 2 };
+        let count = |value| match value {
+            "one" => 1,
+            "two" => 2,
+            "four" => 4,
+            _ => panic!("invalid count: {value}"),
+        };
         let ready = std::sync::Barrier::new(count(baselines));
         let baselines = run_pool(2, count(baselines), |index| {
             ready.wait();
@@ -157,6 +162,7 @@ fn campaign_phase_combinations() {
 
         let serial = policy == "serial";
         let workers = count(workers);
+        let confirming = std::sync::Mutex::new(vec![]);
         let results = evaluate_jobs(
             2,
             workers,
@@ -164,33 +170,53 @@ fn campaign_phase_combinations() {
             false,
             "test",
             None,
-            &|index, sharing| {
-                let time_out =
-                    index == 0 && verdict != "pass" && (sharing > 1 || verdict == "timeout");
-                let unable = index == 0 && verdict == "unable" && sharing == 1;
+            &|index, attempt: Attempt| {
+                if attempt.confirming {
+                    confirming.lock().unwrap().push((index, attempt.sharing));
+                }
+                let first = attempt.sharing > 1 && !attempt.confirming;
+                let time_out = match if index == 0 { verdict } else { other } {
+                    "pass" => false,
+                    // Computes for ever, or waits for ever.
+                    "endless" | "asleep" => true,
+                    // Waits for what another mutant holds.
+                    "blocked" => attempt.sharing > 1,
+                    // Computes for longer than the short limit of a first run.
+                    "slow" | "unable" => first,
+                    other => panic!("invalid result: {other}"),
+                };
+                let unable = index == 0 && verdict == "unable" && !first;
                 Ok(JobResult {
                     first_pass_timeout: false,
                     unconfirmed_timeout: false,
                     survived: (!time_out && !unable).then(|| vec![index.to_string()]),
                     timed_out: time_out,
                     unable,
+                    spent: time_out
+                        && (index == 1 || matches!(verdict, "endless" | "slow" | "unable")),
                 })
             },
         )
         .unwrap();
-        assert_eq!(results[1].survived.as_deref(), Some(&["1".to_owned()][..]));
+        assert_eq!(
+            results[1].survived.is_some(),
+            other == "pass",
+            "{line}: {:?}",
+            results[1]
+        );
         let mut stats = report::TimeoutRechecks::default();
         stats.include(&results[0]);
-        let first_pass = usize::from(workers == 2 && verdict != "pass");
+        let first_pass = usize::from(workers > 1 && verdict != "pass");
         assert_eq!(stats.first_pass, first_pass, "{line}");
+        let again = first_pass == 1 && serial;
         assert_eq!(
             stats.confirmed,
-            usize::from(first_pass == 1 && serial && verdict == "timeout"),
+            usize::from(again && matches!(verdict, "endless" | "asleep")),
             "{line}"
         );
         assert_eq!(
             stats.recovered,
-            usize::from(first_pass == 1 && serial && verdict == "recovered"),
+            usize::from(again && matches!(verdict, "blocked" | "slow")),
             "{line}"
         );
         assert_eq!(
@@ -198,6 +224,23 @@ fn campaign_phase_combinations() {
             usize::from(first_pass == 1 && (!serial || verdict == "unable")),
             "{line}"
         );
+        assert!(results.iter().all(|result| !result.spent), "{line}");
+
+        // Every timeout is run again once: two together only where four run at a time and
+        // both computed all the time, and otherwise each by itself.
+        let mut confirming = confirming.into_inner().unwrap();
+        confirming.sort_unstable();
+        let others = workers > 1 && serial && other == "endless";
+        let computed = matches!(verdict, "endless" | "slow" | "unable");
+        let sharing = if workers == 4 && again && others && computed {
+            2
+        } else {
+            1
+        };
+        let mut expected = vec![];
+        expected.extend(again.then_some((0, sharing)));
+        expected.extend(others.then_some((1, sharing)));
+        assert_eq!(confirming, expected, "{line}");
     }
 }
 
@@ -1210,6 +1253,186 @@ fn a_timeout_under_the_short_limit_is_no_verdict_yet() {
         );
         assert!(result.survived.is_some(), "{result:?}");
     }
+}
+
+/// A mutant that computed all the time once, and beside another waits for what that one
+/// holds, does not count as timed out: it is run alone.
+#[test]
+fn a_timeout_beside_another_counts_only_where_it_computed_all_the_time() {
+    let runs = std::sync::Mutex::new(vec![]);
+    let results = evaluate_jobs(
+        3,
+        4,
+        true,
+        false,
+        "test",
+        None,
+        &|index, attempt: Attempt| {
+            runs.lock().unwrap().push((index, attempt));
+            let ends = index == 0 && attempt == Attempt::confirming(1);
+            Ok(JobResult {
+                first_pass_timeout: false,
+                unconfirmed_timeout: false,
+                survived: ends.then(Vec::new),
+                timed_out: !ends,
+                unable: false,
+                spent: !ends && !(index == 0 && attempt.confirming),
+            })
+        },
+    )
+    .unwrap();
+    let timed_out: Vec<bool> = results.iter().map(|result| result.timed_out).collect();
+    assert_eq!(timed_out, [false, true, true]);
+    assert!(
+        results
+            .iter()
+            .all(|r| r.first_pass_timeout && !r.unconfirmed_timeout)
+    );
+    let mut runs = runs.into_inner().unwrap();
+    // Alone, and after all the others.
+    assert_eq!(runs.pop(), Some((0, Attempt::confirming(1))));
+    runs.sort_by_key(|(index, attempt)| (attempt.confirming, *index));
+    let first = (0..3).map(|index| (index, Attempt::first(3)));
+    let beside = (0..3).map(|index| (index, Attempt::confirming(2)));
+    assert_eq!(runs, first.chain(beside).collect::<Vec<_>>());
+}
+
+#[test]
+fn a_run_spent_its_limit_only_if_the_limit_was_long_enough_for_a_run_beside_another() {
+    let limit = Duration::from_secs(10);
+    let used = |seconds: f64| Some(Duration::from_secs_f64(seconds));
+    let exe = PathBuf::from("/nonexistent/tests");
+    let mut bin = quick_binary(Runner::Exe(exe.clone()));
+    assert!(bin.spent_its_limit(limit, used(9.0)));
+    assert!(bin.spent_its_limit(limit, used(31.0)));
+    assert!(!bin.spent_its_limit(limit, used(8.9)));
+    assert!(!bin.spent_its_limit(limit, None));
+    // The user's limit can be just above what the tests take.
+    bin.timeout = Some(limit);
+    assert!(!bin.spent_its_limit(limit, used(10.0)));
+    // The time is the wrapper's too.
+    let wrapper = Some(PathBuf::from("/nonexistent/wrapper"));
+    let bin = quick_binary(Runner::Custom { exe, wrapper });
+    assert!(!bin.spent_its_limit(limit, used(10.0)));
+}
+
+/// Four endless loops: with four workers they are confirmed two at a time, to the same
+/// verdicts as one after the other, in about half the time.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn endless_loops_are_confirmed_two_at_a_time() {
+    use std::os::unix::fs::PermissionsExt as _;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let dir = scratch("paired-rechecks");
+    let exe = dir.join("tests.sh");
+    fs::write(&exe, "#!/bin/sh\nwhile :; do :; done\n").unwrap();
+    fs::set_permissions(&exe, fs::Permissions::from_mode(0o755)).unwrap();
+    let mut bin = quick_binary(Runner::Custom { exe, wrapper: None });
+    bin.cwd = dir.clone();
+    bin.marks = dir.clone();
+    bin.git_ceiling = dir.clone();
+    let session = Session {
+        progress: false,
+        serial_timeout_rechecks: true,
+        package_dir: dir.clone(),
+        binaries: vec![bin],
+    };
+    let jobs: Vec<Job> = (0..4)
+        .map(|site| Job {
+            site,
+            mutation: Mutation::Const(true),
+            tests: vec![(0, None)],
+        })
+        .collect();
+    // How many are run alone depends on the processors that the rest of the machine
+    // leaves: counted, so that the time is only compared where it says something.
+    let (confirmed, alone) = (AtomicUsize::new(0), AtomicUsize::new(0));
+    let started = std::sync::Mutex::new(None);
+    let run = |index: usize, attempt: Attempt| {
+        if attempt.confirming {
+            started.lock().unwrap().get_or_insert_with(Instant::now);
+            confirmed.fetch_add(1, Ordering::SeqCst);
+            alone.fetch_add(usize::from(attempt.sharing == 1), Ordering::SeqCst);
+        }
+        session.run_job(&jobs[index], attempt)
+    };
+    let results = evaluate_jobs(4, 4, true, false, "test", None, &run).unwrap();
+    let took = started.lock().unwrap().unwrap().elapsed();
+    for result in &results {
+        assert!(result.timed_out && result.first_pass_timeout, "{result:?}");
+        assert!(!result.unconfirmed_timeout, "{result:?}");
+    }
+    let limit = mutant_timeout(Duration::ZERO);
+    // Never less than the whole limit for each.
+    assert!(took >= limit * 2, "{took:?}");
+    if alone.load(Ordering::SeqCst) == 0 {
+        assert_eq!(confirmed.load(Ordering::SeqCst), 4);
+        assert!(took < limit * 3, "{took:?}");
+    }
+    fs::remove_dir_all(dir).unwrap();
+}
+
+/// What a mutant makes cargo compile again is the package, not what it depends on.
+#[test]
+fn a_dependency_and_a_build_script_are_compiled_once() {
+    let dir = Path::new("/copy/member");
+    let line = |kind: &str, root: &str, fresh: bool| {
+        serde_json::json!({
+            "reason": "compiler-artifact",
+            "target": {"name": "t", "kind": [kind], "src_path": root},
+            "fresh": fresh,
+        })
+        .to_string()
+    };
+    for (kind, root, fresh, once) in [
+        ("lib", "/registry/syn/src/lib.rs", false, true),
+        ("lib", "/copy/other/src/lib.rs", false, true),
+        ("custom-build", "/copy/member/build.rs", false, true),
+        ("lib", "/registry/syn/src/lib.rs", true, false),
+        ("lib", "/copy/member/src/lib.rs", false, false),
+        ("test", "/copy/member/tests/t.rs", false, false),
+    ] {
+        assert_eq!(
+            compiled_only_once(&line(kind, root, fresh), dir),
+            once,
+            "{kind} {root}"
+        );
+    }
+    assert!(!compiled_only_once("warning: not JSON", dir));
+    assert!(!compiled_only_once(
+        r#"{"reason":"build-finished","success":true}"#,
+        dir
+    ));
+}
+
+/// The estimate of the mutants still to be built goes by the builds there were.
+#[test]
+fn the_time_of_a_rebuild_is_the_mean_of_those_that_ended() {
+    let disk = OnDisk {
+        copy: Path::new("/nonexistent"),
+    };
+    let changed = ChangedSources::new(&disk);
+    assert_eq!(changed.mean_rebuild(), None);
+    let build = |settles: bool, millis: u64| {
+        changed
+            .build(settles, |_| {
+                std::thread::sleep(Duration::from_millis(millis));
+                Ok(build_output(0, String::new()))
+            })
+            .unwrap();
+    };
+    // Not of everything the tests run.
+    build(false, 1);
+    assert_eq!(changed.mean_rebuild(), None);
+    build(true, 200);
+    let first = changed.mean_rebuild().unwrap();
+    assert!(first >= Duration::from_millis(200), "{first:?}");
+    build(true, 1);
+    let mean = changed.mean_rebuild().unwrap();
+    assert!(
+        mean >= Duration::from_millis(100) && mean < first,
+        "{mean:?}"
+    );
 }
 
 fn quick_binary(runner: Runner) -> TestBinary {
@@ -2454,6 +2677,7 @@ fn a_predicted_survivor_is_unstable_only_when_a_re_run_was_found_out() {
         survived: survived.then(Vec::new),
         timed_out: unconfirmed_timeout,
         unable,
+        spent: false,
     };
     let passed = || run(true, false, false);
     let found_out = || run(false, false, false);
@@ -4045,15 +4269,16 @@ fn a_checkpoint_gets_every_verdict_once_it_is_final() {
         let checkpoint = Checkpoint::open(&dir.join(format!("checkpoint-{serial}"))).unwrap();
         let runs = AtomicUsize::new(0);
         // The first mutant runs out of time next to the other and passes alone.
-        let run = |index: usize, sharing: usize| {
+        let run = |index: usize, attempt: Attempt| {
             runs.fetch_add(1, Ordering::SeqCst);
-            let timed_out = index == 0 && sharing > 1;
+            let timed_out = index == 0 && attempt.sharing > 1;
             Ok(JobResult {
                 first_pass_timeout: false,
                 unconfirmed_timeout: false,
                 survived: (!timed_out).then(|| vec![index.to_string()]),
                 timed_out,
                 unable: false,
+                spent: false,
             })
         };
         checkpoint.start("campaign", serde_json::json!({})).unwrap();
@@ -4264,6 +4489,7 @@ fn audit_verdict_pict_table() {
         survived: (state == "pass").then(|| vec!["bin".to_string()]),
         timed_out: state == "unconfirmed_timeout",
         unable: state == "unable",
+        spent: false,
     };
     let outcome_of = |outcome: &str| match outcome {
         "unviable" => None,
@@ -4283,6 +4509,7 @@ fn audit_verdict_pict_table() {
                     survived: (built_outcome == "pass").then(|| vec!["bin".to_string()]),
                     timed_out: built_outcome == "timeout",
                     unable: built_outcome == "unable",
+                    spent: false,
                 };
                 let expected = matches!(built_outcome, "fail" | "timeout");
                 assert_eq!(

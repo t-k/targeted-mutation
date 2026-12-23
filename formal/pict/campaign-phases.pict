@@ -1,5 +1,12 @@
+# The runs of a campaign and what becomes of a mutant that times out (src/driver/session.rs,
+# `evaluate_jobs`; formal/tla/CampaignPhases.tla).
+#   Result: pass; endless (computes for ever); asleep (waits for ever); blocked (waits for
+#           what another mutant holds); slow (computes for longer than the short limit of the
+#           first run); unable (times out, and cannot be run the second time)
+#   Other:  the mutant beside it
 Baseline: one,two
-Workers: one,two
+Workers: one,two,four
 Recheck: serial,none
-Result: pass,timeout,recovered,unable
-IF [Workers] = "one" THEN [Result] in {"pass","timeout"};
+Result: pass,endless,asleep,blocked,slow,unable
+Other: pass,endless
+IF [Workers] = "one" THEN [Result] in {"pass","endless","asleep"};

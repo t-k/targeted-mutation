@@ -1,4 +1,25 @@
-Baseline	Workers	Recheck	Result
-one	one	serial	pass
-two	two	serial	recovered
-two	two	none	timeout
+Baseline	Workers	Recheck	Result	Other
+one	two	serial	endless	pass
+one	two	serial	endless	endless
+one	two	serial	asleep	pass
+one	two	serial	asleep	endless
+one	two	serial	blocked	pass
+one	two	serial	blocked	endless
+one	two	serial	slow	pass
+one	two	serial	slow	endless
+one	two	serial	unable	pass
+one	two	serial	unable	endless
+one	four	serial	endless	pass
+one	four	serial	endless	endless
+one	four	serial	asleep	pass
+one	four	serial	asleep	endless
+one	four	serial	blocked	pass
+one	four	serial	blocked	endless
+one	four	serial	slow	pass
+one	four	serial	slow	endless
+one	four	serial	unable	pass
+one	four	serial	unable	endless
+one	one	serial	pass	pass
+one	one	serial	endless	endless
+two	four	none	endless	endless
+two	two	none	blocked	pass

@@ -1525,12 +1525,15 @@ fn incomplete_source_run(result: &report::Report) -> bool {
             && (result.mutants_timed_out > 0 || not_evaluated_mutants(result) > 0))
 }
 
-/// The mutants counted as not evaluated, without the changes that `--since` could not
-/// evaluate: those are counted there too, and have a reason of their own
-/// (`unevaluated_changes`). Where both are missing, the mutants decide the reason.
+/// The mutants that should have been evaluated and were not. Not those of code that the
+/// build leaves out (a `cfg` that is off): no run of this build could judge them. Nor the
+/// changes that `--since` could not evaluate: those are counted there too, and have a
+/// reason of their own (`unevaluated_changes`). Where both are missing, the mutants decide
+/// the reason.
 fn not_evaluated_mutants(result: &report::Report) -> usize {
     result
         .mutants_not_evaluated
+        .saturating_sub(result.mutants_not_compiled)
         .saturating_sub(result.unevaluated_changes().count())
 }
 
@@ -2966,7 +2969,7 @@ mod tests {
         };
         for line in lines.filter(|line| !line.trim().is_empty()) {
             let cols: Vec<&str> = line.split('\t').collect();
-            assert_eq!(cols.len(), 14, "row: {line}");
+            assert_eq!(cols.len(), 15, "row: {line}");
             let weakened_checks = match cols[13] {
                 "none" => None,
                 "narrowed_out" => Some(WeakenedChecks {
@@ -3029,7 +3032,9 @@ mod tests {
                 // The driver counts a change it did not evaluate among the mutants not
                 // evaluated; `cols[6]` is about mutants.
                 mutants_not_evaluated: usize::from(cols[6] == "nonzero")
+                    + usize::from(cols[14] == "some")
                     + usize::from(change_not_evaluated),
+                mutants_not_compiled: usize::from(cols[14] != "none"),
                 failed_builds,
                 weakened_checks,
                 timeout_rechecks: report::TimeoutRechecks {
@@ -3059,7 +3064,8 @@ mod tests {
             let expected = if cols[7] == "nonzero"
                 || cols[13] == "baseline_failed"
                 || failed_builds > 0
-                || (cols[10] == "true" && (source_only_timeout || cols[6] == "nonzero"))
+                || (cols[10] == "true"
+                    && (source_only_timeout || (cols[6] == "nonzero" && cols[14] != "all")))
             {
                 (3, "incomplete_evaluation")
             } else if change_not_evaluated {
