@@ -435,6 +435,12 @@ pub struct Analysis {
     /// Package-relative file glob patterns excluded from mutation.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub exclude_files: Vec<String>,
+    /// The rules of `--rule`: all where it is empty.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub rules: Vec<String>,
+    /// The rules of `--exclude-rule`.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub exclude_rules: Vec<String>,
     /// The packages whose tests were run.
     pub tests_of: Vec<String>,
     pub cargo: CargoConfig,
@@ -890,6 +896,8 @@ pub struct UnviableEdit {
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct Candidate {
+    /// The name of the change for `--rule` and `--exclude-rule`.
+    pub rule: &'static str,
     pub what: String,
     pub into: String,
     pub requires_rebuild: bool,
@@ -924,11 +932,31 @@ impl Default for Capabilities {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct Gate {
+    /// Whether an open gap fails the run (`--fail-on-gaps`, `--no-fail-on-gaps`).
+    pub fail_on_gaps: bool,
     pub ignore_likely_equivalent: bool,
     pub actionable_findings: usize,
     pub ignored_likely_equivalent: usize,
     pub exit_code: u8,
     pub reason: &'static str,
+}
+
+/// What a run is asked to fail on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GatePolicy {
+    /// Exit with 2 while a gap is open.
+    pub fail_on_gaps: bool,
+    /// Gaps that are [`Report::is_likely_equivalent_ignorable`] do not fail the run.
+    pub ignore_likely_equivalent: bool,
+}
+
+impl Default for GatePolicy {
+    fn default() -> Self {
+        Self {
+            fail_on_gaps: true,
+            ignore_likely_equivalent: false,
+        }
+    }
 }
 
 /// Reason weakened-test comparison against the tests at `--since` was skipped or failed baseline.
@@ -1198,13 +1226,25 @@ impl Report {
                 .weakened_checks
                 .as_ref()
                 .map_or(self.sites, |wc| self.sites.saturating_sub(wc.sites));
-            let nothing_to_run = !self.interrupted
+            let nothing_left = !self.interrupted
                 && !weakened_baseline_failed
-                && (self.sites == 0 || (weakened_narrowed && scoped_sites == 0))
                 && self.skipped.is_empty()
                 && self.mutants_not_built == 0
                 && self.mutants_not_evaluated == 0
                 && self.failed_builds == 0;
+            // The probes judged all there is, and every gap they found is accepted: this
+            // is a whole run, unlike one whose tests reached nothing.
+            if nothing_left
+                && !weakened_incomplete
+                && self.sites > 0
+                && self.suppressed > 0
+                && self.findings.is_empty()
+                && self.unreached.is_empty()
+            {
+                return None;
+            }
+            let nothing_to_run =
+                nothing_left && (self.sites == 0 || (weakened_narrowed && scoped_sites == 0));
             return Some(if !nothing_to_run {
                 Evaluation::NoMutantsExecuted
             } else if weakened_incomplete {
@@ -1224,6 +1264,7 @@ impl Report {
             || self.survivor_breakdown.unchanged_not_compared > 0
             || weakened_incomplete
             || (self.analysis.source_only && self.mutants_timed_out > 0)
+            || self.has_unsettled_results()
             || self.skipped.iter().any(|entry| {
                 matches!(
                     entry.reason,
@@ -1371,15 +1412,21 @@ impl Report {
     /// Like [`Report::has_gaps`], optionally excluding single-edit non-weakened
     /// `likely_equivalent` findings from the exit-code gate.
     pub fn has_gaps_with_options(&self, ignore_likely_equivalent: bool) -> bool {
-        let has_findings = if ignore_likely_equivalent {
-            self.findings
-                .iter()
-                .any(|f| !self.is_likely_equivalent_ignorable(f))
-        } else {
-            !self.findings.is_empty()
-        };
-        has_findings
-            || !self.unstable.is_empty()
+        self.has_open_gaps(ignore_likely_equivalent) || self.has_unsettled_results()
+    }
+
+    /// Whether a gap is left that is not suppressed: what the gap gate looks at.
+    pub fn has_open_gaps(&self, ignore_likely_equivalent: bool) -> bool {
+        self.findings
+            .iter()
+            .any(|f| !(ignore_likely_equivalent && self.is_likely_equivalent_ignorable(f)))
+    }
+
+    /// Whether the run contradicted itself: a mutant that came out differently the second
+    /// time, or an audit that disagrees. Neither verdict can be relied on then, so this is
+    /// an unfinished evaluation and not a gap.
+    pub fn has_unsettled_results(&self) -> bool {
+        !self.unstable.is_empty()
             || self.audit.as_ref().is_some_and(|audit| {
                 !audit.disagreements.is_empty()
                     || !audit.source_disagreements.is_empty()
@@ -1389,12 +1436,8 @@ impl Report {
 
     /// Records the CLI gate decision on this report so JSON consumers can reproduce
     /// why the run exited with `exit_code`.
-    pub fn record_gate(
-        &mut self,
-        ignore_likely_equivalent: bool,
-        exit_code: u8,
-        reason: &'static str,
-    ) {
+    pub fn record_gate(&mut self, policy: GatePolicy, exit_code: u8, reason: &'static str) {
+        let ignore_likely_equivalent = policy.ignore_likely_equivalent;
         let ignored_likely_equivalent = if ignore_likely_equivalent {
             self.findings
                 .iter()
@@ -1408,6 +1451,7 @@ impl Report {
             .len()
             .saturating_sub(ignored_likely_equivalent);
         self.gate = Some(Gate {
+            fail_on_gaps: policy.fail_on_gaps,
             ignore_likely_equivalent,
             actionable_findings,
             ignored_likely_equivalent,
@@ -1741,27 +1785,79 @@ fn char_literal_end(code: &str, start: usize) -> Option<usize> {
     }
 }
 
-/// Value of a float literal such as `30.5`, `1e3` or `2.5_f32`.
-fn float_literal(text: &str) -> Option<f64> {
-    let text = text.trim().replace('_', "");
-    let text = text
-        .strip_suffix("f32")
-        .or(text.strip_suffix("f64"))
-        .unwrap_or(&text);
-    let looks_numeric = text.starts_with(|c: char| c.is_ascii_digit() || c == '-')
-        && text
-            .chars()
-            .all(|c| c.is_ascii_digit() || matches!(c, '.' | '-' | '+' | 'e' | 'E'));
-    if looks_numeric {
-        text.parse().ok()
-    } else {
-        None
+/// Value of a float literal such as `30.5`, `1e3`, `2.5_f32` or `(-0.5)`. `18` is none:
+/// without a point, an exponent or a suffix it is an integer.
+pub(crate) fn float_literal(text: &str) -> Option<f64> {
+    parse_float_literal(text).map(|(value, _)| value)
+}
+
+/// The value of a float literal, and whether it is written as an `f32` (`1.0_f32`).
+fn parse_float_literal(text: &str) -> Option<(f64, bool)> {
+    // Most operands are no literal: only what can begin as one is parsed.
+    let first = text.trim_start_matches(|c: char| matches!(c, '(' | '-') || c.is_whitespace());
+    if !first.starts_with(|c: char| c.is_ascii_digit() || c == '/') {
+        return None;
+    }
+    let mut expr = syn::parse_str::<syn::Expr>(text).ok()?;
+    let mut negative = false;
+    loop {
+        expr = match expr {
+            syn::Expr::Paren(inner) => *inner.expr,
+            syn::Expr::Group(inner) => *inner.expr,
+            syn::Expr::Unary(syn::ExprUnary {
+                op: syn::UnOp::Neg(_),
+                expr,
+                ..
+            }) => {
+                negative = !negative;
+                *expr
+            }
+            syn::Expr::Lit(syn::ExprLit { lit, .. }) => {
+                let (digits, suffix) = match &lit {
+                    syn::Lit::Float(lit) => (lit.base10_digits(), lit.suffix()),
+                    // To the parser `18_f32` is an integer with a suffix.
+                    syn::Lit::Int(lit) if matches!(lit.suffix(), "f32" | "f64") => {
+                        (lit.base10_digits(), lit.suffix())
+                    }
+                    _ => return None,
+                };
+                let value: f64 = digits.parse().ok()?;
+                return Some((if negative { -value } else { value }, suffix == "f32"));
+            }
+            _ => return None,
+        };
     }
 }
 
-/// Whether a float literal is written as an `f32` (`1.0f32`, `1.0_f32`).
-fn is_f32_literal(text: &str) -> bool {
-    text.trim().replace('_', "").ends_with("f32")
+/// A float literal compared with something that is none.
+#[derive(Clone, Copy)]
+struct FloatLiteral {
+    /// As a value of its type.
+    value: f64,
+    is_rhs: bool,
+    /// Its type is `f32`: by its suffix, or by what it is compared with.
+    single: bool,
+}
+
+impl FloatLiteral {
+    fn of(lhs: &str, rhs: &str, compared: Option<Compared>) -> Option<FloatLiteral> {
+        let ((value, suffixed), is_rhs) = match (parse_float_literal(lhs), parse_float_literal(rhs))
+        {
+            (None, Some(literal)) => (literal, true),
+            (Some(literal), None) => (literal, false),
+            _ => return None,
+        };
+        let single = suffixed || compared == Some(Compared::Single);
+        Some(FloatLiteral {
+            value: if single {
+                f64::from(value as f32)
+            } else {
+                value
+            },
+            is_rhs,
+            single,
+        })
+    }
 }
 
 /// A float of an `f32` literal's type (`single`) as the shortest text that reads back as
@@ -1810,14 +1906,32 @@ fn settled(site: &Site, m: Mutation, operand: Option<(i128, i128)>) -> Option<bo
     (least == greatest && !reached).then_some(least)
 }
 
+/// The type of what is compared with a literal, as far as it says more than the source.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Compared {
+    /// An integer type (or `char`), by its least and greatest value.
+    Integer((i128, i128)),
+    /// `f32`: so is a literal without a suffix.
+    Single,
+}
+
 /// [`describe`], with `true` or `false` for a comparison that the type of its operand
-/// leaves only one value. `operand` is the range of the type compared with a literal.
-pub fn describe_within(site: &Site, m: Mutation, operand: Option<(i128, i128)>) -> String {
-    describe(site, settled(site, m, operand).map_or(m, Mutation::Const))
+/// leaves only one value, and a float literal moved within the type that it has.
+pub fn describe_within(site: &Site, m: Mutation, compared: Option<Compared>) -> String {
+    let range = match compared {
+        Some(Compared::Integer(range)) => Some(range),
+        _ => None,
+    };
+    let m = settled(site, m, range).map_or(m, Mutation::Const);
+    describe_as(site, m, compared)
 }
 
 /// Source-level form of a mutant.
 pub fn describe(site: &Site, m: Mutation) -> String {
+    describe_as(site, m, None)
+}
+
+fn describe_as(site: &Site, m: Mutation, compared: Option<Compared>) -> String {
     match &site.kind {
         SiteKind::Stmt => format!("delete {}", code_span(&one_line(&site.text))),
         SiteKind::Neg { operand, .. } => code_span(&one_line(operand)),
@@ -2129,16 +2243,18 @@ pub fn describe(site: &Site, m: Mutation) -> String {
                 }
                 // The moved literal is the value the witness of the gap was checked with,
                 // in the literal's type.
-                Mutation::ShiftF(d) => match (float_literal(&lhs), float_literal(&rhs)) {
-                    (None, Some(k)) => {
-                        let single = is_f32_literal(&rhs);
-                        let moved = crate::plan::moved_literal(k, d, true, single);
-                        code_span(&format!("{lhs} {sym} {}", show_float_as(moved, single)))
-                    }
-                    (Some(k), None) => {
-                        let single = is_f32_literal(&lhs);
-                        let moved = crate::plan::moved_literal(k, d, false, single);
-                        code_span(&format!("{} {sym} {rhs}", show_float_as(moved, single)))
+                Mutation::ShiftF(d) => match FloatLiteral::of(&lhs, &rhs, compared) {
+                    Some(FloatLiteral {
+                        value,
+                        is_rhs,
+                        single,
+                    }) => {
+                        let moved = crate::plan::moved_literal(value, d, is_rhs, single);
+                        let moved = show_float_as(moved, single);
+                        code_span(&match is_rhs {
+                            true => format!("{lhs} {sym} {moved}"),
+                            false => format!("{moved} {sym} {rhs}"),
+                        })
                     }
                     // tmt:ignore a shift of 0 is never planned, so any threshold near it is the same
                     _ if d > 0.0 => code_span(&format!("{lhs} {sym} {rhs} + {}", show_float(d))),
@@ -2335,15 +2451,29 @@ pub fn input_gap_finding(
     input_gap_finding_within(file, site, gap, obs, verified, None)
 }
 
-/// [`input_gap_finding`] where the range of the type compared with a literal is known.
+/// [`input_gap_finding`] where the type compared with a literal is known.
 pub fn input_gap_finding_within(
     file: &str,
     site: &Site,
     gap: &InputGap,
     obs: &Obs,
     verified: bool,
-    operand: Option<(i128, i128)>,
+    compared: Option<Compared>,
 ) -> Option<Finding> {
+    input_gap_and_survivors(file, site, gap, obs, verified, compared).map(|(finding, _)| finding)
+}
+
+/// The finding with the mutants it names, in the same order. These, and not all that
+/// [`InputGap::survivors`] gives, are the ones to run: of the shifts of a float one each
+/// way is named, the first that moves the literal in its type.
+pub(crate) fn input_gap_and_survivors(
+    file: &str,
+    site: &Site,
+    gap: &InputGap,
+    obs: &Obs,
+    verified: bool,
+    compared: Option<Compared>,
+) -> Option<(Finding, Vec<Mutation>)> {
     let SiteKind::Cmp {
         op,
         lhs,
@@ -2359,11 +2489,7 @@ pub fn input_gap_finding_within(
     // (the literal moves the way `describe` writes it, and a shift too small to move it,
     // in its type, is not a different program); else a difference of the two. `None`
     // for a shift that is no mutant passing the tests.
-    let float_literal_side = match (float_literal(&lhs_text), float_literal(&rhs_text)) {
-        (None, Some(k)) => Some((k, true, is_f32_literal(&rhs_text))),
-        (Some(k), None) => Some((k, false, is_f32_literal(&lhs_text))),
-        _ => None,
-    };
+    let float_literal_side = FloatLiteral::of(&lhs_text, &rhs_text, compared);
     let witness = |s: f64| -> Option<f64> {
         let InputGap::EqualNeverObserved {
             float_gap: Some(range),
@@ -2374,22 +2500,40 @@ pub fn input_gap_finding_within(
             return Some(s);
         };
         match float_literal_side {
-            Some((k, is_rhs, single)) => {
-                crate::plan::literal_shift_witness(*op, s, *range, *never_equal, k, is_rhs, single)
-            }
+            Some(FloatLiteral {
+                value,
+                is_rhs,
+                single,
+            }) => crate::plan::literal_shift_witness(
+                *op,
+                s,
+                *range,
+                *never_equal,
+                value,
+                is_rhs,
+                single,
+            ),
             None => crate::plan::float_shift_witness(*op, s, *range, *never_equal),
         }
     };
-    let survivors: Vec<(String, String)> = gap
-        .survivors()
-        .into_iter()
-        .filter(|m| !matches!(m, Mutation::ShiftF(s) if witness(*s).is_none()))
-        .map(|m| (describe_within(site, m, operand), describe(site, m)))
+    // One shift each way: the first that is a mutant.
+    let mut shifted = [false; 2];
+    let mutations: Vec<Mutation> = (gap.survivors().into_iter())
+        .filter(|m| match m {
+            Mutation::ShiftF(s) => {
+                witness(*s).is_some()
+                    && !std::mem::replace(&mut shifted[usize::from(*s > 0.0)], true)
+            }
+            _ => true,
+        })
+        .collect();
+    let survivors: Vec<(String, String)> = (mutations.iter().copied())
+        .map(|m| (describe_within(site, m, compared), describe(site, m)))
         .collect();
     let mut observed = observed_values(&lhs_text, &rhs_text, *literal, obs);
     let (survivor_count, add_tests) = match gap {
         InputGap::Unreached => return None,
-        InputGap::OneSided { always } => (
+        InputGap::OneSided { always } | InputGap::OneOutcome { always, .. } => (
             1,
             vec![format!(
                 "an input that makes {} {}",
@@ -2401,21 +2545,29 @@ pub fn input_gap_finding_within(
             flipped,
             float_gap,
             never_equal,
+            flip_left_out,
         } => {
-            if let Some((lo, hi)) = float_gap {
-                observed = Some(match (float_literal(&lhs_text), float_literal(&rhs_text)) {
-                    (None, Some(k)) => format!(
-                        "nearest values the tests passed: {} = {}, {}; any threshold between them passes",
-                        code_span(&lhs_text),
-                        show_float(k + lo),
-                        show_float(k + hi)
-                    ),
-                    (Some(k), None) => format!(
-                        "nearest values the tests passed: {} = {}, {}; any threshold between them passes",
-                        code_span(&rhs_text),
-                        show_float(k - hi),
-                        show_float(k - lo)
-                    ),
+            if let Some((lo, hi)) = float_gap
+                && lo.is_finite()
+                && hi.is_finite()
+            {
+                observed = Some(match float_literal_side {
+                    Some(FloatLiteral {
+                        value,
+                        is_rhs,
+                        single,
+                    }) => {
+                        let (operand, least, greatest) = match is_rhs {
+                            true => (&lhs_text, value + lo, value + hi),
+                            false => (&rhs_text, value - hi, value - lo),
+                        };
+                        format!(
+                            "nearest values the tests passed: {} = {}, {}; any threshold between them passes",
+                            code_span(operand),
+                            show_float_as(least, single),
+                            show_float_as(greatest, single)
+                        )
+                    }
                     _ => format!(
                         "nearest values the tests passed: {} - {} = {}, {}",
                         code_span(&lhs_text),
@@ -2425,12 +2577,10 @@ pub fn input_gap_finding_within(
                     ),
                 });
             }
-            if *never_equal {
-                // Equal operands cannot occur here: ask for the values, other than equal
-                // ones, that tell each float shift apart.
-                let add: Vec<String> = gap
-                    .survivors()
-                    .into_iter()
+            if *never_equal || *flip_left_out {
+                // Only float shifts: ask for the values that tell each of them apart
+                // (other than equal ones where those cannot occur).
+                let add: Vec<String> = (mutations.iter().copied())
                     .filter_map(|m| match m {
                         Mutation::ShiftF(s) => witness(s),
                         _ => None,
@@ -2438,27 +2588,17 @@ pub fn input_gap_finding_within(
                     .map(|w| {
                         // `w` is the operand value next to a literal, else the difference.
                         let (input, d) = match float_literal_side {
-                            Some((k, true, single)) => {
-                                let k = if single { f64::from(k as f32) } else { k };
-                                (
-                                    format!(
-                                        "{} = {}",
-                                        code_span(&lhs_text),
-                                        show_float_as(w, single)
-                                    ),
-                                    w - k,
-                                )
-                            }
-                            Some((k, false, single)) => {
-                                let k = if single { f64::from(k as f32) } else { k };
-                                (
-                                    format!(
-                                        "{} = {}",
-                                        code_span(&rhs_text),
-                                        show_float_as(w, single)
-                                    ),
-                                    k - w,
-                                )
+                            Some(FloatLiteral {
+                                value,
+                                is_rhs,
+                                single,
+                            }) => {
+                                let (operand, d) = match is_rhs {
+                                    true => (&lhs_text, w - value),
+                                    false => (&rhs_text, value - w),
+                                };
+                                let shown = show_float_as(w, single);
+                                (format!("{} = {shown}", code_span(operand)), d)
                             }
                             None => (
                                 format!(
@@ -2470,7 +2610,7 @@ pub fn input_gap_finding_within(
                                 w,
                             ),
                         };
-                        let original = op.eval_d(if d > 0.0 { 1 } else { -1 });
+                        let original = op.eval_d(if d > 0.0 { 1 } else { -i128::from(d < 0.0) });
                         format!("{input} (the original gives {original})")
                     })
                     .collect();
@@ -2519,7 +2659,7 @@ pub fn input_gap_finding_within(
     };
     let mut at = location(file, site);
     let survivors = name_survivors(&mut at, survivors);
-    Some(Finding::InputGap {
+    let finding = Finding::InputGap {
         at,
         survivors,
         survivor_count,
@@ -2528,7 +2668,8 @@ pub fn input_gap_finding_within(
         tests: vec![],
         verified,
         likely_equivalent: None,
-    })
+    };
+    Some((finding, mutations))
 }
 
 /// Marks an input gap at a site whose operands cannot be other than what the tests gave it:
@@ -2633,6 +2774,45 @@ pub fn logic_gap_finding(
         survivors: vec![describe(site, mutation)],
         survivor_count: 1,
         add_tests: vec![add],
+        observed: None,
+        tests: vec![],
+        verified,
+        likely_equivalent: None,
+    })
+}
+
+/// Whether two operands are written alike, but for spaces, comments and the parentheses
+/// around them.
+fn is_same_expression(left: &str, right: &str) -> bool {
+    let tokens = |text: &str| {
+        let mut expr = syn::parse_str::<syn::Expr>(text).ok()?;
+        while let syn::Expr::Paren(inner) = expr {
+            expr = *inner.expr;
+        }
+        Some(quote::quote!(#expr).to_string())
+    };
+    left == right || tokens(left).is_some_and(|left| Some(left) == tokens(right))
+}
+
+/// Input gap at `a && b` / `a || b` for the other operator, where no test gave the operands
+/// different values. `None` where they are one expression: the two operators are then the
+/// same for every input.
+pub fn logic_swap_gap_finding(file: &str, site: &Site, verified: bool) -> Option<Finding> {
+    let SiteKind::Logic { lhs, rhs, .. } = &site.kind else {
+        return None;
+    };
+    if is_same_expression(lhs, rhs) {
+        return None;
+    }
+    Some(Finding::InputGap {
+        at: location(file, site),
+        survivors: vec![describe(site, Mutation::LogicSwap)],
+        survivor_count: 1,
+        add_tests: vec![format!(
+            "a case where only one of {} and {} is true",
+            code_span(&one_line(lhs)),
+            code_span(&one_line(rhs))
+        )],
         observed: None,
         tests: vec![],
         verified,
@@ -4104,6 +4284,18 @@ fn active_scope_filters(analysis: &Analysis) -> Vec<String> {
     if let Some(shard) = &analysis.shard {
         filters.push(format!("--shard {}/{}", shard.index, shard.count));
     }
+    for (option, rules) in [
+        ("--rule", &analysis.rules),
+        ("--exclude-rule", &analysis.exclude_rules),
+    ] {
+        if !rules.is_empty() {
+            // As they are to be given again: an option takes one name.
+            let given: Vec<String> = (rules.iter())
+                .map(|rule| format!("{option} {rule}"))
+                .collect();
+            filters.push(given.join(" "));
+        }
+    }
     filters
 }
 
@@ -4764,6 +4956,12 @@ pub fn code_span(code: &str) -> String {
     } else {
         format!("{fence}{code}{fence}")
     }
+}
+
+/// What someone typed (an option, a key of the configuration, a path) as a code span on one
+/// line, without anything that a terminal would act on.
+pub(crate) fn quoted(text: &str) -> String {
+    code_span(&one_line(&sanitize_inline(text)))
 }
 
 /// A table cell. GFM cuts a row at its pipes before it reads code spans, so each pipe
@@ -5770,6 +5968,7 @@ fn g(s: &str) -> Option<&str> {
                     flipped: CmpOp::Ge,
                     float_gap: None,
                     never_equal: false,
+                    flip_left_out: false,
                 },
             ] {
                 produced.push(input_gap_finding(file, site, &gap, &obs, true));
@@ -5883,6 +6082,79 @@ fn g(s: &str) -> Option<&str> {
             });
             assert!(!report.counts_reconcile());
         }
+    }
+
+    #[test]
+    fn a_run_whose_results_contradict_each_other_is_partial() {
+        let mut report = Report {
+            sites: 1,
+            mutants_run: 3,
+            mutants_killed: 3,
+            ..Report::default()
+        };
+        assert_eq!(report.compute_evaluation(), None);
+        report.unstable.push(Location {
+            file: "src/lib.rs".into(),
+            line: 1,
+            column: 1,
+            code: "x".into(),
+            ..Location::default()
+        });
+        assert_eq!(report.compute_evaluation(), Some(Evaluation::Partial));
+    }
+
+    /// A run whose every gap is accepted is whole without a mutant run, and nothing else is.
+    #[test]
+    fn a_run_with_only_accepted_gaps_is_complete() {
+        let accepted = || Report {
+            sites: 2,
+            suppressed: 1,
+            ..Report::default()
+        };
+        assert_eq!(accepted().compute_evaluation(), None);
+        let place = || Location {
+            file: "src/lib.rs".into(),
+            line: 1,
+            column: 1,
+            code: "x".into(),
+            ..Location::default()
+        };
+        type Change = fn(&mut Report);
+        let changes: [(&str, Change); 6] = [
+            ("nothing accepted", |report| report.suppressed = 0),
+            ("a mutant not built", |report| report.mutants_not_built = 1),
+            ("a mutant not judged", |report| {
+                report.mutants_not_evaluated = 1
+            }),
+            ("a failed build", |report| report.failed_builds = 1),
+            ("interrupted", |report| report.interrupted = true),
+            ("unfinished comparison", |report| {
+                report.weakened_checks = Some(WeakenedChecks {
+                    sites: 1,
+                    not_evaluated: 1,
+                    skipped_reason: Some(WeakenedSkipReason::Capped),
+                    ..WeakenedChecks::default()
+                });
+            }),
+        ];
+        for (what, change) in changes {
+            let mut report = accepted();
+            change(&mut report);
+            assert!(report.compute_evaluation().is_some(), "{what}");
+        }
+        let mut unreached = accepted();
+        unreached.unreached.push(place());
+        assert_eq!(
+            unreached.compute_evaluation(),
+            Some(Evaluation::NoMutantsExecuted)
+        );
+        let site = site_of("fn f(a: bool, b: bool) -> bool { a && b }");
+        let mut open = accepted();
+        (open.findings).extend(logic_swap_gap_finding("src/lib.rs", &site, true));
+        assert_eq!(
+            open.compute_evaluation(),
+            Some(Evaluation::NoMutantsExecuted)
+        );
     }
 
     #[test]
@@ -6252,7 +6524,11 @@ fn g(s: &str) -> Option<&str> {
                             });
                             let first = values.next().unwrap();
                             let constant = values.all(|value| value == first);
-                            let shown = describe_within(&site, mutation, Some((low, high)));
+                            let shown = describe_within(
+                                &site,
+                                mutation,
+                                Some(Compared::Integer((low, high))),
+                            );
                             if constant {
                                 constants += 1;
                                 assert_eq!(shown, format!("`{first}`"), "{literal:?} {mutation:?}");
@@ -6271,7 +6547,7 @@ fn g(s: &str) -> Option<&str> {
         }
         assert!(constants > 500, "{constants}");
         // Nothing is said where the type is not known, or is not the one of the literal.
-        for operand in [None, Some((-128, 2))] {
+        for operand in [None, Some(Compared::Integer((-128, 2)))] {
             assert_eq!(
                 describe_within(&written, Mutation::Shift(-4), operand),
                 "`x < -1`"
@@ -6309,8 +6585,15 @@ fn g(s: &str) -> Option<&str> {
                 missing: vec![0],
                 same: (0, 0),
             };
-            let finding =
-                input_gap_finding_within("f.rs", &site, &gap, &obs, true, Some(range)).unwrap();
+            let finding = input_gap_finding_within(
+                "f.rs",
+                &site,
+                &gap,
+                &obs,
+                true,
+                Some(Compared::Integer(range)),
+            )
+            .unwrap();
             let mut shown = finding.survivors().to_vec();
             shown.sort();
             let mut expected: Vec<String> = expected.into_iter().map(String::from).collect();
@@ -6667,6 +6950,7 @@ fn g(s: &str) -> Option<&str> {
             flipped: CmpOp::Le,
             float_gap: None,
             never_equal: false,
+            flip_left_out: false,
         };
         for verified in [false, true] {
             let finding = input_gap_finding("runtime.rs", &site, &gap, &obs, verified).unwrap();
@@ -6701,6 +6985,7 @@ fn g(s: &str) -> Option<&str> {
             flipped: CmpOp::Le,
             float_gap: None,
             never_equal: false,
+            flip_left_out: false,
         };
         let Some(Finding::InputGap {
             survivors,
@@ -6752,6 +7037,7 @@ fn g(s: &str) -> Option<&str> {
             flipped: CmpOp::Ge,
             float_gap: obs.float_gap(),
             never_equal: false,
+            flip_left_out: false,
         };
         let Some(Finding::InputGap {
             survivors,
@@ -6797,6 +7083,7 @@ fn g(s: &str) -> Option<&str> {
                 flipped: CmpOp::Le,
                 float_gap: Some((-1.0, 2.0)),
                 never_equal: false,
+                flip_left_out: false,
             },
             &obs,
             false,
@@ -6829,6 +7116,7 @@ fn g(s: &str) -> Option<&str> {
             flipped: CmpOp::Ge,
             float_gap: Some((-2e-300, 2e-300)),
             never_equal: false,
+            flip_left_out: false,
         };
         let Some(Finding::InputGap { survivors, .. }) =
             input_gap_finding("f.rs", &big, &tiny, &obs, true)
@@ -6848,6 +7136,7 @@ fn g(s: &str) -> Option<&str> {
             flipped: CmpOp::Ge,
             float_gap: Some((-2.0, 2.0)),
             never_equal,
+            flip_left_out: false,
         };
         let none = site_of("fn f(a: f64, b: f64) -> bool { a > b }");
         let Some(Finding::InputGap {
@@ -6912,6 +7201,7 @@ fn g(s: &str) -> Option<&str> {
             flipped: CmpOp::Ge,
             float_gap: None,
             never_equal: true,
+            flip_left_out: false,
         };
         assert_eq!(input_gap_finding("f.rs", &none, &bare, &obs, true), None);
         // On the smallest floats half a shift rounds to zero: the difference asked for
@@ -6923,6 +7213,7 @@ fn g(s: &str) -> Option<&str> {
             flipped: CmpOp::Ge,
             float_gap: Some((-tiny, tiny)),
             never_equal: true,
+            flip_left_out: false,
         };
         let Some(Finding::InputGap {
             survivor_count,
@@ -6944,6 +7235,174 @@ fn g(s: &str) -> Option<&str> {
         }
     }
 
+    /// Where no test was on one side the literal can move as far as it likes there: a step,
+    /// or a larger one where a step rounds back onto it. One shift is given for each side.
+    #[test]
+    fn a_float_literal_tested_on_one_side_moves_away_from_the_tests() {
+        let below = f64::from_bits(1.0f64.to_bits() - 1) - 1.0;
+        let above = f64::from_bits(1.0f64.to_bits() + 1) - 1.0;
+        for (source, tested, expected) in [
+            (
+                "fn f(x: f64) -> bool { x < 1.0 }",
+                (below, f64::INFINITY),
+                "`x < 2.0`",
+            ),
+            (
+                "fn f(x: f64) -> bool { x > 1.0 }",
+                (f64::NEG_INFINITY, above),
+                "`x > 0.0`",
+            ),
+            (
+                "fn f(x: f64) -> bool { x < 1e18 }",
+                (-128.0, f64::INFINITY),
+                "`x < 1.000000000001e30`",
+            ),
+        ] {
+            let site = site_of(source);
+            let SiteKind::Cmp { op, .. } = &site.kind else {
+                panic!()
+            };
+            let gap = InputGap::EqualNeverObserved {
+                flipped: op.flip_eq().unwrap(),
+                float_gap: Some(tested),
+                never_equal: false,
+                flip_left_out: true,
+            };
+            let seen = if tested.0.is_finite() {
+                tested.0
+            } else {
+                tested.1
+            };
+            let Some(Finding::InputGap {
+                survivors,
+                survivor_count,
+                add_tests,
+                ..
+            }) = input_gap_finding("f.rs", &site, &gap, &Obs::of_f(seen), true)
+            else {
+                panic!("{source}: the literal can move")
+            };
+            assert_eq!(survivors[0], expected, "{source}");
+            assert_eq!(survivors.len() as u128, survivor_count, "{source}");
+            assert!(survivors.len() <= 2, "{source}: {survivors:?}");
+            assert_eq!(add_tests.len(), survivors.len(), "{source}");
+            assert!(
+                add_tests[0].starts_with("`x` = "),
+                "{source}: {add_tests:?}"
+            );
+        }
+    }
+
+    /// The mutants that go to the runner are those that the finding names, one for one: a
+    /// step that does not move the literal, or a second one the same way, is neither.
+    #[test]
+    fn the_float_shifts_that_are_run_are_those_that_are_named() {
+        let inf = f64::INFINITY;
+        for (ty, op, literal, range, expected) in [
+            ("f64", "<", "1.0", (-0.5, inf), &[1.0, -0.25][..]),
+            // Half of the nearest difference rounds back onto the literal.
+            ("f64", "<", "1e18", (-128.0, inf), &[1e30]),
+            ("f32", "<", "1.0_f32", (-0.5, inf), &[1.0, -0.25]),
+            // A step is less than half the distance between two `f32` there.
+            ("f32", "<", "1e10_f32", (-4096.0, inf), &[1e30, -2048.0]),
+            // Steps further than this one leave the type.
+            ("f32", "<", "1e38_f32", (-inf, 0.0), &[-(2f64.powi(104))]),
+            // The type is that of the other operand where the literal has no suffix.
+            ("f32", "<", "100000000.0", (-inf, 0.0), &[-1e30]),
+            ("f32", "<", "1e38", (-inf, 0.0), &[-(2f64.powi(104))]),
+            ("f32", ">", "(-1e38)", (0.0, inf), &[2f64.powi(104)]),
+            ("f64", ">", "1.7e308", (0.0, inf), &[2f64.powi(971)]),
+            ("f64", "<", "0.0", (-inf, 0.0), &[-1.0]),
+            ("f64", ">=", "0.0", (-inf, 0.0), &[-1.0]),
+            ("f64", "<=", "0.0", (0.0, inf), &[1.0]),
+        ] {
+            let source = format!("fn f(x: {ty}) -> bool {{ x {op} {literal} }}");
+            let site = site_of(&source);
+            let SiteKind::Cmp { op, .. } = &site.kind else {
+                panic!()
+            };
+            let compared = (ty == "f32").then_some(Compared::Single);
+            let beside_equal = range.0 == 0.0 || range.1 == 0.0;
+            let gap = InputGap::EqualNeverObserved {
+                flipped: op.flip_eq().unwrap(),
+                float_gap: Some(range),
+                never_equal: beside_equal,
+                flip_left_out: !beside_equal,
+            };
+            let seen = if beside_equal {
+                0.0
+            } else {
+                range.0.max(-f64::MAX)
+            };
+            let (finding, run) =
+                input_gap_and_survivors("f.rs", &site, &gap, &Obs::of_f(seen), true, compared)
+                    .expect("the literal can move");
+            assert_eq!(
+                run,
+                (expected.iter().copied().map(Mutation::ShiftF)).collect::<Vec<_>>(),
+                "{source}"
+            );
+            assert!(run.len() < gap.survivors().len(), "{source}");
+            let named: Vec<String> = run
+                .iter()
+                .map(|m| describe_within(&site, *m, compared))
+                .collect();
+            assert_eq!(finding.survivors(), named, "{source}");
+            let Finding::InputGap {
+                survivor_count,
+                add_tests,
+                ..
+            } = &finding
+            else {
+                panic!("{finding:?}")
+            };
+            assert_eq!(*survivor_count, run.len() as u128, "{source}");
+            assert_eq!(add_tests.len(), run.len(), "{source}");
+        }
+    }
+
+    #[test]
+    fn rules_are_shown_as_the_options_that_choose_them() {
+        let analysis = Analysis {
+            rules: vec!["float-literal".into(), "match-arm".into()],
+            exclude_rules: vec!["loop-control".into(), "set-member".into()],
+            ..Analysis::default()
+        };
+        assert_eq!(
+            active_scope_filters(&analysis),
+            [
+                "--rule float-literal --rule match-arm",
+                "--exclude-rule loop-control --exclude-rule set-member"
+            ]
+        );
+    }
+
+    #[test]
+    fn a_swap_between_one_expression_and_itself_is_no_gap() {
+        for (source, differs) in [
+            ("fn f(a: bool) -> bool { a && a }", false),
+            ("fn f(a: bool) -> bool { a && (a) }", false),
+            ("fn f(a: bool) -> bool { ((a)) || a }", false),
+            ("fn f(a: bool, b: bool) -> bool { a && (b) }", true),
+            (
+                "fn f(a: bool) -> bool { a // one\n && ( a /* two */ ) }",
+                false,
+            ),
+            ("fn f(a: X, b: X) -> bool { ((a) == (b)) && (a) }", true),
+            (
+                "fn f(a: X, b: X) -> bool { a // one\n == b && (a // one == b\n) }",
+                true,
+            ),
+        ] {
+            let site = site_of(source);
+            assert_eq!(
+                logic_swap_gap_finding("f.rs", &site, true).is_some(),
+                differs,
+                "{source}"
+            );
+        }
+    }
+
     /// Next to a literal the value asked for is an operand value: half a shift that
     /// moves the literal by one step rounds back onto the literal, which the guard rules
     /// out; the shift itself is then asked for. A shift that rounds the literal onto
@@ -6960,6 +7419,7 @@ fn g(s: &str) -> Option<&str> {
             flipped: CmpOp::Ge,
             float_gap: Some((lo, hi)),
             never_equal: true,
+            flip_left_out: false,
         };
         let site = site_of("fn f(x: f64) -> bool { x > 1.0 }");
         let Some(Finding::InputGap {
@@ -6983,6 +7443,7 @@ fn g(s: &str) -> Option<&str> {
             flipped: CmpOp::Le,
             float_gap: Some((-hi, -lo)),
             never_equal: true,
+            flip_left_out: false,
         };
         let mut obs_lhs = Obs::of_f(-hi);
         obs_lhs.merge(&Obs::of_f(-lo));
@@ -7007,6 +7468,7 @@ fn g(s: &str) -> Option<&str> {
             flipped: CmpOp::Ge,
             float_gap: Some((lo, hi)),
             never_equal: true,
+            flip_left_out: false,
         };
         let site = site_of("fn f(x: f32) -> bool { x > 1.0_f32 }");
         assert_eq!(input_gap_finding("f.rs", &site, &gap, &obs, true), None);
@@ -7015,6 +7477,7 @@ fn g(s: &str) -> Option<&str> {
             flipped: CmpOp::Ge,
             float_gap: Some((lo, hi)),
             never_equal: false,
+            flip_left_out: false,
         };
         let Some(Finding::InputGap { survivors, .. }) =
             input_gap_finding("f.rs", &site, &open, &obs, true)
@@ -7067,6 +7530,7 @@ fn g(s: &str) -> Option<&str> {
                                 flipped,
                                 float_gap: Some((lo, hi)),
                                 never_equal: true,
+                                flip_left_out: false,
                             };
                             let ty = if single { "f32" } else { "f64" };
                             let site =
@@ -7124,6 +7588,7 @@ fn g(s: &str) -> Option<&str> {
             flipped: CmpOp::Gt,
             float_gap: Some((lo, hi)),
             never_equal: true,
+            flip_left_out: false,
         };
         let site = site_of("fn f(x: f32) -> bool { x >= 0.3_f32 }");
         let Some(Finding::InputGap {
@@ -7136,6 +7601,51 @@ fn g(s: &str) -> Option<&str> {
         };
         assert_eq!(survivors, ["`x >= 0.30000007`"]);
         assert_eq!(add_tests, ["`x` = 0.30000004 (the original gives true)"]);
+    }
+
+    /// The type that the tests' run saw decides, where the literal has no suffix: neither
+    /// a neighbour in `f64` nor its rounding error is shown for an `f32`.
+    #[test]
+    fn a_literal_inferred_to_be_f32_is_reported_as_one() {
+        let k = f64::from(0.1_f32);
+        let up = f64::from(f32::from_bits(0.1_f32.to_bits() + 2));
+        let mut obs = Obs::of_f(-k);
+        obs.merge(&Obs::of_f(up - k));
+        let gap = InputGap::EqualNeverObserved {
+            flipped: CmpOp::Le,
+            float_gap: Some((-k, up - k)),
+            never_equal: false,
+            flip_left_out: true,
+        };
+        let shown = |compared| {
+            let site = site_of("fn f(x: f32) -> bool { x < (0.1) }");
+            let finding =
+                input_gap_finding_within("f.rs", &site, &gap, &obs, true, compared).unwrap();
+            let Finding::InputGap {
+                at,
+                survivors,
+                add_tests,
+                observed,
+                ..
+            } = finding
+            else {
+                panic!()
+            };
+            (survivors, add_tests, observed.unwrap(), at.origin.earlier)
+        };
+        let (survivors, add_tests, observed, earlier) = shown(Some(Compared::Single));
+        assert_eq!(survivors, ["`x < 0.10000001`", "`x < 0.05`"]);
+        assert_eq!(
+            add_tests,
+            [
+                "`x` = 0.1 (the original gives false)",
+                "`x` = 0.075 (the original gives true)"
+            ]
+        );
+        assert!(observed.contains("`x` = 0.0, 0.10000002;"), "{observed}");
+        // What was accepted under the wording of the source alone is the same mutant.
+        assert_eq!(earlier.len(), 2);
+        assert!(shown(None).3.is_empty());
     }
 
     fn rel_f(d: f64) -> crate::plan::Rel {
@@ -8046,6 +8556,38 @@ fn g(s: &str) -> Option<&str> {
         for text in ["inf", "nan", "-inf", ".5", "+5", "e5", "limit", ""] {
             assert_eq!(float_literal(text), None, "{text}");
         }
+        // An integer is a float with a suffix, an exponent or a point alone.
+        for text in ["18", "-18", "1_000", "18u32", "0x1f32"] {
+            assert_eq!(float_literal(text), None, "{text}");
+        }
+        assert_eq!(float_literal("1_000_000.5"), Some(1_000_000.5));
+        for text in ["18f32", "18_f64", "18.", "18e0", "18E0"] {
+            assert_eq!(float_literal(text), Some(18.0), "{text}");
+        }
+        // Parentheses, and what may stand between a sign and the number.
+        for text in [
+            "(-0.5)",
+            "- 0.5",
+            "-(0.5_f64)",
+            "((-0.5_f32))",
+            "-(-(-5e-1))",
+        ] {
+            assert_eq!(float_literal(text), Some(-0.5), "{text}");
+        }
+        for text in [
+            "(18)",
+            "(-18)",
+            "(x)",
+            "(0.5 + x)",
+            "(0.5, 1.5)",
+            "0.5.sin()",
+            "(0.5",
+        ] {
+            assert_eq!(float_literal(text), None, "{text}");
+        }
+        let single = |text| parse_float_literal(text).unwrap().1;
+        assert!(single("(-0.5_f32)") && single("18f32"));
+        assert!(!single("(0.5)") && !single("0.5_f64"));
     }
 
     #[test]
@@ -8059,6 +8601,7 @@ fn g(s: &str) -> Option<&str> {
                 flipped: CmpOp::Ge,
                 float_gap: obs.float_gap(),
                 never_equal: false,
+                flip_left_out: false,
             };
             match input_gap_finding("f.rs", &site, &gap, &obs, true) {
                 Some(Finding::InputGap {
@@ -8111,6 +8654,7 @@ fn g(s: &str) -> Option<&str> {
             flipped: CmpOp::Ge,
             float_gap: obs.float_gap(),
             never_equal: false,
+            flip_left_out: false,
         };
         let Some(Finding::InputGap { observed, .. }) =
             input_gap_finding("f.rs", &site, &gap, &obs, true)
@@ -9866,6 +10410,7 @@ fn g(s: &str) -> Option<&str> {
         if matches!(field, "skip_diagnostic" | "list_into") {
             report.findings.clear();
             report.mutants = Some(vec![Candidate {
+                rule: "comparison-boundary",
                 what: "amount * rate".into(),
                 into: pick("list_into", "amount + rate"),
                 requires_rebuild: false,

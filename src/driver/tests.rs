@@ -1418,6 +1418,7 @@ fn a_timeout_under_the_short_limit_is_no_verdict_yet() {
     bin.marks = dir.clone();
     bin.git_ceiling = dir.clone();
     let session = Session {
+        rules: Default::default(),
         progress: false,
         serial_timeout_rechecks: true,
         package_dir: dir,
@@ -1903,6 +1904,7 @@ fn a_loop_that_holds_much_memory_is_confirmed_alone() {
     }
 
     let session = Session {
+        rules: Default::default(),
         progress: false,
         serial_timeout_rechecks: true,
         package_dir: dir.clone(),
@@ -1942,6 +1944,7 @@ fn endless_loops_are_confirmed_two_at_a_time() {
     bin.marks = dir.clone();
     bin.git_ceiling = dir.clone();
     let session = Session {
+        rules: Default::default(),
         progress: false,
         serial_timeout_rechecks: true,
         package_dir: dir.clone(),
@@ -5272,6 +5275,7 @@ fn shared_witness_preserves_original_binary_across_mutant_overwrite() {
         scope: 1..=1,
         signature_lines: vec![1],
         description: "m".into(),
+        rule: "bit-mask",
         existing: false,
         advice: None,
         file: PathBuf::from("src/lib.rs"),

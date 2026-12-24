@@ -53,6 +53,7 @@ fn write_crate(dir: &Path, name: &str, files: &[(&str, &str)]) {
 
 fn sample_candidate() -> Candidate {
     Candidate {
+        rule: "comparison-boundary",
         what: "x > 0".into(),
         into: "x >= 0".into(),
         requires_rebuild: false,

@@ -157,6 +157,8 @@ pub(super) fn stronger_assertions<'a>(
                         }],
                         scope: site.line..=site.line + lines,
                         signature_lines: vec![function.signature_line],
+                        // Of a finding that is there: not a mutant of its own.
+                        rule: "",
                         existing: true,
                         advice: None,
                         file: Default::default(),

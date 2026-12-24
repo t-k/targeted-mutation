@@ -228,7 +228,11 @@ pub struct Options {
     pub copy_fixture_excludes: Vec<PathBuf>,
     pub output_fixtures: Vec<Fixture>,
     pub stage_external: Vec<StageExternal>,
+    /// The mutation rules to look at (`--rule`, `--exclude-rule`).
+    pub rules: crate::rules::RuleFilter,
     pub checkpoint: bool,
+    /// Keep the checkpoint in this file (absolute) and not in the work directory.
+    pub checkpoint_file: Option<PathBuf>,
     /// Also run the doc tests (slow: rustdoc recompiles them for every mutant they reach).
     pub doc: bool,
 }
@@ -296,6 +300,9 @@ impl TestSelection {
     }
 }
 
+/// The checkpoint in a work directory, where `--checkpoint` names no file.
+const CHECKPOINT_FILE: &str = "checkpoint.jsonl";
+pub use crate::checkpoint::{check_named as check_checkpoint_file, files_of as checkpoint_files};
 pub use crate::report::CargoConfig;
 pub use workcopy::StageExternal;
 
@@ -496,6 +503,69 @@ fn ensure_package_dir(given: &Path, canonical: &Path, workspace_mode: bool) -> R
     );
 }
 
+/// The members of a workspace that a run is about: those that `names` give, or all.
+fn selected_members(metadata: &Metadata, names: &[String]) -> Result<BTreeSet<String>> {
+    if names.is_empty() {
+        return Ok(metadata.packages.iter().map(|p| p.name.clone()).collect());
+    }
+    (names.iter())
+        .map(|spec| {
+            find_package(&metadata.packages, spec)
+                .map(|package| package.name.clone())
+                .ok_or_else(|| anyhow!(no_such_package(&metadata.packages, spec)))
+        })
+        .collect()
+}
+
+/// The directory that holds the work directories of the members of a workspace.
+fn workspace_work_dir(options: &Options, metadata: &Metadata) -> PathBuf {
+    (options.work_dir.clone()).unwrap_or_else(|| metadata.target_directory.join("tmt-workspace"))
+}
+
+/// The work directory `given` in the settings of a member, where it is not the one for
+/// all members, in which each has a directory of its name.
+fn own_work_dir<'a>(options: &Options, given: Option<&'a Path>) -> Option<&'a Path> {
+    given.filter(|given| options.work_dir.as_deref() != Some(given))
+}
+
+/// The work directory of a run of one package.
+fn package_work_dir(options: &Options, metadata: &Metadata) -> PathBuf {
+    (options.work_dir.clone()).unwrap_or_else(|| metadata.target_directory.join("tmt"))
+}
+
+/// The checkpoints that a run with `options` keeps in its work directories, as the run
+/// chooses them: nothing is made, and no link is followed. `members` are the packages
+/// named for a workspace run (none for all of them), `None` for a run of one package.
+/// `kept_by` says of a member whether it keeps a checkpoint, and the work directory of its
+/// settings.
+pub fn checkpoints_in_work_dirs(
+    options: &Options,
+    members: Option<&[String]>,
+    mut kept_by: impl FnMut(&str) -> (bool, Option<PathBuf>),
+) -> Result<Vec<PathBuf>> {
+    let metadata = || cargo_metadata(&options.dir.canonicalize()?, &options.cargo);
+    let directories = match members {
+        None if !options.checkpoint => vec![],
+        // Cargo is asked only for what the settings do not say.
+        None if options.work_dir.is_some() => options.work_dir.iter().cloned().collect(),
+        None => vec![package_work_dir(options, &metadata()?)],
+        Some(names) => {
+            let metadata = metadata()?;
+            let base = workspace_work_dir(options, &metadata);
+            (selected_members(&metadata, names)?.iter())
+                .filter_map(|name| {
+                    let (kept, given) = kept_by(name);
+                    let own = own_work_dir(options, given.as_deref());
+                    kept.then(|| own.map_or_else(|| base.join(name), Path::to_path_buf))
+                })
+                .collect()
+        }
+    };
+    Ok((directories.iter())
+        .map(|directory| directory.join(CHECKPOINT_FILE))
+        .collect())
+}
+
 /// Emit each completed package before starting the next one, resolving per-package options
 /// via `options_for_package`.
 pub fn run_packages_each_with(
@@ -510,18 +580,7 @@ pub fn run_packages_each_with(
         .with_context(|| format!("no such directory: {}", options.dir.display()))?;
     ensure_package_dir(&options.dir, &dir, true)?;
     let metadata = cargo_metadata(&dir, &options.cargo)?;
-    let all: BTreeSet<_> = metadata.packages.iter().map(|p| p.name.clone()).collect();
-    let selected = if names.is_empty() {
-        all.clone()
-    } else {
-        let mut resolved = BTreeSet::new();
-        for spec in names {
-            let pkg = find_package(&metadata.packages, spec)
-                .ok_or_else(|| anyhow!(no_such_package(&metadata.packages, spec)))?;
-            resolved.insert(pkg.name.clone());
-        }
-        resolved
-    };
+    let selected = selected_members(&metadata, names)?;
     if !options.lines.is_empty() {
         let selected_pkgs: Vec<&Package> = metadata
             .packages
@@ -530,10 +589,7 @@ pub fn run_packages_each_with(
             .collect();
         validate_workspace_lines(&options.lines, &metadata.workspace_root, &selected_pkgs)?;
     }
-    let base = options
-        .work_dir
-        .clone()
-        .unwrap_or_else(|| metadata.target_directory.join("tmt-workspace"));
+    let base = workspace_work_dir(options, &metadata);
     fs::create_dir_all(&base).with_context(|| format!("creating {}", base.display()))?;
     let base = base.canonicalize()?;
     let workspace_canon = metadata.workspace_root.canonicalize()?;
@@ -548,14 +604,8 @@ pub fn run_packages_each_with(
     for name in selected {
         let mut member = options_for_package(&name, options)?;
         member.package = Some(name.clone());
-        let custom_work = member
-            .work_dir
-            .as_ref()
-            .is_some_and(|w| options.work_dir.as_ref() != Some(w));
-        let member_work = if custom_work {
-            let custom = member.work_dir.clone().expect("custom work_dir");
-            fs::create_dir_all(&custom)
-                .with_context(|| format!("creating {}", custom.display()))?;
+        let member_work = if let Some(custom) = own_work_dir(options, member.work_dir.as_deref()) {
+            fs::create_dir_all(custom).with_context(|| format!("creating {}", custom.display()))?;
             let canon = custom.canonicalize()?;
             if workspace_canon.starts_with(&canon) {
                 bail!(
@@ -989,6 +1039,13 @@ fn run_package_inner(
         state,
         external_deps,
     } = prepare_work_copy(options, metadata, batch, catalogue, &note)?;
+
+    // Opened now: that another run is using it, or that it is some other file, is said
+    // before anything is built.
+    let named_checkpoint = match &options.checkpoint_file {
+        Some(path) if options.checkpoint && !options.list => Some(Checkpoint::open_named(path)?),
+        _ => None,
+    };
 
     let in_copy = |path: &Path| -> Result<PathBuf> {
         let canonical = path.canonicalize()?;
@@ -1670,6 +1727,7 @@ fn run_package_inner(
     let mut saw_skipped_test_hunks = false;
     // Files with a change that is tried undone: they are looked at even with no site.
     let mut undo_paths: HashSet<PathBuf> = HashSet::new();
+    let undoes_changes = options.rules.allows(&[crate::rules::PR_REVERT]);
     let mut not_built_reverts: usize = 0;
     // Changed files that have nothing else to look at; only kept to tell whether the build
     // compiles them.
@@ -1714,7 +1772,9 @@ fn run_package_inner(
             {
                 pure_test_only_copy_files.insert(file.path.clone());
             }
-            if options.rebuild || options.source_only {
+            if !undoes_changes {
+                // Not asked for.
+            } else if options.rebuild || options.source_only {
                 if changes_count > 0 || mixed_count > 0 {
                     undo_paths.insert(file.path.clone());
                 }
@@ -1743,7 +1803,7 @@ fn run_package_inner(
                 beyond_places.extend(
                     file.sites
                         .iter()
-                        .filter(|site| !in_scope(site))
+                        .filter(|site| !in_scope(site) && options.rules.may_select(site))
                         .map(|site| (file.path.clone(), site.start, site.end)),
                 );
                 if !of_tests.is_empty() {
@@ -1780,6 +1840,29 @@ fn run_package_inner(
         );
     }
     since_hunks.retain(|hunk| !since_misfits.contains(&hunk.file));
+    // Only the rules that were asked for. The probes of the other sites stay in the
+    // program where a file is looked at at all: what they see of the operands says which
+    // mutants of their neighbours are none (see the planning below).
+    if options.rules.is_active() {
+        for file in &mut files {
+            // What is only built is there for the changes of its source: a site without one
+            // that was asked for is no site of this run.
+            file.rebuild_sites
+                .retain(|site| options.rules.may_select_built(site));
+            if options.source_only {
+                file.sites
+                    .retain(|site| options.rules.may_select_built(site));
+            } else if options.list || !file.sites.iter().any(|site| options.rules.may_select(site))
+            {
+                file.sites.retain(|site| options.rules.may_select(site));
+            }
+        }
+        let selected = |candidate: &witness::Candidate| {
+            candidate.existing || options.rules.allows(&[candidate.rule])
+        };
+        witness_candidates.retain(selected);
+        unbuilt_witness_candidates.retain(selected);
+    }
     // No change since the revision is passed over in silence: one that nothing above
     // accounts for is named, and counted as not evaluated.
     let mut unevaluated_changes: Vec<UnevaluatedChange> = vec![];
@@ -1916,6 +1999,13 @@ fn run_package_inner(
             if let Some(b) = batch {
                 ignore_dirs.push(b.work);
             }
+            let kept = options
+                .checkpoint_file
+                .as_deref()
+                .map(canonical_destination)
+                .map(|path| crate::checkpoint::files_of(&path))
+                .unwrap_or_default();
+            ignore_dirs.extend(kept.iter().map(PathBuf::as_path));
             has_non_test_changes_since(
                 &workspace,
                 &copy,
@@ -1944,7 +2034,13 @@ fn run_package_inner(
     };
     let total_sites: usize = files
         .iter()
-        .map(|f| f.sites.len() + f.rebuild_sites.len())
+        .map(|f| {
+            f.sites
+                .iter()
+                .filter(|site| options.rules.may_select(site))
+                .count()
+                + f.rebuild_sites.len()
+        })
         .sum::<usize>()
         + witness_candidates
             .iter()
@@ -1982,6 +2078,10 @@ fn run_package_inner(
         if include_boundary {
             mutants.extend(instrument::source_boundary_mutant(site));
         }
+        mutants.retain(|mutant| {
+            !options.rules.is_active()
+                || (options.rules).allows(&crate::rules::rules_of_source(site, mutant))
+        });
         if options.literal_operators {
             instrument::literal_operator_mutants(&file.original, site, &mut mutants);
         }
@@ -2049,6 +2149,8 @@ fn run_package_inner(
             max_weakened_mutants: options.max_weakened_mutants,
             lines: options.lines.clone(),
             exclude_files: options.exclude_files.clone(),
+            rules: options.rules.included(),
+            exclude_rules: options.rules.excluded(),
             tests_of: test_packages.iter().map(|p| p.name.clone()).collect(),
             cargo: options.cargo.clone(),
             opt_level: options.opt_level,
@@ -2082,8 +2184,12 @@ fn run_package_inner(
             copy_fixture_excludes: options.copy_fixture_excludes.clone(),
             output_fixtures: options.output_fixtures.clone(),
             stage_external: options.stage_external.clone(),
-            checkpoint: (options.checkpoint && !options.list)
-                .then(|| work.join("checkpoint.jsonl")),
+            checkpoint: (options.checkpoint && !options.list).then(|| {
+                options
+                    .checkpoint_file
+                    .clone()
+                    .unwrap_or_else(|| work.join(CHECKPOINT_FILE))
+            }),
         },
         skipped,
         wrapper_grace_outcomes: if options.list {
@@ -2128,6 +2234,7 @@ fn run_package_inner(
                 for mutant in source_mutants(file, site, true) {
                     if in_shard(index) {
                         candidates.push(report::Candidate {
+                            rule: crate::rules::rules_of_source(site, &mutant)[0],
                             what: mutant.what,
                             into: mutant.into,
                             requires_rebuild,
@@ -2150,6 +2257,7 @@ fn run_package_inner(
                 .filter_map(|candidate| {
                     let file = files.iter().find(|file| file.path == candidate.file)?;
                     Some(report::Candidate {
+                        rule: candidate.rule,
                         what: "witness".into(),
                         into: candidate.description.clone(),
                         requires_rebuild: true,
@@ -2177,10 +2285,14 @@ fn run_package_inner(
         .to_string_lossy()
         .with_separators();
     let all_files_excluded = excluded_any && files.is_empty();
-    let is_partial_scope =
-        scope.is_some() || !options.exclude_files.is_empty() || options.shard.is_some();
+    let is_partial_scope = scope.is_some()
+        || !options.exclude_files.is_empty()
+        || options.shard.is_some()
+        || options.rules.is_active();
     if empty_shard
-        || ((scope.is_some() || all_files_excluded) && total_sites == 0 && undo_paths.is_empty())
+        || ((scope.is_some() || all_files_excluded || options.rules.is_active())
+            && total_sites == 0
+            && undo_paths.is_empty())
     {
         // Restore files changed by a previous run before reporting a selection with no work.
         state.settle(&workspace)?;
@@ -2239,9 +2351,11 @@ fn run_package_inner(
         }
         report.record_evaluation();
         if let Some(path) = report.analysis.checkpoint.as_deref() {
-            let checkpoint = Checkpoint::open(path)?;
-            let settings =
-                serde_json::json!({"analysis": &report.analysis, "package": &package.name});
+            let checkpoint = named_checkpoint.map_or_else(|| Checkpoint::open(path), Ok)?;
+            let settings = serde_json::json!({
+                "analysis": crate::campaign_identity::settings_of(&report.analysis)?,
+                "package": &package.name
+            });
             let identity = crate::campaign_identity::compute(&copy, &settings, [], false)?;
             checkpoint.start(&identity.digest, identity.recorded(path, settings))?;
             checkpoint.finish()?;
@@ -2628,7 +2742,10 @@ fn run_package_inner(
     let left_out = LeftOut::of(&built_sources);
     output_fixture::stage(&workspace, &work, &build_target, &options.output_fixtures)?;
     let checkpoint_path = report.analysis.checkpoint.as_deref();
-    let checkpoint = checkpoint_path.map(Checkpoint::open).transpose()?;
+    let checkpoint = match named_checkpoint {
+        Some(checkpoint) => Some(checkpoint),
+        None => checkpoint_path.map(Checkpoint::open).transpose()?,
+    };
     let doc_packages = test_packages
         .iter()
         .filter(|p| options.doc && p.targets.iter().any(|target| target.doctest));
@@ -2649,6 +2766,7 @@ fn run_package_inner(
     // 5. Trace run: what does each test observe?
     clock.enter(Stage::Baseline);
     let mut session = Session {
+        rules: options.rules.clone(),
         progress: options.progress,
         serial_timeout_rechecks: options.serial_timeout_rechecks,
         package_dir: package_dir.clone(),
@@ -2912,7 +3030,8 @@ fn run_package_inner(
         let settings = serde_json::json!({
             "build_scripts": build_inputs, "env_inputs": env_inputs,
             "compile_settings": build.compile_settings, "baseline_threads": baseline_threads, "cores": grouped.then_some(cores),
-            "analysis": &report.analysis, "package": &package.name, "jobs": effective_jobs,
+            "analysis": crate::campaign_identity::settings_of(&report.analysis)?,
+            "package": &package.name, "jobs": effective_jobs,
             "verify": options.verify, "audit": options.audit, "effects": options.effects,
             "all_files": options.all_files, "build_scope": build_scope,
             "runners": runners.iter().map(|(name, runner, cwd)| (name, runner.executable(), cwd)).collect::<Vec<_>>()
@@ -3469,7 +3588,7 @@ fn run_package_inner(
     let mut places_left_out: BTreeSet<(&PathBuf, usize, usize)> = BTreeSet::new();
     for file in &files {
         for site in &file.sites {
-            if disabled.contains(&site.id) {
+            if disabled.contains(&site.id) && options.rules.may_select(site) {
                 let is_beyond = beyond.contains(&site.id);
                 let fallback = options.rebuild
                     && !is_beyond
@@ -3537,7 +3656,7 @@ fn run_package_inner(
         (&checkpoint, &identity, checkpoint_path)
     {
         if options.progress
-            && let Some(why) = identity.change_since(path)
+            && let Some(why) = identity.change_since(path, &package.name)
         {
             eprintln!("tmt: checkpoint: {why}");
         }
@@ -3546,7 +3665,8 @@ fn run_package_inner(
             identity.recorded(
                 path,
                 serde_json::json!({
-                    "package": &package.name, "analysis": &report.analysis,
+                    "package": &package.name,
+                    "analysis": crate::campaign_identity::settings_of(&report.analysis)?,
                     "runners": session.binaries.iter().map(|bin| &bin.name).collect::<Vec<_>>(),
                     "jobs": effective_jobs, "tool_version": env!("CARGO_PKG_VERSION")
                 }),
@@ -3555,10 +3675,16 @@ fn run_package_inner(
     }
     let phase = |name: &str, keys: Vec<String>| -> Result<Option<Phase<'_>>> {
         let total = keys.len();
+        // A file for several packages has the phases of each.
+        let recorded = if options.checkpoint_file.is_some() {
+            format!("{}: {name}", package.name)
+        } else {
+            name.to_owned()
+        };
         let started = checkpoint
             .as_ref()
             .zip(identity.as_ref().map(|identity| identity.digest.as_str()))
-            .map(|(checkpoint, identity)| checkpoint.begin(name, identity, keys))
+            .map(|(checkpoint, identity)| checkpoint.begin(&recorded, identity, keys))
             .transpose()?;
         if let Some(phase) = &started
             && phase.reused() > 0
@@ -3672,6 +3798,12 @@ fn run_package_inner(
         };
         let primitive_cmp = |from: usize, to: usize| primitive_cmp_spans.contains(&(from, to));
         for site in file.sites.iter().filter(|s| !disabled.contains(&s.id)) {
+            // A site that is there for its neighbours. Of a comparison they need to know
+            // that it cannot come out otherwise; nothing else is said of it.
+            let muted = !options.rules.may_select(site);
+            if muted && !matches!(site.kind, SiteKind::Cmp { .. }) {
+                continue;
+            }
             let verify_site = options.verify || beyond.contains(&site.id);
             let plan = match session.plan(
                 &file.display,
@@ -3681,6 +3813,8 @@ fn run_package_inner(
                 &primitive_cmp,
                 &cast_bounds,
             ) {
+                Planned::Unreached | Planned::Nothing | Planned::NotEvaluated if muted => continue,
+                Planned::Plan(plan) if muted && !plan.cannot_differ => continue,
                 // Code that did not change is not said to be unreached here: that takes
                 // a run of the whole.
                 Planned::Unreached if beyond.contains(&site.id) => continue,
@@ -4206,6 +4340,7 @@ fn run_package_inner(
             }
         }
         Ok(Session {
+            rules: crate::rules::RuleFilter::default(),
             progress: options.progress,
             serial_timeout_rechecks: options.serial_timeout_rechecks,
             package_dir: session.package_dir.clone(),
@@ -5791,7 +5926,7 @@ fn run_package_inner(
         && let Some(revision) = options
             .since
             .as_deref()
-            .filter(|_| !options.list && options.shard.is_none())
+            .filter(|_| !options.list && options.shard.is_none() && undoes_changes)
     {
         // The hunks taken when the run started, of the texts read then: not asked again,
         // whatever was committed or edited since.
@@ -7082,6 +7217,7 @@ fn run_package_inner(
     // existing baseline entries rather than treating unbuilt/skipped/unevaluated sites as resolved.
     let preserve_all_existing = options.shard.is_some()
         || options.test_selection.is_narrowing()
+        || options.rules.is_active()
         || report.is_incomplete_evaluation();
     let partial_scope =
         (is_partial_scope || preserve_all_existing).then(|| crate::baseline::PartialScope {
@@ -7189,6 +7325,19 @@ fn validate_package_options(options: &Options) -> Result<Vec<&str>> {
     Ok(error_values)
 }
 
+/// A file that need not exist yet, with its directory as the file system names it.
+fn canonical_destination(path: &Path) -> PathBuf {
+    // One that is there goes by the name it has, whatever case it was given in. (It is no
+    // link: `check_named` has seen to that.)
+    if let Ok(found) = path.canonicalize() {
+        return found;
+    }
+    match (path.parent().map(Path::canonicalize), path.file_name()) {
+        (Some(Ok(dir)), Some(name)) => dir.join(name),
+        _ => path.to_path_buf(),
+    }
+}
+
 struct PreparedWorkCopy {
     workspace: PathBuf,
     work: PathBuf,
@@ -7214,15 +7363,12 @@ fn prepare_work_copy(
     note: &impl Fn(&str),
 ) -> Result<PreparedWorkCopy> {
     let workspace = metadata.workspace_root.canonicalize()?;
-    let requested_work = catalogue
-        .map(|catalogue| &catalogue.path)
-        .or(options.work_dir.as_ref());
-    let work = match requested_work {
-        Some(dir) => {
+    let work = match (catalogue, &options.work_dir) {
+        (None, None) => package_work_dir(options, metadata),
+        (Some(CatalogueSnapshot { path: dir, .. }), _) | (None, Some(dir)) => {
             fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
             dir.canonicalize()?
         }
-        None => metadata.target_directory.join("tmt"),
     };
     // The copy is brought up to date on every run, and files that are no longer wanted
     // are deleted from it. Make sure it is ours to delete from.
@@ -7234,6 +7380,20 @@ fn prepare_work_copy(
     }
     fs::create_dir_all(&work).with_context(|| format!("creating {}", work.display()))?;
     let work = work.canonicalize()?;
+    // The user's checkpoint changes with every run: it is no part of what is tested.
+    let checkpoint_file = options
+        .checkpoint_file
+        .as_deref()
+        .map(canonical_destination);
+    if let Some(path) = &checkpoint_file
+        && (path.starts_with(&work) || batch.is_some_and(|batch| path.starts_with(batch.work)))
+        && *path != work.join(CHECKPOINT_FILE)
+    {
+        bail!(
+            "--checkpoint {} is inside the work directory, whose files are the tool's own; keep it elsewhere, or leave out the file to use the one there",
+            report::sanitize_inline(&path.display().to_string())
+        );
+    }
     let work_lock = if catalogue.is_none() {
         Some(Arc::new(WorkLock::take(&work)?))
     } else {
@@ -7261,6 +7421,9 @@ fn prepare_work_copy(
     let target_dir = metadata.target_directory.clone();
     let forbidden = |path: &Path| {
         path == target_dir
+            || checkpoint_file
+                .as_deref()
+                .is_some_and(|file| crate::checkpoint::is_file_of(file, path))
             || path == work
             || batch.is_some_and(|batch| path == batch.work)
             || path.file_name().is_some_and(|n| n == ".git")
@@ -7508,6 +7671,11 @@ fn run_audit_phase(
         return Ok(audit);
     }
     session.note("audit: recording the tests once more");
+    // Sites that stayed in the build but are of no rule that was asked for.
+    let muted: BTreeSet<u32> = (files.iter().flat_map(|file| &file.sites))
+        .filter(|site| !session.rules.may_select(site))
+        .map(|site| site.id)
+        .collect();
     for (index, bin) in session.binaries.iter().enumerate() {
         if crate::interrupt::is_interrupted() {
             audit.trace_rerun_incomplete = true;
@@ -7536,9 +7704,17 @@ fn run_audit_phase(
             }
             Err(err) => return Err(err),
         };
-        let again = Trace::parse(&fs::read_to_string(&path).unwrap_or_default());
+        let mut again = Trace::parse(&fs::read_to_string(&path).unwrap_or_default());
         let _ = fs::remove_file(&path);
-        let records = bin.trace.differences(&again);
+        let records = if muted.is_empty() {
+            bin.trace.differences(&again)
+        } else {
+            let mut before = bin.trace.clone();
+            for trace in [&mut before, &mut again] {
+                trace.retain_sites(|site| !muted.contains(&site));
+            }
+            before.differences(&again)
+        };
         if outcome != Outcome::Pass || records > 0 {
             audit.trace_differences.push(report::TraceDifference {
                 binary: bin.name.clone(),
@@ -7665,7 +7841,7 @@ fn apply_suppressions_and_finish(
             let mut all_unreached = true;
             for site in &file.sites {
                 let key = (file.display.as_str(), site.line, site.column);
-                if skipped_locs.contains(&key) {
+                if skipped_locs.contains(&key) || !options.rules.may_select(site) {
                     continue;
                 }
                 if unreached_locs.contains(&key) {
@@ -7763,6 +7939,8 @@ fn apply_suppressions_and_finish(
     // Code that the build leaves out is no reason: its lines are not evaluated ones.
     if !report.interrupted
         && options.shard.is_none()
+        // A comment is not out of date because this run is about other rules.
+        && !options.rules.is_active()
         && report.mutants_not_evaluated == report.mutants_not_compiled
     {
         let mut available_by_line: BTreeMap<(&str, usize), BTreeSet<String>> = BTreeMap::new();
@@ -7958,8 +8136,9 @@ fn apply_suppressions_and_finish(
     }
     if crate::interrupt::is_interrupted() {
         report.interrupted = true;
-        report.record_evaluation();
     }
+    // Again: a run whose gaps are all accepted is known as whole only now.
+    report.record_evaluation();
     if !report.interrupted
         && let Some(checkpoint) = checkpoint
     {

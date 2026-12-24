@@ -1,9 +1,10 @@
-//! Durable outcomes for one campaign, under the caller's work-directory lock.
+//! Durable outcomes for one campaign, under the caller's work-directory lock, or under a
+//! lock of its own where the user names the file ([`Checkpoint::open_named`]).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
-use std::io::{BufRead, BufReader, Seek, SeekFrom, Write};
-use std::path::Path;
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, MutexGuard};
 
@@ -49,8 +50,8 @@ enum Event {
 #[derive(Default)]
 struct State {
     campaign: Option<String>,
-    /// What the campaign started last was started with.
-    metadata: Value,
+    /// When each campaign was started last (by `epoch`), and what with.
+    started: BTreeMap<String, (usize, Value)>,
     epoch: usize,
     active: BTreeSet<String>,
     complete: bool,
@@ -119,9 +120,9 @@ impl State {
         match event {
             Event::Format { .. } => bail!("duplicate checkpoint format record"),
             Event::CampaignStarted { context, metadata } => {
-                self.campaign = Some(context);
-                self.metadata = metadata;
                 self.epoch += 1;
+                self.started.insert(context.clone(), (self.epoch, metadata));
+                self.campaign = Some(context);
                 self.active.clear();
                 self.complete = false;
             }
@@ -208,6 +209,10 @@ impl State {
     }
 }
 
+/// Where a campaign comes in a compacted log: by what it has, when it was started last,
+/// and its digest.
+type Place<'a> = (u8, usize, &'a str);
+
 impl State {
     /// The records that replay to what a later run can use of this state: the last
     /// record of every phase (a phase begun anew replaced the one before it), each under
@@ -215,10 +220,14 @@ impl State {
     /// whether it completed. `None` before any campaign started.
     ///
     /// Phases of earlier campaigns are kept: a later run that starts one of them again
-    /// resumes them. The log then holds at most one record per phase and candidate.
+    /// resumes them. The log then holds at most one record per phase and candidate. Their
+    /// campaigns keep their order and what they were started with: in a file for several
+    /// packages a run looks for the last one of its own package, to say what changed since.
+    /// That one is kept for every package, also where it began no phase.
     fn compacted(&self) -> Option<Vec<Event>> {
         let campaign = self.campaign.as_ref()?;
-        let mut groups: BTreeMap<(u8, &str), Vec<(&String, &PhaseState)>> = BTreeMap::new();
+        let started = |owner: &str| self.started.get(owner).map_or(0, |(epoch, _)| *epoch);
+        let mut groups: BTreeMap<Place<'_>, Vec<(&String, &PhaseState)>> = BTreeMap::new();
         for (name, phase) in &self.phases {
             // Earlier campaigns first, then the last one's phases it has not begun, then
             // the ones it has.
@@ -230,21 +239,31 @@ impl State {
                 1
             };
             groups
-                .entry((order, phase.campaign.as_str()))
+                .entry((order, started(&phase.campaign), phase.campaign.as_str()))
                 .or_default()
                 .push((name, phase));
         }
-        groups.entry((2, campaign.as_str())).or_default();
+        let mut last_of: BTreeMap<&str, (usize, &str)> = BTreeMap::new();
+        for (owner, (epoch, metadata)) in &self.started {
+            if let Some(package) = metadata["package"].as_str() {
+                let last = last_of.entry(package).or_default();
+                *last = (*last).max((*epoch, owner));
+            }
+        }
+        for (epoch, owner) in last_of.into_values() {
+            if owner != campaign {
+                groups.entry((0, epoch, owner)).or_default();
+            }
+        }
+        groups
+            .entry((2, started(campaign), campaign.as_str()))
+            .or_default();
         let mut events = vec![];
-        for ((_, owner), phases) in groups {
+        for ((_, _, owner), phases) in groups {
             events.push(Event::CampaignStarted {
                 context: owner.to_owned(),
-                // What an earlier campaign was started with is not kept: nothing reads it.
-                metadata: if owner == campaign {
-                    self.metadata.clone()
-                } else {
-                    Value::Null
-                },
+                metadata: (self.started.get(owner))
+                    .map_or(Value::Null, |(_, metadata)| metadata.clone()),
             });
             for (name, phase) in phases {
                 events.push(Event::PhaseStarted {
@@ -282,6 +301,12 @@ struct Log {
     write_failed: bool,
 }
 
+impl Drop for Log {
+    fn drop(&mut self) {
+        crate::work_lock::unlock_open_file(&self.file);
+    }
+}
+
 impl Log {
     fn append(&mut self, event: Event) -> Result<()> {
         ensure!(!self.write_failed, "a previous checkpoint write failed");
@@ -297,8 +322,155 @@ impl Log {
     }
 }
 
-/// Serializes progress from all worker threads. The caller holds the work-directory
-/// lock for this file's entire lifetime, including recovery on open.
+/// The files that belong to the checkpoint at `path`, itself included: none of them is
+/// part of the program under test.
+pub fn files_of(path: &Path) -> Vec<PathBuf> {
+    vec![path.to_path_buf(), crate::campaign_identity::key_path(path)]
+}
+
+/// Whether `candidate` is the checkpoint at `path` or one of the files beside it.
+pub(crate) fn is_file_of(path: &Path, candidate: &Path) -> bool {
+    candidate.parent() == path.parent()
+        && (files_of(path).iter().any(|file| file == candidate)
+            || candidate
+                .file_name()
+                .is_some_and(|name| name.to_string_lossy().starts_with(&staged_prefix(path))))
+}
+
+/// A path for a message, whole, without anything that a terminal would act on.
+fn shown_path(path: &Path) -> String {
+    crate::report::code_span(&crate::report::sanitize_inline(&path.display().to_string()))
+}
+
+/// Checks the FILE of `--checkpoint FILE` before anything is built: it is a regular file,
+/// or there is none yet and a directory to make it in. Nothing is opened, so a pipe
+/// cannot block here, and no link is followed.
+pub fn check_named(path: &Path) -> Result<()> {
+    let shown = shown_path(path);
+    if path.as_os_str().is_empty() {
+        bail!("--checkpoint: the file name must not be empty");
+    }
+    // Such a file is deleted as what an interrupted run of another checkpoint left.
+    ensure!(
+        !has_staged_name(path),
+        "--checkpoint {shown}: names with `{STAGED_MARK}` are those of the tool's temporary files; choose another name"
+    );
+    match fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.is_dir() => bail!(
+            "--checkpoint {shown} is a directory; the value after --checkpoint is the file to keep results in (give the directory to analyse before it, or with --dir)"
+        ),
+        Ok(metadata) => {
+            check_file(&metadata).with_context(|| format!("--checkpoint {shown}"))?;
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound && path.file_name().is_some() => {}
+        Err(err) => return Err(err).with_context(|| format!("--checkpoint {shown}")),
+    }
+    let parent = log_directory(path);
+    ensure!(
+        fs::metadata(parent).is_ok_and(|metadata| metadata.is_dir()),
+        "--checkpoint {shown}: {} is not a directory",
+        shown_path(parent)
+    );
+    // Taking the lock of a work directory writes there, before the directory is known to
+    // be that of this run.
+    let directory = fs::canonicalize(parent)?;
+    ensure!(
+        directory.file_name() != Some(crate::work_lock::LOCK_DIRECTORY.as_ref()),
+        "--checkpoint {shown} is inside the work directory, whose files are the tool's own; keep it elsewhere"
+    );
+    // Raw keys have no header. Check the file before excluding it from the working copy.
+    let key = crate::campaign_identity::key_path(path);
+    ensure!(
+        crate::campaign_identity::may_be_key(&key),
+        "--checkpoint {shown}: {} is in the way, where the 32-byte key of the checkpoint goes (on Unix it must be yours, private and without hard links); choose another name, or delete it if it is what an interrupted run left there",
+        shown_path(&key)
+    );
+    Ok(())
+}
+
+/// Opens the log at `path` for reading and appending, and creates it if need be. Neither
+/// a link nor the other end of a pipe is waited for or followed.
+fn open_log(path: &Path) -> Result<File> {
+    let mut options = File::options();
+    options.read(true).write(true).create(true).truncate(false);
+    Ok(open_plainly(&mut options, path)?)
+}
+
+/// The text of the log at `path` as it is now, if that is still a regular file.
+pub(crate) fn read_log(path: &Path) -> Option<String> {
+    let file = open_plainly(File::options().read(true), path).ok()?;
+    if !file.metadata().ok()?.is_file() {
+        return None;
+    }
+    std::io::read_to_string(file).ok()
+}
+
+/// Opens `path` without following a link or waiting for the other end of a pipe.
+pub(crate) fn open_plainly(options: &mut fs::OpenOptions, path: &Path) -> std::io::Result<File> {
+    #[cfg(unix)]
+    {
+        use crate::open_flags::{O_NOFOLLOW, O_NONBLOCK};
+        use std::os::unix::fs::OpenOptionsExt;
+        let flags = O_NOFOLLOW | O_NONBLOCK;
+        if flags != 0 {
+            options.custom_flags(flags);
+        }
+    }
+    options.open(path)
+}
+
+/// Takes the lock on an opened log, which is this process's until the file is closed.
+/// `Ok(false)` where a run that had it has replaced the file meanwhile (it was compacted):
+/// what is open then is no longer the log.
+///
+/// `needed` is false for the log in a work directory, whose lock the caller has: there
+/// this one keeps out a run that names the log, as far as the file system has locks.
+fn lock_log(path: &Path, file: &File, needed: bool) -> Result<bool> {
+    match crate::work_lock::lock_open_file(file) {
+        Ok(()) => {}
+        Err(err) if crate::work_lock::contended(&err) => {
+            bail!("another tmt run is using this checkpoint")
+        }
+        Err(err) if needed => return Err(err).context("locking the checkpoint"),
+        Err(_) => return Ok(true),
+    }
+    Ok(!cfg!(unix) || names_file(path, file))
+}
+
+/// How often a log that was replaced between the open and the lock is opened again. One
+/// more time is enough unless another run ends just then; a file system that gives one
+/// file another number each time it is asked would never have done.
+const LOCK_ATTEMPTS: usize = 64;
+
+/// Calls `attempt` until it gives something, at most [`LOCK_ATTEMPTS`] times.
+fn within_attempts<T>(mut attempt: impl FnMut() -> Result<Option<T>>) -> Result<Option<T>> {
+    for _ in 0..LOCK_ATTEMPTS {
+        if let Some(done) = attempt()? {
+            return Ok(Some(done));
+        }
+    }
+    Ok(None)
+}
+
+/// Opens the log at `path` and takes its lock (see [`lock_log`]).
+fn open_locked(path: &Path, needed: bool) -> Result<File> {
+    let locked = within_attempts(|| {
+        let file = open_log(path)?;
+        Ok(lock_log(path, &file, needed)?.then_some(file))
+    })?;
+    match locked {
+        Some(file) => Ok(file),
+        // tmt:ignore a file system whose files have no fixed number, which a test cannot provoke; the lock of the work directory is what counts here
+        None if !needed => open_log(path),
+        None => bail!(
+            "the file is another one each time it is opened ({LOCK_ATTEMPTS} times): it is being replaced, or its file system does not number files reliably; keep the checkpoint on a local disk"
+        ),
+    }
+}
+
+/// Serializes progress from all worker threads. The lock on the file is held for its entire
+/// lifetime, including recovery on open; for the log in a work directory the caller holds
+/// that directory's lock as well.
 pub(crate) struct Checkpoint {
     log: Mutex<Log>,
     applied: AtomicUsize,
@@ -316,26 +488,34 @@ impl Checkpoint {
     /// Opens the log at `path`, creating it if need be, and compacts it to what a later
     /// run can use ([`State::compacted`]), so that it does not grow with every campaign.
     pub(crate) fn open(path: &Path) -> Result<Self> {
+        Self::open_with(path, false)
+    }
+
+    /// The same for a file that the user names. No work directory's lock covers it: two
+    /// runs with work directories of their own can name one file, so a run that cannot
+    /// lock the file itself does not go on.
+    pub(crate) fn open_named(path: &Path) -> Result<Self> {
+        check_named(path)?;
+        Self::open_with(path, true)
+    }
+
+    fn open_with(path: &Path, named: bool) -> Result<Self> {
         let load = || -> Result<Self> {
-            remove_staged_leftovers(path);
             match fs::symlink_metadata(path) {
                 Ok(metadata) => check_file(&metadata)?,
                 // tmt:ignore whatever else keeps the path from being inspected keeps it from being opened below
                 Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
                 Err(err) => return Err(err.into()),
             }
-            let file = File::options()
-                .read(true)
-                .write(true)
-                .create(true)
-                .truncate(false)
-                .open(path)?;
+            let file = open_locked(path, named)?;
             // tmt:ignore the check before the open refuses the same file; this one closes the race with a replacement of the path, which a test cannot provoke
             check_file(&file.metadata()?)?;
             // tmt:ignore as above: differs from the first check only if the path is replaced while it is opened
             check_file(&fs::symlink_metadata(path)?)?;
             let state = recover(&file)?;
-            let (file, state) = match compact(path, &state, file.metadata()?.len())? {
+            // Only beside what is a checkpoint, and with its lock.
+            remove_staged_leftovers(path);
+            let (file, state) = match compact(path, &state, file.metadata()?.len(), named)? {
                 Some(compacted) => {
                     check_file(&compacted.metadata()?)?;
                     let state = recover(&compacted)?;
@@ -498,11 +678,24 @@ impl Phase<'_> {
     }
 }
 
+/// What the names of staged logs have in them, and no checkpoint may have
+/// ([`check_named`]): what is deleted as a leftover is then never another run's log.
+const STAGED_MARK: &str = ".tmt-compacting-";
+
+/// Whether the name of `path` is of the kind that is kept for staged logs, on a file
+/// system that does not tell upper from lower case too.
+fn has_staged_name(path: &Path) -> bool {
+    path.file_name().is_some_and(|name| {
+        let name = name.to_string_lossy().to_ascii_lowercase();
+        name.contains(STAGED_MARK)
+    })
+}
+
 /// The name a compaction stages the log at `path` under starts with this, followed by
 /// `<pid>-<nanoseconds>`.
 fn staged_prefix(path: &Path) -> String {
     let name = path.file_name().unwrap_or_default().to_string_lossy();
-    format!(".{name}.tmt-compacting-")
+    format!(".{name}{STAGED_MARK}")
 }
 
 fn staged_path(path: &Path) -> std::path::PathBuf {
@@ -514,6 +707,16 @@ fn staged_path(path: &Path) -> std::path::PathBuf {
         staged_prefix(path),
         std::process::id()
     ))
+}
+
+/// Whether a file with the name of a staged log is one: empty, or begun like a log (it may
+/// be cut anywhere).
+fn is_staged_log(path: &Path) -> bool {
+    const BEGIN: &[u8] = b"{\"event\":\"format\"";
+    let mut begin = vec![];
+    open_plainly(File::options().read(true), path)
+        .and_then(|file| file.take(BEGIN.len() as u64).read_to_end(&mut begin))
+        .is_ok_and(|_| BEGIN.starts_with(&begin))
 }
 
 /// Removes what a compaction cut short left beside the log: regular files named as
@@ -533,7 +736,10 @@ fn remove_staged_leftovers(path: &Path) {
                 .iter()
                 .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
         });
-        if staged_name && entry.file_type().is_ok_and(|kind| kind.is_file()) {
+        if staged_name
+            && entry.file_type().is_ok_and(|kind| kind.is_file())
+            && is_staged_log(&entry.path())
+        {
             let _ = fs::remove_file(entry.path());
         }
     }
@@ -551,7 +757,18 @@ fn log_directory(path: &Path) -> &Path {
 /// disk, with the log's permissions, under another name before it replaces the log by a
 /// rename, so a crash leaves one or the other whole. Compacting is best effort: where the
 /// new log cannot be written, the old one is kept.
-fn compact(path: &Path, state: &State, length: u64) -> Result<Option<File>> {
+fn compact(path: &Path, state: &State, length: u64, named: bool) -> Result<Option<File>> {
+    compact_through(&staged_path(path), path, state, length, named)
+}
+
+/// [`compact`] with the name to stage the new log under.
+fn compact_through(
+    staged: &Path,
+    path: &Path,
+    state: &State,
+    length: u64,
+    named: bool,
+) -> Result<Option<File>> {
     let Some(events) = state.compacted() else {
         return Ok(None);
     };
@@ -564,40 +781,47 @@ fn compact(path: &Path, state: &State, length: u64) -> Result<Option<File>> {
         return Ok(None);
     }
     let permissions = fs::metadata(path)?.permissions();
-    let staged = staged_path(path);
     let mut options = File::options();
     options.read(true).write(true).create_new(true);
     // Readable by its owner alone until it has the log's permissions.
     #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-    let written = options.open(&staged).and_then(|mut file| {
+    // What has the name already, if anything, is not this run's to remove.
+    let Ok(mut file) = options.open(staged) else {
+        return Ok(None);
+    };
+    let written = (|| {
+        // Before it has the log's name: whoever opens that finds it taken.
+        let locked = crate::work_lock::lock_open_file(&file);
+        if named {
+            locked?;
+        }
         file.write_all(&records)?;
         file.set_permissions(permissions)?;
         // tmt:ignore durability across a power loss, which a test cannot observe
         file.sync_all()?;
         // tmt:ignore a rename that fails yet is done (NFS after a server restart), which a test cannot provoke
-        if let Err(err) = fs::rename(&staged, path)
+        if let Err(err) = fs::rename(staged, path)
             && !names_file(path, &file)
         {
             return Err(err);
         }
-        Ok(file)
-    });
-    let mut file = match written {
-        Ok(file) => file,
-        // tmt:ignore a disk that refuses the compacted log, which a test cannot provoke
-        Err(_) => {
-            let _ = fs::remove_file(&staged);
-            return Ok(None);
+        Ok(())
+    })();
+    // tmt:ignore a disk that refuses the compacted log, which a test cannot provoke
+    if written.is_err() {
+        if !cfg!(unix) || names_file(staged, &file) {
+            let _ = fs::remove_file(staged);
         }
-    };
+        return Ok(None);
+    }
     crate::baseline::sync_directory(log_directory(path));
     file.seek(SeekFrom::Start(0))?;
     Ok(Some(file))
 }
 
 /// Whether `path` names the file `file` has open.
-fn names_file(path: &Path, file: &File) -> bool {
+pub(crate) fn names_file(path: &Path, file: &File) -> bool {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt as _;
@@ -1245,6 +1469,7 @@ mod tests {
                 for event in &started {
                     let context = event["context"].as_str().unwrap();
                     assert!(context == current || owners.contains(context), "{name}");
+                    assert_eq!(event["metadata"], json!({"campaign": context}), "{name}");
                 }
                 // A log that is compact already is left alone, not written anew.
                 #[cfg(unix)]
@@ -1327,6 +1552,149 @@ mod tests {
         assert!(!fs::read_to_string(&path).unwrap().contains("\"one\""));
     }
 
+    /// Campaigns stay in the order they were started in, whatever their digests: the last
+    /// one of a package is the one it is compared with.
+    #[test]
+    fn a_compacted_log_has_the_campaigns_in_the_order_they_were_started() {
+        let dir = Scratch::new();
+        let path = dir.path();
+        play(
+            &path,
+            &[
+                ("c", &[("a: probe", 3)], true),
+                ("a", &[("b: probe", 3)], true),
+                ("b", &[("a: source", 3)], true),
+                ("c", &[("a: probe", 3)], true),
+                ("0", &[("c: probe", 3)], true),
+            ],
+        );
+        let before = fs::metadata(&path).unwrap().len();
+        for _ in 0..2 {
+            drop(Checkpoint::open(&path).unwrap());
+            assert!(fs::metadata(&path).unwrap().len() < before);
+            let started: Vec<_> = events(&path)
+                .into_iter()
+                .filter(|event| event["event"] == "campaign_started")
+                .map(|event| event["context"].as_str().unwrap().to_owned())
+                .collect();
+            assert_eq!(started, ["a", "b", "c", "0"]);
+        }
+    }
+
+    /// A run is told what changed since the last one of its package, which may have had
+    /// nothing to evaluate.
+    #[test]
+    fn a_compacted_log_has_the_last_campaign_of_every_package() {
+        let dir = Scratch::new();
+        let path = dir.path();
+        let run = |campaign: &str, package: &str, phase: Option<&str>| {
+            let log = Checkpoint::open(&path).unwrap();
+            let metadata = json!({"package": package, "campaign": campaign});
+            log.start(campaign, metadata).unwrap();
+            if let Some(name) = phase {
+                let phase = log.begin(name, "ctx", keys(&["a"])).unwrap();
+                if phase.pending() > 0 {
+                    phase.record(0, &1).unwrap();
+                }
+                phase.finish().unwrap();
+            }
+            log.finish().unwrap();
+        };
+        let started = || -> Vec<(String, Value)> {
+            drop(Checkpoint::open(&path).unwrap());
+            (events(&path).into_iter())
+                .filter(|event| event["event"] == "campaign_started")
+                .map(|event| {
+                    let context = event["context"].as_str().unwrap().to_owned();
+                    (context, event["metadata"].clone())
+                })
+                .collect()
+        };
+        run("z", "one", Some("one: probe"));
+        run("y", "one", None);
+        run("x", "one", None);
+        run("w", "two", Some("two: probe"));
+        let expected = [("z", "one"), ("x", "one"), ("w", "two")]
+            .map(|(name, package)| {
+                let metadata = json!({"package": package, "campaign": name});
+                (name.to_owned(), metadata)
+            })
+            .to_vec();
+        for _ in 0..2 {
+            assert_eq!(started(), expected);
+        }
+        // One for a package, however often it had nothing to evaluate.
+        for round in 0..5 {
+            run(&format!("later-{round}"), "one", None);
+        }
+        run("w", "two", Some("two: probe"));
+        let names: Vec<String> = started().into_iter().map(|(name, _)| name).collect();
+        assert_eq!(names, ["z", "later-4", "w"]);
+    }
+
+    #[test]
+    fn a_lock_is_not_tried_for_ever() {
+        let mut tried = 0;
+        let never = within_attempts(|| -> Result<Option<()>> {
+            tried += 1;
+            Ok(None)
+        });
+        assert_eq!((never.unwrap(), tried), (None, LOCK_ATTEMPTS));
+        let mut tried = 0;
+        let third = within_attempts(|| {
+            tried += 1;
+            Ok((tried == 3).then_some(tried))
+        });
+        assert_eq!(third.unwrap(), Some(3));
+        assert!(within_attempts(|| -> Result<Option<()>> { bail!("refused") }).is_err());
+    }
+
+    /// The names of staged logs are kept for them: a log with one would be deleted beside
+    /// the checkpoint it seems to be of.
+    #[test]
+    fn a_checkpoint_cannot_have_the_name_of_a_staged_log() {
+        let dir = Scratch::new();
+        let path = dir.0.join("results");
+        for name in [
+            staged_path(&path).file_name().unwrap().to_str().unwrap(),
+            ".results.tmt-compacting-1-2",
+            ".Results.TMT-Compacting-1-2",
+            ".results.tmt-compacting-1-2.key",
+        ] {
+            let staged = dir.0.join(name);
+            let err = format!("{:#}", check_named(&staged).unwrap_err());
+            assert!(err.contains("temporary files"), "{name}: {err}");
+            assert!(Checkpoint::open_named(&staged).is_err(), "{name}");
+            assert!(!staged.exists(), "{name}");
+        }
+        check_named(&dir.0.join("tmt-compacting")).unwrap();
+    }
+
+    /// A file that has the name of the staged log already is not written, and not deleted.
+    #[test]
+    fn a_compaction_leaves_a_file_that_is_in_its_way() {
+        let dir = Scratch::new();
+        let path = dir.path();
+        play(
+            &path,
+            &[
+                ("one", &[("probe", 3)], true),
+                ("two", &[("probe", 3)], true),
+            ],
+        );
+        let log = fs::read(&path).unwrap();
+        let state = replay(&log);
+        let staged = dir.0.join("in-the-way");
+        fs::write(&staged, "of another run").unwrap();
+        let through =
+            |staged: &Path| compact_through(staged, &path, &state, log.len() as u64, true).unwrap();
+        assert!(through(&staged).is_none());
+        assert_eq!(fs::read_to_string(&staged).unwrap(), "of another run");
+        assert_eq!(fs::read(&path).unwrap(), log);
+        assert!(through(&dir.0.join("free")).is_some());
+        assert!(fs::read(&path).unwrap().len() < log.len());
+    }
+
     /// A run of another campaign that begins no phase (a scope with nothing to evaluate)
     /// does not take from the next run the phases it can resume.
     #[test]
@@ -1368,5 +1736,132 @@ mod tests {
         // The log opened is the one at the path.
         log.start("two", Value::Null).unwrap();
         assert_eq!(events(&path).last().unwrap()["event"], "campaign_started");
+    }
+
+    #[test]
+    fn a_named_file_is_a_regular_file_or_one_that_can_be_made() {
+        let dir = Scratch::new();
+        let message = |path: &Path| format!("{:#}", check_named(path).unwrap_err());
+        assert!(message(Path::new("")).contains("must not be empty"));
+        assert!(message(&dir.0).contains("is a directory"));
+        assert!(message(&dir.0.join("missing/file")).contains("is not a directory"));
+        // Through a file, and a name that is none.
+        fs::write(dir.0.join("file"), "").unwrap();
+        assert!(check_named(&dir.0.join("file/under")).is_err());
+        assert!(check_named(&dir.0.join("missing/..")).is_err());
+
+        fs::create_dir(dir.0.join(".tmt-lock")).unwrap();
+        let held = message(&dir.0.join(".tmt-lock/pid"));
+        assert!(held.contains("inside the work directory"), "{held}");
+
+        check_named(&dir.0.join("new")).unwrap();
+        assert!(!dir.0.join("new").exists(), "a check makes nothing");
+        check_named(&dir.0.join("file")).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_named_file_that_is_no_regular_file_is_refused_without_waiting() {
+        let dir = Scratch::new();
+        let target = dir.0.join("target");
+        fs::write(&target, "text of someone else\n").unwrap();
+        let link = dir.0.join("link");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let dangling = dir.0.join("dangling");
+        std::os::unix::fs::symlink(dir.0.join("nowhere"), &dangling).unwrap();
+        let hard = dir.0.join("hard");
+        fs::hard_link(&target, &hard).unwrap();
+        let fifo = dir.0.join("fifo");
+        let made = std::process::Command::new("mkfifo").arg(&fifo).status();
+        assert!(made.unwrap().success());
+        for path in [&link, &dangling, &hard, &fifo] {
+            assert!(check_named(path).is_err(), "{}", path.display());
+            // The open that follows does not rely on the check.
+            assert!(Checkpoint::open(path).is_err(), "{}", path.display());
+            assert!(Checkpoint::open_named(path).is_err(), "{}", path.display());
+        }
+        assert!(open_log(&link).is_err() && open_log(&dangling).is_err());
+        assert!(!dir.0.join("nowhere").exists());
+        assert_eq!(
+            fs::read_to_string(&target).unwrap(),
+            "text of someone else\n"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_named_file_is_locked_while_it_is_open_also_after_it_was_compacted() {
+        let dir = Scratch::new();
+        let path = dir.path();
+        let first = Checkpoint::open_named(&path).unwrap();
+        let refused = |path: &Path| match Checkpoint::open_named(path) {
+            Ok(_) => panic!("two runs have one checkpoint"),
+            Err(err) => assert!(format!("{err:#}").contains("another tmt run"), "{err:#}"),
+        };
+        refused(&path);
+        drop(first);
+        play(
+            &path,
+            &[
+                ("one", &[("probe", 3)], true),
+                ("two", &[("probe", 3)], true),
+            ],
+        );
+        let before = fs::metadata(&path).unwrap().len();
+        let compacted = Checkpoint::open_named(&path).unwrap();
+        assert!(fs::metadata(&path).unwrap().len() < before);
+        refused(&path);
+        drop(compacted);
+        drop(Checkpoint::open_named(&path).unwrap());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_lock_on_a_file_that_lost_its_name_is_no_lock_on_the_checkpoint() {
+        let dir = Scratch::new();
+        let path = dir.path();
+        let old = open_log(&path).unwrap();
+        fs::rename(&path, dir.0.join("elsewhere")).unwrap();
+        fs::write(&path, "").unwrap();
+        assert!(!lock_log(&path, &old, true).unwrap());
+        let new = open_log(&path).unwrap();
+        assert!(lock_log(&path, &new, true).unwrap());
+    }
+
+    #[test]
+    fn a_file_that_is_no_checkpoint_is_not_written_to() {
+        let dir = Scratch::new();
+        let path = dir.0.join("notes.txt");
+        let text = "remember the milk\nand the bread\n";
+        fs::write(&path, text).unwrap();
+        assert!(Checkpoint::open_named(&path).is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), text);
+    }
+
+    #[test]
+    fn the_files_of_a_checkpoint_are_told_from_their_neighbours() {
+        let named = Path::new("/w/results");
+        assert_eq!(
+            files_of(named),
+            [PathBuf::from("/w/results"), PathBuf::from("/w/results.key")]
+        );
+        assert!(is_file_of(named, &staged_path(named)));
+        for (candidate, expected) in [
+            ("/w/results", true),
+            ("/w/results.key", true),
+            ("/w/results.rs", false),
+            ("/w/other", false),
+            ("/v/results", false),
+        ] {
+            assert_eq!(
+                is_file_of(named, Path::new(candidate)),
+                expected,
+                "{candidate}"
+            );
+        }
+        assert_eq!(
+            files_of(Path::new("/w/checkpoint.jsonl"))[1],
+            Path::new("/w/checkpoint.key")
+        );
     }
 }

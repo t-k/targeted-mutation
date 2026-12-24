@@ -152,8 +152,55 @@ fn variables(
 }
 
 /// The file that keeps the key of the digests of single variables, beside `checkpoint`.
-fn key_path(checkpoint: &Path) -> PathBuf {
-    checkpoint.with_extension("key")
+/// Beside a file that the user named, the whole name goes before `.key`: `server.pem`
+/// must not lead to `server.key`.
+pub(crate) fn key_path(checkpoint: &Path) -> PathBuf {
+    if checkpoint
+        .file_name()
+        .is_some_and(|name| name == "checkpoint.jsonl")
+    {
+        return checkpoint.with_extension("key");
+    }
+    let mut name = checkpoint.file_name().unwrap_or_default().to_os_string();
+    name.push(".key");
+    checkpoint.with_file_name(name)
+}
+
+fn key_shape(regular: bool, bytes: u64) -> bool {
+    regular && bytes == KEY_LEN as u64
+}
+
+#[cfg(unix)]
+fn private_to(metadata: &fs::Metadata, user: u32) -> bool {
+    use std::os::unix::fs::MetadataExt as _;
+    metadata.uid() == user && metadata.nlink() == 1 && metadata.mode() & 0o077 == 0
+}
+
+/// Use the same checks before the run and on the file opened for reading.
+fn key_file(metadata: &fs::Metadata) -> bool {
+    #[cfg(unix)]
+    if !private_to(metadata, crate::open_flags::effective_uid()) {
+        return false;
+    }
+    key_shape(metadata.is_file(), metadata.len())
+}
+
+/// Whether there is room for a key at `path`, or a file suitable for use as one.
+pub(crate) fn may_be_key(path: &Path) -> bool {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) => key_file(&metadata),
+        Err(err) => err.kind() == std::io::ErrorKind::NotFound,
+    }
+}
+
+/// The analysis as a part of an identity: where the results are kept is no part of what
+/// they are of.
+pub(crate) fn settings_of(analysis: &impl serde::Serialize) -> Result<serde_json::Value> {
+    let mut settings = serde_json::to_value(analysis)?;
+    if let Some(settings) = settings.as_object_mut() {
+        settings.remove("checkpoint");
+    }
+    Ok(settings)
 }
 
 /// The key of the digests of single variables for `checkpoint`, made (readable by its
@@ -161,14 +208,7 @@ fn key_path(checkpoint: &Path) -> PathBuf {
 /// record then names no variables.
 fn key_of(checkpoint: &Path, create: bool) -> Option<[u8; KEY_LEN]> {
     let path = key_path(checkpoint);
-    let read = |path: &Path| -> Option<[u8; KEY_LEN]> {
-        // Not through a link: the key is this checkpoint's own.
-        if !fs::symlink_metadata(path).ok()?.is_file() {
-            return None;
-        }
-        fs::read(path).ok()?.try_into().ok()
-    };
-    if let Some(key) = read(&path) {
+    if let Some(key) = read_key(&path) {
         return Some(key);
     }
     if !create {
@@ -182,11 +222,33 @@ fn key_of(checkpoint: &Path, create: bool) -> Option<[u8; KEY_LEN]> {
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(0o600);
     }
-    // A file in the way that is not a key (`read` refused it) is left alone.
+    // A file in the way that is not a key (`read_key` refused it) is left alone.
     let mut file = options.open(&path).ok()?;
     use std::io::Write as _;
-    file.write_all(&key).and_then(|()| file.sync_all()).ok()?;
-    Some(key)
+    let written = file.write_all(&key).and_then(|()| file.sync_all());
+    whole_or_removed(&path, &file, written).then_some(key)
+}
+
+/// The key in the file at `path`, if that is a regular file of its size. Not through a
+/// link (the key is this checkpoint's own), and a pipe is not waited for: what was opened
+/// is looked at, not what the name led to before.
+fn read_key(path: &Path) -> Option<[u8; KEY_LEN]> {
+    let file = crate::checkpoint::open_plainly(fs::OpenOptions::new().read(true), path).ok()?;
+    if !key_file(&file.metadata().ok()?) {
+        return None;
+    }
+    let mut key = vec![];
+    file.take(KEY_LEN as u64 + 1).read_to_end(&mut key).ok()?;
+    key.try_into().ok()
+}
+
+/// Whether the key this run made at `path` was `written`. Part of one is removed: it is no
+/// key to a later run, which would refuse the checkpoint for the file in the way.
+fn whole_or_removed(path: &Path, file: &fs::File, written: std::io::Result<()>) -> bool {
+    if written.is_err() && (!cfg!(unix) || crate::checkpoint::names_file(path, file)) {
+        let _ = fs::remove_file(path);
+    }
+    written.is_ok()
 }
 
 #[cfg(unix)]
@@ -323,13 +385,18 @@ impl Identity {
     /// it is not: what changed, naming the environment variables. `None` if it records
     /// none, or this one. Only results of the same campaign are reused (of a campaign
     /// recorded before the last one too, if it is this one).
-    pub(crate) fn change_since(&self, path: &Path) -> Option<String> {
-        let text = fs::read_to_string(path).ok()?;
+    pub(crate) fn change_since(&self, path: &Path, package: &str) -> Option<String> {
+        let text = crate::checkpoint::read_log(path)?;
         let (context, metadata) = text
             .lines()
             .rev()
             .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
             .filter(|record| record["event"] == "campaign_started")
+            // One file can keep the campaigns of several packages.
+            .filter(|record| {
+                record["metadata"]["package"].is_null()
+                    || record["metadata"]["package"].as_str() == Some(package)
+            })
             .map(|record| {
                 (
                     record["context"].as_str().map(str::to_owned),
@@ -567,9 +634,9 @@ mod tests {
         };
         let before = identity(&[("SEED", "1"), ("KEEP", "k"), ("GONE", "g"), ("SHLVL", "1")]);
         let now = identity(&[("SEED", "2"), ("KEEP", "k"), ("NEW", "n"), ("SHLVL", "2")]);
-        assert_eq!(now.change_since(&path), None, "no checkpoint");
+        assert_eq!(now.change_since(&path, "p"), None, "no checkpoint");
         fs::write(&path, "{\"event\":\"format\",\"version\":1}\n").unwrap();
-        assert_eq!(now.change_since(&path), None, "no campaign");
+        assert_eq!(now.change_since(&path, "p"), None, "no campaign");
         // The last campaign counts, a record cut short is not one.
         fs::write(
             &path,
@@ -578,11 +645,11 @@ mod tests {
         .unwrap();
         let lead = "the last run it records was of other inputs, whose results are not reused";
         assert_eq!(
-            now.change_since(&path).unwrap(),
+            now.change_since(&path, "p").unwrap(),
             format!("{lead} (changed: the environment variables GONE, NEW, SEED, SHLVL)")
         );
         fs::write(&path, format!("{}\n{}\n", record(&before), record(&now))).unwrap();
-        assert_eq!(now.change_since(&path), None, "the same campaign");
+        assert_eq!(now.change_since(&path, "p"), None, "the same campaign");
 
         let mut sources = identity(&[("SEED", "1")]);
         sources.parts.working_copy = "w2".into();
@@ -634,5 +701,145 @@ mod tests {
                 .is_empty()
         );
         assert_eq!(fs::read(&elsewhere).unwrap(), [7; KEY_LEN]);
+    }
+
+    /// The key is opened without waiting for the other end of a pipe, and what is there
+    /// that is no key is left as it is.
+    #[cfg(unix)]
+    #[test]
+    fn what_is_no_key_is_neither_read_nor_written() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = Dir::new("no-key");
+        let checkpoint = dir.0.join("results");
+        let path = key_path(&checkpoint);
+        let made = Command::new("mkfifo").arg(&path).status().unwrap();
+        assert!(made.success());
+        let (done, wait) = std::sync::mpsc::channel();
+        let asked = checkpoint.clone();
+        std::thread::spawn(move || done.send(key_of(&asked, true)));
+        let key = wait.recv_timeout(std::time::Duration::from_secs(60));
+        assert_eq!(key, Ok(None), "a pipe is not waited for");
+        fs::remove_file(&path).unwrap();
+        fs::create_dir(&path).unwrap();
+        assert_eq!(key_of(&checkpoint, true), None);
+        fs::remove_dir(&path).unwrap();
+        for len in [0, KEY_LEN - 1, KEY_LEN + 1] {
+            fs::write(&path, vec![7; len]).unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+            assert_eq!(key_of(&checkpoint, true), None, "{len}");
+            assert_eq!(fs::read(&path).unwrap(), vec![7; len]);
+            assert!(!may_be_key(&path), "{len}");
+        }
+        fs::remove_file(&path).unwrap();
+        let key = key_of(&checkpoint, true).expect("a new key");
+        assert_eq!(key_of(&checkpoint, false), Some(key));
+        assert!(!may_be_key(&path.join("not-a-directory")));
+        assert!(!key_shape(false, KEY_LEN as u64));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_checkpoint_key_is_private_to_its_owner() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = Dir::new("private-key");
+        let checkpoint = dir.0.join("results");
+        let path = key_path(&checkpoint);
+        fs::write(&path, [7; KEY_LEN]).unwrap();
+        for mode in [0o644, 0o620, 0o602, 0o600] {
+            fs::set_permissions(&path, fs::Permissions::from_mode(mode)).unwrap();
+            let private = mode == 0o600;
+            assert_eq!(
+                crate::checkpoint::check_named(&checkpoint).is_ok(),
+                private,
+                "{mode:o}"
+            );
+            assert_eq!(key_of(&checkpoint, true), private.then_some([7; KEY_LEN]));
+            assert_eq!(fs::read(&path).unwrap(), [7; KEY_LEN]);
+        }
+        let owner = crate::open_flags::effective_uid();
+        assert!(!private_to(
+            &fs::metadata(&path).unwrap(),
+            owner.wrapping_add(1)
+        ));
+        fs::hard_link(&path, dir.0.join("other")).unwrap();
+        assert!(!may_be_key(&path));
+        assert!(read_key(&path).is_none());
+    }
+
+    #[test]
+    fn a_key_that_could_not_be_written_whole_does_not_stay() {
+        let dir = Dir::new("part-of-a-key");
+        let path = dir.0.join("results.key");
+        fs::write(&path, [7; 5]).unwrap();
+        let partial = fs::File::open(&path).unwrap();
+        assert!(!whole_or_removed(
+            &path,
+            &partial,
+            Err(std::io::ErrorKind::StorageFull.into())
+        ));
+        assert!(!path.exists() && may_be_key(&path));
+        fs::write(&path, [7; KEY_LEN]).unwrap();
+        #[cfg(unix)]
+        {
+            assert!(!whole_or_removed(
+                &path,
+                &partial,
+                Err(std::io::ErrorKind::StorageFull.into())
+            ));
+            assert_eq!(fs::read(&path).unwrap(), [7; KEY_LEN]);
+        }
+        assert!(whole_or_removed(
+            &path,
+            &fs::File::open(&path).unwrap(),
+            Ok(())
+        ));
+        assert!(path.exists());
+    }
+
+    /// One file for three packages, compacted between the runs: each is compared with the
+    /// last campaign of its own.
+    #[test]
+    fn a_package_is_compared_with_its_own_last_campaign_after_a_compaction() {
+        let dir = Dir::new("packages");
+        let path = dir.0.join("results");
+        let earlier = identity(&[("A", "0")]);
+        let last = identity(&[("A", "1")]);
+        let run = |identity: &Identity, package: &str, phase: &str| {
+            let log = crate::checkpoint::Checkpoint::open_named(&path).unwrap();
+            let digest = format!("{}{package}", identity.digest);
+            let metadata = serde_json::json!({ "package": package });
+            log.start(&digest, identity.recorded(&path, metadata))
+                .unwrap();
+            let phase = log
+                .begin(&format!("{package}: {phase}"), "ctx", vec!["m".into()])
+                .unwrap();
+            if phase.reused() == 0 {
+                phase.record(0, &"survived").unwrap();
+            }
+            phase.finish().unwrap();
+            log.finish().unwrap();
+        };
+        for package in ["one", "two", "three"] {
+            run(&earlier, package, "probes");
+            run(&last, package, "source");
+        }
+        let changed = identity(&[("A", "2")]);
+        for _ in 0..2 {
+            // Opening is what compacts.
+            drop(crate::checkpoint::Checkpoint::open_named(&path).unwrap());
+            for package in ["one", "two", "three"] {
+                let why = changed.change_since(&path, package).expect("another run");
+                assert!(
+                    why.ends_with("(changed: the environment variables A)"),
+                    "{why}"
+                );
+                let before = Identity {
+                    digest: format!("{}{package}", last.digest),
+                    ..identity(&[("A", "1")])
+                };
+                assert_eq!(before.change_since(&path, package), None, "{package}");
+            }
+            assert_eq!(changed.change_since(&path, "four"), None);
+        }
     }
 }

@@ -1,0 +1,15 @@
+# A `tmt.toml` that the tools of several languages share: what it says for this tool, for
+# the others, outside of every section, and whether it is TOML at all.
+Own: settings, none, empty, inline, not_a_table, unknown_key, wrong_type, bad_value
+Package: none, settings, unknown_key, unknown_subsection
+Sibling: none, unknown_to_us, all, not_a_table
+TopLevel: none, setting, unknown_key, package, unknown_table, unknown_tables
+Toml: valid, duplicate_section, duplicate_key, syntax
+
+# `rust = ..` and `[rust.package.x]` in one file is a duplicate key.
+IF [Own] IN {"inline", "not_a_table"} THEN [Package] = "none";
+# One thing is wrong at a time, or one error would hide that another is not found.
+IF [Own] IN {"not_a_table", "unknown_key", "wrong_type", "bad_value"} THEN [Package] IN {"none", "settings"} AND [Sibling] <> "not_a_table" AND [TopLevel] = "none" AND [Toml] = "valid";
+IF [Package] IN {"unknown_key", "unknown_subsection"} THEN [Sibling] <> "not_a_table" AND [TopLevel] = "none" AND [Toml] = "valid";
+IF [Sibling] = "not_a_table" THEN [TopLevel] = "none" AND [Toml] = "valid";
+IF [TopLevel] <> "none" THEN [Toml] = "valid";

@@ -356,6 +356,7 @@ fn round_trip_candidates(
                 crate::report::code_span(&decode),
                 crate::report::code_span(decoder.replacement)
             ),
+            rule: "byte-order",
             existing: false,
             advice: None,
             file: Default::default(),
@@ -625,6 +626,7 @@ fn batch_candidates(
                 scope: span.start().line..=span.end().line,
                 signature_lines: vec![method.sig.span().start().line],
                 description: format!("delete {}", crate::report::code_span(&code)),
+                rule: "statement-remove",
                 existing: true,
                 advice: None,
                 file: Default::default(),

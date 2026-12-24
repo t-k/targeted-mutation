@@ -241,6 +241,7 @@ pub(super) fn discover(source: &str, file: &syn::File, out: &mut Vec<Candidate>)
                     "{} (divide before multiplying)",
                     crate::report::code_span(&format!("{first} / {divisor} * {second}"))
                 ),
+                rule: "division-order",
                 existing: false,
                 advice: None,
                 file: Default::default(),

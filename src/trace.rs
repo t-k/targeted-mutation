@@ -14,6 +14,7 @@
 //!   site ran, 512 that the value could not be compared element by element
 //! - `Z <site> <test> 1`: the operands of a comparison are arrays without elements or `()`
 //! - `T <site> <lhs_min> <lhs_max> <rhs_min> <rhs_max>`: integer type bounds of the operands
+//! - `F <site>`: the operands of a comparison are `f32`
 //! - `C <site> <slot> <min|-> <max|->`: source type bounds of the operand in `slot` of a cast
 //!   or `T::from` inside `|` / `^`; `- -` when it is not a primitive integer. Different
 //!   bounds seen at the same operand read as `- -`.
@@ -34,7 +35,7 @@ pub struct TypeBounds {
     pub rhs: (i128, i128),
 }
 
-#[derive(Default, Debug, PartialEq)]
+#[derive(Clone, Default, Debug, PartialEq)]
 pub struct Trace {
     /// site -> test -> observations
     pub cmp: BTreeMap<u32, BTreeMap<String, Obs>>,
@@ -47,6 +48,8 @@ pub struct Trace {
     /// Ranges `a..b` that some test ran with `b` at the largest value of its type.
     pub ranges_at_top: BTreeSet<u32>,
     pub bounds: BTreeMap<u32, TypeBounds>,
+    /// Comparisons of `f32` values.
+    pub single: BTreeSet<u32>,
     /// Comparisons of operands whose types hold no data (`[u8; 0]`).
     pub no_data: BTreeSet<u32>,
     /// `(site, slot)` -> observed source type bounds for a cast/`from` operand inside `|`/`^`,
@@ -234,6 +237,16 @@ impl Trace {
             + differing(reached_records(&self.reach), reached_records(&other.reach))
     }
 
+    /// Leaves out what the tests saw at the sites that `keep` does not name.
+    pub(crate) fn retain_sites(&mut self, keep: impl Fn(u32) -> bool) {
+        self.cmp.retain(|site, _| keep(*site));
+        self.logic.retain(|site, _| keep(*site));
+        self.arith.retain(|site, _| keep(*site));
+        self.returns.retain(|site, _| keep(*site));
+        self.lit_set.retain(|site, _| keep(*site));
+        self.reach.retain(|site, _| keep(*site));
+    }
+
     pub fn parse(text: &str) -> Trace {
         let mut trace = Trace::default();
         let bytes = text.as_bytes();
@@ -390,6 +403,9 @@ impl Trace {
                 };
                 self.bounds.insert(parse_u32_ascii(site)?, bounds);
             }
+            ["F", site] => {
+                self.single.insert(parse_u32_ascii(site)?);
+            }
             ["C", site, slot, min, max] => {
                 let key = (parse_u32_ascii(site)?, parse_u32_ascii(slot)?);
                 let observed = if min == "-" && max == "-" {
@@ -522,6 +538,7 @@ mod tests {
             "A\t3\ttests::a\t1",
             "B\t3\ttests::a\t1",
             "T\t3\t0\t255\t0\t255",
+            "F\t3",
             "C\t3\t0\t0\t255",
             "C\t3\t1\t-\t-",
             "Z\t3\ttests::a\t1",
@@ -896,6 +913,10 @@ mod tests {
             Diff::Float(0.5)
         );
         assert_eq!(
+            tmt_rt::diff(Val::Single(1.5), Val::Single(1.0), false),
+            Diff::Float(0.5)
+        );
+        assert_eq!(
             tmt_rt::diff(Val::Int(3, 0, 9), Val::Int(5, 0, 9), false),
             Diff::Int(-2)
         );
@@ -1246,7 +1267,7 @@ mod tests {
             Val::Int(-3, i64::MIN as i128, i64::MAX as i128)
         );
         assert_eq!((&tmt_rt::W(&1.5f64)).tmt_val(), Val::Float(1.5));
-        assert_eq!((&tmt_rt::W(&&2.5f32)).tmt_val(), Val::Float(2.5));
+        assert_eq!((&tmt_rt::W(&&2.5f32)).tmt_val(), Val::Single(2.5));
         assert_eq!((&tmt_rt::W("text")).tmt_val(), Val::None);
         assert_eq!((&tmt_rt::W(&true)).tmt_val(), Val::None);
         assert_eq!(

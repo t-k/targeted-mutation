@@ -5,6 +5,30 @@ All notable changes to `targeted-mutation` (`cargo tmt`) are documented in this 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.32.0] - 2026-12-24
+
+This version follows the specification that the TMT tools for all languages share: one configuration file, the same exit codes, rule names and option meanings. The changes under “Changed” can alter what an existing setup does.
+
+### Changed
+
+- **`--since REV` compares with the merge base of `REV` and `HEAD`.** `--since origin/main` took what others had merged into `main` meanwhile for changes of the branch, turned around. Passing `"$(git merge-base origin/main HEAD)"` gives the same result as before. A commit without a merge base, as in a shallow clone, is an error that says how to fetch the history; a tree object is compared as before.
+- **Results that contradict each other exit with `3`, not `2`.** An unstable prediction and an `--audit` discrepancy say that the evaluation cannot be relied on, not that a test is missing. `gate.reason` is `unstable_results`, and `evaluation` is `"partial"`. A script that takes `2` for them has to look at `3`.
+- **A run in which every gap is accepted exits with `0` also when no mutant was run.** With `--no-verify`, a run whose only gaps were in the baseline or under `tmt:ignore` ended with `3` (`no_mutants_executed`). Code that no test reaches still does that.
+- **In a workspace, every `3` counts more than a `2`.** A member in which no mutant was executed was passed over when another member had gaps, and the run ended with `2`. The order is now interrupted > `1` > `3` > `2` > `0`, in every format.
+- **Configuration files that are symbolic links are refused**, with `--config` too. A link that led out of the directory was refused before, and a dangling one was passed over as if there were no file. When the file is searched for, a `.config` or `.cargo` directory that is a link is not followed either.
+- **The search for `tmt.toml` goes up to the directory that holds `.git`.** It ended at the Cargo workspace root, so the file at the top of a repository with several languages was not found from a workspace below it. Outside a repository it still ends at the workspace root. On Unix, a file above the workspace root is refused if another user owns it (other than root), or if group or others can write it. Without `--quiet`, the file that is used is named on stderr.
+
+### Added
+
+- **A `tmt.toml` for all TMT tools.** `cargo tmt` reads `[rust]` and `[rust.package.<name>]` and leaves `[c]`, `[go]`, `[kotlin]`, `[swift]`, `[python]`, `[ts]` and `[fstar]` to their tools. Any other table is an error, and so is a setting outside of `[rust]` in such a file. A file with the settings at its top level still works.
+- **`--rule NAME`, `--exclude-rule NAME` and `--list-rules`.** They choose mutants by the names that the TMT tools share, such as `integer-threshold` (also `rule` and `exclude_rule` in `tmt.toml`). `--list --json` gives the rule of each candidate, and `analysis.rules` and `analysis.exclude_rules` say what was chosen.
+- **`--no-fail-on-gaps` and `--fail-on-gaps`** (`fail_on_gaps` in `tmt.toml`). Gaps are reported and the run ends with `0` in place of `2`. Errors and incomplete runs keep their codes. JSON has `gate.fail_on_gaps`, and the reason `gaps_not_gated`.
+- **`--checkpoint FILE`.** The results are kept in a file of your choice, for example one that CI restores. Without a value it is the file in the work directory, as before. A directory, FIFO, symbolic link or (on Unix) hard link is refused before anything is built, and so is a file of the tool inside the work directory. Two runs cannot use one file at the same time (not enforced on Windows). An argument that follows `--checkpoint` is now taken for the file: `cargo tmt --checkpoint DIR` has to be `cargo tmt DIR --checkpoint`, which the error says.
+
+### Fixed
+
+- **A float literal is moved within the type it is inferred to have.** For `x < 1e8` with an `f32` as `x`, the report could name `x < 99999999.0`, which is the same comparison: the two literals are one `f32`. Only a literal with the suffix `_f32` was looked at as one. The tests' run now says what type the operands have. Literals in parentheses (`x < (0.5)`) are taken for literals too.
+
 ## [0.31.0] - 2026-12-24
 
 ### Changed

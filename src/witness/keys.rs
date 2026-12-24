@@ -366,6 +366,7 @@ pub(super) fn discover(source: &str, file: &syn::File, out: &mut Vec<Candidate>)
                 edits: vec![Edit { span, replacement }],
                 scope: line.clone(),
                 signature_lines: vec![signature.span().start().line],
+                rule: "key-part",
                 existing: false,
                 scenarios: names
                     .iter()

@@ -131,6 +131,7 @@ fn bit_mask(source: &str, function: &ItemFn) -> Option<Candidate> {
         expr.span(),
         replacement,
         description,
+        "bit-mask",
         false,
         vec![Scenario {
             expression: format!("{}(0b01, 0b11)", function.sig.ident),
@@ -184,6 +185,7 @@ fn string_length(source: &str, function: &ItemFn) -> Option<Candidate> {
         expr.span(),
         replacement,
         description,
+        "string-length",
         false,
         vec![Scenario {
             expression: format!("{}(\"é\")", function.sig.ident),
@@ -261,6 +263,7 @@ fn range_mutation(source: &str, function: &ItemFn, seeds: &[RangeSeed]) -> Optio
         range.span(),
         replacement,
         description,
+        "range-end",
         true,
         seeds
             .iter()
@@ -402,6 +405,7 @@ fn candidate(
     span: proc_macro2::Span,
     replacement: String,
     description: String,
+    rule: &'static str,
     existing: bool,
     scenarios: Vec<Scenario>,
 ) -> Candidate {
@@ -413,6 +417,7 @@ fn candidate(
         scope: span.start().line..=span.end().line,
         signature_lines: vec![function.sig.span().start().line],
         description,
+        rule,
         existing,
         advice: None,
         file: Default::default(),

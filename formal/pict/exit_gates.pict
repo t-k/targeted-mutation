@@ -1,0 +1,48 @@
+# The exit code of a run, from "Exit codes" of the TMT family specification (its
+# conformance/exit-codes.pict), without the gates that this tool does not have
+# (--fail-on-unreached, --min-score, --fail-on-empty). The last parts leave exactly
+# one ExitCode and one WorkspaceCode for each state.
+Signal: none, SIGINT
+
+# Another member of the workspace failed outright.
+Error: none, tool_error
+
+# none: no site. suppressed_only: every site has a gap that the baseline accepts.
+# none_executed: a site, and no verdict. executed: a mutant was killed.
+Mutants: executed, none, suppressed_only, none_executed
+
+# What keeps the run from being complete.
+Unfinished: no, timeout_unconfirmed, failed_build, change, unstable, audit
+
+Unreached: no, yes
+
+Gaps: none, suppressed, likely_equivalent, open
+
+GapGate: default, fail_on_gaps, no_fail_on_gaps
+IgnoreEquivalent: no, yes
+
+ExitCode: 0, 1, 2, 3, 130
+
+# A second member of the workspace, with the default gate, and the code of the run of both:
+# interrupted > 1 > 3 > 2 > 0, whatever the reason for a 3 is.
+SecondMember: absent, clean, gaps, none_executed, unstable
+WorkspaceCode: 0, 1, 2, 3, 130
+
+IF [Mutants] = "none" THEN [Unreached] = "no" AND [Unfinished] IN {"no", "change"};
+IF [Mutants] = "suppressed_only" THEN [Unreached] = "no" AND [Gaps] = "suppressed" AND [Unfinished] = "no";
+IF [Mutants] IN {"none", "none_executed"} THEN [Gaps] = "none";
+IF [Mutants] = "none_executed" THEN [Unfinished] IN {"no", "failed_build", "change"};
+
+IF [ExitCode] = 130 THEN [Signal] = "SIGINT";
+IF [ExitCode] < 128 THEN [Signal] = "none";
+IF [ExitCode] = 1 THEN [Error] <> "none";
+IF [ExitCode] IN {0, 2, 3} THEN [Error] = "none";
+IF [ExitCode] = 3 THEN [Unfinished] <> "no" OR [Mutants] = "none_executed";
+IF [ExitCode] IN {0, 2} THEN [Unfinished] = "no" AND [Mutants] <> "none_executed";
+IF [ExitCode] = 2 THEN [GapGate] <> "no_fail_on_gaps" AND ([Gaps] = "open" OR ([Gaps] = "likely_equivalent" AND [IgnoreEquivalent] = "no"));
+IF [ExitCode] = 0 THEN NOT ([GapGate] <> "no_fail_on_gaps" AND ([Gaps] = "open" OR ([Gaps] = "likely_equivalent" AND [IgnoreEquivalent] = "no")));
+
+IF [ExitCode] IN {1, 3, 130} THEN [WorkspaceCode] = [ExitCode];
+IF [ExitCode] IN {0, 2} AND [SecondMember] IN {"absent", "clean"} THEN [WorkspaceCode] = [ExitCode];
+IF [ExitCode] IN {0, 2} AND [SecondMember] = "gaps" THEN [WorkspaceCode] = 2;
+IF [ExitCode] IN {0, 2} AND [SecondMember] IN {"none_executed", "unstable"} THEN [WorkspaceCode] = 3;

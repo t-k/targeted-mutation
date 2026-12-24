@@ -18,6 +18,8 @@ use crate::trace::{Trace, TypeBounds};
 use super::*;
 
 pub(super) struct Session {
+    /// The mutation rules that the run is about.
+    pub(super) rules: crate::rules::RuleFilter,
     pub(super) progress: bool,
     pub(super) serial_timeout_rechecks: bool,
     pub(super) package_dir: PathBuf,
@@ -327,15 +329,20 @@ impl Session {
         }
     }
 
-    /// The least and the greatest value of what is compared with a literal.
-    fn compared_type(&self, site: &Site) -> Option<(i128, i128)> {
+    /// The type of what is compared with a literal. A literal without a suffix has the
+    /// type that the compiler inferred: only the tests' run says that it is an `f32`.
+    fn compared_type(&self, site: &Site) -> Option<report::Compared> {
         let SiteKind::Cmp { literal, .. } = &site.kind else {
             return None;
         };
+        // Two numbers that differ as `f32` differ as `f64` too: one binary is enough.
+        if (self.binaries.iter()).any(|bin| bin.trace.single.contains(&site.id)) {
+            return Some(report::Compared::Single);
+        }
         let types = self.operand_types(site.id)?;
         match literal {
-            LiteralSide::Rhs(_) => Some(types.lhs),
-            LiteralSide::Lhs(_) => Some(types.rhs),
+            LiteralSide::Rhs(_) => Some(report::Compared::Integer(types.lhs)),
+            LiteralSide::Lhs(_) => Some(report::Compared::Integer(types.rhs)),
             LiteralSide::None => None,
         }
     }
@@ -370,11 +377,58 @@ impl Session {
         all
     }
 
+    /// Plans a site: what the run is to do there, for the rules it is about.
+    ///
     /// `primitive` says of a byte range of the file whether it is an arithmetic
     /// operation that was run on primitive numbers.
     /// `cast_bounds` returns the runtime-observed `[min, max]` bounds of a cast source
     /// expression at `(start, end)` when every test binary agreed on its primitive type.
     pub(super) fn plan<'a>(
+        &'a self,
+        file: &str,
+        site: &'a Site,
+        verify: bool,
+        primitive: &dyn Fn(usize, usize) -> bool,
+        primitive_cmp: &dyn Fn(usize, usize) -> bool,
+        cast_bounds: &dyn Fn(usize, usize) -> Option<(i128, i128)>,
+    ) -> Planned<'a> {
+        let mut plan =
+            match self.plan_site(file, site, verify, primitive, primitive_cmp, cast_bounds) {
+                Planned::Plan(plan) => plan,
+                other => return other,
+            };
+        if self.rules.is_active() {
+            let gaps = plan.gaps.len();
+            plan.gaps.retain(|gap| {
+                (gap.survivors.iter()).all(|mutation| self.rules.selects(site, *mutation))
+            });
+            plan.run
+                .retain(|mutation| self.rules.selects(site, *mutation));
+            // What says that the expression is constant is not reported: what else says
+            // so must not be left out as a repetition of it.
+            if plan.gaps.len() < gaps {
+                plan.constant = false;
+                // A swap that changed no value in the tests: what the operands' gaps
+                // said for it, it has to say itself.
+                if std::mem::take(&mut plan.redundant_logic_swap)
+                    && plan.run.contains(&Mutation::LogicSwap)
+                {
+                    plan.run.retain(|mutation| *mutation != Mutation::LogicSwap);
+                    plan.gaps
+                        .extend(report::logic_swap_gap_finding(file, site, verify).map(
+                            |finding| PlannedGap {
+                                finding,
+                                survivors: vec![Mutation::LogicSwap],
+                                constant_expr: None,
+                            },
+                        ));
+                }
+            }
+        }
+        Planned::Plan(plan)
+    }
+
+    fn plan_site<'a>(
         &'a self,
         file: &str,
         site: &'a Site,
@@ -681,6 +735,14 @@ impl Session {
                     });
                 }
                 let mut cmp_plan = plan::plan_cmp(op, &merged, domain);
+                // Equal to a number it cannot be: there is no other outcome.
+                let one_answer = matches!(op, plan::CmpOp::Eq | plan::CmpOp::Ne)
+                    && matches!(cmp_plan.gap, Some(plan::InputGap::OneSided { .. }))
+                    && against.is_some_and(|(reach, number, _)| !reach.holds(number));
+                let selects = |mutation| self.rules.selects(site, mutation);
+                if self.rules.is_active() && !one_answer {
+                    cmp_plan = plan::uncover(cmp_plan, op, &merged, domain, &selects);
+                }
                 if *guarded_ne || (*guarded_ne_if_primitive && merged.primitive()) {
                     // An enclosing `if lhs != rhs` on operands of a primitive type: equal
                     // operands are no input to ask for, and `>` <-> `>=`, `<` <-> `<=`
@@ -693,15 +755,14 @@ impl Session {
                 if let Some((reach, number, is_rhs)) = against
                     && let Some(gap) = cmp_plan.gap.take()
                 {
-                    // Equal to a number it cannot be: there is no other outcome.
-                    if matches!(op, plan::CmpOp::Eq | plan::CmpOp::Ne)
-                        && !reach.holds(number)
-                        && matches!(gap, plan::InputGap::OneSided { .. })
-                    {
+                    if one_answer {
                         cmp_plan.cannot_differ = true;
                     } else {
                         cmp_plan.gap = plan::within_reach(gap, op, &merged, reach, number, is_rhs);
                     }
+                }
+                if self.rules.is_active() {
+                    cmp_plan = plan::select(cmp_plan, op, &selects);
                 }
                 let mut gaps = vec![];
                 let mut constant = false;
@@ -709,7 +770,7 @@ impl Session {
                     Some(plan::InputGap::Unreached) => return Planned::Unreached,
                     Some(gap) => {
                         constant = matches!(gap, plan::InputGap::OneSided { .. });
-                        if let Some(finding) = report::input_gap_finding_within(
+                        if let Some((finding, survivors)) = report::input_gap_and_survivors(
                             file,
                             site,
                             gap,
@@ -719,7 +780,7 @@ impl Session {
                         ) {
                             gaps.push(PlannedGap {
                                 finding,
-                                survivors: gap.survivors(),
+                                survivors,
                                 constant_expr: None,
                             });
                         }

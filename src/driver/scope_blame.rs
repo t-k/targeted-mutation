@@ -186,8 +186,13 @@ fn object_id(printed: &str) -> Option<&str> {
     (matches!(id.len(), 40 | 64) && id.bytes().all(|byte| byte.is_ascii_hexdigit())).then_some(id)
 }
 
-/// The commit that `--since REV` names right now, or the tree if it names one (a tree is
-/// a state of the files too, and `git write-tree` gives one without a commit).
+/// Where the changes since `--since REV` start: the merge base of the commit that REV
+/// names right now and `HEAD`, so that what others did on REV's branch meanwhile is no
+/// change of this one. A tree has no history and is compared as it is (it is a state of
+/// the files too, and `git write-tree` gives one without a commit).
+///
+/// Without a merge base (a shallow clone, unrelated histories) there is nothing to
+/// compare with: neither all code nor none is the code that changed.
 ///
 /// REV is never an option to git (`--end-of-options`), and is one revision: a range
 /// (`A..B`, `A...`), an exclusion (`^A`) and a blob mean something else to `git diff`
@@ -213,7 +218,7 @@ pub(super) fn resolve_since(workspace: &Path, revision: &str) -> Result<String> 
     let refused = |why: String| {
         anyhow!(
             "`--since {}` does not name one commit: {}. Pass a single revision, such as \
-             `--since \"$(git merge-base origin/main HEAD)\"`",
+             `--since origin/main`",
             report::sanitize_inline(revision),
             report::sanitize_inline(&why)
         )
@@ -221,10 +226,46 @@ pub(super) fn resolve_since(workspace: &Path, revision: &str) -> Result<String> 
     if revision.is_empty() || revision.contains(['\0', '\n', '\r']) {
         return Err(refused("it is not a revision".to_string()));
     }
+    if revision.starts_with('-') {
+        return Err(refused(
+            "a revision does not start with `-`, and an option is not passed on to git".to_string(),
+        ));
+    }
     let named = verify(revision).map_err(refused)?;
-    verify(&format!("{named}^{{commit}}"))
-        .or_else(|_| verify(&format!("{named}^{{tree}}")))
-        .map_err(|_| refused("it names neither a commit nor a tree".to_string()))
+    let Ok(commit) = verify(&format!("{named}^{{commit}}")) else {
+        return verify(&format!("{named}^{{tree}}"))
+            .map_err(|_| refused("it names neither a commit nor a tree".to_string()));
+    };
+    let head = verify("HEAD^{commit}").map_err(|why| {
+        anyhow!(
+            "`--since {}`: HEAD names no commit to compare with: {}",
+            report::sanitize_inline(revision),
+            report::sanitize_inline(&why)
+        )
+    })?;
+    let output = git_index::user_repository(workspace)
+        .args(["merge-base", &commit, &head])
+        .stdin(Stdio::null())
+        .output()
+        .context("running git")?;
+    let printed = String::from_utf8_lossy(&output.stdout);
+    match object_id(&printed) {
+        Some(base) if output.status.success() => Ok(base.to_string()),
+        _ => {
+            let why = String::from_utf8_lossy(&output.stderr);
+            let why = why.lines().find(|line| !line.trim().is_empty());
+            Err(anyhow!(
+                "`--since {}` and HEAD have no merge base{}. In a shallow clone, fetch the \
+                 history first (`git fetch --unshallow`, or `fetch-depth: 0` in \
+                 actions/checkout)",
+                report::sanitize_inline(revision),
+                why.map_or_else(String::new, |why| format!(
+                    " ({})",
+                    report::sanitize_inline(why.trim())
+                ))
+            ))
+        }
+    }
 }
 
 /// `resolve_since`, once for the whole process: every package of a workspace run, and
@@ -1739,6 +1780,9 @@ mod since_tests {
             "--output=out",
             "--all",
             "-n1",
+            "-",
+            "--help",
+            "--upload-pack=touch out",
             "HEAD:src/lib.rs",
             "HEAD HEAD",
             "HEAD\nHEAD",
@@ -1757,6 +1801,42 @@ mod since_tests {
         if git_output(&outside, &["rev-parse", "--git-dir"]).is_err() {
             assert!(resolve_since(&outside, "HEAD").is_err());
         }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn changes_start_at_the_merge_base_with_the_branch_that_is_named() {
+        let (dir, base) = repository("merge-base");
+        git(&dir, &["branch", "upstream"]);
+        fs::write(dir.join("mine.txt"), "mine").unwrap();
+        git(&dir, &["add", "mine.txt"]);
+        git(&dir, &["commit", "-q", "-m", "mine"]);
+        let mine = git(&dir, &["rev-parse", "HEAD"]);
+        // What others did meanwhile, without touching the files here.
+        let theirs = git(
+            &dir,
+            &["commit-tree", "-m", "theirs", "-p", &base, "HEAD^{tree}"],
+        );
+        git(&dir, &["update-ref", "refs/heads/upstream", &theirs]);
+        for (revision, expected) in [
+            ("upstream", &base),
+            (theirs.as_str(), &base),
+            ("HEAD", &mine),
+            ("HEAD~1", &base),
+        ] {
+            assert_eq!(
+                resolve_since(&dir, revision).unwrap(),
+                *expected,
+                "{revision}"
+            );
+        }
+        // A history without a commit in common, as a shallow clone can have.
+        let orphan = git(&dir, &["commit-tree", "-m", "orphan", "HEAD^{tree}"]);
+        let message = format!("{:#}", resolve_since(&dir, &orphan).unwrap_err());
+        assert!(
+            message.contains("no merge base") && message.contains("fetch"),
+            "{message}"
+        );
         fs::remove_dir_all(dir).unwrap();
     }
 

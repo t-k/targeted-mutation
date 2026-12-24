@@ -7,6 +7,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use anyhow::{Context, Result, bail};
 
+pub(crate) const LOCK_DIRECTORY: &str = ".tmt-lock";
+
 /// Holds the work directory's lock until the OS closes the file handle.
 pub(crate) struct WorkLock {
     _file: Arc<File>,
@@ -120,7 +122,7 @@ fn read_holder_pid(dir: &Path) -> Option<u32> {
 /// one another. Creating the directory is atomic. If stopped before opening
 /// its owner file, the next run can still initialize it.
 fn lock_directory(work: &Path) -> Result<PathBuf> {
-    let path = work.join(".tmt-lock");
+    let path = work.join(LOCK_DIRECTORY);
     match fs::create_dir(&path) {
         Ok(()) => {}
         // tmt:ignore any other failure to create the directory is a failure all the same: there is then no lock directory to inspect or to open the owner file in
@@ -271,6 +273,27 @@ pub(crate) fn lock_open_file(file: &File) -> io::Result<()> {
         }
     }
 }
+
+/// Gives up the lock at once. Closing the file does so only when every copy of the
+/// descriptor is closed, and a process that another thread is just starting has one
+/// until it runs its program.
+#[cfg(unix)]
+pub(crate) fn unlock_open_file(file: &File) {
+    use std::os::fd::AsRawFd;
+    use std::os::raw::c_int;
+
+    unsafe extern "C" {
+        fn flock(fd: c_int, operation: c_int) -> c_int;
+    }
+    const LOCK_UN: c_int = 8;
+
+    // SAFETY: the File owns this descriptor throughout the call. If the lock is not given
+    // up here, closing the file does it.
+    let _ = unsafe { flock(file.as_raw_fd(), LOCK_UN) };
+}
+
+#[cfg(not(unix))]
+pub(crate) fn unlock_open_file(_: &File) {}
 
 #[cfg(windows)]
 pub(crate) fn lock_open_file(_: &File) -> io::Result<()> {

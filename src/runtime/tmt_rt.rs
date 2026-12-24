@@ -42,6 +42,8 @@ pub enum Val {
     /// `(value, MIN, MAX)` of an integer type.
     Int(i128, i128, i128),
     Float(f64),
+    /// An `f32`, which `f64` has exactly.
+    Single(f64),
 }
 
 // Autoref specialisation: `(&W(x)).tmt_val()` resolves to `ValNum` for primitive numbers
@@ -102,22 +104,22 @@ impl<'a, 'b> ValNum for W<'a, &'b char> {
 }
 
 macro_rules! tmt_floats {
-    ($($t:ty)*) => {$(
+    ($($t:ty => $val:ident)*) => {$(
         impl<'a> ValNum for W<'a, $t> {
             #[inline(always)]
             fn tmt_val(&self) -> Val {
-                Val::Float(*self.0 as f64)
+                Val::$val(*self.0 as f64)
             }
         }
         impl<'a, 'b> ValNum for W<'a, &'b $t> {
             #[inline(always)]
             fn tmt_val(&self) -> Val {
-                Val::Float(**self.0 as f64)
+                Val::$val(**self.0 as f64)
             }
         }
     )*};
 }
-tmt_floats!(f32 f64);
+tmt_floats!(f32 => Single f64 => Float);
 
 impl<'a, 'r, T: ?Sized> ValAny for &'r W<'a, T> {
     fn tmt_val(&self) -> Val {
@@ -1509,6 +1511,10 @@ fn record_cmp(site: u32, rel: u8, d: Diff, av: Val, bv: Val) {
                 let line = format!("T\t{}\t{}\t{}\t{}\t{}\n", site, amin, amax, bmin, bmax);
                 write_line(&mut t.out, &line);
             }
+        } else if let (Val::Single(_), Val::Single(_)) = (av, bv) {
+            if t.typed.insert(site) {
+                write_line(&mut t.out, &format!("F\t{}\n", site));
+            }
         }
         let line = summary.line(site, &t.names[test as usize]);
         write_line(&mut t.out, &line);
@@ -1520,7 +1526,7 @@ fn record_cmp(site: u32, rel: u8, d: Diff, av: Val, bv: Val) {
 pub fn diff(av: Val, bv: Val, equal: bool) -> Diff {
     match (av, bv) {
         (Val::Int(a, ..), Val::Int(b, ..)) => a.checked_sub(b).map_or(Diff::None, Diff::Int),
-        (Val::Float(a), Val::Float(b)) => {
+        (Val::Float(a), Val::Float(b)) | (Val::Single(a), Val::Single(b)) => {
             let d = if equal { 0.0 } else { a - b };
             if d.is_finite() && (equal || d != 0.0) {
                 Diff::Float(d)

@@ -569,6 +569,7 @@ fn push_candidate(
         scope: expression.start().line..=expression.end().line,
         signature_lines: vec![function.sig.span().start().line],
         description,
+        rule: "argument-swap",
         existing: false,
         advice: None,
         file: Default::default(),

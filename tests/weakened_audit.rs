@@ -1572,7 +1572,7 @@ mod tests {
         &["--since", &audit_base, "--audit", "100", "--no-effects"],
     );
     assert_eq!(
-        aud.code, 2,
+        aud.code, 3,
         "stderr: {}\nstdout: {}",
         aud.stderr, aud.stdout
     );
@@ -1595,7 +1595,7 @@ mod tests {
             "--no-effects",
         ],
     );
-    assert_eq!(aud_json.code, 2, "stderr: {}", aud_json.stderr);
+    assert_eq!(aud_json.code, 3, "stderr: {}", aud_json.stderr);
     let aud_val: Value = serde_json::from_str(&aud_json.stdout).unwrap();
     assert_json_reconciles(&aud_val);
     assert_eq!(

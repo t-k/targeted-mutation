@@ -3,7 +3,7 @@ use std::process::ExitCode;
 
 use anyhow::{Result, bail};
 use clap::Parser;
-use targeted_mutation::{config, driver, explain, report};
+use targeted_mutation::{config, driver, explain, report, rules};
 
 const HEADING_TARGET: &str = "Target & Scope";
 const HEADING_MUTATION: &str = "Mutation Mode";
@@ -31,23 +31,28 @@ Examples:
   cargo tmt --source-only --shard 0/4     Run one shard in CI
 
 Exit codes:
-  0    No gaps found
-  1    Analysis or CLI error (invalid arguments or baseline tests failed)
-  2    Test gaps, unstable predictions, or audit discrepancies found
-  3    Incomplete evaluation (unconfirmed timeouts, no mutants executed, source-only timeout/unevaluated,
+  0    No gap fails the run (none found, or the gap gate is off with --no-fail-on-gaps)
+  1    Analysis, configuration or CLI error (invalid arguments or baseline tests failed)
+  2    Test gaps found
+  3    Incomplete evaluation (unconfirmed timeouts, unstable predictions, audit discrepancies,
+       no mutants executed, every mutant unreached, source-only timeout/unevaluated,
        or a file changed since --since REV that was not evaluated)
   129  Interrupted by SIGHUP (partial report)
   130  Interrupted by SIGINT (partial report)
   131  Interrupted by SIGQUIT (partial report)
   143  Interrupted by SIGTERM (partial report)
-  Precedence: interrupted > 1 > 3 (incomplete) > 2 > 3 (no mutants) > 0
+  Precedence: interrupted > 1 > 3 > 2 > 0, also between the members of a workspace
 
 Config file:
-  Auto-discovered from the target directory upward to the nearest workspace root
-  (`[workspace]` in Cargo.toml) or directory holding `.git`, that directory included;
-  with neither above the target directory, only the target directory is searched:
+  Auto-discovered from the target directory upward to the directory that holds `.git`,
+  that directory included; outside a repository, to the nearest workspace root
+  (`[workspace]` in Cargo.toml); with neither, only the target directory is searched:
     tmt.toml, .config/tmt.toml, .cargo/tmt.toml
-  Precedence: built-in defaults < top-level config < [package.<name>] < CLI flags.
+  The first directory with one of them decides; two of them in one directory are an error.
+  Settings go into `[rust]` and `[rust.package.<name>]`. The tables of the other TMT tools
+  ([c], [go], [kotlin], [swift], [python], [ts], [fstar]) are left to them. A file without
+  any of these tables may have the settings at its top level and in [package.<name>].
+  Precedence: built-in defaults < [rust] < [rust.package.<name>] < CLI flags.
   Use --config FILE to load a specific file, or --no-config to disable discovery.
 
 Report counts (JSON):
@@ -230,7 +235,7 @@ struct Cli {
     #[arg(long, help_heading = HEADING_TARGET)]
     workspace: bool,
 
-    /// Analyse only code changed since this Git revision, plus untracked files.
+    /// Analyse only code changed since the merge base of REV and HEAD, plus untracked files.
     #[arg(long, value_name = "REV", help_heading = HEADING_TARGET)]
     since: Option<String>,
 
@@ -266,6 +271,28 @@ struct Cli {
     /// Paths may be relative to the analysed package or the workspace root.
     #[arg(long, value_name = "FILE:FROM-TO", help_heading = HEADING_TARGET)]
     lines: Vec<String>,
+
+    /// Only mutants of this rule, such as `comparison-boundary` (repeatable; see --list-rules).
+    #[arg(
+        long = "rule",
+        value_name = "RULE",
+        value_parser = parse_rule,
+        help_heading = HEADING_TARGET
+    )]
+    rules: Vec<String>,
+
+    /// Leave out the mutants of this rule, after --rule has selected (repeatable).
+    #[arg(
+        long = "exclude-rule",
+        value_name = "RULE",
+        value_parser = parse_rule,
+        help_heading = HEADING_TARGET
+    )]
+    exclude_rules: Vec<String>,
+
+    /// Print the name of every mutation rule and what it changes, then exit.
+    #[arg(long, help_heading = HEADING_TARGET)]
+    list_rules: bool,
 
     /// Exclude matching package-relative files from mutation (glob: *, ?, **; repeatable).
     #[arg(long, value_name = "PATTERN", help_heading = HEADING_TARGET)]
@@ -353,7 +380,7 @@ struct Cli {
     ///
     /// Re-runs up to N surviving mutants against every test binary, compares up to N
     /// probe mutants against fresh source builds, and records tests a second time to
-    /// detect nondeterminism. Discrepancies exit with code 2.
+    /// detect nondeterminism. Discrepancies exit with code 3.
     #[arg(
         long,
         value_name = "N",
@@ -482,6 +509,27 @@ struct Cli {
     #[arg(long, value_name = "FILE", help_heading = HEADING_OUTPUT)]
     json_out: Option<PathBuf>,
 
+    /// Exit with 2 while a gap is open (the default).
+    ///
+    /// The last of `--fail-on-gaps` and `--no-fail-on-gaps` counts, and either one
+    /// overrides `fail_on_gaps` of the config file.
+    #[arg(
+        long,
+        overrides_with_all = ["fail_on_gaps", "no_fail_on_gaps"],
+        help_heading = HEADING_OUTPUT
+    )]
+    fail_on_gaps: bool,
+
+    /// Report gaps without failing the run: exit with 0 in place of 2.
+    ///
+    /// Errors (1) and an incomplete evaluation (3) still fail it.
+    #[arg(
+        long,
+        overrides_with_all = ["fail_on_gaps", "no_fail_on_gaps"],
+        help_heading = HEADING_OUTPUT
+    )]
+    no_fail_on_gaps: bool,
+
     /// Exclude single-edit, non-weakened `likely_equivalent` findings from the exit-code gate.
     ///
     /// Findings are still reported and tallied in the summary; weakened tests and bundled
@@ -571,9 +619,20 @@ struct Cli {
     )]
     timeout_recheck: Option<TimeoutRecheck>,
 
-    /// Save and resume completed mutant outcomes via `checkpoint.jsonl`.
-    #[arg(long, conflicts_with = "list", help_heading = HEADING_BUILD)]
-    checkpoint: bool,
+    /// Save each completed mutant outcome, and continue from the saved ones.
+    ///
+    /// With FILE they are kept in that file (made if it does not exist, with its key beside
+    /// it in FILE.key, or checkpoint.key for checkpoint.jsonl); without it, in `checkpoint.jsonl` of the work directory. Outcomes are
+    /// reused only while the sources, the settings, the environment, the tools and the
+    /// work directory are the same.
+    #[arg(
+        long,
+        value_name = "FILE",
+        num_args = 0..=1,
+        conflicts_with = "list",
+        help_heading = HEADING_BUILD
+    )]
+    checkpoint: Option<Option<PathBuf>>,
 
     /// Override Cargo optimisation level for test builds (0 to 3).
     ///
@@ -719,6 +778,11 @@ impl Cli {
         self.directory.clone().unwrap_or_else(|| self.dir.clone())
     }
 
+    /// The FILE of `--checkpoint FILE`.
+    fn checkpoint_file(&self) -> Option<&std::path::Path> {
+        self.checkpoint.as_ref()?.as_deref()
+    }
+
     fn to_settings(&self) -> config::Settings {
         let non_empty_vec = |v: &[String]| (!v.is_empty()).then(|| v.to_vec());
         let non_empty_paths = |v: &[PathBuf]| (!v.is_empty()).then(|| v.to_vec());
@@ -737,6 +801,8 @@ impl Cli {
             },
             max_weakened_mutants: self.max_weakened_mutants,
             audit: self.audit,
+            rule: non_empty_vec(&self.rules),
+            exclude_rule: non_empty_vec(&self.exclude_rules),
             also_test: non_empty_vec(&self.also_test),
             dependents: self.dependents.then_some(true),
             test_workspace: self.test_workspace,
@@ -759,12 +825,18 @@ impl Cli {
             quiet: self.quiet.then_some(true),
             baseline: self.baseline.clone(),
             ignore_likely_equivalent: self.ignore_likely_equivalent.then_some(true),
+            // Each clears the other: the last one given is set.
+            fail_on_gaps: match (self.fail_on_gaps, self.no_fail_on_gaps) {
+                (true, _) => Some(true),
+                (_, true) => Some(false),
+                _ => None,
+            },
             jobs: self.jobs,
             baseline_jobs: self.baseline_jobs,
             baseline_timeout: self.baseline_timeout,
             timeout: self.timeout,
             timeout_recheck: self.timeout_recheck.map(Into::into),
-            checkpoint: self.checkpoint.then_some(true),
+            checkpoint: self.checkpoint.is_some().then_some(true),
             opt_level: self.opt_level,
             features: non_empty_vec(&self.features),
             all_features: self.all_features.then_some(true),
@@ -809,13 +881,44 @@ impl Cli {
     }
 }
 
+/// The rules that a run is about, which have to be ones that its kind of run has mutants of.
+fn selected_rules(cli: &Cli, effective: &config::Settings) -> Result<rules::RuleFilter> {
+    let source_only = effective.source_only.unwrap_or(false);
+    let selected = effective.rule_filter()?;
+    if selected.names(rules::PR_REVERT) {
+        let builds = effective.rebuild.unwrap_or(false) || source_only;
+        if cli.since.is_none() || !builds {
+            bail!(
+                "the rule `{}` needs --since with --rebuild or --source-only: no other run puts changes back",
+                rules::PR_REVERT
+            );
+        }
+        if cli.shard.is_some() || cli.list {
+            bail!(
+                "the rule `{}` cannot be combined with --shard or --list: changes are put back only in a run of the whole",
+                rules::PR_REVERT
+            );
+        }
+    }
+    if source_only && let Some(rule) = selected.first_that_needs_probes() {
+        bail!(
+            "the rule `{rule}` cannot be combined with --source-only: only probes make its mutants"
+        );
+    }
+    Ok(selected)
+}
+
+/// The options of a run with the settings `effective`. `is_final` is false for the settings
+/// that the members of a workspace share, over which each one's own are laid: what depends
+/// on several of them together is then checked once that is done, for every member before
+/// any is started.
 fn build_driver_options(
     cli: &Cli,
     effective: &config::Settings,
-    require_source_only_for_shard: bool,
+    is_final: bool,
 ) -> Result<driver::Options> {
     let source_only = effective.source_only.unwrap_or(false);
-    if require_source_only_for_shard && cli.shard.is_some() && !source_only {
+    if is_final && cli.shard.is_some() && !source_only {
         bail!("--shard requires --source-only (or `source_only = true` in config)");
     }
     let output_format: OutputFormat = effective.format.unwrap_or_default().into();
@@ -827,6 +930,11 @@ fn build_driver_options(
             bail!("the argument '--list' cannot be used with '--format sarif'");
         }
     }
+    let selected_rules = if is_final {
+        selected_rules(cli, effective)?
+    } else {
+        rules::RuleFilter::default()
+    };
     let nextest = matches!(effective.test_tool, Some(config::TestTool::Nextest));
     let output_fixtures = if !cli.copy_output_fixture.is_empty() {
         cli.copy_output_fixture.clone()
@@ -911,6 +1019,11 @@ fn build_driver_options(
         } else {
             effective.checkpoint.unwrap_or(false)
         },
+        rules: selected_rules,
+        checkpoint_file: match cli.checkpoint_file() {
+            Some(file) => Some(std::path::absolute(file)?),
+            None => None,
+        },
         doc: effective.doc.unwrap_or(false),
     })
 }
@@ -950,6 +1063,13 @@ fn parse_positive_usize(s: &str) -> std::result::Result<usize, String> {
         return Err("must be at least 1".to_string());
     }
     Ok(n)
+}
+
+/// A name of `--rule` or `--exclude-rule`, without the `/v1` of older names.
+fn parse_rule(name: &str) -> std::result::Result<String, String> {
+    rules::canonical(name)
+        .map(str::to_owned)
+        .map_err(|err| err.to_string())
 }
 
 fn parse_cli(given: impl IntoIterator<Item = std::ffi::OsString>) -> Result<Cli, ExitCode> {
@@ -1145,6 +1265,30 @@ fn main() -> ExitCode {
         Ok(cli) => cli,
         Err(code) => return code,
     };
+    // Asked of the tool and not of a project: whatever its config file is.
+    if cli.list_rules {
+        use std::io::Write as _;
+        let mut stdout = std::io::stdout().lock();
+        let written = stdout
+            .write_all(rules::list().as_bytes())
+            .and_then(|()| stdout.flush());
+        return match written {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(err) => {
+                eprintln!("tmt: error: failed to write the rules: {err}");
+                ExitCode::FAILURE
+            }
+        };
+    }
+    if let Some(file) = cli.checkpoint_file()
+        && let Err(err) = driver::check_checkpoint_file(file)
+    {
+        eprintln!(
+            "tmt: error: {}",
+            report::sanitize_terminal(&format!("{err:#}"))
+        );
+        return ExitCode::FAILURE;
+    }
     if let Err(err) = check_destinations(
         cli.emit_todos.as_deref(),
         cli.json_out.as_deref(),
@@ -1250,6 +1394,14 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    if let Some(cfg) = loaded.as_ref()
+        && !effective.quiet.unwrap_or(false)
+    {
+        eprintln!(
+            "tmt: using config file {}",
+            report::sanitize_inline(&cfg.path.display().to_string())
+        );
+    }
     let mut output_format: OutputFormat = effective.format.unwrap_or_default().into();
     if cli.list
         && output_format == OutputFormat::Sarif
@@ -1261,7 +1413,7 @@ fn main() -> ExitCode {
         output_format = OutputFormat::Text;
     }
     let show_unreached = effective.show_unreached.unwrap_or(false);
-    let default_ignore_likely_equivalent = effective.ignore_likely_equivalent.unwrap_or(false);
+    let default_gate = gate_policy(&effective);
     let options = match build_driver_options(&cli, &effective, !is_workspace) {
         Ok(options) => options,
         Err(err) => {
@@ -1292,7 +1444,8 @@ fn main() -> ExitCode {
     if let Err(err) = check_run_files(
         &cli,
         &options,
-        is_workspace.then_some(loaded.as_ref()).flatten(),
+        is_workspace,
+        loaded.as_ref(),
         selected_members.as_deref(),
         &cli_settings,
     ) {
@@ -1305,14 +1458,13 @@ fn main() -> ExitCode {
     // In a workspace each member's own settings decide (see `per_package`, which the
     // driver calls for every member before it starts any).
     let checkpoint_used = std::cell::Cell::new(!is_workspace && options.checkpoint);
-    let member_ignore_likely_eq =
-        std::cell::RefCell::new(std::collections::BTreeMap::<String, bool>::new());
+    let member_gates =
+        std::cell::RefCell::new(std::collections::BTreeMap::<String, report::GatePolicy>::new());
     let per_package = |name: &str, _base: &driver::Options| -> Result<driver::Options> {
         let member_effective = resolve_settings(loaded.as_ref(), Some(name), &cli_settings)?;
-        member_ignore_likely_eq.borrow_mut().insert(
-            name.to_owned(),
-            member_effective.ignore_likely_equivalent.unwrap_or(false),
-        );
+        member_gates
+            .borrow_mut()
+            .insert(name.to_owned(), gate_policy(&member_effective));
         let member_options = build_driver_options(&cli, &member_effective, true)?;
         if member_options.checkpoint {
             checkpoint_used.set(true);
@@ -1326,8 +1478,8 @@ fn main() -> ExitCode {
             is_workspace,
             cli.emit_todos.as_deref(),
             cli.json_out.as_deref(),
-            default_ignore_likely_equivalent,
-            &member_ignore_likely_eq,
+            default_gate,
+            &member_gates,
             &checkpoint_used,
             per_package,
         );
@@ -1346,8 +1498,8 @@ fn main() -> ExitCode {
                     show_unreached,
                     true,
                     cli.json_out.as_deref(),
-                    default_ignore_likely_equivalent,
-                    &member_ignore_likely_eq.borrow(),
+                    default_gate,
+                    &member_gates.borrow(),
                 );
                 return finish_run(
                     Ending {
@@ -1390,8 +1542,8 @@ fn main() -> ExitCode {
             show_unreached,
             interrupted,
             cli.json_out.as_deref(),
-            default_ignore_likely_equivalent,
-            &member_ignore_likely_eq.borrow(),
+            default_gate,
+            &member_gates.borrow(),
         );
         return finish_run(
             Ending {
@@ -1407,10 +1559,9 @@ fn main() -> ExitCode {
     }
     match driver::run(&options) {
         Ok(mut result) => {
-            let (exit_code, gate_reason) =
-                report_exit_with_reason(&result, default_ignore_likely_equivalent);
+            let (exit_code, gate_reason) = report_exit_with_reason(&result, default_gate);
             if result.mutants.is_none() {
-                result.record_gate(default_ignore_likely_equivalent, exit_code, gate_reason);
+                result.record_gate(default_gate, exit_code, gate_reason);
             }
             // The report on stdout comes first, so that a `--json-out` file that can no
             // longer be written does not cost the run its report as well. Each is
@@ -1548,15 +1699,24 @@ fn has_unevaluated_changes(result: &report::Report) -> bool {
             .any(|entry| entry.reason == report::SkipReason::ChangeNotEvaluated)
 }
 
-/// A run whose evaluation is missing something that keeps it from passing, even when
-/// another member of a workspace has gaps: it exits `3`.
-fn incomplete_run(result: &report::Report) -> bool {
-    incomplete_source_run(result) || has_unevaluated_changes(result)
+/// What decides whether a complete run with gaps passes.
+fn gate_policy(effective: &config::Settings) -> report::GatePolicy {
+    let default = report::GatePolicy::default();
+    report::GatePolicy {
+        fail_on_gaps: effective.fail_on_gaps.unwrap_or(default.fail_on_gaps),
+        ignore_likely_equivalent: effective
+            .ignore_likely_equivalent
+            .unwrap_or(default.ignore_likely_equivalent),
+    }
 }
 
+/// The exit code of one report. Interrupted, then every `3`, then the gap gate, then
+/// clean: the gate has no say in what the run could not find out, and a run without a
+/// verdict on any mutant has shown nothing about the tests. (A gap is such a verdict, also
+/// where no mutant was run for it.)
 fn report_exit_with_reason(
     result: &report::Report,
-    ignore_likely_equivalent: bool,
+    gate: report::GatePolicy,
 ) -> (u8, &'static str) {
     if result.interrupted {
         (targeted_mutation::interrupt::exit_code(), "interrupted")
@@ -1564,19 +1724,25 @@ fn report_exit_with_reason(
         (3, "incomplete_evaluation")
     } else if has_unevaluated_changes(result) {
         (3, "unevaluated_changes")
-    } else if result.has_gaps_with_options(ignore_likely_equivalent) {
-        (2, "gaps_found")
-    } else if result.evaluation == Some(report::Evaluation::NoMutantsExecuted) {
+    } else if result.has_unsettled_results() {
+        (3, "unstable_results")
+    } else if result.findings.is_empty()
+        && result.evaluation == Some(report::Evaluation::NoMutantsExecuted)
+    {
         (3, "no_mutants_executed")
-    } else if ignore_likely_equivalent && !result.findings.is_empty() {
+    } else if gate.fail_on_gaps && result.has_open_gaps(gate.ignore_likely_equivalent) {
+        (2, "gaps_found")
+    } else if result.has_open_gaps(gate.ignore_likely_equivalent) {
+        (0, "gaps_not_gated")
+    } else if !result.findings.is_empty() {
         (0, "only_ignored_likely_equivalent")
     } else {
         (0, "ok")
     }
 }
 
-fn report_exit(result: &report::Report, ignore_likely_equivalent: bool) -> u8 {
-    report_exit_with_reason(result, ignore_likely_equivalent).0
+fn report_exit(result: &report::Report, gate: report::GatePolicy) -> u8 {
+    report_exit_with_reason(result, gate).0
 }
 
 /// Checks, before any work starts, that the files this run is to write at its end can
@@ -1622,7 +1788,8 @@ fn check_destinations(
 fn check_run_files(
     cli: &Cli,
     options: &driver::Options,
-    workspace_config: Option<&config::LoadedConfig>,
+    is_workspace: bool,
+    config: Option<&config::LoadedConfig>,
     selected_members: Option<&[String]>,
     cli_settings: &config::Settings,
 ) -> Result<()> {
@@ -1647,12 +1814,23 @@ fn check_run_files(
         "--write-baseline".into(),
         cli.write_baseline.as_deref(),
     );
+    let checkpoint_files = options
+        .checkpoint_file
+        .as_deref()
+        .map(driver::checkpoint_files)
+        .unwrap_or_default();
+    for (path, label) in checkpoint_files
+        .iter()
+        .zip(["--checkpoint", "the key of --checkpoint"])
+    {
+        named(FileRole::Checkpoint, label.into(), Some(path));
+    }
     let configured = if cli.baseline.is_some() {
         "--baseline".to_owned()
     } else {
         "the `baseline` of the config file".to_owned()
     };
-    match workspace_config {
+    match config.filter(|_| is_workspace) {
         // A workspace run whose members may have baselines of their own: the baseline
         // each member that runs uses. Where the members are not known, every section's
         // and the top-level one, which is the safe side.
@@ -1700,52 +1878,65 @@ fn check_run_files(
         })
         .collect();
     check_overlapping_files(&files, std::path::Path::new(""))?;
-    if options.checkpoint {
-        check_not_checkpoint_files(
-            &files,
-            options.work_dir.as_deref(),
-            std::path::Path::new(""),
-        )?;
-    }
-    Ok(())
+    check_not_checkpoint_files(
+        &files,
+        &checkpoints_in_work_dirs(cli, options, is_workspace, config, cli_settings),
+        std::path::Path::new(""),
+    )
 }
 
-/// Refuses a report, stubs or a new baseline written over the checkpoint that a run with
-/// `--checkpoint` keeps in its work directory (`checkpoint.jsonl` and its key, in the
-/// directory itself or a member's directly below it): the report is written last and
-/// would cut the log short. Without `--work-dir` the directory is `tmt` (for a
-/// workspace, `tmt-workspace`) in cargo's target directory, which is not known yet: a
-/// directory of that name is taken for it.
+/// The checkpoints that this run keeps in its work directories. In a workspace the
+/// settings of each member decide, as for its baseline: one can have a checkpoint, or a
+/// work directory of its own, that the others have not.
+fn checkpoints_in_work_dirs(
+    cli: &Cli,
+    options: &driver::Options,
+    is_workspace: bool,
+    config: Option<&config::LoadedConfig>,
+    cli_settings: &config::Settings,
+) -> Vec<PathBuf> {
+    let written = [&cli.json_out, &cli.emit_todos, &cli.write_baseline];
+    let kept = options.checkpoint
+        || is_workspace
+            && config.is_some_and(|config| {
+                (config.file.package.values()).any(|member| member.checkpoint == Some(true))
+            });
+    // A file named for the checkpoint is used in place of all of them.
+    if cli.list
+        || !kept
+        || options.checkpoint_file.is_some()
+        || written.iter().all(|path| path.is_none())
+    {
+        return vec![];
+    }
+    let members = is_workspace.then_some(&cli.package[..]);
+    let kept_by = |name: &str| match resolve_settings(config, Some(name), cli_settings) {
+        Ok(member) => (member.checkpoint == Some(true), member.work_dir),
+        // A section that does not resolve stops the run later, with its own error.
+        Err(_) => (false, None),
+    };
+    // What Cargo or the package names are at fault for ends the run in the same way.
+    driver::checkpoints_in_work_dirs(options, members, kept_by).unwrap_or_default()
+}
+
+/// Refuses a report, stubs or a new baseline written over one of `checkpoints`, which the
+/// run keeps in its work directories, or over the key of one: the report is written last
+/// and would cut the log short.
 fn check_not_checkpoint_files(
     files: &[NamedFile<'_>],
-    work: Option<&std::path::Path>,
+    checkpoints: &[PathBuf],
     cwd: &std::path::Path,
 ) -> Result<()> {
-    let work = match work {
-        Some(work) => match std::fs::canonicalize(cwd.join(work)) {
-            Ok(work) => Some(work),
-            Err(_) => return Ok(()), // no work directory yet: nothing in it to write over
-        },
-        None => None,
-    };
-    for file in files.iter().filter(|file| file.role != FileRole::Baseline) {
-        let destination = destination_identity(file.path, cwd);
-        let reserved = destination.file_name().is_some_and(|name| {
-            let name = name.to_string_lossy().to_lowercase();
-            name == "checkpoint.jsonl" || name == "checkpoint.key"
-        });
-        // The directory of the file, and the one above it (a member's is one below).
-        let in_work = destination
-            .ancestors()
-            .skip(1)
-            .take(2)
-            .any(|dir| match &work {
-                Some(work) => dir == work,
-                None => dir
-                    .file_name()
-                    .is_some_and(|name| name == "tmt" || name == "tmt-workspace"),
-            });
-        if reserved && in_work {
+    let kept: Vec<_> = (checkpoints.iter())
+        .flat_map(|checkpoint| driver::checkpoint_files(checkpoint))
+        .map(|path| FileIdentity::of(&path, cwd))
+        .collect();
+    for file in files
+        .iter()
+        .filter(|file| !matches!(file.role, FileRole::Baseline | FileRole::Checkpoint))
+    {
+        let written = FileIdentity::of(file.path, cwd);
+        if kept.iter().any(|kept| kept.is_same(&written)) {
             bail!(
                 "{} names {}, where the work directory keeps its checkpoint",
                 file.label,
@@ -1763,6 +1954,7 @@ enum FileRole {
     EmitTodos,
     WriteBaseline,
     Baseline,
+    Checkpoint,
 }
 
 /// A file a run reads or writes, with the flag or setting that names it (for messages).
@@ -1788,18 +1980,11 @@ fn check_overlapping_files(files: &[NamedFile<'_>], cwd: &std::path::Path) -> Re
     };
     let identities: Vec<_> = files
         .iter()
-        .map(|file| destination_identity(file.path, cwd))
-        .collect();
-    let inodes: Vec<_> = files
-        .iter()
-        .map(|file| existing_file_identity(&cwd.join(file.path)))
+        .map(|file| FileIdentity::of(file.path, cwd))
         .collect();
     for (i, first) in files.iter().enumerate() {
         for (j, second) in files.iter().enumerate().skip(i + 1) {
-            let same = identities[i] == identities[j]
-                || inodes[i].is_some() && inodes[i] == inodes[j]
-                || differ_in_case_only(&identities[i], &identities[j]);
-            if same && !may_share(first.role, second.role) {
+            if identities[i].is_same(&identities[j]) && !may_share(first.role, second.role) {
                 bail!(
                     "{} and {} name the same file {}",
                     first.label,
@@ -1810,6 +1995,27 @@ fn check_overlapping_files(files: &[NamedFile<'_>], cwd: &std::path::Path) -> Re
         }
     }
     Ok(())
+}
+
+/// What tells whether two paths name one file, of which neither need exist.
+struct FileIdentity {
+    destination: PathBuf,
+    existing: Option<(u64, u64)>,
+}
+
+impl FileIdentity {
+    fn of(path: &std::path::Path, cwd: &std::path::Path) -> FileIdentity {
+        FileIdentity {
+            destination: destination_identity(path, cwd),
+            existing: existing_file_identity(&cwd.join(path)),
+        }
+    }
+
+    fn is_same(&self, other: &FileIdentity) -> bool {
+        self.destination == other.destination
+            || self.existing.is_some() && self.existing == other.existing
+            || differ_in_case_only(&self.destination, &other.destination)
+    }
 }
 
 /// Whether two destinations (as [`destination_identity`] gives them) are one file because
@@ -1903,9 +2109,8 @@ fn existing_file_identity(path: &std::path::Path) -> Option<(u64, u64)> {
 }
 
 /// What a destination path names, for telling whether two of them are one file: its
-/// directory, canonical (through `..`, `.` and symlinks), and its file name. Where the
-/// directory cannot be resolved (it does not exist), the path as given; the check of
-/// the directory then refuses it anyway.
+/// directory, canonical (through `..`, `.` and symlinks), and its file name. Of a
+/// directory that is not there yet, the part that is there is canonical.
 fn destination_identity(path: &std::path::Path, cwd: &std::path::Path) -> std::path::PathBuf {
     let full = cwd.join(path);
     let (Some(parent), Some(name)) = (full.parent(), full.file_name()) else {
@@ -1916,7 +2121,23 @@ fn destination_identity(path: &std::path::Path, cwd: &std::path::Path) -> std::p
     } else {
         parent
     };
-    std::fs::canonicalize(parent).map_or(full.clone(), |dir| dir.join(name))
+    let Ok(absolute) = std::path::absolute(parent) else {
+        return full;
+    };
+    let mut dir = PathBuf::new();
+    for component in absolute.components() {
+        // What precedes is canonical, or is made as a directory and not as a link:
+        // `..` is the directory above in either case.
+        if component == std::path::Component::ParentDir {
+            dir.pop();
+            continue;
+        }
+        dir.push(component);
+        if let Ok(there) = std::fs::canonicalize(&dir) {
+            dir = there;
+        }
+    }
+    dir.join(name)
 }
 
 fn check_destination(
@@ -2124,14 +2345,14 @@ fn stream_reports(
     workspace: bool,
     emit_todos: Option<&std::path::Path>,
     json_out: Option<&std::path::Path>,
-    default_ignore_likely_equivalent: bool,
-    member_ignore_likely_eq: &std::cell::RefCell<std::collections::BTreeMap<String, bool>>,
+    default_gate: report::GatePolicy,
+    member_gates: &std::cell::RefCell<std::collections::BTreeMap<String, report::GatePolicy>>,
     checkpoint_used: &std::cell::Cell<bool>,
     options_for_package: impl FnMut(&str, &driver::Options) -> Result<driver::Options>,
 ) -> ExitCode {
     use std::io::Write as _;
     let mut stdout = std::io::stdout().lock();
-    let mut status = (0, 0);
+    let mut status = 0;
     let mut member_failed = false;
     let mut collected = Vec::new();
     let mut collected_errors = Vec::new();
@@ -2141,28 +2362,27 @@ fn stream_reports(
     let mut any_interrupted = false;
     let mut emit = |name: String, result: anyhow::Result<report::Report>| -> anyhow::Result<()> {
         let mut interrupted = false;
-        let (record, rank) = match result {
+        let (record, code) = match result {
             Err(err) if may_leave_out && LeftOut::of(&name, &err).is_some() => {
                 let member = LeftOut::of(&name, &err).expect("just seen");
                 member.note();
                 let record = member.record();
                 left_out.push(member);
-                (record, (0, 0))
+                (record, 0)
             }
             Ok(mut result) => {
                 completed += 1;
                 interrupted = result.interrupted;
                 any_interrupted |= interrupted;
-                let ignore_le = member_ignore_likely_eq
+                let gate = member_gates
                     .borrow()
                     .get(&result.package)
                     .copied()
-                    .unwrap_or(default_ignore_likely_equivalent);
-                let (code, reason) = report_exit_with_reason(&result, ignore_le);
+                    .unwrap_or(default_gate);
+                let (code, reason) = report_exit_with_reason(&result, gate);
                 if result.mutants.is_none() {
-                    result.record_gate(ignore_le, code, reason);
+                    result.record_gate(gate, code, reason);
                 }
-                let rank = member_rank(&result, code);
                 let mut record = serde_json::json!({
                     "schema_version": report::SCHEMA_VERSION,
                     "package": result.package,
@@ -2171,7 +2391,7 @@ fn stream_reports(
                 if emit_todos.is_some() || json_out.is_some() {
                     collected.push(result);
                 }
-                (record, rank)
+                (record, code)
             }
             Err(err) => {
                 if targeted_mutation::interrupt::is_interrupted()
@@ -2207,10 +2427,10 @@ fn stream_reports(
                     }
                     collected_errors.push(entry);
                 }
-                (record, (4, 1))
+                (record, 1)
             }
         };
-        status = status.max(rank);
+        status = std::cmp::max_by_key(status, code, |code| code_rank(*code));
         serde_json::to_writer(&mut stdout, &record)?;
         writeln!(stdout)?;
         stdout.flush()?;
@@ -2291,7 +2511,7 @@ fn stream_reports(
             interrupted,
             failed: member_failed || nothing_analysed || result.is_err(),
             write_failed: !json_written,
-            code: status.1,
+            code: status,
             checkpoint: checkpoint_used.get(),
         },
         emit_todos,
@@ -2383,8 +2603,8 @@ fn show_workspace(
     show_unreached: bool,
     interrupted: bool,
     json_out: Option<&std::path::Path>,
-    default_ignore_likely_equivalent: bool,
-    member_ignore_likely_eq: &std::collections::BTreeMap<String, bool>,
+    default_gate: report::GatePolicy,
+    member_gates: &std::collections::BTreeMap<String, report::GatePolicy>,
 ) -> WorkspaceShown {
     use std::io::Write as _;
 
@@ -2399,13 +2619,13 @@ fn show_workspace(
                 left_out.push(member);
             }
             Ok(mut result) => {
-                let ignore_le = member_ignore_likely_eq
+                let gate = member_gates
                     .get(&result.package)
                     .copied()
-                    .unwrap_or(default_ignore_likely_equivalent);
-                let (code, reason) = report_exit_with_reason(&result, ignore_le);
+                    .unwrap_or(default_gate);
+                let (code, reason) = report_exit_with_reason(&result, gate);
                 if result.mutants.is_none() {
-                    result.record_gate(ignore_le, code, reason);
+                    result.record_gate(gate, code, reason);
                 }
                 reports.push(result);
             }
@@ -2515,11 +2735,11 @@ fn show_workspace(
         );
     }
     let exit_for = |report: &report::Report| {
-        let ignore_le = member_ignore_likely_eq
+        let gate = member_gates
             .get(&report.package)
             .copied()
-            .unwrap_or(default_ignore_likely_equivalent);
-        report_exit(report, ignore_le)
+            .unwrap_or(default_gate);
+        report_exit(report, gate)
     };
     let code = workspace_exit(has_errors, &reports, exit_for);
     WorkspaceShown {
@@ -2539,40 +2759,30 @@ struct WorkspaceShown {
     code: u8,
 }
 
-/// The exit code of a workspace run from its members' reports: a member that failed
-/// outright, then a member whose evaluation cannot pass (see [`incomplete_run`]), then
-/// gaps, then a member that ran nothing.
+/// The exit code of a workspace run from its members' reports: that of the member whose
+/// code ranks highest (see [`code_rank`]), where one that failed outright has `1`.
 fn workspace_exit(
     has_errors: bool,
     reports: &[report::Report],
     exit_for: impl Fn(&report::Report) -> u8,
 ) -> u8 {
-    if has_errors {
-        1
-    } else if reports.iter().any(incomplete_run) {
-        3
-    } else if reports.iter().any(|report| exit_for(report) == 2) {
-        2
-    } else if reports.iter().any(|report| exit_for(report) == 3) {
-        3
-    } else {
-        0
-    }
+    (reports.iter().map(exit_for))
+        .chain([u8::from(has_errors)])
+        .max_by_key(|code| code_rank(*code))
+        .unwrap_or(0)
 }
 
-/// How a member's outcome ranks in a JSONL stream, whose exit code is the code of the
-/// highest-ranked member: the same order as [`workspace_exit`].
-fn member_rank(result: &report::Report, code: u8) -> (u8, u8) {
-    let priority = if incomplete_run(result) {
-        3
-    } else {
-        match code {
-            2 => 2,
-            3 => 1,
-            _ => 0,
-        }
-    };
-    (priority, code)
+/// Which exit code counts where several apply: interrupted > `1` > `3` > `2` > `0`. Every
+/// `3` comes before gaps, whatever its reason is: what a member could not find out, or did
+/// not look at, can hide more than the gaps that another one has.
+fn code_rank(code: u8) -> u8 {
+    match code {
+        0 => 0,
+        2 => 1,
+        3 => 2,
+        1 => 3,
+        _ => 4,
+    }
 }
 
 /// The arguments as they were meant. Cargo starts `cargo tmt --json` as
@@ -2630,8 +2840,7 @@ mod tests {
             );
         }
         assert!(
-            section
-                .contains("Precedence: interrupted > 1 > 3 (incomplete) > 2 > 3 (no mutants) > 0"),
+            section.contains("Precedence: interrupted > 1 > 3 > 2 > 0"),
             "{section}"
         );
     }
@@ -2833,6 +3042,12 @@ mod tests {
             "format",
             "config",
             "no-config",
+            "rule",
+            "exclude-rule",
+            "list-rules",
+            "fail-on-gaps",
+            "no-fail-on-gaps",
+            "checkpoint",
         ] {
             assert!(longs.contains(flag), "missing flag --{flag}");
         }
@@ -2861,9 +3076,7 @@ mod tests {
         assert!(long_help.contains("--config <FILE>"));
         assert!(long_help.contains("--no-config"));
         assert!(long_help.contains("Config file:"));
-        assert!(long_help.contains(
-            "with neither above the target directory, only the target directory is searched"
-        ));
+        assert!(long_help.contains("with neither, only the target directory is searched"));
         assert!(long_help.contains("Examples:"));
         assert!(long_help.contains("Exit codes:"));
     }
@@ -2925,12 +3138,12 @@ mod tests {
     }
 
     #[test]
-    fn report_exit_returns_two_on_audit_discrepancies() {
+    fn report_exit_returns_three_on_audit_discrepancies() {
         let mut rep = report::Report {
             package: "demo".to_string(),
             ..Default::default()
         };
-        assert_eq!(report_exit(&rep, false), 0);
+        assert_eq!(report_exit(&rep, report::GatePolicy::default()), 0);
         rep.audit = Some(report::Audit {
             sampled: 1,
             survivors: 1,
@@ -2947,9 +3160,17 @@ mod tests {
             }],
             trace_rerun_incomplete: false,
         });
-        assert_eq!(report_exit(&rep, false), 2);
+        // Two ways of judging a mutant gave two answers: no gate makes that a pass.
+        let ungated = report::GatePolicy {
+            fail_on_gaps: false,
+            ignore_likely_equivalent: true,
+        };
+        assert_eq!(
+            report_exit_with_reason(&rep, ungated),
+            (3, "unstable_results")
+        );
         rep.timeout_rechecks.unconfirmed = 1;
-        assert_eq!(report_exit(&rep, false), 3);
+        assert_eq!(report_exit(&rep, report::GatePolicy::default()), 3);
     }
 
     #[test]
@@ -3073,14 +3294,14 @@ mod tests {
                 // from passing.
                 (3, "unevaluated_changes")
             } else if cols[9] == "true" {
-                (2, "gaps_found")
+                (3, "unstable_results")
             } else if no_mutants_executed {
                 (3, "no_mutants_executed")
             } else {
                 (0, "ok")
             };
             assert_eq!(
-                report_exit_with_reason(&rep, false),
+                report_exit_with_reason(&rep, report::GatePolicy::default()),
                 expected,
                 "row: {line}"
             );
@@ -3094,29 +3315,249 @@ mod tests {
             let with_gaps = report::Report {
                 mutants_run: 1,
                 mutants_survived: 1,
-                unstable: vec![dummy()],
+                findings: report_with_survivor_count(1, 1).findings,
                 ..report::Report::default()
             };
-            let blocks = matches!(expected.1, "incomplete_evaluation" | "unevaluated_changes");
-            for (others, alone) in [
-                (&clean, expected.0),
-                (&with_gaps, if blocks { 3 } else { 2 }),
-            ] {
+            for (others, alone) in [(&clean, expected.0), (&with_gaps, expected.0.max(2))] {
                 let members = [others.clone(), rep.clone()];
                 assert_eq!(
-                    workspace_exit(false, &members, |r| report_exit(r, false)),
+                    workspace_exit(false, &members, |r| report_exit(
+                        r,
+                        report::GatePolicy::default()
+                    )),
                     alone,
                     "row: {line}"
                 );
-                let streamed = members
-                    .iter()
-                    .map(|r| member_rank(r, report_exit(r, false)))
-                    .max()
-                    .unwrap()
-                    .1;
-                assert_eq!(streamed, alone, "row: {line}");
             }
         }
+    }
+
+    /// What depends on several settings together is asked of each member's final ones: a
+    /// workspace run takes and refuses what a run of the one package does.
+    #[test]
+    fn rules_are_checked_against_the_mode_of_each_member() {
+        for (args, shared, own, valid) in [
+            (
+                &["tmt"][..],
+                "source_only = true\nrule = [\"logical-operand\"]",
+                "source_only = false",
+                true,
+            ),
+            (
+                &["tmt", "--since", "main"],
+                "rule = [\"pr-revert\"]",
+                "rebuild = true",
+                true,
+            ),
+            (&["tmt"], "rule = [\"pr-revert\"]", "rebuild = true", false),
+            (
+                &["tmt"],
+                "rule = [\"match-arm\"]\nexclude_rule = [\"match-arm\"]",
+                "exclude_rule = []",
+                true,
+            ),
+            (
+                &["tmt"],
+                "rule = [\"float-literal\"]",
+                "source_only = true",
+                false,
+            ),
+            (
+                &["tmt", "--source-only"],
+                "rule = [\"float-literal\"]",
+                "source_only = false",
+                false,
+            ),
+        ] {
+            let ctx = format!("{args:?} [{shared}] [{own}]");
+            let cli = Cli::try_parse_from(args).unwrap();
+            let text = format!("[rust]\n{shared}\n[rust.package.a]\n{own}\n");
+            let loaded = config::LoadedConfig {
+                path: "tmt.toml".into(),
+                base_dir: ".".into(),
+                file: config::parse_config(&text, "tmt.toml").unwrap(),
+            };
+            let given = cli.to_settings();
+            let base = resolve_workspace_base_settings(Some(&loaded), &given).unwrap();
+            assert!(build_driver_options(&cli, &base, false).is_ok(), "{ctx}");
+            let member = resolve_settings(Some(&loaded), Some("a"), &given).unwrap();
+            let options = build_driver_options(&cli, &member, true);
+            assert_eq!(options.is_ok(), valid, "{ctx}: {:?}", options.err());
+            if let Ok(options) = options {
+                assert!(options.rules.is_active(), "{ctx}");
+            }
+        }
+    }
+
+    /// Rows generated by `pict formal/pict/exit_gates.pict /o:3
+    /// /e:formal/pict/exit_gates.seed.tsv`: the model has the expected code in it.
+    #[test]
+    fn exit_gates_pict_table() {
+        let table = include_str!("../tests/data/exit_gates.pict.tsv");
+        let mut lines = table.lines();
+        assert_eq!(
+            lines.next(),
+            Some(
+                "Signal\tError\tMutants\tUnfinished\tUnreached\tGaps\tGapGate\tIgnoreEquivalent\tExitCode\tSecondMember\tWorkspaceCode"
+            )
+        );
+        let at = || report::Location {
+            file: "src/lib.rs".into(),
+            line: 1,
+            column: 1,
+            code: "x".into(),
+            ..report::Location::default()
+        };
+        let mut rows = 0;
+        for line in lines {
+            rows += 1;
+            let cols: Vec<&str> = line.split('\t').collect();
+            let [
+                signal,
+                error,
+                mutants,
+                unfinished,
+                unreached,
+                gaps,
+                gate,
+                ignore,
+                code,
+                second,
+                workspace_code,
+            ] = cols[..]
+            else {
+                panic!("row: {line}");
+            };
+            let mut result = report::Report {
+                interrupted: signal != "none",
+                sites: usize::from(mutants != "none"),
+                mutants_run: usize::from(mutants == "executed"),
+                mutants_killed: usize::from(mutants == "executed"),
+                suppressed: usize::from(gaps == "suppressed"),
+                ..report::Report::default()
+            };
+            if unreached == "yes" {
+                result.unreached.push(at());
+            }
+            if matches!(gaps, "open" | "likely_equivalent") {
+                result.findings = report_with_survivor_count(1, 1).findings;
+                if gaps == "likely_equivalent" {
+                    match &mut result.findings[0] {
+                        report::Finding::InputGap {
+                            likely_equivalent, ..
+                        } => {
+                            *likely_equivalent = Some(report::LikelyEquivalent {
+                                reason: "the same for every value".into(),
+                                ignore_comment: "// tmt:ignore".into(),
+                            })
+                        }
+                        other => panic!("{other:?}"),
+                    }
+                }
+            }
+            match unfinished {
+                "no" => {}
+                "timeout_unconfirmed" => {
+                    result.timeout_rechecks.first_pass = 1;
+                    result.timeout_rechecks.unconfirmed = 1;
+                }
+                "failed_build" => {
+                    result.failed_builds = 1;
+                    result.mutants_not_evaluated = 1;
+                }
+                "change" => result.skipped.push(report::SkippedSite {
+                    at: at(),
+                    end_line: 1,
+                    end_column: 1,
+                    reason: report::SkipReason::ChangeNotEvaluated,
+                    diagnostic: None,
+                }),
+                "unstable" => result.unstable.push(at()),
+                "audit" => {
+                    result.audit = Some(report::Audit {
+                        disagreements: vec![at()],
+                        ..report::Audit::default()
+                    })
+                }
+                other => panic!("unfinished {other}"),
+            }
+            result.record_evaluation();
+            let policy = gate_policy(&config::Settings {
+                fail_on_gaps: match gate {
+                    "default" => None,
+                    "fail_on_gaps" => Some(true),
+                    "no_fail_on_gaps" => Some(false),
+                    other => panic!("gate {other}"),
+                },
+                ignore_likely_equivalent: (ignore == "yes").then_some(true),
+                ..config::Settings::default()
+            });
+            let code: u8 = code.parse().unwrap();
+            if error == "none" {
+                let (found, reason) = report_exit_with_reason(&result, policy);
+                assert_eq!(found, code, "{reason}: {line}");
+                result.record_gate(policy, found, reason);
+                let gate = result.gate.as_ref().unwrap();
+                assert_eq!(gate.exit_code, code);
+                assert_eq!(gate.fail_on_gaps, policy.fail_on_gaps);
+                assert_eq!(code == 2, reason == "gaps_found", "{reason}: {line}");
+            }
+            // The second member has the default gate, whatever the first one's is.
+            let ran = report::Report {
+                package: "second".into(),
+                sites: 1,
+                mutants_run: 1,
+                mutants_killed: 1,
+                ..report::Report::default()
+            };
+            let mut second = match second {
+                "absent" => None,
+                "clean" => Some(ran),
+                "gaps" => Some(report::Report {
+                    findings: report_with_survivor_count(1, 1).findings,
+                    ..ran
+                }),
+                "none_executed" => Some(report::Report {
+                    mutants_run: 0,
+                    mutants_killed: 0,
+                    unreached: vec![at()],
+                    ..ran
+                }),
+                "unstable" => Some(report::Report {
+                    unstable: vec![at()],
+                    ..ran
+                }),
+                other => panic!("second member {other}"),
+            };
+            if let Some(second) = &mut second {
+                second.record_evaluation();
+            }
+            let exit_for = |r: &report::Report| {
+                let own = r.package != "second";
+                report_exit(
+                    r,
+                    if own {
+                        policy
+                    } else {
+                        report::GatePolicy::default()
+                    },
+                )
+            };
+            // A signal ends the run before its code is made up from the members.
+            if signal == "none" {
+                let workspace_code: u8 = workspace_code.parse().unwrap();
+                let mut members = vec![result];
+                let alone = workspace_exit(error != "none", &members, exit_for);
+                assert_eq!(alone, code, "{line}");
+                members.extend(second);
+                for _ in 0..2 {
+                    let found = workspace_exit(error != "none", &members, exit_for);
+                    assert_eq!(found, workspace_code, "{line}");
+                    members.reverse();
+                }
+            }
+        }
+        assert!(rows > 60, "the PICT table looks truncated: {rows} rows");
     }
 
     fn report_with_survivor_count(count: u128, listed: usize) -> report::Report {
@@ -3467,8 +3908,8 @@ mod tests {
         let _ = fs::remove_dir_all(&cwd);
     }
 
-    /// A report, stubs or a new baseline named as the checkpoint of the work directory
-    /// (or of a member's directory below it) is refused; other files there are not.
+    /// A report, stubs or a new baseline named as a checkpoint of the run or its key is
+    /// refused, whatever way leads there; other files are not.
     #[test]
     fn an_output_over_the_checkpoint_of_the_work_directory_is_refused() {
         use std::fs;
@@ -3476,60 +3917,74 @@ mod tests {
         let _ = fs::remove_dir_all(&cwd);
         fs::create_dir_all(cwd.join("work/member")).unwrap();
         fs::create_dir_all(cwd.join("elsewhere")).unwrap();
-        let check = |role: FileRole, path: &str| {
+        let check = |role: FileRole, path: &str, kept: &str| {
             check_not_checkpoint_files(
                 &[NamedFile {
                     role,
                     label: "--json-out".into(),
                     path: std::path::Path::new(path),
                 }],
-                Some(std::path::Path::new("work")),
+                &[PathBuf::from("other/checkpoint.jsonl"), PathBuf::from(kept)],
                 &cwd,
             )
         };
-        for refused in [
-            "work/checkpoint.jsonl",
-            "work/checkpoint.key",
-            "work/member/checkpoint.jsonl",
-            "elsewhere/../work/checkpoint.jsonl",
+        let member = "work/member/checkpoint.jsonl";
+        let new = "new/work/checkpoint.jsonl";
+        for (refused, kept) in [
+            ("work/member/checkpoint.jsonl", member),
+            ("work/member/checkpoint.key", member),
+            ("elsewhere/../work/member/checkpoint.jsonl", member),
+            // No directory yet.
+            ("new/work/checkpoint.jsonl", new),
+            ("./new/work/checkpoint.key", new),
+            ("new/../new/work/checkpoint.jsonl", new),
+            ("elsewhere/../new/work/checkpoint.jsonl", new),
+            (
+                "new/work/checkpoint.jsonl",
+                "new/x/../work/checkpoint.jsonl",
+            ),
         ] {
-            let message = format!("{:#}", check(FileRole::JsonOut, refused).unwrap_err());
+            let message = format!("{:#}", check(FileRole::JsonOut, refused, kept).unwrap_err());
             assert!(message.contains("keeps its checkpoint"), "{message}");
+            for role in [FileRole::WriteBaseline, FileRole::EmitTodos] {
+                assert!(check(role, refused, kept).is_err(), "{refused}");
+            }
+            // A baseline that is only read is no destination.
             assert!(
-                check(FileRole::WriteBaseline, refused).is_err(),
+                check(FileRole::Baseline, refused, kept).is_ok(),
                 "{refused}"
             );
-            // A baseline that is only read is no destination.
-            assert!(check(FileRole::Baseline, refused).is_ok(), "{refused}");
         }
-        fs::create_dir_all(cwd.join("work/member/reports")).unwrap();
-        fs::create_dir_all(cwd.join("target/tmt")).unwrap();
         for allowed in [
-            "work/report.json",
+            "work/checkpoint.jsonl",
+            "work/member/report.json",
             "work/member/reports/checkpoint.jsonl",
             "elsewhere/checkpoint.jsonl",
             "checkpoint.jsonl",
-            "target/tmt/checkpoint.jsonl",
+            "new/checkpoint.jsonl",
         ] {
-            assert!(check(FileRole::JsonOut, allowed).is_ok(), "{allowed}");
+            for kept in [member, new] {
+                assert!(check(FileRole::JsonOut, allowed, kept).is_ok(), "{allowed}");
+            }
         }
-        // Without `--work-dir`, the work directory is `tmt` in the target directory.
-        let default = |path: &str| {
-            check_not_checkpoint_files(
-                &[NamedFile {
-                    role: FileRole::JsonOut,
-                    label: "--json-out".into(),
-                    path: std::path::Path::new(path),
-                }],
-                None,
-                &cwd,
-            )
-        };
-        assert!(default("target/tmt/checkpoint.jsonl").is_err());
-        fs::create_dir_all(cwd.join("target/tmt-workspace/member")).unwrap();
-        assert!(default("target/tmt-workspace/member/checkpoint.jsonl").is_err());
-        assert!(default("target/tmt/report.json").is_ok());
-        assert!(default("work/checkpoint.jsonl").is_ok());
+        #[cfg(unix)]
+        {
+            let link = |to: &str, at: &str| {
+                std::os::unix::fs::symlink(cwd.join(to), cwd.join(at)).unwrap();
+            };
+            link("elsewhere", "work/linked");
+            let kept = "work/linked/checkpoint.jsonl";
+            assert!(check(FileRole::JsonOut, "elsewhere/checkpoint.jsonl", kept).is_err());
+            assert!(check(FileRole::JsonOut, "elsewhere/checkpoint.key", kept).is_err());
+            // `..` after a link is above what it leads to.
+            let above = "work/linked/../new/checkpoint.jsonl";
+            assert!(check(FileRole::JsonOut, "new/checkpoint.jsonl", above).is_err());
+            assert!(check(FileRole::JsonOut, "work/new/checkpoint.jsonl", above).is_ok());
+            // The same file under another name.
+            fs::write(cwd.join(member), "").unwrap();
+            fs::hard_link(cwd.join(member), cwd.join("alias")).unwrap();
+            assert!(check(FileRole::WriteBaseline, "alias", member).is_err());
+        }
         let _ = fs::remove_dir_all(&cwd);
     }
 

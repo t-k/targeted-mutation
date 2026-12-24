@@ -42,6 +42,9 @@ pub mod propagation;
 #[doc(hidden)]
 pub mod report;
 mod reverts;
+
+/// The public names of the mutations and the filter by them.
+pub mod rules;
 #[doc(hidden)]
 pub mod scope;
 #[doc(hidden)]

@@ -19,6 +19,15 @@ pub const MAX_CONFIG_BYTES: u64 = 1024 * 1024;
 /// Candidate config paths checked in each directory (in display order).
 pub const CONFIG_CANDIDATES: &[&str] = &["tmt.toml", ".config/tmt.toml", ".cargo/tmt.toml"];
 
+/// The top-level tables of a `tmt.toml` that the tools of the family share, one for each
+/// language. This tool reads [`OWN_SECTION`] and leaves the others to their tools.
+pub const LANGUAGE_SECTIONS: &[&str] = &[
+    "rust", "c", "go", "kotlin", "swift", "python", "ts", "fstar",
+];
+
+/// The table with the settings of this tool.
+pub const OWN_SECTION: &str = "rust";
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum OutputFormat {
@@ -47,8 +56,9 @@ pub enum TestTool {
     Nextest,
 }
 
-/// Declarative settings that may appear at the top level of `tmt.toml`, under
-/// `[package.<name>]`, or as a CLI override layer.
+/// Declarative settings that may appear in `[rust]` of `tmt.toml`, under
+/// `[rust.package.<name>]`, or as a CLI override layer. A file without a table for any
+/// language has them at its top level and under `[package.<name>]`.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Settings {
@@ -63,6 +73,8 @@ pub struct Settings {
     pub weakened_tests: Option<crate::weakened_scope::WeakenedTestsMode>,
     pub max_weakened_mutants: Option<usize>,
     pub audit: Option<usize>,
+    pub rule: Option<Vec<String>>,
+    pub exclude_rule: Option<Vec<String>>,
 
     // ── Test Execution & Selection ────────────────────────────────────────────
     pub also_test: Option<Vec<String>>,
@@ -89,6 +101,7 @@ pub struct Settings {
     pub quiet: Option<bool>,
     pub baseline: Option<PathBuf>,
     pub ignore_likely_equivalent: Option<bool>,
+    pub fail_on_gaps: Option<bool>,
 
     // ── Performance & Cargo Build ─────────────────────────────────────────────
     pub jobs: Option<u32>,
@@ -118,6 +131,27 @@ pub struct Settings {
 pub struct ConfigFile {
     pub defaults: Settings,
     pub package: BTreeMap<String, Settings>,
+    pub layout: Layout,
+}
+
+/// Where a `tmt.toml` has the settings of this tool.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Layout {
+    /// At the top level, with `[package.<name>]`: a file for this tool alone.
+    #[default]
+    Flat,
+    /// In `[rust]` and `[rust.package.<name>]`, beside the tables of other languages.
+    Shared,
+}
+
+impl Layout {
+    /// The section for the package `name`, as the file has to write it.
+    fn package_section(self, name: &str) -> String {
+        match self {
+            Layout::Flat => format!("[package.{name}]"),
+            Layout::Shared => format!("[{OWN_SECTION}.package.{name}]"),
+        }
+    }
 }
 
 /// A configuration file loaded from disk together with its path and base directory.
@@ -131,6 +165,8 @@ pub struct LoadedConfig {
 impl LoadedConfig {
     /// Resolves settings for a single package (or top-level defaults when `package` is `None`)
     /// layered with CLI overrides, returning the validated effective settings.
+    ///
+    /// A run without a file checks the same things in [`resolve_without_config`].
     pub fn resolve(&self, package: Option<&str>, cli: &Settings) -> Result<Settings> {
         let mut combined = self.file.defaults.clone();
         if let Some(pkg) = package
@@ -235,19 +271,21 @@ impl LoadedConfig {
                 continue;
             }
             let bare = section.split_once('@').map_or(section.as_str(), |(n, _)| n);
+            let written = self.file.layout.package_section(section);
             let near = workspace
                 .names
                 .iter()
                 .find(|name| package_name_key(name) == package_name_key(bare));
             match near {
                 Some(name) => errors.push(format!(
-                    "`[package.{section}]` matches no package (did you mean `[package.{name}]`?)"
+                    "`{written}` matches no package (did you mean `{}`?)",
+                    self.file.layout.package_section(name)
                 )),
                 None if inside || section.contains('@') => {
-                    errors.push(format!("`[package.{section}]` matches no package"));
+                    errors.push(format!("`{written}` matches no package"));
                 }
                 None => warnings.push(format!(
-                    "{}: `[package.{section}]` matches no package of this workspace and is ignored (packages of this workspace: {known})",
+                    "{}: `{written}` matches no package of this workspace and is ignored (packages of this workspace: {known})",
                     self.path.display()
                 )),
             }
@@ -292,20 +330,28 @@ pub fn load_for_dir(
 
 /// Loads a configuration file explicitly specified via `--config`.
 pub fn load_explicit(path: &Path) -> Result<LoadedConfig> {
-    let base_dir = path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."))
-        .to_path_buf();
-    load_from_path(path, base_dir, None)
+    let or_here = |dir: Option<&Path>| {
+        dir.filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."))
+            .to_path_buf()
+    };
+    let mut base_dir = or_here(path.parent());
+    // The same directory as when the file is discovered.
+    if CONFIG_CANDIDATES[1..].iter().any(|rel| path.ends_with(rel)) {
+        base_dir = or_here(path.parent().and_then(Path::parent));
+    }
+    read_config(open_regular_config(path)?, path, base_dir)
 }
 
 /// Discovers a configuration file starting at `dir` and walking upward to the nearest
-/// directory that is a workspace root (`Cargo.toml` containing `[workspace]`) or holds
-/// `.git`, that directory included. Where there is no such directory above `dir`, only
-/// `dir` itself is searched: a config can set `error` (Rust code compiled into the test
-/// build), `work_dir` and `baseline`, so one that happens to lie in a parent directory
-/// outside any project boundary is not picked up.
+/// directory that holds `.git`, that directory included, so that the one file at the top
+/// of a repository with several languages is found from a Cargo workspace below it.
+/// Outside a repository the walk ends at the nearest workspace root (`Cargo.toml` with
+/// `[workspace]`), and where there is none only `dir` itself is searched: a config can
+/// set `error` (Rust code compiled into the test build), `work_dir` and `baseline`, so
+/// one that happens to lie in a parent directory outside any project boundary is not
+/// picked up. For the same reason a file above the root of the Cargo workspace has to be
+/// one that nobody but this user (or root) can have written.
 pub fn discover(dir: &Path) -> Result<Option<LoadedConfig>> {
     if !dir.exists() {
         return Ok(None);
@@ -320,11 +366,18 @@ pub fn discover(dir: &Path) -> Result<Option<LoadedConfig>> {
         start
     };
 
-    let is_boundary =
-        |dir: &Path| is_workspace_manifest(&dir.join("Cargo.toml")) || dir.join(".git").exists();
-    let boundary = start_dir
-        .ancestors()
-        .find(|dir| is_boundary(dir))
+    // First, so that no manifest above the repository is looked at.
+    let repository = start_dir.ancestors().find(|dir| dir.join(".git").exists());
+    let inside = || {
+        start_dir
+            .ancestors()
+            .take_while(|dir| repository.is_none_or(|top| dir.starts_with(top)))
+    };
+    let workspace = inside().find(|dir| is_workspace_manifest(&dir.join("Cargo.toml")));
+    let boundary = repository.or(workspace).unwrap_or(start_dir.as_path());
+    // A package outside of any workspace is one of its own.
+    let project_root = workspace
+        .or_else(|| inside().find(|dir| dir.join("Cargo.toml").is_file()))
         .unwrap_or(start_dir.as_path());
 
     let mut current: Option<&Path> = Some(start_dir.as_path());
@@ -332,11 +385,17 @@ pub fn discover(dir: &Path) -> Result<Option<LoadedConfig>> {
         let mut found = Vec::new();
         for rel in CONFIG_CANDIDATES {
             let candidate = dir.join(rel);
-            if candidate
-                .try_exists()
-                .with_context(|| format!("checking {}", candidate.display()))?
-            {
-                found.push(candidate);
+            // Not `exists`: a link that leads nowhere is a file that was meant to be read.
+            match fs::symlink_metadata(&candidate) {
+                Ok(_) => found.push(candidate),
+                Err(err)
+                    if matches!(
+                        err.kind(),
+                        std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                    ) => {}
+                Err(err) => {
+                    return Err(err).with_context(|| format!("checking {}", candidate.display()));
+                }
             }
         }
         if found.len() > 1 {
@@ -351,8 +410,7 @@ pub fn discover(dir: &Path) -> Result<Option<LoadedConfig>> {
             );
         }
         if let Some(path) = found.into_iter().next() {
-            let canonical_dir = fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
-            return load_from_path(&path, canonical_dir.clone(), Some(&canonical_dir))
+            return load_discovered(dir, &path, project_root)
                 .map(Some)
                 .with_context(|| {
                     format!(
@@ -372,8 +430,7 @@ pub fn discover(dir: &Path) -> Result<Option<LoadedConfig>> {
 /// Reads `[package].name` from `dir/Cargo.toml` if present (or from the sole member of a
 /// single-member virtual workspace), without invoking `cargo`.
 pub fn detect_package_name(dir: &Path) -> Option<String> {
-    let manifest = dir.join("Cargo.toml");
-    let text = fs::read_to_string(&manifest).ok()?;
+    let text = read_manifest(&dir.join("Cargo.toml"))?;
     let doc: toml_edit::DocumentMut = text.parse().ok()?;
     if let Some(name) = doc
         .get("package")
@@ -392,7 +449,7 @@ pub fn detect_package_name(dir: &Path) -> Option<String> {
         && !member_rel.contains(['*', '?', '['])
     {
         let member_manifest = dir.join(member_rel).join("Cargo.toml");
-        let member_text = fs::read_to_string(member_manifest).ok()?;
+        let member_text = read_manifest(&member_manifest)?;
         let member_doc: toml_edit::DocumentMut = member_text.parse().ok()?;
         return member_doc
             .get("package")?
@@ -403,8 +460,26 @@ pub fn detect_package_name(dir: &Path) -> Option<String> {
     None
 }
 
+/// The text of a `Cargo.toml` that is a regular file or, as for Cargo, a link to one. The
+/// other end of a pipe is not waited for.
+fn read_manifest(manifest: &Path) -> Option<String> {
+    // Where the flag is not known, the check before opening is what there is.
+    if !fs::metadata(manifest).ok()?.is_file() {
+        return None;
+    }
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::custom_flags(&mut options, crate::open_flags::O_NONBLOCK);
+    let file = options.open(manifest).ok()?;
+    if !file.metadata().ok()?.is_file() {
+        return None;
+    }
+    std::io::read_to_string(file).ok()
+}
+
 fn is_workspace_manifest(manifest: &Path) -> bool {
-    let Ok(text) = fs::read_to_string(manifest) else {
+    let Some(text) = read_manifest(manifest) else {
         return false;
     };
     let Ok(doc) = text.parse::<toml_edit::DocumentMut>() else {
@@ -413,7 +488,19 @@ fn is_workspace_manifest(manifest: &Path) -> bool {
     doc.get("workspace").is_some_and(toml_edit::Item::is_table)
 }
 
-fn open_regular_config(path: &Path, reject_symlink: bool) -> Result<File> {
+/// Opens a configuration file without following a link and without waiting for the other
+/// end of a pipe, and checks what was opened, not what its name said before.
+fn open_regular_config(path: &Path) -> Result<File> {
+    let not_regular = || {
+        anyhow::anyhow!(
+            "config path is not a regular file (symbolic links are not followed): {}",
+            path.display()
+        )
+    };
+    // Where the flags are known this is only for the message: opening a link fails there.
+    if fs::symlink_metadata(path).is_ok_and(|meta| !meta.is_file()) {
+        return Err(not_regular());
+    }
     let mut options = OpenOptions::new();
     options.read(true);
     #[cfg(unix)]
@@ -421,22 +508,7 @@ fn open_regular_config(path: &Path, reject_symlink: bool) -> Result<File> {
         use crate::open_flags::{O_NOFOLLOW, O_NONBLOCK};
         use std::os::unix::fs::OpenOptionsExt;
 
-        // On a target whose flags are not known, a check before the open is what there
-        // is: it narrows the window in which a FIFO or a symlink could be opened.
-        if O_NONBLOCK == 0 && fs::metadata(path).is_ok_and(|meta| !meta.is_file()) {
-            bail!("config path is not a regular file: {}", path.display());
-        }
-        if reject_symlink
-            && O_NOFOLLOW == 0
-            && fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_symlink())
-        {
-            bail!("config path is not a regular file: {}", path.display());
-        }
-        let flags = if reject_symlink {
-            O_NONBLOCK | O_NOFOLLOW
-        } else {
-            O_NONBLOCK
-        };
+        let flags = O_NONBLOCK | O_NOFOLLOW;
         if flags != 0 {
             options.custom_flags(flags);
         }
@@ -448,34 +520,155 @@ fn open_regular_config(path: &Path, reject_symlink: bool) -> Result<File> {
         .metadata()
         .with_context(|| format!("inspecting config file {}", path.display()))?;
     if !metadata.is_file() {
-        bail!("config path is not a regular file: {}", path.display());
+        return Err(not_regular());
     }
     Ok(file)
 }
 
-fn load_from_path(
-    path: &Path,
-    base_dir: PathBuf,
-    confined_to: Option<&Path>,
-) -> Result<LoadedConfig> {
-    let open_target = if let Some(boundary) = confined_to {
-        let resolved = fs::canonicalize(path)
-            .with_context(|| format!("resolving config file {}", path.display()))?;
-        if !resolved.starts_with(boundary) {
-            bail!(
-                "auto-discovered config file {} resolves outside {} (pass --config explicitly to allow)",
-                path.display(),
-                boundary.display()
-            );
+/// Reads the file `path` found in `dir`, a canonical path, or one directory below it.
+fn load_discovered(dir: &Path, path: &Path, project_root: &Path) -> Result<LoadedConfig> {
+    let file = open_discovered(dir, path)?;
+    if dir != project_root && project_root.starts_with(dir) {
+        check_not_written_by_others(&file, path, project_root)?;
+    }
+    read_config(file, path, dir.to_path_buf())
+}
+
+/// Opens `path` one name at a time from `dir` on, each in the directory opened before it
+/// and none through a link. What is opened is inside `dir` then, whatever is put in the
+/// place of a directory meanwhile: there is no second look at the path that could see
+/// something else.
+#[cfg(unix)]
+fn open_discovered(dir: &Path, path: &Path) -> Result<File> {
+    let within = path
+        .strip_prefix(dir)
+        .expect("a candidate lies in the directory it was found in");
+    use crate::open_flags::{O_DIRECTORY, O_NOFOLLOW, O_NONBLOCK};
+    use std::os::unix::fs::OpenOptionsExt as _;
+
+    let mut opened = File::options()
+        .read(true)
+        .custom_flags(O_DIRECTORY | O_NOFOLLOW | O_NONBLOCK)
+        .open(dir)
+        .with_context(|| format!("opening directory {}", dir.display()))?;
+    let mut shown = dir.to_path_buf();
+    let mut names = within.iter().peekable();
+    while let Some(name) = names.next() {
+        shown.push(name);
+        let is_file = names.peek().is_none();
+        let refused = || {
+            anyhow::anyhow!(
+                "config path is not a {} (symbolic links are not followed): {}",
+                if is_file { "regular file" } else { "directory" },
+                shown.display()
+            )
+        };
+        let expected = |meta: &fs::Metadata| {
+            if is_file {
+                meta.is_file()
+            } else {
+                meta.is_dir()
+            }
+        };
+        // Where the flags are known this is only for the message: opening a link fails there.
+        if fs::symlink_metadata(&shown).is_ok_and(|meta| !expected(&meta)) {
+            return Err(refused());
         }
-        resolved
-    } else {
-        path.to_path_buf()
-    };
-    let file_handle = open_regular_config(&open_target, confined_to.is_some())?;
+        opened = open_in(&opened, name, !is_file)
+            .with_context(|| format!("reading config file {}", shown.display()))?;
+        let metadata = opened
+            .metadata()
+            .with_context(|| format!("inspecting config file {}", shown.display()))?;
+        if !expected(&metadata) {
+            return Err(refused());
+        }
+    }
+    Ok(opened)
+}
+
+/// Opens `name`, a single file name, for reading in the directory that `dir` has open. A
+/// link is not followed. Require a directory at open time for intermediate components.
+#[cfg(unix)]
+fn open_in(dir: &File, name: &std::ffi::OsStr, directory: bool) -> std::io::Result<File> {
+    use crate::open_flags::{O_CLOEXEC, O_DIRECTORY, O_NOFOLLOW, O_NONBLOCK};
+    use std::ffi::{CString, c_char, c_int};
+    use std::os::fd::{AsRawFd as _, FromRawFd as _};
+    use std::os::unix::ffi::OsStrExt as _;
+
+    unsafe extern "C" {
+        fn openat(dir: c_int, path: *const c_char, flags: c_int, ...) -> c_int;
+    }
+    let name = CString::new(name.as_bytes())?;
+    let flags = O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK | if directory { O_DIRECTORY } else { 0 };
+    loop {
+        // `O_RDONLY` is 0 on every Unix.
+        // SAFETY: `name` ends in a NUL and outlives the call, `dir` is open during it, and
+        // without `O_CREAT` there is no fourth argument.
+        let fd = unsafe { openat(dir.as_raw_fd(), name.as_ptr(), flags) };
+        if fd >= 0 {
+            // SAFETY: the call above made this descriptor, and nothing else has it.
+            return Ok(unsafe { File::from_raw_fd(fd) });
+        }
+        let err = std::io::Error::last_os_error();
+        if err.kind() != std::io::ErrorKind::Interrupted {
+            return Err(err);
+        }
+    }
+}
+
+#[cfg(not(unix))]
+fn open_discovered(dir: &Path, path: &Path) -> Result<File> {
+    let file = open_regular_config(path)?;
+    let resolved = fs::canonicalize(path)
+        .with_context(|| format!("resolving config file {}", path.display()))?;
+    if !resolved.starts_with(dir) {
+        bail!(
+            "config file {} resolves outside {}",
+            path.display(),
+            dir.display()
+        );
+    }
+    Ok(file)
+}
+
+/// Refuses an opened file that another user can have written. Asked of a file above the
+/// Cargo workspace: in the workspace everything is code that this run is to execute, while
+/// `.git` in a shared directory (`/tmp`) can be anyone's.
+#[cfg(unix)]
+fn check_not_written_by_others(file: &File, path: &Path, project_root: &Path) -> Result<()> {
+    use std::os::unix::fs::MetadataExt as _;
+
+    let metadata = file
+        .metadata()
+        .with_context(|| format!("inspecting config file {}", path.display()))?;
+    let user = crate::open_flags::effective_uid();
+    if !only_written_by(user, metadata.uid(), metadata.mode()) {
+        bail!(
+            "config file {} is above the workspace root {}, and another user can have written it (owner {}, mode {:03o}): it has to belong to you or root, without write permission for group and others (`chmod go-w`)",
+            path.display(),
+            project_root.display(),
+            metadata.uid(),
+            metadata.mode() & 0o777
+        );
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn check_not_written_by_others(_: &File, _: &Path, _: &Path) -> Result<()> {
+    Ok(())
+}
+
+/// Whether a file of `owner` with the permissions `mode` can only have been written by
+/// `user` or root.
+#[cfg(unix)]
+fn only_written_by(user: u32, owner: u32, mode: u32) -> bool {
+    (owner == user || owner == 0) && mode & 0o022 == 0
+}
+
+fn read_config(file: File, path: &Path, base_dir: PathBuf) -> Result<LoadedConfig> {
     let mut text = String::new();
-    file_handle
-        .take(MAX_CONFIG_BYTES + 1)
+    file.take(MAX_CONFIG_BYTES + 1)
         .read_to_string(&mut text)
         .with_context(|| format!("reading config file {}", path.display()))?;
     let text_len = text.len() as u64;
@@ -507,53 +700,118 @@ pub fn parse_config(text: &str, source: &str) -> Result<ConfigFile> {
         .parse()
         .with_context(|| format!("parsing TOML in {source}"))?;
 
+    let layout = check_sections(&doc, source)?;
+    if layout == Layout::Shared {
+        // The other languages' tables are for their tools: valid TOML is all that is
+        // asked of them here.
+        doc = match doc.remove(OWN_SECTION) {
+            Some(own) => as_document(&own).expect("a section is a table"),
+            None => toml_edit::DocumentMut::new(),
+        };
+    }
+
     let mut package = BTreeMap::new();
     if let Some(pkg_item) = doc.remove("package") {
+        let key = match layout {
+            Layout::Flat => "package".to_owned(),
+            Layout::Shared => format!("{OWN_SECTION}.package"),
+        };
         let Some(pkg_table) = pkg_item.as_table_like() else {
-            bail!("{source}: `package` must be a table of per-package settings");
+            bail!("{source}: `{key}` must be a table of per-package settings");
         };
         for (name, value) in pkg_table.iter() {
             if name.trim().is_empty() {
-                bail!("{source}: `[package]` entry name must not be empty");
+                bail!("{source}: `[{key}]` entry name must not be empty");
             }
-            validate_decoded_string(name, &format!("{source}: `[package]` key"))?;
-            let Some(sub_table) = value.as_table_like() else {
-                bail!("{source}: `[package.{name}]` must be a table");
+            validate_decoded_string(name, &format!("{source}: `[{key}]` key"))?;
+            let section = layout.package_section(name);
+            let Some(sub_doc) = as_document(value) else {
+                bail!("{source}: `{section}` must be a table");
             };
-            let mut sub_doc = toml_edit::DocumentMut::new();
-            for (k, v) in sub_table.iter() {
-                sub_doc.insert(k, v.clone());
-            }
             let settings: Settings = toml_edit::de::from_document(sub_doc).with_context(|| {
                 format!(
-                    "parsing [package.{name}] in {source} (cargo-tmt v{})",
+                    "parsing {section} in {source} (cargo-tmt v{})",
                     env!("CARGO_PKG_VERSION")
                 )
             })?;
+            let only_for_all = match layout {
+                Layout::Flat => "at the top level of tmt.toml".to_owned(),
+                Layout::Shared => format!("in `[{OWN_SECTION}]` of tmt.toml"),
+            };
             if settings.format.is_some() {
-                bail!(
-                    "{source} [package.{name}]: `format` is only supported at the top level of tmt.toml"
-                );
+                bail!("{source} {section}: `format` is only supported {only_for_all}");
             }
             if settings.show_unreached.is_some() {
-                bail!(
-                    "{source} [package.{name}]: `show_unreached` is only supported at the top level of tmt.toml"
-                );
+                bail!("{source} {section}: `show_unreached` is only supported {only_for_all}");
             }
-            settings.validate_layer(&format!("{source} [package.{name}]"))?;
+            settings.validate_layer(&format!("{source} {section}"))?;
             package.insert(name.to_owned(), settings);
         }
     }
 
     let defaults: Settings = toml_edit::de::from_document(doc).with_context(|| {
+        let what = match layout {
+            Layout::Flat => "top-level settings".to_owned(),
+            Layout::Shared => format!("[{OWN_SECTION}]"),
+        };
         format!(
-            "parsing top-level settings in {source} (cargo-tmt v{})",
+            "parsing {what} in {source} (cargo-tmt v{})",
             env!("CARGO_PKG_VERSION")
         )
     })?;
-    defaults.validate_layer(source)?;
+    defaults.validate_layer(&match layout {
+        Layout::Flat => source.to_owned(),
+        Layout::Shared => format!("{source} [{OWN_SECTION}]"),
+    })?;
 
-    Ok(ConfigFile { defaults, package })
+    Ok(ConfigFile {
+        defaults,
+        package,
+        layout,
+    })
+}
+
+/// The entries of a table as a document of their own; `None` for what is no table.
+fn as_document(item: &toml_edit::Item) -> Option<toml_edit::DocumentMut> {
+    let mut document = toml_edit::DocumentMut::new();
+    for (key, value) in item.as_table_like()?.iter() {
+        document.insert(key, value.clone());
+    }
+    Some(document)
+}
+
+/// Tells the two layouts apart by the table of any language, and checks that the top
+/// level has nothing else then. A misspelt section would otherwise be a run with the
+/// defaults that nobody notices.
+fn check_sections(doc: &toml_edit::DocumentMut, source: &str) -> Result<Layout> {
+    let known = LANGUAGE_SECTIONS.join(", ");
+    let is_language = |key: &str| LANGUAGE_SECTIONS.contains(&key);
+    let quoted = crate::report::quoted;
+    for (key, value) in doc.iter() {
+        if is_language(key) && !value.is_table_like() {
+            bail!("{source}: `{key}` must be a table with the settings for that language");
+        }
+    }
+    let shared = doc.iter().any(|(key, _)| is_language(key));
+    for (key, value) in doc.iter() {
+        if is_language(key) || (!shared && key == "package") {
+            continue;
+        }
+        if shared && (key == "package" || !value.is_table_like()) {
+            bail!(
+                "{source}: {} is outside of every section: in a file with a table for a language, the settings of cargo-tmt go into `[{OWN_SECTION}]` and `[{OWN_SECTION}.package.<name>]`",
+                quoted(key)
+            );
+        }
+        if value.is_table_like() || value.is_array_of_tables() {
+            bail!(
+                "{source}: unknown section {} (known sections: {known}; names are case-sensitive, and a newer version of cargo-tmt than v{} may know more)",
+                quoted(key),
+                env!("CARGO_PKG_VERSION")
+            );
+        }
+    }
+    Ok(if shared { Layout::Shared } else { Layout::Flat })
 }
 
 fn is_disallowed_bidi(ch: char) -> bool {
@@ -627,6 +885,8 @@ impl Settings {
         for (field, list) in [
             ("exclude_file", self.exclude_file.as_deref()),
             ("error", self.error.as_deref()),
+            ("rule", self.rule.as_deref()),
+            ("exclude_rule", self.exclude_rule.as_deref()),
             ("also_test", self.also_test.as_deref()),
             ("test", self.test.as_deref()),
             ("test_target", self.test_target.as_deref()),
@@ -679,6 +939,11 @@ impl Settings {
                 if pattern.len() > 4096 {
                     bail!("{context}: `exclude_file` pattern exceeds 4096 bytes");
                 }
+            }
+        }
+        for (field, names) in [("rule", &self.rule), ("exclude_rule", &self.exclude_rule)] {
+            for name in names.iter().flatten() {
+                crate::rules::canonical(name).with_context(|| format!("{context}: `{field}`"))?;
             }
         }
         if self.jobs == Some(0) {
@@ -764,6 +1029,11 @@ impl Settings {
             weakened_tests: upper.weakened_tests.or(self.weakened_tests),
             max_weakened_mutants: upper.max_weakened_mutants.or(self.max_weakened_mutants),
             audit: upper.audit.or(self.audit),
+            rule: upper.rule.clone().or_else(|| self.rule.clone()),
+            exclude_rule: upper
+                .exclude_rule
+                .clone()
+                .or_else(|| self.exclude_rule.clone()),
             also_test: upper.also_test.clone().or_else(|| self.also_test.clone()),
             dependents: upper.dependents.or(self.dependents),
             test_workspace: upper.test_workspace.or(self.test_workspace),
@@ -806,6 +1076,7 @@ impl Settings {
             ignore_likely_equivalent: upper
                 .ignore_likely_equivalent
                 .or(self.ignore_likely_equivalent),
+            fail_on_gaps: upper.fail_on_gaps.or(self.fail_on_gaps),
             jobs: upper.jobs.or(self.jobs),
             baseline_jobs: upper.baseline_jobs.or(self.baseline_jobs),
             baseline_timeout: upper.baseline_timeout.or(self.baseline_timeout),
@@ -901,6 +1172,8 @@ impl Settings {
     /// Validates the final merged settings after all layers have been combined.
     pub fn validate_effective(&self, context: &str) -> Result<()> {
         self.validate_layer(context)?;
+        self.rule_filter()
+            .with_context(|| format!("{context}: `rule` and `exclude_rule`"))?;
 
         let source_only = self.source_only.unwrap_or(false);
         let literal_operators = self.literal_operators.unwrap_or(false);
@@ -924,6 +1197,14 @@ impl Settings {
             bail!("{context}: `copy_fixture_exclude` requires `copy_fixture`");
         }
         Ok(())
+    }
+
+    /// The mutation rules that these settings select.
+    pub fn rule_filter(&self) -> Result<crate::rules::RuleFilter> {
+        crate::rules::RuleFilter::new(
+            self.rule.as_deref().unwrap_or(&[]),
+            self.exclude_rule.as_deref().unwrap_or(&[]),
+        )
     }
 
     /// Parses `copy_output_fixture` strings into validated `Fixture` values.
@@ -1454,8 +1735,17 @@ mod tests {
             fs::create_dir_all(&proj).unwrap();
             symlink(&secret_cfg, proj.join("tmt.toml")).unwrap();
             assert!(discover(&proj).is_err());
-            // Explicit `--config` is allowed when the user names it directly.
-            assert!(load_explicit(&proj.join("tmt.toml")).is_ok());
+            // Nor is a link followed for `--config`, and one that leads nowhere is not
+            // the same as no file.
+            assert!(load_explicit(&proj.join("tmt.toml")).is_err());
+            let inside = dir.join("inside-link");
+            write(&inside.join("real.toml"), "jobs = 2\n");
+            symlink(inside.join("real.toml"), inside.join("tmt.toml")).unwrap();
+            assert!(discover(&inside).is_err());
+            let dangling = dir.join("dangling-link");
+            fs::create_dir_all(&dangling).unwrap();
+            symlink(dangling.join("missing"), dangling.join("tmt.toml")).unwrap();
+            assert!(discover(&dangling).is_err());
 
             // `.config` itself symlinked outside the project must also be rejected.
             let proj2 = dir.join("proj2");
@@ -1463,7 +1753,8 @@ mod tests {
             let outside_cfg_dir = outside.join("cfgdir");
             write(&outside_cfg_dir.join("tmt.toml"), "jobs = 2\n");
             symlink(&outside_cfg_dir, proj2.join(".config")).unwrap();
-            assert!(discover(&proj2).is_err());
+            let refused = format!("{:#}", discover(&proj2).unwrap_err());
+            assert!(refused.contains("not a directory"), "{refused}");
 
             // FIFO config fails immediately without blocking (both auto-discovered and explicit).
             let fifo_proj = dir.join("fifo-proj");
@@ -1481,6 +1772,110 @@ mod tests {
         }
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// The directory that was opened is the one the file is read from, whatever its name
+    /// leads to by then.
+    #[cfg(unix)]
+    #[test]
+    fn a_directory_swapped_for_a_link_does_not_lead_the_open_elsewhere() {
+        let dir = temp_dir("swapped");
+        write(&dir.join("project/.config/tmt.toml"), "jobs = 1\n");
+        write(&dir.join("outside/tmt.toml"), "jobs = 2\n");
+        let project = File::open(dir.join("project")).unwrap();
+        let config = open_in(&project, ".config".as_ref(), true).unwrap();
+        fs::rename(dir.join("project/.config"), dir.join("moved")).unwrap();
+        std::os::unix::fs::symlink(dir.join("outside"), dir.join("project/.config")).unwrap();
+        let mut text = String::new();
+        assert!(open_in(&config, "tmt.toml".as_ref(), true).is_err());
+        open_in(&config, "tmt.toml".as_ref(), false)
+            .unwrap()
+            .read_to_string(&mut text)
+            .unwrap();
+        assert_eq!(text, "jobs = 1\n");
+        // Opened anew it is a link, which is not followed, inside the project or out of it.
+        assert!(open_in(&project, ".config".as_ref(), true).is_err());
+        assert!(open_in(&project, "no\0name".as_ref(), false).is_err());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn discovery_refuses_a_replaced_base_directory() {
+        let dir = temp_dir("replaced-base");
+        let project = dir.join("project");
+        let outside = dir.join("outside");
+        write(&outside.join(".cargo/tmt.toml"), "jobs = 2\n");
+        std::os::unix::fs::symlink(&outside, &project).unwrap();
+        assert!(open_discovered(&project, &project.join(".cargo/tmt.toml")).is_err());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_file_is_only_written_by_its_owner_without_the_bits_for_others() {
+        for (owner, mode, expected) in [
+            (501, 0o100644, true),
+            (501, 0o100600, true),
+            (0, 0o100644, true),
+            (502, 0o100644, false),
+            (501, 0o100664, false),
+            (501, 0o100646, false),
+            (0, 0o100666, false),
+        ] {
+            assert_eq!(
+                only_written_by(501, owner, mode),
+                expected,
+                "{owner} {mode:o}"
+            );
+        }
+        assert!(
+            !only_written_by(0, 501, 0o100644),
+            "root does not take a user's"
+        );
+    }
+
+    /// Above the workspace a file that others can write is refused; in it, and named with
+    /// `--config`, it is read.
+    #[cfg(unix)]
+    #[test]
+    fn a_file_above_the_workspace_that_others_can_write_is_refused() {
+        use std::os::unix::fs::PermissionsExt as _;
+        const PACKAGE: &str = "[package]\nname = \"p\"\nversion = \"0.1.0\"\nedition = \"2021\"\n";
+        for manifest in [PACKAGE.to_owned(), format!("[workspace]\n{PACKAGE}")] {
+            for config in ["tmt.toml", ".config/tmt.toml"] {
+                let repo = temp_dir("written-by-others");
+                fs::create_dir_all(repo.join(".git")).unwrap();
+                let krate = repo.join("rust");
+                write(&krate.join("Cargo.toml"), &manifest);
+                fs::create_dir_all(krate.join("src")).unwrap();
+                let above = repo.join(config);
+                write(&above, "[rust]\njobs = 2\n");
+                let mode = |path: &Path, mode| {
+                    fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+                };
+                for (bits, read) in [(0o644, true), (0o664, false), (0o646, false)] {
+                    mode(&above, bits);
+                    // Also from a directory of the package, whose root is above it.
+                    for from in [&krate, &krate.join("src")] {
+                        let found = discover(from);
+                        assert_eq!(found.is_ok(), read, "{config} {bits:o}: {found:?}");
+                        if let Err(err) = found {
+                            let message = format!("{err:#}");
+                            assert!(message.contains("another user"), "{message}");
+                            assert!(message.contains("--config"), "{message}");
+                        }
+                    }
+                    assert!(load_explicit(&above).is_ok());
+                }
+                let own = krate.join(config);
+                write(&own, "[rust]\njobs = 3\n");
+                mode(&own, 0o666);
+                let found = discover(&krate).unwrap().expect("the workspace's own file");
+                assert_eq!(found.file.defaults.jobs, Some(3));
+                let _ = fs::remove_dir_all(&repo);
+            }
+        }
     }
 
     #[test]
@@ -1795,5 +2190,303 @@ max_weakened_mutants = 120
 
         assert!(parse_config("max_weakened_mutants = 0\n", "tmt.toml").is_err());
         assert!(parse_config("weakened_tests = \"bogus\"\n", "tmt.toml").is_err());
+    }
+
+    /// Rows generated by `pict formal/pict/config_sections.pict /o:2
+    /// /e:formal/pict/config_sections.seed.tsv`.
+    #[test]
+    fn config_sections_pict_table() {
+        let table = include_str!("../tests/data/config_sections.pict.tsv");
+        let mut lines = table.lines();
+        assert_eq!(lines.next(), Some("Own\tPackage\tSibling\tTopLevel\tToml"));
+        let mut rows = 0;
+        for line in lines {
+            rows += 1;
+            let cols: Vec<&str> = line.split('\t').collect();
+            let [own, package, sibling, top, toml] = cols[..] else {
+                panic!("bad row: {line}");
+            };
+            let mut text = String::new();
+            match top {
+                "none" => {}
+                "setting" => text.push_str("jobs = 7\n"),
+                "unknown_key" => text.push_str("jbos = 7\n"),
+                "package" => text.push_str("[package.core]\njobs = 7\n"),
+                "unknown_table" => text.push_str("[rsut]\njobs = 7\n"),
+                "unknown_tables" => text.push_str("[[java]]\njobs = 7\n"),
+                other => panic!("top {other}"),
+            }
+            // A plain key has to come before the first table.
+            let mut tables = String::new();
+            match own {
+                "none" => {}
+                "empty" => tables.push_str("[rust]\n"),
+                "settings" => tables.push_str("[rust]\njobs = 2\n"),
+                "inline" => text.insert_str(0, "rust = { jobs = 2 }\n"),
+                "not_a_table" => text.insert_str(0, "rust = 2\n"),
+                "unknown_key" => tables.push_str("[rust]\njbos = 2\n"),
+                "wrong_type" => tables.push_str("[rust]\njobs = \"two\"\n"),
+                "bad_value" => tables.push_str("[rust]\njobs = 0\n"),
+                other => panic!("own {other}"),
+            }
+            match package {
+                "none" => {}
+                "settings" => tables.push_str("[rust.package.core]\njobs = 3\n"),
+                "unknown_key" => tables.push_str("[rust.package.core]\njbos = 3\n"),
+                "unknown_subsection" => tables.push_str("[rust.pakcage.core]\njobs = 3\n"),
+                other => panic!("package {other}"),
+            }
+            match sibling {
+                "none" => {}
+                "unknown_to_us" => tables.push_str("[go]\njbos = \"any\"\n[go.deep.er]\nx = [1]\n"),
+                "all" => {
+                    for id in LANGUAGE_SECTIONS.iter().filter(|id| **id != "rust") {
+                        tables
+                            .push_str(&format!("[{id}]\nwhatever = 1\n[{id}.package.x]\ny = 2\n"));
+                    }
+                }
+                "not_a_table" => text.insert_str(0, "python = true\n"),
+                other => panic!("sibling {other}"),
+            }
+            match toml {
+                "valid" => {}
+                "duplicate_section" => tables.push_str("[ts]\na = 1\n[ts]\nb = 1\n"),
+                "duplicate_key" => tables.push_str("[ts]\na = 1\na = 2\n"),
+                "syntax" => tables.push_str("[ts]\na = \n"),
+                other => panic!("toml {other}"),
+            }
+            text.push_str(&tables);
+
+            let shared = own != "none" || package != "none" || sibling != "none";
+            let valid = toml == "valid"
+                && sibling != "not_a_table"
+                && matches!(own, "none" | "empty" | "settings" | "inline")
+                && matches!(package, "none" | "settings")
+                && match top {
+                    "none" => true,
+                    "setting" | "package" => !shared,
+                    _ => false,
+                };
+            let parsed = parse_config(&text, "tmt.toml");
+            let ctx = format!("{line}\n{text}\n{parsed:?}");
+            assert_eq!(parsed.is_ok(), valid, "{ctx}");
+            let Ok(file) = parsed else { continue };
+            assert_eq!(file.layout == Layout::Shared, shared, "{ctx}");
+            let jobs = match (own, top) {
+                ("settings" | "inline", _) => Some(2),
+                (_, "setting") => Some(7),
+                _ => None,
+            };
+            assert_eq!(file.defaults.jobs, jobs, "{ctx}");
+            let of_core = file.package.get("core").and_then(|s| s.jobs);
+            let expected = match (package, top) {
+                ("settings", _) => Some(3),
+                (_, "package") => Some(7),
+                _ => None,
+            };
+            assert_eq!(of_core, expected, "{ctx}");
+        }
+        assert!(rows > 40, "the PICT table looks truncated: {rows} rows");
+    }
+
+    #[test]
+    fn section_errors_name_the_place_and_the_way_out() {
+        let message = |text: &str| format!("{:#}", parse_config(text, "tmt.toml").unwrap_err());
+        for (text, parts) in [
+            ("[rsut]\n", &["unknown section `rsut`", "rust, c, go"][..]),
+            ("[Rust]\n", &["unknown section `Rust`", "case-sensitive"]),
+            (
+                "[mutation]\njobs = 1\n[go]\n",
+                &["unknown section `mutation`"],
+            ),
+            ("[[mutation]]\njobs = 1\n", &["unknown section `mutation`"]),
+            (
+                "jobs = 2\n[go]\n",
+                &["`jobs` is outside of every section", "`[rust]`"],
+            ),
+            (
+                "[rust]\n[package.core]\n",
+                &[
+                    "`package` is outside of every section",
+                    "`[rust.package.<name>]`",
+                ],
+            ),
+            ("rust = 1\n", &["`rust` must be a table"]),
+            ("[rust]\njbos = 1\n", &["[rust]", "unknown field `jbos`"]),
+            ("[rust]\nfail_on_gaps = \"no\"\n", &["[rust]", "boolean"]),
+            (
+                "[rust]\nrule = [\"no-such\"]\n",
+                &["unknown rule `no-such`"],
+            ),
+            (
+                "[rust.package.core]\nexclude_rule = [\"no-such\"]\n",
+                &["[rust.package.core]", "unknown rule `no-such`"],
+            ),
+            (
+                "[rust.package.core]\nformat = \"json\"\n",
+                &["[rust.package.core]", "`format`", "in `[rust]`"],
+            ),
+            ("[rust]\n[rust]\n", &["parsing TOML", "duplicate key"]),
+            (
+                "[rust]\njobs = 1\njobs = 2\n",
+                &["parsing TOML", "duplicate key"],
+            ),
+        ] {
+            let message = message(text);
+            for part in parts {
+                assert!(
+                    message.contains(part),
+                    "{text:?}: {part:?} not in {message}"
+                );
+            }
+        }
+        // What a key says is not printed raw.
+        assert!(!message("[\"a\\u001b[31m\"]\n").contains('\u{1b}'));
+    }
+
+    #[test]
+    fn package_sections_of_the_shared_layout_are_named_as_written() {
+        let loaded = LoadedConfig {
+            path: PathBuf::from("/repo/tmt.toml"),
+            base_dir: PathBuf::from("/repo"),
+            file: parse_config("[rust.package.my_crate]\njobs = 2\n[go]\n", "tmt.toml").unwrap(),
+        };
+        let workspace = WorkspacePackages {
+            root: PathBuf::from("/repo/rust"),
+            names: vec!["my-crate".into()],
+        };
+        let message = format!(
+            "{:#}",
+            loaded.check_package_sections(&workspace).unwrap_err()
+        );
+        assert!(
+            message.contains("`[rust.package.my_crate]` matches no package")
+                && message.contains("did you mean `[rust.package.my-crate]`?"),
+            "{message}"
+        );
+    }
+
+    #[test]
+    fn the_file_of_the_repository_is_found_from_a_workspace_below_it() {
+        let repo = temp_dir("repo-of-many-languages");
+        let ws = repo.join("rust");
+        let member = ws.join("crates/core");
+        fs::create_dir_all(member.join("src")).unwrap();
+        write(
+            &ws.join("Cargo.toml"),
+            "[workspace]\nmembers = [\"crates/*\"]\n",
+        );
+        write(&repo.join(".config/tmt.toml"), "[rust]\njobs = 2\n[go]\n");
+        // Without a repository around them, the workspace is where the search ends.
+        assert_eq!(discover(&member).unwrap(), None);
+        fs::create_dir(repo.join(".git")).unwrap();
+        let found = discover(&member).unwrap().expect("a file");
+        assert_eq!(found.file.defaults.jobs, Some(2));
+        assert_eq!(found.base_dir, fs::canonicalize(&repo).unwrap());
+        // The nearest one is used alone, not merged with the one above.
+        write(&member.join("tmt.toml"), "quiet = true\n");
+        let found = discover(&member).unwrap().expect("a file");
+        assert_eq!(
+            (found.file.defaults.jobs, found.file.defaults.quiet),
+            (None, Some(true))
+        );
+        // Two in one directory are an error that names both.
+        write(&repo.join("tmt.toml"), "[rust]\n");
+        let message = format!("{:#}", discover(&ws).unwrap_err());
+        assert!(
+            message.contains("multiple tmt config files") && message.contains(".config"),
+            "{message}"
+        );
+        // A worktree has a file named `.git`: the search ends there as well.
+        let tree = repo.join("tree");
+        write(&tree.join(".git"), "gitdir: elsewhere\n");
+        assert_eq!(discover(&tree).unwrap(), None);
+        let _ = fs::remove_dir_all(&repo);
+    }
+
+    /// A manifest above the repository is none of its own, and one that is a pipe is not
+    /// waited for wherever it is.
+    #[cfg(unix)]
+    #[test]
+    fn discovery_does_not_wait_for_a_manifest_that_is_a_pipe() {
+        let above = temp_dir("manifest-pipe");
+        let repo = above.join("repo");
+        let member = repo.join("member");
+        write(
+            &member.join("Cargo.toml"),
+            "[package]\nname = \"p\"\nversion = \"0.1.0\"\n",
+        );
+        write(&repo.join("tmt.toml"), "jobs = 2\n");
+        let pipe = |path: &Path| {
+            let made = std::process::Command::new("mkfifo").arg(path).status();
+            assert!(made.unwrap().success());
+        };
+        let jobs = |dir: &Path| {
+            let (done, wait) = std::sync::mpsc::channel();
+            let dir = dir.to_path_buf();
+            std::thread::spawn(move || {
+                let found = discover(&dir).map(|found| found.map(|it| it.file.defaults.jobs));
+                let _ = done.send((found.unwrap(), detect_package_name(&dir)));
+            });
+            wait.recv_timeout(std::time::Duration::from_secs(20))
+                .expect("the search waits for a pipe")
+        };
+        let name = Some("p".to_owned());
+        pipe(&above.join("Cargo.toml"));
+        // No repository and no workspace: only the directory itself is searched.
+        assert_eq!(jobs(&member), (None, name.clone()));
+        fs::create_dir(repo.join(".git")).unwrap();
+        assert_eq!(jobs(&member), (Some(Some(2)), name.clone()));
+        // Inside the repository as well, and in the directory itself.
+        pipe(&repo.join("Cargo.toml"));
+        assert_eq!(jobs(&member), (Some(Some(2)), name));
+        assert_eq!(jobs(&repo), (Some(Some(2)), None));
+        let _ = fs::remove_dir_all(&above);
+    }
+
+    /// A workspace around the repository does not make a file inside it one from above.
+    #[test]
+    fn a_workspace_above_the_repository_is_not_the_project() {
+        let ws = temp_dir("workspace-above");
+        write(&ws.join("Cargo.toml"), "[workspace]\nmembers = []\n");
+        write(&ws.join("tmt.toml"), "jobs = 9\n");
+        let repo = ws.join("repo");
+        write(&repo.join(".git"), "gitdir: elsewhere\n");
+        write(&repo.join("Cargo.toml"), "[package]\nname = \"p\"\n");
+        assert_eq!(discover(&repo).unwrap(), None);
+        write(&repo.join("tmt.toml"), "jobs = 2\n");
+        let found = discover(&repo).unwrap().expect("a file");
+        assert_eq!(found.file.defaults.jobs, Some(2));
+        let _ = fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn rules_and_the_gap_gate_are_layered_like_the_other_settings() {
+        let file = parse_config(
+            "[rust]\nrule = [\"match-arm\", \"loop-control/v1\"]\nfail_on_gaps = false\n[rust.package.core]\nrule = [\"set-member\"]\nfail_on_gaps = true\n",
+            "tmt.toml",
+        )
+        .unwrap();
+        let loaded = LoadedConfig {
+            path: PathBuf::from("tmt.toml"),
+            base_dir: PathBuf::from("."),
+            file,
+        };
+        let all = loaded.resolve(None, &Settings::default()).unwrap();
+        assert_eq!(all.fail_on_gaps, Some(false));
+        assert_eq!(
+            all.rule_filter().unwrap().included(),
+            ["loop-control", "match-arm"]
+        );
+        let core = loaded.resolve(Some("core"), &Settings::default()).unwrap();
+        assert_eq!(core.fail_on_gaps, Some(true));
+        assert_eq!(core.rule_filter().unwrap().included(), ["set-member"]);
+        let cli = Settings {
+            exclude_rule: Some(vec!["set-member".into()]),
+            ..Settings::default()
+        };
+        // Together they leave nothing to look at.
+        let message = format!("{:#}", loaded.resolve(Some("core"), &cli).unwrap_err());
+        assert!(message.contains("leave no rule"), "{message}");
     }
 }

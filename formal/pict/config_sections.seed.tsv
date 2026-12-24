@@ -1,0 +1,14 @@
+Own	Package	Sibling	TopLevel	Toml
+settings	none	none	none	valid
+settings	settings	unknown_to_us	none	valid
+settings	settings	all	none	valid
+none	none	none	setting	valid
+none	none	none	package	valid
+none	none	none	none	valid
+none	none	all	none	valid
+none	none	none	unknown_table	valid
+none	none	all	unknown_table	valid
+settings	none	none	setting	valid
+none	none	unknown_to_us	setting	valid
+settings	none	none	package	valid
+none	none	unknown_to_us	none	duplicate_key

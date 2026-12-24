@@ -105,6 +105,7 @@ fn sample_report(state: &str, with_unreached_file: bool) -> Report {
         }
         "list_mode" => {
             rep.mutants = Some(vec![Candidate {
+                rule: "comparison-boundary",
                 what: ">=".into(),
                 into: ">".into(),
                 requires_rebuild: false,

@@ -33,6 +33,8 @@ pub(crate) struct Candidate {
     pub scope: RangeInclusive<usize>,
     pub signature_lines: Vec<usize>,
     pub description: String,
+    /// The name of the change (see `rules::RULES`), where the mutant is the candidate's own.
+    pub rule: &'static str,
     pub existing: bool,
     /// What to do about a survivor that no scenario could show the effect of.
     pub advice: Option<String>,
@@ -521,6 +523,7 @@ pub(crate) fn discover_parsed(
                 scope: search.lines,
                 signature_lines: vec![search.signature_line],
                 description: "replace `position` with `rposition`".to_owned(),
+                rule: "position-swap",
                 existing: false,
                 advice: None,
                 file: Default::default(),

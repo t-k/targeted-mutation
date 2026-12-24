@@ -132,6 +132,15 @@ impl CmpOp {
         }
     }
 
+    /// The shift of the bound that is [`CmpOp::flip_eq`] on integers.
+    pub(crate) fn boundary_shift(self) -> Option<i128> {
+        match self {
+            CmpOp::Lt | CmpOp::Ge => Some(1),
+            CmpOp::Le | CmpOp::Gt => Some(-1),
+            CmpOp::Eq | CmpOp::Ne => None,
+        }
+    }
+
     /// Threshold form over integers: `(up, t0)`. Up family is true iff `D >= t0`,
     /// down family is true iff `D <= t0`.
     fn threshold(self) -> Option<(bool, i128)> {
@@ -260,6 +269,30 @@ impl Obs {
             return None;
         }
         Some((self.f_max_neg?, self.f_min_pos?))
+    }
+
+    /// [`Obs::float_gap`] where the tests were on one side only: without an end on the other.
+    fn float_gap_on_one_side(&self) -> Option<(f64, f64)> {
+        if self.unfloat || self.un || (self.f_max_neg.is_none() && self.f_min_pos.is_none()) {
+            return None;
+        }
+        Some((
+            self.f_max_neg.unwrap_or(f64::NEG_INFINITY),
+            self.f_min_pos.unwrap_or(f64::INFINITY),
+        ))
+    }
+
+    /// The differences on the side where `op` has its other outcome, when the tests had one
+    /// outcome with equal operands among them: all of that side, since none was there.
+    fn float_gap_beside_equal(&self, op: CmpOp) -> Option<(f64, f64)> {
+        if self.unfloat || self.un || !self.eq {
+            return None;
+        }
+        Some(match op {
+            CmpOp::Lt | CmpOp::Ge => (f64::NEG_INFINITY, 0.0),
+            CmpOp::Le | CmpOp::Gt => (0.0, f64::INFINITY),
+            CmpOp::Eq | CmpOp::Ne => return None,
+        })
     }
 
     /// Whether `d` itself was observed. Exact only for `d` in `-1..=1` on valued sites.
@@ -544,6 +577,10 @@ pub enum InputGap {
     Unreached,
     /// The comparison has the same result in every test; `Const(always)` survives.
     OneSided { always: bool },
+    /// The same, where the constant is not asked for (see [`uncover`]): `Op(op)` answers
+    /// like the original for all that the tests gave it, and not for an input with the
+    /// other outcome.
+    OneOutcome { always: bool, op: CmpOp },
     /// Every `Shift(d)` with `min_shift <= d <= max_shift`, `d != 0`, survives.
     /// `missing` lists the unobserved values of `D` next to the boundary that would pin it.
     Boundary {
@@ -564,9 +601,15 @@ pub enum InputGap {
         float_gap: Option<(f64, f64)>,
         /// The operands cannot be equal here (an enclosing `!=` on primitive operands):
         /// `Op(flipped)` answers like the original for every input that can occur, and
-        /// equal operands are no input to ask for. Only the float shifts are mutants.
+        /// equal operands are no input to ask for. Only the float shifts are mutants. Or
+        /// the tests had equal operands and nothing on one side (see [`uncover`]): then
+        /// `Op(flipped)` is run, and the shifts to that side are what is left here.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         never_equal: bool,
+        /// `Op(flipped)` is not asked for (see [`select`]), but the operands can be equal:
+        /// that is still an input that tells a float shift apart.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        flip_left_out: bool,
     },
 }
 
@@ -591,6 +634,7 @@ impl InputGap {
         match self {
             InputGap::Unreached => None,
             InputGap::OneSided { always } => Some(Mutation::Const(*always)),
+            InputGap::OneOutcome { op, .. } => Some(Mutation::Op(*op)),
             InputGap::Boundary {
                 min_shift,
                 max_shift,
@@ -609,9 +653,10 @@ impl InputGap {
             InputGap::EqualNeverObserved {
                 flipped,
                 never_equal,
+                flip_left_out,
                 ..
             } => {
-                if *never_equal {
+                if *never_equal || *flip_left_out {
                     self.survivors().first().copied()
                 } else {
                     Some(Mutation::Op(*flipped))
@@ -638,16 +683,24 @@ impl InputGap {
                 flipped,
                 float_gap,
                 never_equal,
+                flip_left_out,
             } => {
                 let mut all = vec![];
-                if !never_equal {
+                if !never_equal && !flip_left_out {
                     all.push(Mutation::Op(*flipped));
                 }
                 // Only the shifts that are mutants: half of the smallest differences
                 // rounds to zero, which moves nothing.
                 if let (Some((lo, hi)), Some(op)) = (float_gap, flipped.flip_eq()) {
+                    let half = |end: f64| match end.is_finite() {
+                        true => vec![end / 2.0],
+                        // No end: a step, and larger ones for literals that a step does
+                        // not move.
+                        false => FAR_STEPS.map(|step: f64| step.copysign(end)).to_vec(),
+                    };
                     all.extend(
-                        [hi / 2.0, lo / 2.0]
+                        [half(*hi), half(*lo)]
+                            .concat()
                             .into_iter()
                             .filter(|s| {
                                 float_shift_witness(op, *s, (*lo, *hi), *never_equal).is_some()
@@ -692,6 +745,193 @@ pub fn plan_cmp(op: CmpOp, obs: &Obs, domain: Option<(i128, i128)>) -> CmpPlan {
     {
         plan.run.push(Mutation::Op(op.negated()));
     }
+    plan
+}
+
+/// Plans what a comparison with one outcome hides, where the constant is not asked for.
+///
+/// "Always true" stands for all that the tests cannot tell at its place: also that none is
+/// next to the boundary, and that another operator would give the same. A run for some
+/// rules would pass over those in silence. Comes before [`never_equal`] and
+/// [`within_reach`], which narrow the result like any other gap; [`select`] comes last.
+///
+/// One gap is given for a place, as in a whole run: what is behind an operator is seen
+/// once that is found out.
+pub(crate) fn uncover(
+    mut plan: CmpPlan,
+    op: CmpOp,
+    obs: &Obs,
+    domain: Option<(i128, i128)>,
+    selects: &dyn Fn(Mutation) -> bool,
+) -> CmpPlan {
+    let Some(InputGap::OneSided { always }) = plan.gap else {
+        return plan;
+    };
+    if selects(Mutation::Const(always)) {
+        return plan;
+    }
+    plan.gap = None;
+    let alike = |other: &CmpOp| obs.rels_mask() & (op.truth_mask() ^ other.truth_mask()) == 0;
+    if let Some(other) = (op.mistaken_for().iter().copied())
+        .find(|other| alike(other) && selects(Mutation::Op(*other)))
+    {
+        plan.gap = Some(InputGap::OneOutcome { always, op: other });
+        return plan;
+    }
+    let (Some((up, t0)), Some(flipped)) = (op.threshold(), op.flip_eq()) else {
+        return plan;
+    };
+    if !obs.valued() {
+        if obs.eq {
+            plan.run.push(Mutation::Op(flipped));
+            // Equal operands were seen and are no input to ask for: what is left are the
+            // shifts to the side of the other outcome, which no test was on.
+            plan.gap = obs
+                .float_gap_beside_equal(op)
+                .map(|range| InputGap::EqualNeverObserved {
+                    flipped,
+                    float_gap: Some(range),
+                    never_equal: true,
+                    flip_left_out: false,
+                });
+        } else {
+            plan.gap = Some(InputGap::EqualNeverObserved {
+                flipped,
+                float_gap: obs.float_gap_on_one_side(),
+                never_equal: false,
+                flip_left_out: false,
+            });
+        }
+        return plan;
+    }
+    // As in `plan_boundary`, with the end of what the operands can be (or a value far
+    // out) in place of the side that no test was on.
+    let (low, high) = domain.unwrap_or((-FAR_OUT, FAR_OUT));
+    let (low, high) = (low.saturating_sub(1), high.saturating_add(1));
+    let (w_minus, w_plus) = if up { (t0 - 1, t0) } else { (t0, t0 + 1) };
+    let below = obs.max_le(w_minus).unwrap_or(low);
+    let above = obs.min_ge(w_plus).unwrap_or(high);
+    let (min_shift, max_shift) = if up {
+        (below + 1 - t0, above - t0)
+    } else {
+        (below - t0, above - 1 - t0)
+    };
+    let mut missing = vec![];
+    for (w, shift) in [(w_minus, -1), (w_plus, 1)] {
+        if obs.saw(w) {
+            plan.run.push(Mutation::Shift(shift));
+        } else if below < w && w < above {
+            missing.push(w);
+        }
+    }
+    plan.gap = (!missing.is_empty()).then_some(InputGap::Boundary {
+        min_shift,
+        max_shift,
+        missing,
+        same: (0, 0),
+    });
+    plan
+}
+
+/// How far a float literal is moved to a side that no test was on, by the first of these
+/// that gives another number of its type. The distance between the largest two numbers of
+/// a type moves every one of them, and leaves the type from the very largest alone: a
+/// larger step does so from others too, and a smaller one is rounded away there.
+const FAR_STEPS: [f64; 5] = [
+    1.0,
+    1e30,
+    power_of_two(f32::MAX_EXP - f32::MANTISSA_DIGITS as i32),
+    f64::MAX / 4.0,
+    power_of_two(f64::MAX_EXP - f64::MANTISSA_DIGITS as i32),
+];
+
+/// `2^exponent`, for an exponent of a normal `f64`.
+const fn power_of_two(exponent: i32) -> f64 {
+    f64::from_bits(((exponent + f64::MAX_EXP - 1) as u64) << (f64::MANTISSA_DIGITS - 1))
+}
+
+/// Further than any 64-bit values are apart, and far from the ends of `i128`.
+const FAR_OUT: i128 = 1 << 80;
+
+/// Narrows the plan of a comparison to the mutants that `selects` lets through.
+pub(crate) fn select(mut plan: CmpPlan, op: CmpOp, selects: &dyn Fn(Mutation) -> bool) -> CmpPlan {
+    plan.run.retain(|mutation| selects(*mutation));
+    plan.gap = match plan.gap.take() {
+        Some(InputGap::Boundary {
+            min_shift,
+            max_shift,
+            missing,
+            same,
+        }) => {
+            let flip = op.boundary_shift().expect("a boundary has a flipped form");
+            // The two values of D that straddle the boundary, as in `plan_boundary`; what
+            // the operands can be moves them away from it, not across.
+            let (minus, plus) = match op.threshold() {
+                Some((true, t0)) => (t0 - 1, t0),
+                Some((false, t0)) => (t0, t0 + 1),
+                None => unreachable!("only orderings have a boundary"),
+            };
+            let beside_flip = |w: i128| if flip < 0 { w <= minus } else { w >= plus };
+            // Every other shift has the names of this one.
+            let further = selects(Mutation::Shift(-flip));
+            let narrowed = match (selects(Mutation::Shift(flip)), further) {
+                (true, true) => InputGap::Boundary {
+                    min_shift,
+                    max_shift,
+                    missing,
+                    same,
+                },
+                (true, false) => InputGap::Boundary {
+                    min_shift: min_shift.max(flip.min(0)),
+                    max_shift: max_shift.min(flip.max(0)),
+                    missing: missing.into_iter().filter(|w| beside_flip(*w)).collect(),
+                    same: (same.0.max(flip.min(0)), same.1.min(flip.max(0))),
+                },
+                (false, true) => {
+                    // The flip is left out as if it were no mutant, if it is one here.
+                    let same = (
+                        same.0.min(flip.min(0).max(min_shift)),
+                        same.1.max(flip.max(0).min(max_shift)),
+                    );
+                    let more = if flip < 0 {
+                        min_shift < same.0
+                    } else {
+                        max_shift > same.1
+                    };
+                    InputGap::Boundary {
+                        min_shift,
+                        max_shift,
+                        missing: missing
+                            .into_iter()
+                            .filter(|w| more || !beside_flip(*w))
+                            .collect(),
+                        same,
+                    }
+                }
+                (false, false) => return CmpPlan { gap: None, ..plan },
+            };
+            (!narrowed.survivors().is_empty()).then_some(narrowed)
+        }
+        Some(InputGap::EqualNeverObserved {
+            flipped,
+            float_gap,
+            never_equal,
+            flip_left_out,
+        }) => {
+            let narrowed = InputGap::EqualNeverObserved {
+                flipped,
+                float_gap: float_gap.filter(|_| selects(Mutation::ShiftF(0.5))),
+                never_equal,
+                flip_left_out: flip_left_out || !selects(Mutation::Op(flipped)),
+            };
+            (!narrowed.survivors().is_empty()).then_some(narrowed)
+        }
+        Some(gap) => {
+            let survives = gap.representative().is_none_or(selects);
+            survives.then_some(gap)
+        }
+        None => None,
+    };
     plan
 }
 
@@ -751,6 +991,7 @@ fn plan_boundary(op: CmpOp, obs: &Obs, domain: Option<(i128, i128)>) -> CmpPlan 
                     flipped,
                     float_gap: obs.float_gap(),
                     never_equal: false,
+                    flip_left_out: false,
                 }),
                 run: vec![Mutation::Negate],
             }
@@ -994,6 +1235,7 @@ pub fn never_equal(gap: InputGap, op: CmpOp, obs: &Obs) -> Option<InputGap> {
                     flipped,
                     float_gap: Some(range),
                     never_equal: true,
+                    flip_left_out: false,
                 })
                 .filter(|gap| !gap.survivors().is_empty())
         }
@@ -1115,7 +1357,17 @@ fn boundary_among(
     } else {
         (obs.max_le(t0), obs.min_ge(t0 + 1), t0, t0 + 1)
     };
-    let (below, above) = (below?, above?);
+    // A side that no test was on ends where the gap does (see `uncover`).
+    let below = below.unwrap_or(if up {
+        min_shift + t0 - 1
+    } else {
+        min_shift + t0
+    });
+    let above = above.unwrap_or(if up {
+        max_shift + t0
+    } else {
+        max_shift + 1 + t0
+    });
     // The expression's value for a difference, and back.
     let value = |d: i128| {
         if literal_is_rhs {
@@ -1740,6 +1992,7 @@ mod tests {
                 flipped: CmpOp::Le,
                 float_gap: None,
                 never_equal: false,
+                flip_left_out: false,
             },
         ] {
             assert_eq!(
@@ -1999,6 +2252,7 @@ mod tests {
                 flipped: CmpOp::Ge,
                 float_gap: None,
                 never_equal: false,
+                flip_left_out: false
             }
             .representative(),
             Some(Mutation::Op(CmpOp::Ge))
@@ -2014,6 +2268,7 @@ mod tests {
             flipped: CmpOp::Ge,
             float_gap: Some((-2.0, 2.0)),
             never_equal: true,
+            flip_left_out: false,
         };
         assert_eq!(
             gap.survivors(),
@@ -2024,6 +2279,7 @@ mod tests {
             flipped: CmpOp::Ge,
             float_gap: None,
             never_equal: true,
+            flip_left_out: false,
         };
         assert_eq!(without_floats.survivors(), vec![]);
         assert_eq!(without_floats.representative(), None);
@@ -2313,6 +2569,7 @@ mod tests {
                 flipped: CmpOp::Ge,
                 float_gap: Some((-20.5, 9.5)),
                 never_equal: false,
+                flip_left_out: false
             }
         );
         assert_eq!(
@@ -2441,6 +2698,7 @@ mod tests {
                 flipped: CmpOp::Le,
                 float_gap: None,
                 never_equal: false,
+                flip_left_out: false
             })
         );
         // Without equal operands `>` answers like the negation; it is run as well.
@@ -2628,6 +2886,7 @@ mod tests {
                     assert!(*min_shift <= s && s <= *max_shift, "{ctx}");
                 }
             }
+            Some(InputGap::OneOutcome { .. }) => panic!("only for a selection: {ctx}"),
             Some(InputGap::EqualNeverObserved { .. }) => panic!("valued site: {ctx}"),
         }
         if let Some(m) = plan.gap.as_ref().and_then(InputGap::representative) {
@@ -2672,6 +2931,387 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// The classes of mutants that a rule filter can tell apart at a comparison.
+    fn class_of(op: CmpOp, m: Mutation) -> u32 {
+        match m {
+            Mutation::Const(_) => 0,
+            Mutation::Shift(s) if Some(s) == op.boundary_shift() => 1,
+            Mutation::Op(other) if Some(other) == op.flip_eq() => 1,
+            Mutation::Shift(_) => 2,
+            Mutation::Negate => 3,
+            _ => 4,
+        }
+    }
+
+    /// [`CmpOp::flip_eq`] and [`CmpOp::boundary_shift`] are one program on integers.
+    #[test]
+    fn the_flip_is_the_bound_moved_by_one() {
+        for op in [CmpOp::Lt, CmpOp::Le, CmpOp::Gt, CmpOp::Ge] {
+            let shift = Mutation::Shift(op.boundary_shift().unwrap());
+            let flip = Mutation::Op(op.flip_eq().unwrap());
+            for d in -3..=3 {
+                assert_eq!(
+                    eval_mutated_d(op, shift, d),
+                    eval_mutated_d(op, flip, d),
+                    "{op:?} {d}"
+                );
+            }
+        }
+    }
+
+    /// Checks a plan narrowed to some classes against the whole one and by brute force.
+    /// `reach` is what the operand beside a literal can be.
+    fn check_selected(
+        op: CmpOp,
+        ds: &[i128],
+        domain: (i128, i128),
+        reach: Option<(Reach, i128)>,
+        chosen: u32,
+    ) {
+        let (lo, hi) = domain;
+        let obs = obs_of(ds);
+        let selects = |m: Mutation| chosen & (1 << class_of(op, m)) != 0;
+        let possible =
+            |d: i128| lo <= d && d <= hi && reach.is_none_or(|(reach, k)| reach.holds(k + d));
+        // As the driver does it.
+        let narrowed = |uncovered: bool| {
+            let mut plan = plan_cmp(op, &obs, Some(domain));
+            if uncovered {
+                plan = uncover(plan, op, &obs, Some(domain), &selects);
+            }
+            if let Some((reach, k)) = reach {
+                plan.gap = (plan.gap).and_then(|gap| within_reach(gap, op, &obs, reach, k, true));
+            }
+            plan
+        };
+        let whole = narrowed(false);
+        let plan = select(narrowed(true), op, &selects);
+        let ctx = || format!("{op:?} ds={ds:?} {domain:?} {reach:?} chosen={chosen:05b}: {plan:?}");
+        if chosen == 0b11111 {
+            assert_eq!(plan, whole, "{}", ctx());
+        }
+        for m in &whole.run {
+            assert_eq!(plan.run.contains(m), selects(*m), "{m:?} {}", ctx());
+        }
+        for m in &plan.run {
+            assert!(selects(*m) && brute_infects(op, *m, ds), "{m:?} {}", ctx());
+        }
+        if ds.is_empty() {
+            assert_eq!(plan.gap, Some(InputGap::Unreached), "{}", ctx());
+            return;
+        }
+        let differs = |m: Mutation| {
+            (lo..=hi).any(|d| possible(d) && op.eval_d(d) != eval_mutated_d(op, m, d))
+        };
+        let survives = |m: Mutation| selects(m) && differs(m) && !brute_infects(op, m, ds);
+        // A bound moved past all that the operands can be is the flip again.
+        let is_the_flip_left_out = |m: Mutation| {
+            op.boundary_shift()
+                .map(Mutation::Shift)
+                .is_some_and(|flip| {
+                    !selects(flip)
+                        && (lo..=hi)
+                            .filter(|d| possible(*d))
+                            .all(|d| eval_mutated_d(op, flip, d) == eval_mutated_d(op, m, d))
+                })
+        };
+        let survivors = plan.gap.as_ref().map_or(vec![], InputGap::survivors);
+        assert_eq!(plan.gap.is_some(), !survivors.is_empty(), "{}", ctx());
+        for m in &survivors {
+            assert!(survives(*m), "{m:?} {}", ctx());
+        }
+        if let Some(InputGap::Boundary {
+            min_shift,
+            max_shift,
+            missing,
+            same,
+        }) = &plan.gap
+        {
+            assert!(!missing.is_empty(), "{}", ctx());
+            assert!(
+                *min_shift <= same.0 && same.0 <= 0 && 0 <= same.1 && same.1 <= *max_shift,
+                "{}",
+                ctx()
+            );
+            // The number that is reported is that of the shifts that pass.
+            let between = (*min_shift..=*max_shift).filter(|s| *s < same.0 || *s > same.1);
+            for m in between.clone().map(Mutation::Shift) {
+                assert!(survives(m), "{m:?} {}", ctx());
+            }
+            for w in missing {
+                assert!(possible(*w) && !ds.contains(w), "{w} {}", ctx());
+                let mut tells = between.clone().map(Mutation::Shift);
+                assert!(
+                    tells.any(|m| op.eval_d(*w) != eval_mutated_d(op, m, *w)),
+                    "{w} finds no survivor: {}",
+                    ctx()
+                );
+            }
+        }
+        // Nothing that was asked for is passed over in silence. (A condition whose types
+        // allow one outcome is no gap in a whole run either.)
+        if plan.gap.is_none() && !plan.cannot_differ {
+            let operators = op.mistaken_for().iter().copied().map(Mutation::Op);
+            let shifts = (-12..=12).filter(|s| *s != 0 && op.is_ordering());
+            for m in operators
+                .chain(shifts.map(Mutation::Shift))
+                .chain([Mutation::Const(true), Mutation::Const(false)])
+            {
+                assert!(
+                    !survives(m) || is_the_flip_left_out(m),
+                    "{m:?} is passed over: {}",
+                    ctx()
+                );
+            }
+        }
+        // The nearest bounds are run where the tests may tell, once no constant stands for
+        // them.
+        let constant = selects(Mutation::Const(true));
+        let nearest = [-1, 1]
+            .map(Mutation::Shift)
+            .into_iter()
+            .filter(|_| op.is_ordering() && !constant && !plan.cannot_differ);
+        for m in (op.mistaken_for().iter().copied().map(Mutation::Op)).chain(nearest) {
+            // A gap that names an operator comes first: what is behind it waits.
+            if matches!(m, Mutation::Shift(_))
+                && matches!(plan.gap, Some(InputGap::OneOutcome { .. }))
+            {
+                continue;
+            }
+            assert!(
+                !selects(m) || !brute_infects(op, m, ds) || plan.run.contains(&m),
+                "{m:?} is not run: {}",
+                ctx()
+            );
+        }
+    }
+
+    #[test]
+    fn a_selected_plan_has_what_was_asked_for_and_nothing_else() {
+        let universe: Vec<i128> = (-2..=2).collect();
+        for op in CmpOp::ALL {
+            for mask in 0u32..(1 << universe.len()) {
+                let ds: Vec<i128> = universe
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, d)| (mask & (1 << i) != 0).then_some(*d))
+                    .collect();
+                for (lo, hi) in [(-20, 20), (0, 10), (-10, 0), (1, 9), (-9, -1)] {
+                    if ds.iter().all(|d| lo <= *d && *d <= hi) {
+                        for chosen in 0..32 {
+                            check_selected(op, &ds, (lo, hi), None, chosen);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Without types, values far from what was seen are possible on the other side.
+    #[test]
+    fn a_selected_gap_without_known_types_is_open_on_the_other_side() {
+        let shifts = |m: Mutation| matches!(m, Mutation::Shift(_));
+        for (op, seen, up) in [
+            (CmpOp::Lt, -3, true),
+            (CmpOp::Lt, 3, false),
+            (CmpOp::Ge, -3, true),
+            (CmpOp::Le, 3, false),
+        ] {
+            let obs = obs_of(&[seen]);
+            let plan = uncover(plan_cmp(op, &obs, None), op, &obs, None, &shifts);
+            let Some(InputGap::Boundary {
+                min_shift,
+                max_shift,
+                ..
+            }) = plan.gap
+            else {
+                panic!("{op:?} {seen}: {plan:?}")
+            };
+            let (open, closed) = if up {
+                (max_shift, min_shift)
+            } else {
+                (min_shift, max_shift)
+            };
+            assert!(open.abs() > 1 << 64, "{op:?} {seen}: {open}");
+            assert!(closed.abs() <= 3, "{op:?} {seen}: {closed}");
+            assert_eq!(open > 0, up, "{op:?} {seen}");
+        }
+    }
+
+    #[test]
+    fn a_selected_gap_keeps_to_the_values_an_expression_can_be() {
+        let values: Vec<i128> = (0..=5).map(|n| n * 4).collect();
+        for op in [CmpOp::Lt, CmpOp::Le, CmpOp::Gt, CmpOp::Ge] {
+            for literal in 4..=8 {
+                for mask in 1u32..(1 << values.len()) {
+                    let ds: Vec<i128> = (values.iter().enumerate())
+                        .filter_map(|(i, v)| (mask & (1 << i) != 0).then_some(*v - literal))
+                        .collect();
+                    for chosen in 0..32 {
+                        check_selected(
+                            op,
+                            &ds,
+                            (-literal, 20 - literal),
+                            Some((Reach::Multiples(4), literal)),
+                            chosen,
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_selected_plan_without_values_says_what_the_constant_hid() {
+        let flip = Mutation::Op(CmpOp::Le);
+        let only = |wanted: Mutation| move |m: Mutation| m == wanted;
+        let narrowed = |obs: &Obs, never: bool, selects: &dyn Fn(Mutation) -> bool| {
+            let mut plan = plan_cmp(CmpOp::Lt, obs, None);
+            plan = uncover(plan, CmpOp::Lt, obs, None, selects);
+            if never {
+                plan.gap = plan.gap.and_then(|gap| never_equal(gap, CmpOp::Lt, obs));
+            }
+            let plan = select(plan, CmpOp::Lt, selects);
+            (plan.gap.map(|gap| gap.survivors()), plan.run)
+        };
+        let of = |rels: &[Rel]| {
+            let mut obs = Obs::default();
+            for rel in rels {
+                obs.merge(&Obs::of_rel(*rel));
+            }
+            obs
+        };
+        // Always true, never equal: the constant is not asked for, the flip is.
+        let less = of(&[Rel::Less]);
+        assert_eq!(
+            narrowed(&less, false, &only(flip)),
+            (Some(vec![flip]), vec![])
+        );
+        // Operands that can never be equal leave nothing.
+        assert_eq!(narrowed(&less, true, &only(flip)), (None, vec![]));
+        // Always false, and equal once: the flip has another outcome there.
+        let equal = of(&[Rel::Equal]);
+        assert_eq!(narrowed(&equal, false, &only(flip)), (None, vec![flip]));
+        // Always false: `==` and `>` where they were false as well.
+        let (is, greater) = (Mutation::Op(CmpOp::Eq), Mutation::Op(CmpOp::Gt));
+        let more = of(&[Rel::Greater]);
+        assert_eq!(narrowed(&more, false, &only(is)), (Some(vec![is]), vec![]));
+        assert_eq!(
+            narrowed(&more, false, &only(greater)),
+            (None, vec![greater])
+        );
+        assert_eq!(
+            narrowed(&equal, false, &only(greater)),
+            (Some(vec![greater]), vec![])
+        );
+        // Both outcomes, never equal: without the flip there is no gap.
+        let both = of(&[Rel::Less, Rel::Greater]);
+        assert_eq!(
+            narrowed(&both, false, &only(Mutation::Negate)),
+            (None, vec![Mutation::Negate])
+        );
+    }
+
+    #[test]
+    fn float_shifts_are_asked_for_without_the_flip() {
+        let floats = |m: Mutation| matches!(m, Mutation::ShiftF(_));
+        let narrowed = |ds: &[f64]| {
+            let mut obs = Obs::default();
+            for d in ds {
+                obs.merge(&Obs::of_f(*d));
+            }
+            let plan = plan_cmp(CmpOp::Lt, &obs, None);
+            let plan = uncover(plan, CmpOp::Lt, &obs, None, &floats);
+            select(plan, CmpOp::Lt, &floats).gap
+        };
+        let gap = narrowed(&[-0.5, 0.5]).expect("a gap");
+        assert_eq!(
+            gap.survivors(),
+            [Mutation::ShiftF(0.25), Mutation::ShiftF(-0.25)]
+        );
+        assert_eq!(gap.representative(), Some(Mutation::ShiftF(0.25)));
+        // Equal operands can still be asked for.
+        assert!(matches!(
+            gap,
+            InputGap::EqualNeverObserved {
+                never_equal: false,
+                flip_left_out: true,
+                ..
+            }
+        ));
+        // Tests on one side only: a step away from them, and larger ones for a literal
+        // that a step does not move (the report gives one).
+        let steps = FAR_STEPS;
+        let shifts = |all: Vec<f64>| all.into_iter().map(Mutation::ShiftF).collect::<Vec<_>>();
+        assert_eq!(
+            narrowed(&[-0.5]).expect("a gap").survivors(),
+            shifts([&steps[..], &[-0.25]].concat())
+        );
+        assert_eq!(
+            narrowed(&[0.5]).expect("a gap").survivors(),
+            shifts([&[0.25][..], &steps.map(|step| -step)].concat())
+        );
+    }
+
+    /// Equal operands seen and one outcome: the shifts that keep it are left, on the side
+    /// where nothing was seen, and none that a test finds out. Checked with the values the
+    /// tests gave.
+    #[test]
+    fn float_shifts_past_equal_operands_are_asked_for() {
+        let floats = |m: Mutation| matches!(m, Mutation::ShiftF(_));
+        let flips = |m: Mutation| matches!(m, Mutation::Op(_));
+        for (op, others, sign) in [
+            (CmpOp::Lt, [0.0, 0.5, 3.0], -1.0),
+            (CmpOp::Ge, [0.0, 0.5, 3.0], -1.0),
+            (CmpOp::Le, [0.0, -0.5, -3.0], 1.0),
+            (CmpOp::Gt, [0.0, -0.5, -3.0], 1.0),
+        ] {
+            for seen in 1..=others.len() {
+                let ds = &others[..seen];
+                let mut obs = Obs::default();
+                for d in ds {
+                    obs.merge(&Obs::of_f(*d));
+                }
+                let narrowed = |selects: &dyn Fn(Mutation) -> bool| {
+                    let plan = uncover(plan_cmp(op, &obs, None), op, &obs, None, selects);
+                    select(plan, op, selects)
+                };
+                let plan = narrowed(&floats);
+                let shifts = plan.gap.as_ref().expect("a gap").survivors();
+                assert_eq!(
+                    shifts,
+                    FAR_STEPS.map(|step| Mutation::ShiftF(sign * step)),
+                    "{op:?} {ds:?}"
+                );
+                assert!(plan.run.is_empty(), "{op:?} {ds:?}: {plan:?}");
+                for shift in shifts {
+                    let Mutation::ShiftF(s) = shift else {
+                        panic!("{shift:?}")
+                    };
+                    for d in ds {
+                        assert_eq!(eval_f(op, *d), eval_f(op, d - s), "{op:?} {d} {s}");
+                    }
+                    let told = s / 2.0;
+                    assert_ne!(eval_f(op, told), eval_f(op, told - s), "{op:?} {told} {s}");
+                }
+                // The flip is run, and is no gap: equal operands tell.
+                let plan = narrowed(&flips);
+                assert!(
+                    !matches!(plan.gap, Some(InputGap::EqualNeverObserved { .. })),
+                    "{plan:?}"
+                );
+            }
+            // Operands that are no floats, or without an order: nothing is known of a shift.
+            for more in [Obs::of_rel(Rel::Equal), Obs::of_rel(Rel::Unordered)] {
+                let mut obs = Obs::of_f(0.0);
+                obs.merge(&more);
+                assert_eq!(obs.float_gap_beside_equal(op), None);
+            }
+            assert_eq!(Obs::of_f(1.0).float_gap_beside_equal(op), None);
+        }
+        assert_eq!(Obs::of_f(0.0).float_gap_beside_equal(CmpOp::Eq), None);
     }
 
     /// Rows generated by `pict formal/pict/planner.pict /o:3 /e:formal/pict/planner.seed.tsv`.
@@ -3300,7 +3940,8 @@ mod tests {
                     InputGap::EqualNeverObserved {
                         flipped,
                         float_gap,
-                        never_equal: true
+                        never_equal: true,
+                        flip_left_out: false
                     },
                     "{ctx}"
                 );
@@ -3528,6 +4169,82 @@ mod tests {
             }
         }
         assert!(found > 500, "{found}");
+    }
+
+    /// Tests on one side of a literal leave it room on the other: some step moves it to
+    /// another number of its type wherever there is one, up to the largest.
+    #[test]
+    fn a_literal_of_any_size_has_a_step_to_the_side_without_tests() {
+        for (step, largest, below) in [
+            (
+                FAR_STEPS[2],
+                f64::from(f32::MAX),
+                f64::from(f32::MAX.next_down()),
+            ),
+            (FAR_STEPS[4], f64::MAX, f64::MAX.next_down()),
+        ] {
+            assert_eq!(step, largest - below);
+        }
+        let mut checked = 0u32;
+        for single in [false, true] {
+            let (exponents, mantissa) = if single {
+                (0..255u64, 23)
+            } else {
+                (0..2047, 52)
+            };
+            let value = |bits: u64| {
+                if single {
+                    f64::from(f32::from_bits(bits as u32))
+                } else {
+                    f64::from_bits(bits)
+                }
+            };
+            let largest = if single {
+                f64::from(f32::MAX)
+            } else {
+                f64::MAX
+            };
+            let ones = (1u64 << mantissa) - 1;
+            for exponent in exponents {
+                for low in [0, 1, ones / 4, ones - 1, ones] {
+                    let magnitude = value(exponent << mantissa | low);
+                    for literal in [magnitude, -magnitude] {
+                        for literal_is_rhs in [true, false] {
+                            for op in ORDERINGS {
+                                let mut obs = Obs::default();
+                                obs.merge(&Obs::of_f(0.0));
+                                let range = obs.float_gap_beside_equal(op).unwrap();
+                                let gap = InputGap::EqualNeverObserved {
+                                    flipped: op.flip_eq().unwrap(),
+                                    float_gap: Some(range),
+                                    never_equal: true,
+                                    flip_left_out: false,
+                                };
+                                let found = gap.survivors().into_iter().any(|m| {
+                                    let Mutation::ShiftF(s) = m else {
+                                        panic!("{m:?}")
+                                    };
+                                    let side = (literal, literal_is_rhs, single);
+                                    literal_shift_witness(
+                                        op, s, range, true, side.0, side.1, side.2,
+                                    )
+                                    .is_some()
+                                });
+                                let up = (range.1 > 0.0) == literal_is_rhs;
+                                let end = if up { largest } else { -largest };
+                                assert_eq!(
+                                    found,
+                                    literal != end,
+                                    "{op:?} {literal:e} (f32: {single}, rhs: {literal_is_rhs})"
+                                );
+                                checked += 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert!(checked > 100_000, "{checked}");
     }
 
     /// What `instrument::reach` reads from the last operation of an expression, at the

@@ -1,64 +1,80 @@
 //! The `open(2)` flags the tool passes through `OpenOptionsExt::custom_flags` when it
 //! reads or writes a file that someone else may have replaced: `O_NONBLOCK`, so that a
 //! FIFO put in place of a file does not block the open, and `O_NOFOLLOW`, so that a
-//! symlink is refused in the same call that opens the file.
+//! symlink is refused in the same call that opens the file. Directory-relative opens
+//! also use `O_DIRECTORY` for each directory and `O_CLOEXEC` for each descriptor.
 //!
 //! The crate does not depend on `libc`, so the values are written out here, once, for
 //! every target the tool can be built for. They are looked up by the target's
 //! `std::env::consts::OS` and `ARCH` in one table ([`TABLE`]); a target that is not in it
-//! gets `0` for both, and each caller then falls back to a check before the open (see
+//! gets `0` for each flag, and each caller then falls back to a check before the open (see
 //! the callers). The test `every_linux_and_android_target_has_flags` compares the table
 //! with the target list of the installed `rustc`, so an architecture that is added to
 //! Rust shows up there instead of as a silent `0`.
 
-/// The two flags of one target.
+/// The flags of one target.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Flags {
     pub nonblock: i32,
     pub nofollow: i32,
+    pub directory: i32,
+    pub cloexec: i32,
 }
 
 /// The value most Linux architectures share (the kernel's `asm-generic/fcntl.h`).
 const LINUX_GENERIC: Flags = Flags {
     nonblock: 0o4000,
     nofollow: 0o400000,
+    directory: 0x10000,
+    cloexec: 0x80000,
 };
 /// Linux architectures that put `O_DIRECTORY` and `O_NOFOLLOW` lower.
 const LINUX_LOW_NOFOLLOW: Flags = Flags {
     nonblock: 0o4000,
     nofollow: 0o100000,
+    directory: 0x4000,
+    ..LINUX_GENERIC
 };
 const LINUX_MIPS: Flags = Flags {
     nonblock: 0x80,
     nofollow: 0x20000,
+    ..LINUX_GENERIC
 };
 const LINUX_SPARC: Flags = Flags {
     nonblock: 0x4000,
     nofollow: 0x20000,
+    cloexec: 0x400000,
+    ..LINUX_GENERIC
 };
-/// Every BSD, macOS and the other Apple systems.
-const BSD: Flags = Flags {
-    nonblock: 0x4,
-    nofollow: 0x100,
-};
+const fn bsd(directory: i32, cloexec: i32) -> Flags {
+    Flags {
+        nonblock: 0x4,
+        nofollow: 0x100,
+        directory,
+        cloexec,
+    }
+}
+const APPLE: Flags = bsd(0x100000, 0x1000000);
 const SOLARIS: Flags = Flags {
     nonblock: 0x80,
     nofollow: 0x20000,
+    directory: 0x1000000,
+    cloexec: 0x800000,
 };
 
 /// `(os, arch, flags)`, where `os` and `arch` are values of `std::env::consts::OS` and
 /// `ARCH` and an `arch` of `"*"` stands for every architecture of that system. The
 /// values are those of `libc` 0.2.191 (glibc and musl agree on them).
 pub const TABLE: &[(&str, &str, Flags)] = &[
-    ("macos", "*", BSD),
-    ("ios", "*", BSD),
-    ("tvos", "*", BSD),
-    ("watchos", "*", BSD),
-    ("visionos", "*", BSD),
-    ("freebsd", "*", BSD),
-    ("netbsd", "*", BSD),
-    ("openbsd", "*", BSD),
-    ("dragonfly", "*", BSD),
+    ("macos", "*", APPLE),
+    ("ios", "*", APPLE),
+    ("tvos", "*", APPLE),
+    ("watchos", "*", APPLE),
+    ("visionos", "*", APPLE),
+    ("freebsd", "*", bsd(0x20000, 0x100000)),
+    ("netbsd", "*", bsd(0x200000, 0x400000)),
+    ("openbsd", "*", bsd(0x20000, 0x10000)),
+    ("dragonfly", "*", bsd(0x8000000, 0x20000)),
     ("solaris", "*", SOLARIS),
     ("illumos", "*", SOLARIS),
     ("linux", "x86", LINUX_GENERIC),
@@ -132,7 +148,26 @@ pub const O_NOFOLLOW: i32 = match HOST {
     None => 0,
 };
 
-// Each flag is one bit, and the two are different bits: a typo in the table that
+pub const O_DIRECTORY: i32 = match HOST {
+    Some(flags) => flags.directory,
+    None => 0,
+};
+
+pub const O_CLOEXEC: i32 = match HOST {
+    Some(flags) => flags.cloexec,
+    None => 0,
+};
+
+#[cfg(unix)]
+pub(crate) fn effective_uid() -> u32 {
+    unsafe extern "C" {
+        fn geteuid() -> u32;
+    }
+    // SAFETY: geteuid takes no arguments and always succeeds.
+    unsafe { geteuid() }
+}
+
+// Each flag has a bit of its own: a typo in the table that
 // merged them or set two bits would not compile.
 const _: () = {
     let mut i = 0;
@@ -140,12 +175,15 @@ const _: () = {
         let flags = TABLE[i].2;
         assert!(flags.nonblock > 0 && flags.nonblock.count_ones() == 1);
         assert!(flags.nofollow > 0 && flags.nofollow.count_ones() == 1);
-        assert!(flags.nonblock != flags.nofollow);
+        assert!(flags.directory.count_ones() == 1 && flags.cloexec.count_ones() == 1);
+        assert!(
+            (flags.nonblock | flags.nofollow | flags.directory | flags.cloexec).count_ones() == 4
+        );
         i += 1;
     }
 };
 
-// The targets the tool is tested and released on must have both flags.
+// The targets the tool is tested and released on must have all flags.
 #[cfg(any(
     target_os = "linux",
     target_os = "android",
@@ -182,7 +220,7 @@ mod tests {
         assert_eq!(lookup("linux", "powerpc64"), Some(LINUX_LOW_NOFOLLOW));
         assert_eq!(lookup("linux", "mips"), Some(LINUX_MIPS));
         assert_eq!(lookup("linux", "sparc64"), Some(LINUX_SPARC));
-        assert_eq!(lookup("macos", "aarch64"), Some(BSD));
+        assert_eq!(lookup("macos", "aarch64"), Some(APPLE));
         assert_eq!(lookup("linux", "no-such-arch"), None);
         assert_eq!(lookup("windows", "x86_64"), None);
         assert_eq!(lookup("linu", "x86_64"), None);
