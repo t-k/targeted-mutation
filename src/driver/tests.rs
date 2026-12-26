@@ -8520,3 +8520,22 @@ fn external_sigkill_requires_an_uncontended_retry() {
     }
     fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn waiting_names_limit_only_long_lists() {
+    let names = ["a", "b", "c", "d", "e", "f"].map(String::from);
+    assert_eq!(waiting_names(&names[..5]), "a, b, c, d, e");
+    assert_eq!(waiting_names(&names), "a, b, c, d, e ... (+1 more)");
+}
+
+#[test]
+fn source_results_follow_catalogue_order_even_when_drained() {
+    let (tx, rx) = std::sync::mpsc::channel();
+    for i in [2, 0, 1] {
+        tx.send((i, Ok(i))).unwrap();
+    }
+    drop(tx);
+    let mut results = ordered_source_results(&rx, 3);
+    assert_eq!(results.next().unwrap().unwrap(), 0);
+    assert_eq!(results.collect::<Result<Vec<_>>>().unwrap(), [1, 2]);
+}

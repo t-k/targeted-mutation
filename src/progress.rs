@@ -64,6 +64,19 @@ pub(crate) struct Work {
 }
 
 impl Work {
+    // The formatter divides both bounds by jobs. Allow half the ideal
+    // incremental speedup for shared Cargo capacity and worker setup.
+    pub(crate) fn source_parallelism(mut self, workers: usize) -> Self {
+        if workers > 1 {
+            let extra = (workers - 1) as f64 / (workers as f64 + 1.0);
+            self.most = self.most.saturating_add(
+                Duration::try_from_secs_f64(self.most.as_secs_f64() * extra)
+                    .unwrap_or(Duration::MAX),
+            );
+        }
+        self
+    }
+
     /// `count` mutants that are built one by one, each run by the test programs (the time of
     /// each) until one finds it out.
     pub(crate) fn of_builds(count: usize, build: Duration, tests: &[Duration]) -> Self {
@@ -183,6 +196,7 @@ pub(crate) enum Outcome {
     TimedOut,
     Survived,
     Unable,
+    Unviable,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -191,12 +205,13 @@ struct Counts {
     timed_out: usize,
     survived: usize,
     unable: usize,
+    unviable: usize,
     cached: usize,
 }
 
 impl Counts {
     fn completed(self) -> usize {
-        self.failed + self.timed_out + self.survived + self.unable
+        self.failed + self.timed_out + self.survived + self.unable + self.unviable
     }
 }
 
@@ -219,6 +234,7 @@ impl Progress {
                 Outcome::TimedOut => &mut counts.timed_out,
                 Outcome::Survived => &mut counts.survived,
                 Outcome::Unable => &mut counts.unable,
+                Outcome::Unviable => &mut counts.unviable,
             };
             *counter += 1;
             if cached {
@@ -234,18 +250,47 @@ pub(crate) fn track<T>(
     total: usize,
     run: impl FnOnce(&Progress) -> T,
 ) -> T {
+    track_workers(enabled, label, total, 1, run)
+}
+
+pub(crate) fn track_workers<T>(
+    enabled: bool,
+    label: &str,
+    total: usize,
+    workers: usize,
+    run: impl FnOnce(&Progress) -> T,
+) -> T {
     let started = Instant::now();
     track_with_reporter(enabled, total, UPDATE_INTERVAL, run, |counts| {
-        let eta = format_eta(counts.completed(), counts.cached, total, started.elapsed());
         eprintln!(
-            "tmt: {label}: {}/{total} completed ({} failed, {} timed out, {} survived, {} unevaluated{eta})",
-            counts.completed(),
-            counts.failed,
-            counts.timed_out,
-            counts.survived,
-            counts.unable,
+            "{}",
+            mutant_line(label, counts, total, workers, started.elapsed())
         );
     })
+}
+
+fn mutant_line(
+    label: &str,
+    counts: Counts,
+    total: usize,
+    workers: usize,
+    elapsed: Duration,
+) -> String {
+    let completed = counts.completed();
+    let eta = if completed - counts.cached >= workers {
+        format_eta(completed, counts.cached, total, elapsed)
+    } else {
+        String::new()
+    };
+    let unviable = if counts.unviable == 0 {
+        String::new()
+    } else {
+        format!(", {} unviable", counts.unviable)
+    };
+    format!(
+        "tmt: {label}: {completed}/{total} completed ({} failed, {} timed out, {} survived, {} unevaluated{unviable}{eta})",
+        counts.failed, counts.timed_out, counts.survived, counts.unable,
+    )
 }
 
 pub(crate) fn track_baselines<T>(
@@ -338,6 +383,36 @@ mod tests {
     use super::*;
     use std::panic;
     use std::time::Duration;
+
+    #[test]
+    fn source_progress_separates_refusals_and_waits_for_live_workers() {
+        let progress = Progress(Some(Mutex::default()));
+        progress.complete_cached(Outcome::Unviable);
+        progress.complete(Outcome::Unable);
+        let line = || {
+            mutant_line(
+                "source mutants",
+                *progress.0.as_ref().unwrap().lock().unwrap(),
+                5,
+                2,
+                Duration::from_secs(4),
+            )
+        };
+        assert!(line().contains("2/5 completed"));
+        assert!(line().contains("1 unevaluated, 1 unviable"));
+        assert!(!line().contains("remaining"));
+        progress.complete(Outcome::Failed);
+        assert!(line().contains("~4s remaining"));
+    }
+
+    #[test]
+    fn source_estimate_discounts_parallel_build_speedup() {
+        let work = Work::exactly(Duration::from_secs(30));
+        assert_eq!(work.source_parallelism(1), work);
+        let adjusted = work.source_parallelism(2);
+        assert_eq!(adjusted.least, work.least);
+        assert_eq!(adjusted.most / 2, Duration::from_secs(20));
+    }
 
     #[test]
     fn heartbeat_reports_no_completions_while_work_is_running() {

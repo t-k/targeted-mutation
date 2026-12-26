@@ -5819,7 +5819,7 @@ fn run_package_inner(
                 workers,
                 baseline_build,
                 baseline_test,
-                source_work(remaining),
+                source_work(remaining).source_parallelism(workers),
             )
         {
             session.note(&msg);
@@ -6108,7 +6108,7 @@ fn run_package_inner(
                             }
                         }
                     }
-                    let progress_outcome = outcome.map_or(progress::Outcome::Unable, Into::into);
+                    let progress_outcome = outcome.map_or(progress::Outcome::Unviable, Into::into);
                     if was_cached {
                         progress.complete_cached(progress_outcome);
                     } else {
@@ -6272,78 +6272,75 @@ fn run_package_inner(
                 let longest = changed_sources.longest_rebuild.get();
                 let jobs =
                     (std::thread::available_parallelism().map_or(1, usize::from) / workers).max(1);
-                let worker = |slot: usize,
-                              (cleanup, bins): (ScratchDir, Vec<TestBinary>),
-                              send: &std::sync::mpsc::SyncSender<Result<Attempt>>|
-                 -> Result<()> {
-                    let dir = &cleanup.0;
-                    let root = dir.join("src");
-                    let local = root.join(worker_relative(&copy, &src)?);
-                    let target = dir.join("target");
-                    let state = WorkCopy::open_with_copy_root(dir, &root, &local);
-                    let bins: Vec<_> = bins.iter().collect();
-                    let disk = OnDisk { copy: &local };
-                    let changed = ChangedSources::new(&disk).within(&local);
-                    changed.longest_rebuild.set(longest);
-                    let lint = LintCap::for_directory(&local);
-                    let root_path = local.join(root_file.strip_prefix(&copy)?);
-                    let compile = |mode, limit| {
-                        let start = Instant::now();
-                        let out = compile_tests(
-                            dir,
-                            &local,
-                            &target,
-                            &lint,
-                            mode,
-                            Some(jobs),
-                            false,
-                            Some(limit),
-                            &mut |_| {},
-                        )?;
-                        if out.status.success() {
-                            changed.timed(
-                                &String::from_utf8_lossy(&out.stdout),
-                                &root_path,
-                                start.elapsed(),
-                            );
+                use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+                let next = AtomicUsize::new(0);
+                let stopped = AtomicBool::new(false);
+                let relative_copy = worker_relative(&copy, &src)?;
+                let relative_root = root_file.strip_prefix(&copy)?;
+                let worker =
+                    |(cleanup, bins): (ScratchDir, Vec<TestBinary>),
+                     send: &std::sync::mpsc::Sender<(usize, Result<Attempt>)>| {
+                        let dir = &cleanup.0;
+                        let root = dir.join("src");
+                        let local = root.join(&relative_copy);
+                        let target = dir.join("target");
+                        let state = WorkCopy::open_with_copy_root(dir, &root, &local);
+                        let bins: Vec<_> = bins.iter().collect();
+                        let disk = OnDisk { copy: &local };
+                        let changed = ChangedSources::new(&disk).within(&local);
+                        changed.longest_rebuild.set(longest);
+                        let lint = LintCap::for_directory(&local);
+                        let root_path = local.join(relative_root);
+                        let compile = |mode, limit| {
+                            let start = Instant::now();
+                            let out = compile_tests(
+                                dir,
+                                &local,
+                                &target,
+                                &lint,
+                                mode,
+                                Some(jobs),
+                                false,
+                                Some(limit),
+                                &mut |_| {},
+                            )?;
+                            if out.status.success() {
+                                changed.timed(
+                                    &String::from_utf8_lossy(&out.stdout),
+                                    &root_path,
+                                    start.elapsed(),
+                                );
+                            }
+                            Ok(out)
+                        };
+                        while !stopped.load(Ordering::Relaxed)
+                            && !crate::interrupt::is_interrupted()
+                        {
+                            let position = next.fetch_add(1, Ordering::Relaxed);
+                            let Some(&index) = live.get(position) else {
+                                break;
+                            };
+                            let result =
+                                evaluate(index, &state, &changed, &bins, workers, &compile);
+                            if result.is_err() {
+                                stopped.store(true, Ordering::Relaxed);
+                            }
+                            if send.send((position, result)).is_err() {
+                                break;
+                            }
                         }
-                        Ok(out)
                     };
-                    for &index in live.iter().skip(slot).step_by(workers) {
-                        if crate::interrupt::is_interrupted() {
-                            break;
-                        }
-                        let result = evaluate(index, &state, &changed, &bins, workers, &compile)?;
-                        if send.send(Ok(result)).is_err() {
-                            break;
-                        }
-                    }
-                    Ok(())
-                };
-                // A bounded channel per worker keeps all checkpoint and report updates
-                // on the calling thread, in catalogue order, even on interruption.
                 std::thread::scope(|scope| {
                     let worker = &worker;
-                    let receivers: Vec<_> = prepared
-                        .into_iter()
-                        .enumerate()
-                        .map(|(slot, prepared)| {
-                            let (tx, rx) = std::sync::mpsc::sync_channel(0);
-                            scope.spawn(move || {
-                                if let Err(error) = worker(slot, prepared, &tx) {
-                                    let _ = tx.send(Err(error));
-                                }
-                            });
-                            rx
-                        })
-                        .collect();
+                    let (tx, rx) = std::sync::mpsc::channel();
+                    for prepared in prepared {
+                        let tx = tx.clone();
+                        scope.spawn(move || worker(prepared, &tx));
+                    }
+                    drop(tx);
                     let mut pending = std::collections::VecDeque::new();
-                    let mut remaining = (0..live.len()).map(|position| {
-                        receivers[position % workers]
-                            .recv()
-                            .context("source worker stopped")?
-                    });
-                    consume(&mut |index| {
+                    let mut remaining = ordered_source_results(&rx, live.len());
+                    let result = consume(&mut |index| {
                         let attempt = pending
                             .pop_front()
                             .or_else(|| remaining.next())
@@ -6356,14 +6353,10 @@ fn run_package_inner(
                             report.timeout_rechecks.unconfirmed += 1;
                             return Ok(((Some(Outcome::Unable), None), None));
                         }
-                        // Drain all bounded channels before rechecking without competition.
+                        // Wait for all scratch directories to be released before a serial retry.
                         pending.extend(remaining.by_ref());
-                        for rx in &receivers {
-                            // Disconnection also waits for the worker's scratch cleanup.
-                            if let Ok(extra) = rx.recv() {
-                                extra?;
-                                bail!("unexpected extra source result");
-                            }
+                        if rx.recv().is_ok() {
+                            bail!("unexpected extra source result");
                         }
                         if crate::interrupt::is_interrupted() {
                             return Err(crate::interrupt::Interrupted.into());
@@ -6377,13 +6370,21 @@ fn run_package_inner(
                             _ => report.timeout_rechecks.recovered += 1,
                         }
                         Ok(result)
-                    })
+                    });
+                    stopped.store(true, Ordering::Relaxed);
+                    result
                 })?;
             }
             Ok(())
         };
         let source_start = Instant::now();
-        progress::track(options.progress, "source mutants", to_run, run_sources)?;
+        progress::track_workers(
+            options.progress,
+            "source mutants",
+            to_run,
+            workers,
+            run_sources,
+        )?;
         speed_hint(
             probe_elapsed + source_start.elapsed(),
             report.mutants_timed_out,
@@ -9273,6 +9274,24 @@ fn copy_build_cache(from: &Path, to: &Path) -> Result<()> {
     visit(from, to, &from.canonicalize()?, &std::path::absolute(to)?)?;
     fs::create_dir(to.join("tmp"))?;
     Ok(())
+}
+
+// Only live positions travel through the channel. The caller interleaves cached
+// verdicts and records checkpoints in the original catalogue order.
+fn ordered_source_results<T>(
+    rx: &std::sync::mpsc::Receiver<(usize, Result<T>)>,
+    count: usize,
+) -> impl Iterator<Item = Result<T>> {
+    let mut buffered = BTreeMap::new();
+    (0..count).map(move |next_to_consume| {
+        loop {
+            if let Some(result) = buffered.remove(&next_to_consume) {
+                return result;
+            }
+            let (position, result) = rx.recv().context("source worker stopped")?;
+            buffered.insert(position, result);
+        }
+    })
 }
 
 fn source_worker_count(live: usize, jobs: usize) -> usize {

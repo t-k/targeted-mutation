@@ -1034,6 +1034,20 @@ pub(super) fn provisional_timeout(baseline: Duration) -> Duration {
 pub(super) const TEST_POLL_INITIAL: Duration = Duration::from_micros(250);
 pub(super) const TEST_POLL_CAP: Duration = Duration::from_millis(5);
 
+pub(super) fn waiting_names(names: &[String]) -> String {
+    const LIMIT: usize = 5;
+    let mut selected = names
+        .iter()
+        .take(LIMIT)
+        .map(|name| crate::report::sanitize_inline(name))
+        .collect::<Vec<_>>()
+        .join(", ");
+    if names.len() > LIMIT {
+        selected.push_str(&format!(" ... (+{} more)", names.len() - LIMIT));
+    }
+    selected
+}
+
 /// Short-running tests often finish before the old polling interval. Back off for
 /// longer runs so they do not pay for frequent exit and failure-output checks.
 pub(super) fn next_test_poll(delay: &mut Duration, remaining: Duration) -> Duration {
@@ -1379,13 +1393,7 @@ pub(super) fn run_binary_timed(
         {
             let selected = tests
                 .filter(|names| !names.is_empty())
-                .map(|names| {
-                    names
-                        .iter()
-                        .map(|name| crate::report::sanitize_inline(name))
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                })
+                .map(waiting_names)
                 .unwrap_or_else(|| crate::report::sanitize_inline(&bin.name));
             eprintln!(
                 "tmt: waiting for mutant tests `{selected}` (limit {:.2}s)",
