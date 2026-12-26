@@ -2586,10 +2586,18 @@ fn run_package_inner(
         && package.targets.len() == 1
         && root_target.test
         && root_target.test_build_arg() == Some(("--lib", None));
-    let test_package_specs: Vec<String> = test_packages
+    let package_spec = |p: &Package| -> Result<CargoPackageSpec> {
+        let dir = in_copy(
+            p.manifest_path
+                .parent()
+                .context("missing manifest directory")?,
+        )?;
+        Ok(p.cargo_spec(dir.strip_prefix(&copy)?.to_owned()))
+    };
+    let test_package_specs = test_packages
         .iter()
-        .map(|p| p.cargo_spec(&metadata.packages))
-        .collect();
+        .map(|p| package_spec(p))
+        .collect::<Result<Vec<_>>>()?;
     // What changed in the working copy since a build compiled it, and how long a build
     // that compiles the crate takes (formal/tla/SourceRebuild.tla).
     let source_disk = OnDisk { copy: &copy };
@@ -2640,7 +2648,7 @@ fn run_package_inner(
                 ["test", "--no-run"]
             })
             .arg("--message-format=json")
-            .args(test_package_specs.iter().flat_map(|p| ["-p", p.as_str()]))
+            .args(package_flags(&test_package_specs, copy))
             .args(if mode != CompileMode::Full {
                 &[][..]
             } else {
@@ -3002,11 +3010,6 @@ fn run_package_inner(
     let mut discovered_tests: Vec<String> = vec![];
     let mut empty_bin_targets: Vec<(String, String)> = vec![];
     if let Some(nextest) = &options.nextest {
-        let mut flags: Vec<_> = test_package_specs
-            .iter()
-            .flat_map(|p| ["-p".to_owned(), p.clone()])
-            .collect();
-        flags.extend(options.cargo.flags());
         runners.push((
             "nextest".to_owned(),
             Runner::Nextest {
@@ -3014,7 +3017,8 @@ fn run_package_inner(
                 target_dir: build_target.clone(),
                 profile: nextest.profile.clone(),
                 opt_level: options.opt_level,
-                flags,
+                packages: test_package_specs.clone(),
+                flags: options.cargo.flags(),
                 lint_cap: lint_cap.clone(),
             },
             session.package_dir.clone(),
@@ -3168,7 +3172,7 @@ fn run_package_inner(
         let doc = Runner::Doc {
             copy: copy.clone(),
             target_dir: build_target.clone(),
-            package: owner.cargo_spec(&metadata.packages),
+            package: package_spec(owner)?,
             opt_level: options.opt_level,
             flags: options.cargo.flags(),
             lint_cap: lint_cap.clone(),
@@ -3591,6 +3595,7 @@ fn run_package_inner(
                         target_dir,
                         profile,
                         opt_level,
+                        packages,
                         flags,
                         lint_cap,
                     } => {
@@ -3599,7 +3604,7 @@ fn run_package_inner(
                             target_dir,
                             profile.as_deref(),
                             *opt_level,
-                            flags,
+                            &nextest_flags(packages, copy, flags),
                             lint_cap,
                             &work,
                             work_lock.as_deref(),
@@ -6249,13 +6254,33 @@ fn run_package_inner(
             } else {
                 let parent = work_directory(&work, "source-workers")?;
                 let src = work.join("src");
+                let relative_copy = worker_relative(&copy, &src)?;
                 let prepare = |slot: usize| -> Result<_> {
                     let dir = parent.join(slot.to_string());
                     clear_scratch(&dir)?;
                     fs::create_dir(&dir)?;
                     let cleanup = ScratchDir(dir.clone());
                     clone_dir_tree(&src, &dir.join("src"))?;
-                    copy_build_cache(&build_target, &dir.join("target"))?;
+                    let target = dir.join("target");
+                    let local = dir.join("src").join(&relative_copy);
+                    copy_build_cache(&build_target, &target)?;
+                    // Cargo may reuse integration tests with the parent's CARGO_BIN_EXE_*
+                    // embedded when only the binary changes. Keep dependency artifacts.
+                    let mut clean = Command::new("cargo");
+                    isolate_copy_command(&mut clean, &dir);
+                    clean
+                        .arg("clean")
+                        .args(package_flags(&test_package_specs, &local))
+                        .current_dir(&local)
+                        .env("CARGO_TARGET_DIR", &target)
+                        .env("CARGO_BUILD_BUILD_DIR", &target);
+                    let output = runner::output_interruptible(&mut clean)?;
+                    if !output.status.success() {
+                        bail!(
+                            "cargo clean failed: {}",
+                            String::from_utf8_lossy(&output.stderr)
+                        );
+                    }
                     let bins = by_speed
                         .iter()
                         .map(|bin| source_worker_binary(bin, &src, &build_target, &dir))
@@ -6275,7 +6300,6 @@ fn run_package_inner(
                 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
                 let next = AtomicUsize::new(0);
                 let stopped = AtomicBool::new(false);
-                let relative_copy = worker_relative(&copy, &src)?;
                 let relative_root = root_file.strip_prefix(&copy)?;
                 let worker =
                     |(cleanup, bins): (ScratchDir, Vec<TestBinary>),
@@ -6650,6 +6674,7 @@ fn run_package_inner(
                                                 target_dir,
                                                 profile,
                                                 opt_level,
+                                                packages,
                                                 flags,
                                                 lint_cap,
                                             } if !bin.tests.is_empty() => {
@@ -6658,7 +6683,7 @@ fn run_package_inner(
                                                     target_dir,
                                                     profile.as_deref(),
                                                     *opt_level,
-                                                    flags,
+                                                    &nextest_flags(packages, copy, flags),
                                                     lint_cap,
                                                     &bin.git_ceiling,
                                                     bin.work_lock.as_deref(),

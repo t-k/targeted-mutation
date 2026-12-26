@@ -1440,7 +1440,10 @@ fn only_a_timeout_that_is_confirmed_later_may_come_early() {
     let doc = || Runner::Doc {
         copy: PathBuf::new(),
         target_dir: PathBuf::new(),
-        package: "p".into(),
+        package: CargoPackageSpec {
+            relative: PathBuf::new(),
+            fragment: "p".into(),
+        },
         opt_level: None,
         flags: vec![],
         lint_cap: LintCap::default(),
@@ -6021,8 +6024,14 @@ fn dependents_and_cargo_spec_separate_external_same_name_path_dependency() {
     let packages = [ws_core, ws_app, ws_viewer, ws_registry];
 
     assert_eq!(dependents_of("ws-core", &packages), vec!["ws-app"]);
-    assert_eq!(packages[0].cargo_spec(&packages), "ws-core@0.0.0");
-    assert_eq!(packages[1].cargo_spec(&packages), "ws-app");
+    assert_eq!(
+        packages[0].cargo_spec(PathBuf::from("member")).fragment,
+        "ws-core@0.0.0"
+    );
+    assert_eq!(
+        packages[1].cargo_spec(PathBuf::from("member")).fragment,
+        "ws-app@0.0.0"
+    );
     // Even without any path dependencies at all, a same-name registry dep must not match.
     let reg_only = [
         Package {
@@ -6046,7 +6055,10 @@ fn dependents_and_cargo_spec_separate_external_same_name_path_dependency() {
         },
     ];
     assert!(dependents_of("ws-core", &reg_only).is_empty());
-    assert_eq!(reg_only[0].cargo_spec(&reg_only), "ws-core@0.0.0");
+    assert_eq!(
+        reg_only[0].cargo_spec(PathBuf::from("member")).fragment,
+        "ws-core@0.0.0"
+    );
     assert_eq!(
         find_package(&packages, "ws-core@0.0.0").map(|p| p.name.as_str()),
         Some("ws-core")
@@ -8538,4 +8550,25 @@ fn source_results_follow_catalogue_order_even_when_drained() {
     let mut results = ordered_source_results(&rx, 3);
     assert_eq!(results.next().unwrap().unwrap(), 0);
     assert_eq!(results.collect::<Result<Vec<_>>>().unwrap(), [1, 2]);
+}
+
+#[test]
+fn cargo_spec_encodes_copy_paths() {
+    assert_eq!(
+        cargo_path_url("/a b/%#?日本", false),
+        "path+file:///a%20b/%25%23%3F%E6%97%A5%E6%9C%AC"
+    );
+    assert_eq!(
+        cargo_path_url(r"\\?\C:\my repo\a%", true),
+        "path+file:///C:/my%20repo/a%25"
+    );
+    let package: Package = serde_json::from_str(
+        r#"{"name":"pkg","manifest_path":"Cargo.toml","features":{},"targets":[]}"#,
+    )
+    .unwrap();
+    let spec = package.cargo_spec("member".into());
+    assert_eq!(
+        spec.at(Path::new("/worker")),
+        "path+file:///worker/member#pkg"
+    );
 }

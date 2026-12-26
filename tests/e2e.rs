@@ -7595,3 +7595,104 @@ fn check() {
     let report: Value = serde_json::from_str(&run.stdout).unwrap();
     assert_eq!(report["mutants_killed"], 4, "{report:#}");
 }
+
+#[test]
+fn source_workers_rebuild_embedded_bin_path() {
+    let dir = fixture("countdown", "source-worker-bin");
+    fs::write(dir.join("src/lib.rs"), "pub fn input() -> u64 { 1000 }").unwrap();
+    let mut main = String::from("fn main() { let x = countdown::input();\n");
+    for i in 0..16 {
+        main.push_str(&format!(
+            "let b = x > {}; println!(\"{{}}\", b);\n",
+            1000 + i
+        ));
+    }
+    main.push_str("}\n");
+    fs::write(dir.join("src/main.rs"), main).unwrap();
+    fs::create_dir(dir.join("tests")).unwrap();
+    fs::write(
+        dir.join("tests/cli.rs"),
+        r#"
+#[test]
+fn cli() {
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_countdown")).output().unwrap();
+    assert!(out.status.success());
+    assert_eq!(out.stdout, b"false\n".repeat(16));
+}
+"#,
+    )
+    .unwrap();
+    let work = dir.with_file_name("worker-bin-analysis");
+    let run = |jobs| {
+        let result = tmt(
+            &dir,
+            &[
+                "--source-only",
+                "--jobs",
+                jobs,
+                "--lines",
+                "src/main.rs",
+                "--json",
+                "--work-dir",
+                work.to_str().unwrap(),
+            ],
+        );
+        assert!(
+            !result.stderr.contains("running source mutants serially"),
+            "{}",
+            result.stderr
+        );
+        (
+            result.code,
+            but_how(
+                serde_json::from_str(&result.stdout)
+                    .unwrap_or_else(|_| panic!("{}", result.stderr)),
+            ),
+        )
+    };
+    let serial = run("1");
+    assert!(serial.1["mutants_run"].as_u64().unwrap() >= 16);
+    assert!(serial.1["mutants_killed"].as_u64().unwrap() >= 16);
+    assert_eq!(run("4"), serial);
+    assert!(work.join("source-workers").is_dir());
+}
+
+#[test]
+fn ambiguous_same_version_transitive_dependency() {
+    let dir = fixture("countdown", "ambiguous-same-version");
+    // Two path sources with identical names and versions collide in Cargo.lock.
+    // Serve the second copy from a local directory replacing crates.io.
+    for path in [".cargo", "helper/src", "vendor/dup/src"] {
+        fs::create_dir_all(dir.join(path)).unwrap();
+    }
+    let manifest = "[package]\nname='dup'\nversion='1.0.0'\nedition='2021'\n";
+    fs::write(dir.join("Cargo.toml"), format!("{manifest}[workspace]\nexclude=['vendor']\n[dev-dependencies]\nhelper={{path='helper'}}\n")).unwrap();
+    fs::write(
+        dir.join("helper/Cargo.toml"),
+        "[package]\nname='helper'\nversion='0.1.0'\n[dependencies]\ndup='=1.0.0'\n",
+    )
+    .unwrap();
+    fs::write(dir.join("helper/src/lib.rs"), "").unwrap();
+    fs::write(dir.join("vendor/dup/Cargo.toml"), manifest).unwrap();
+    fs::write(dir.join("vendor/dup/src/lib.rs"), "").unwrap();
+    fs::write(
+        dir.join("vendor/dup/.cargo-checksum.json"),
+        r#"{"files":{},"package":null}"#,
+    )
+    .unwrap();
+    fs::write(
+        dir.join(".cargo/config.toml"),
+        "[source.crates-io]\nreplace-with='local'\n[source.local]\ndirectory='vendor'\n",
+    )
+    .unwrap();
+    for args in [&["--json"][..], &["--json", "--source-only"]] {
+        let result = tmt(&dir, args);
+        let report: Value =
+            serde_json::from_str(&result.stdout).unwrap_or_else(|_| panic!("{}", result.stderr));
+        assert!(
+            report["mutants_run"].as_u64().unwrap() > 0,
+            "{}",
+            result.stderr
+        );
+    }
+}

@@ -33,24 +33,66 @@ pub(super) struct Package {
     pub(super) targets: Vec<Target>,
 }
 
-impl Package {
-    /// Returns a Cargo `-p` package spec that unambiguously identifies this package,
-    /// qualifying with `@version` when another dependency in the workspace shares the name.
-    pub(super) fn cargo_spec(&self, all_packages: &[Package]) -> String {
-        let self_dir = self.manifest_path.parent().map(normalize);
-        let name_collision = !self.version.is_empty()
-            && all_packages.iter().any(|pkg| {
-                (pkg.name == self.name && pkg.manifest_path != self.manifest_path)
-                    || pkg.dependencies.iter().any(|dep| {
-                        dep.name == self.name
-                            && dep.path.as_deref().map(normalize).as_ref() != self_dir.as_ref()
-                    })
-            });
-        if name_collision {
-            format!("{}@{}", self.name, self.version)
+/// Keep paths relative until the runner's working copy is known.
+#[derive(Clone)]
+pub(super) struct CargoPackageSpec {
+    pub(super) relative: PathBuf,
+    pub(super) fragment: String,
+}
+
+impl CargoPackageSpec {
+    pub(super) fn at(&self, copy: &Path) -> String {
+        let dir = copy.join(&self.relative);
+        let path = dir.to_string_lossy();
+        let url = cargo_path_url(
+            path.trim_end_matches(std::path::MAIN_SEPARATOR),
+            cfg!(windows),
+        );
+        format!("{url}#{}", self.fragment)
+    }
+}
+
+pub(super) fn cargo_path_url(path: &str, windows: bool) -> String {
+    use std::fmt::Write;
+    let normalized;
+    let path = if windows {
+        normalized = path
+            .strip_prefix(r"\\?\")
+            .unwrap_or(path)
+            .replace('\\', "/");
+        &normalized
+    } else {
+        path
+    };
+    let mut url = String::from("path+file://");
+    if windows && !path.starts_with('/') {
+        url.push('/');
+    }
+    for byte in path.bytes() {
+        if byte.is_ascii_alphanumeric() || b"/-._~:!$&'()*+,;=@".contains(&byte) {
+            url.push(byte as char);
         } else {
-            self.name.clone()
+            write!(url, "%{byte:02X}").unwrap();
         }
+    }
+    url
+}
+
+pub(super) fn package_flags(packages: &[CargoPackageSpec], copy: &Path) -> Vec<String> {
+    packages
+        .iter()
+        .flat_map(|p| ["-p".to_owned(), p.at(copy)])
+        .collect()
+}
+
+impl Package {
+    pub(super) fn cargo_spec(&self, relative: PathBuf) -> CargoPackageSpec {
+        let fragment = if self.version.is_empty() {
+            self.name.clone()
+        } else {
+            format!("{}@{}", self.name, self.version)
+        };
+        CargoPackageSpec { relative, fragment }
     }
 
     /// Only count features we can establish without resolving the dependency graph.

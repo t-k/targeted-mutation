@@ -38,6 +38,7 @@ pub(super) enum Runner {
         copy: PathBuf,
         target_dir: PathBuf,
         profile: Option<String>,
+        packages: Vec<CargoPackageSpec>,
         opt_level: Option<u8>,
         flags: Vec<String>,
         lint_cap: LintCap,
@@ -47,7 +48,7 @@ pub(super) enum Runner {
     Doc {
         copy: PathBuf,
         target_dir: PathBuf,
-        package: String,
+        package: CargoPackageSpec,
         opt_level: Option<u8>,
         flags: Vec<String>,
         lint_cap: LintCap,
@@ -1207,6 +1208,7 @@ pub(super) fn run_binary_timed(
             copy,
             target_dir,
             profile,
+            packages,
             opt_level,
             flags,
             lint_cap,
@@ -1216,7 +1218,7 @@ pub(super) fn run_binary_timed(
             if let Some(profile) = profile {
                 cmd.args(["--profile", profile]);
             }
-            cmd.args(flags)
+            cmd.args(nextest_flags(packages, copy, flags))
                 .current_dir(copy)
                 .env("CARGO_TARGET_DIR", target_dir)
                 .env("CARGO_BUILD_BUILD_DIR", target_dir)
@@ -1233,7 +1235,7 @@ pub(super) fn run_binary_timed(
             lint_cap,
         } => {
             let mut cmd = Command::new("cargo");
-            cmd.args(["test", "--doc", "-p", package])
+            cmd.args(["test", "--doc", "-p", &package.at(copy)])
                 .args(flags)
                 .current_dir(copy)
                 .env("CARGO_TARGET_DIR", target_dir)
@@ -2640,4 +2642,14 @@ pub(super) fn run_pool_partial<T: Send>(
         }
     }
     Ok(out)
+}
+
+pub(super) fn nextest_flags(
+    packages: &[CargoPackageSpec],
+    copy: &Path,
+    flags: &[String],
+) -> Vec<String> {
+    let mut args = package_flags(packages, copy);
+    args.extend_from_slice(flags);
+    args
 }
