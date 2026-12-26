@@ -7499,3 +7499,82 @@ fn ok() {
         "{report:#}"
     );
 }
+
+#[test]
+fn additional_bin_only_package() {
+    let dir = fixture("eligibility", "additional-bin-only");
+    fs::remove_file(dir.join("src/lib.rs")).unwrap();
+    fs::create_dir_all(dir.join("src/bin")).unwrap();
+    fs::write(dir.join("src/bin/first.rs"), "fn main() {}").unwrap();
+    fs::write(dir.join("src/bin/second.rs"), "fn main() {}\nfn marker(n: u32) -> u32 { n + 1 }\n#[test] fn check() { assert_eq!(marker(2), 3); }").unwrap();
+    let run = tmt(
+        &dir,
+        &["--json", "--quiet", "--lines", "src/bin/second.rs:2"],
+    );
+    assert_eq!(run.code, 0, "{}{}", run.stderr, run.stdout);
+    let report: Value = serde_json::from_str(&run.stdout).unwrap();
+    assert_eq!(report["mutants_killed"], 4, "{report:#}");
+}
+
+#[test]
+fn additional_bin_excluded_by_lib() {
+    let dir = fixture("eligibility", "additional-bin-lib");
+    fs::write(dir.join("src/lib.rs"), "#[test] fn check() {}").unwrap();
+    fs::write(
+        dir.join("src/main.rs"),
+        "fn main() {}\nfn marker(n: u32) -> u32 { n + 1 }",
+    )
+    .unwrap();
+    let run = tmt(
+        &dir,
+        &["--json", "--quiet", "--lib", "--lines", "src/main.rs:2"],
+    );
+    let report: Value = serde_json::from_str(&run.stdout).expect(&run.stderr);
+    assert!(
+        report["unreached"].as_array().unwrap().is_empty(),
+        "{report:#}"
+    );
+    assert!(
+        report["skipped"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|s| s["reason"] == "source_not_built" && s["file"] == "src/main.rs"),
+        "{report:#}"
+    );
+}
+
+#[test]
+fn additional_bin_rebuilds_when_process_clears_environment() {
+    let dir = fixture("eligibility", "additional-bin-env-clear");
+    fs::write(dir.join("src/lib.rs"), "").unwrap();
+    fs::write(
+        dir.join("src/main.rs"),
+        r#"fn main() { println!("{}", marker(2)); }
+fn marker(n: u32) -> u32 { n + 1 }"#,
+    )
+    .unwrap();
+    fs::create_dir_all(dir.join("tests")).unwrap();
+    fs::write(dir.join("tests/process.rs"), r#"
+#[test]
+fn check() {
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_eligibility")).env_clear().output().unwrap();
+    assert_eq!(output.stdout, b"3\n");
+}
+"#).unwrap();
+    let run = tmt(
+        &dir,
+        &[
+            "--json",
+            "--quiet",
+            "--test-target",
+            "process",
+            "--rebuild",
+            "--lines",
+            "src/main.rs:2",
+        ],
+    );
+    assert_eq!(run.code, 0, "{}{}", run.stderr, run.stdout);
+    let report: Value = serde_json::from_str(&run.stdout).unwrap();
+    assert_eq!(report["mutants_killed"], 4, "{report:#}");
+}

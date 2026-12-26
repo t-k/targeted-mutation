@@ -66,7 +66,16 @@ fn hash_tree(
         let Ok(meta) = fs::symlink_metadata(&path) else {
             continue;
         };
-        if path.file_name().and_then(|n| n.to_str()) == Some(runtime_name) {
+        if path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|name| {
+                name == runtime_name
+                    || name
+                        .strip_prefix(RUNTIME_MOD)
+                        .is_some_and(|tail| tail.starts_with('_') && tail.ends_with(".rs"))
+            })
+        {
             continue;
         }
         let rel = path.strip_prefix(stage_root).unwrap_or(&path);

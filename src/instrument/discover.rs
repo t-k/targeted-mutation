@@ -429,6 +429,19 @@ impl Finder<'_> {
                 .map(|(value, _)| value.as_str())
                 .collect::<HashSet<_>>()
         });
+        for (value, code) in &probe_values {
+            if !is_written(value) {
+                push(
+                    self,
+                    SiteKind::Body {
+                        name: name.clone(),
+                        value: value.clone(),
+                        code: code.clone(),
+                        sole_expr: sole_plain,
+                    },
+                );
+            }
+        }
         let mut probe_extended = None;
         for (value, code) in all_values {
             let is_probe = probe_index.as_ref().map_or_else(
@@ -442,7 +455,13 @@ impl Finder<'_> {
                     code,
                     sole_expr: sole_plain,
                 };
-                if *probe_extended.get_or_insert_with(|| can_probe_extended(&output)) {
+                if *probe_extended.get_or_insert_with(|| {
+                    !body
+                        .stmts
+                        .iter()
+                        .any(|stmt| matches!(stmt, syn::Stmt::Item(_)))
+                        && can_probe_extended(&output)
+                }) {
                     push(self, kind);
                 } else {
                     self.add_rebuild(Site {
@@ -455,19 +474,6 @@ impl Finder<'_> {
                         text: text.clone(),
                     });
                 }
-            }
-        }
-        for (value, code) in probe_values {
-            if !is_written(&value) {
-                push(
-                    self,
-                    SiteKind::Body {
-                        name: name.clone(),
-                        value,
-                        code,
-                        sole_expr: sole_plain,
-                    },
-                );
             }
         }
     }

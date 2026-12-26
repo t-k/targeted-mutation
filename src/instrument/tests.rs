@@ -3190,15 +3190,20 @@ fn explicit_body_constructors_are_probed_but_opaque_values_are_rebuilt() {
     assert_eq!(
         bodies(&found.sites),
         [
+            "Default::default()",
             "Wrapper::from_iter([true])",
             "Wrapper::new(true)",
             "Wrapper::from(true)",
             "Wrapper::from_iter([false])",
             "Wrapper::new(false)",
             "Wrapper::from(false)",
-            "Default::default()",
         ]
     );
+    for (ty, item) in [("Bag", "use other::Bag;"), ("Reverse", ""), ("Pin", "")] {
+        let found = discover(&format!("fn f() -> {ty}<u8> {{ {item} make() }}"), 0).unwrap();
+        assert_eq!(bodies(&found.sites), ["Default::default()"]);
+        assert!(bodies(&found.rebuild_sites).contains(&format!("{ty}::new()")));
+    }
     let found = discover("const fn f() -> Wrapper<bool> { todo!() }", 0).unwrap();
     assert!(found.sites.is_empty());
     assert!(bodies(&found.rebuild_sites).contains(&"Wrapper::new()".to_owned()));

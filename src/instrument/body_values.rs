@@ -207,15 +207,36 @@ fn opaque_output(output: &syn::ReturnType) -> bool {
     matches!(output, syn::ReturnType::Type(_, ty) if has_ident(ty.to_token_stream(), "impl"))
 }
 
-/// Opaque returns cannot change concrete type in a probe. Numeric tuple
+/// Opaque returns cannot change concrete type in a probe. Non-collection
 /// wrappers have no collection constructors, so avoid a guaranteed repair.
 pub(super) fn can_probe_extended(output: &syn::ReturnType) -> bool {
     let syn::ReturnType::Type(_, ty) = output else {
         return false;
     };
+    let tokens = ty.to_token_stream();
     !opaque_output(output)
-        && !has_ident(ty.to_token_stream(), "Wrapping")
-        && !has_ident(ty.to_token_stream(), "Saturating")
+        && ![
+            "Wrapping",
+            "Saturating",
+            "Reverse",
+            "ManuallyDrop",
+            "MaybeUninit",
+            "PhantomData",
+            "Poll",
+            "Pin",
+            "Range",
+            "RangeInclusive",
+            "RangeFrom",
+            "RangeTo",
+            "RangeToInclusive",
+            "MutexGuard",
+            "RwLockReadGuard",
+            "RwLockWriteGuard",
+            "Ref",
+            "RefMut",
+        ]
+        .iter()
+        .any(|name| has_ident(tokens.clone(), name))
 }
 
 pub(super) fn body_values_with_errors(

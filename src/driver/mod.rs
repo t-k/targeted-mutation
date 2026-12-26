@@ -1108,6 +1108,20 @@ fn run_package_inner(
         .any(|p| p.manifest_path.parent() == Some(workspace.as_path()));
     let enabled_features =
         package.enabled_local_features_in_workspace(&workspace, &options.cargo, virtual_workspace);
+    fn incompatible_attr(meta: &syn::Meta) -> bool {
+        let path = meta.path();
+        if path.is_ident("cfg_attr") {
+            return meta
+                .require_list()
+                .and_then(|list| {
+                    list.parse_args_with(
+                        syn::punctuated::Punctuated::<syn::Meta, syn::Token![,]>::parse_terminated,
+                    )
+                })
+                .map_or(true, |args| args.iter().skip(1).any(incompatible_attr));
+        }
+        path.is_ident("no_std") || path.is_ident("no_main") || path.is_ident("no_core")
+    }
     let mut bin_roots = BTreeMap::new();
     let mut seen_roots = HashSet::new();
     for owner in &metadata.packages {
@@ -1116,7 +1130,7 @@ fn run_package_inner(
             .parent()
             .and_then(|dir| in_copy(dir).ok());
         for target in &owner.targets {
-            let production = owner.name == package.name && target.is_production();
+            let production = owner.manifest_path == package.manifest_path && target.is_production();
             if let Ok(path) = in_copy(&target.src_path)
                 && path.is_file()
             {
@@ -1129,6 +1143,10 @@ fn run_package_inner(
                         .required_features
                         .iter()
                         .all(|feature| enabled_features.contains(feature.as_str()))
+                    && let Some(source) = state.original(&path, &workspace)?
+                    && syn::parse_file(&source).is_ok_and(|file| {
+                        !file.attrs.iter().any(|attr| incompatible_attr(&attr.meta))
+                    })
                 {
                     bin_roots.insert(path.clone(), &target.edition);
                 }
@@ -2469,38 +2487,32 @@ fn run_package_inner(
     let root_source = state
         .original(&root_file, &workspace)?
         .with_context(|| format!("{} is missing", root_target.src_path.display()))?;
-    let root_suffix = if options.source_only || files.iter().all(|file| file.sites.is_empty()) {
-        String::new()
-    } else {
-        state.write(
-            &source_dir.join(format!("{RUNTIME_MOD}.rs")),
-            &instrument::runtime_source(&root_target.edition),
-        )?;
-        let std_alias = format!("extern crate std as {STD_ALIAS};");
-        if root_source.contains(&std_alias) {
-            format!("\n#[doc(hidden)]\nmod {RUNTIME_MOD};\n")
-        } else {
-            format!("\n#[doc(hidden)]\n{std_alias}\n#[doc(hidden)]\nmod {RUNTIME_MOD};\n")
-        }
-    };
-
-    // Only inject into bins that still have probes after scope and rule filtering.
-    // Relative paths also work in the private copies used for parallel rebuilds.
+    // Keep generated modules below Cargo's auto-discovered bin files.
+    let runtime_dir = source_dir.join(RUNTIME_MOD);
     let mut bin_suffixes = BTreeMap::new();
-    for (root, edition) in bin_roots {
-        if !files
-            .iter()
-            .any(|file| !file.sites.is_empty() && file.compiled_by.contains(&root))
+    let mut pending_roots = Vec::new();
+    let mut runtimes = HashSet::new();
+    for (root, edition) in bin_roots
+        .into_iter()
+        .chain(std::iter::once((root_file.clone(), &root_target.edition)))
+    {
+        if options.source_only
+            || !files
+                .iter()
+                .any(|file| !file.sites.is_empty() && file.compiled_by.contains(&root))
         {
             continue;
         }
-        let original = state
-            .original(&root, &workspace)?
-            .with_context(|| format!("missing bin root {}", root.display()))?;
-        let mut runtime = source_dir.join(format!("{RUNTIME_MOD}.rs"));
-        if edition != &root_target.edition {
-            runtime = source_dir.join(format!("{RUNTIME_MOD}_{edition}.rs"));
-            state.write(&runtime, &instrument::runtime_source(edition))?;
+        let original = if root == root_file {
+            root_source.clone()
+        } else {
+            state
+                .original(&root, &workspace)?
+                .with_context(|| format!("missing bin root {}", root.display()))?
+        };
+        let runtime = runtime_dir.join(format!("{RUNTIME_MOD}_{edition}.rs"));
+        if runtimes.insert(edition) {
+            state.write_creating_dirs(&runtime, &instrument::runtime_source(edition))?;
         }
         let path = relative_source(&runtime, root.parent().context("missing bin directory")?);
         let alias = format!("extern crate std as {STD_ALIAS};");
@@ -2512,11 +2524,12 @@ fn run_package_inner(
         suffix.push_str(&format!(
             "\n#[doc(hidden)]\n#[path = {path:?}]\nmod {RUNTIME_MOD};\n"
         ));
-        if !files.iter().any(|file| file.path == root) {
-            state.write(&root, &format!("{original}{suffix}"))?;
+        if root != root_file && !files.iter().any(|file| file.path == root) {
+            pending_roots.push((root.clone(), format!("{original}{suffix}")));
         }
         bin_suffixes.insert(root, suffix);
     }
+    let root_suffix = bin_suffixes.remove(&root_file).unwrap_or_default();
     let bin_suffix = |file: &SourceFile| bin_suffixes.get(&file.path).map_or("", String::as_str);
     let suffix_for = |file: &SourceFile| {
         if file.path == root_file {
@@ -2728,6 +2741,10 @@ fn run_package_inner(
             &files,
         )
     });
+    // Fingerprint uninstrumented roots even when only a child module is selected.
+    for (root, text) in pending_roots {
+        state.write(&root, &text)?;
+    }
     if let Some(fingerprint) = &repair_fingerprint {
         let cached = repair_cache::load(&work, fingerprint);
         if !cached.is_empty() {
@@ -3905,6 +3922,11 @@ fn run_package_inner(
     // `(index of the finding, job of its first surviving mutant)`.
     let mut effect_jobs: Vec<(usize, usize)> = vec![];
     for file in &files {
+        let additional_bin = file
+            .compiled_by
+            .iter()
+            .any(|root| bin_suffixes.contains_key(root));
+        let unbuilt_bin = additional_bin && !built_sources.contains(file);
         // Pre-index active arithmetic and cast-probe spans once per file to avoid O(sites^2)
         // linear scans and repeated `syn::parse_str` during site planning.
         let mut primitive_arith_spans: HashSet<(usize, usize)> = HashSet::new();
@@ -3991,11 +4013,17 @@ fn run_package_inner(
                 // Code that did not change is not said to be unreached here: that takes
                 // a run of the whole.
                 Planned::Unreached if beyond.contains(&site.id) => continue,
-                Planned::Unreached if left_out.is_certain(file, (site.start, site.end)) => {
+                Planned::Unreached
+                    if unbuilt_bin || left_out.is_certain(file, (site.start, site.end)) =>
+                {
                     // No test can reach it: that is not a matter of the tests.
                     if places_left_out.insert((&file.path, site.start, site.end)) {
                         report.skipped.push(site_left_out(&left_out, file, site));
                     }
+                    continue;
+                }
+                Planned::Unreached if additional_bin && options.rebuild => {
+                    not_evaluated.insert(site.id);
                     continue;
                 }
                 Planned::Unreached => {
@@ -6845,11 +6873,7 @@ fn run_package_inner(
                 .expect("witness candidates are of files that are analysed");
             let rendered = file.rendered.as_ref().expect("rendered before building");
             let left_out_here = built_sources.left_out(file);
-            let restore = if in_root {
-                format!("{}{root_suffix}", rendered.text)
-            } else {
-                rendered.text.clone()
-            };
+            let restore = format!("{}{}", rendered.text, suffix_for(file));
             let library_runners: Vec<_> = session
                 .binaries
                 .iter()
@@ -6928,7 +6952,11 @@ fn run_package_inner(
                 let Some(source) = witness::render_edits(&file.original, edits, None) else {
                     return Ok(false);
                 };
-                let suffix = if in_root { root_mutant_suffix } else { "" };
+                let suffix = if in_root {
+                    root_mutant_suffix
+                } else {
+                    bin_suffix(file)
+                };
                 changed_sources.write(
                     &state,
                     &file.path,
