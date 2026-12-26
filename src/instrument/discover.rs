@@ -11,7 +11,8 @@ use syn::visit::{self, Visit};
 use crate::plan::CmpOp;
 
 use super::body_values::{
-    Names, body_values_with_errors, does_nothing_else, may_bypass_result_probe, tokens_of,
+    Names, body_values_with_errors, can_probe_extended, does_nothing_else, may_bypass_result_probe,
+    tokens_of,
 };
 use super::cfg::{
     infer_bit_value_type, is_assign_op, is_prim_type_name, is_skipped, is_test_only,
@@ -428,26 +429,32 @@ impl Finder<'_> {
                 .map(|(value, _)| value.as_str())
                 .collect::<HashSet<_>>()
         });
+        let mut probe_extended = None;
         for (value, code) in all_values {
             let is_probe = probe_index.as_ref().map_or_else(
                 || probe_values.iter().any(|(probed, _)| *probed == value),
                 |index| index.contains(value.as_str()),
             );
             if !is_probe && !is_written(&value) {
-                self.add_rebuild(Site {
-                    id: NO_ID,
-                    kind: SiteKind::Body {
-                        name: name.clone(),
-                        value,
-                        code,
-                        sole_expr: sole_plain,
-                    },
-                    line: at.line,
-                    column: at.column + 1,
-                    start,
-                    end,
-                    text: text.clone(),
-                });
+                let kind = SiteKind::Body {
+                    name: name.clone(),
+                    value,
+                    code,
+                    sole_expr: sole_plain,
+                };
+                if *probe_extended.get_or_insert_with(|| can_probe_extended(&output)) {
+                    push(self, kind);
+                } else {
+                    self.add_rebuild(Site {
+                        id: NO_ID,
+                        kind,
+                        line: at.line,
+                        column: at.column + 1,
+                        start,
+                        end,
+                        text: text.clone(),
+                    });
+                }
             }
         }
         for (value, code) in probe_values {

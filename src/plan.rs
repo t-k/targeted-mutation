@@ -517,11 +517,7 @@ pub fn infects(op: CmpOp, m: Mutation, obs: &Obs) -> bool {
 /// difference `D` in `domain = [lo, hi]` (excluding `D = 0` when `zero_unreachable`).
 /// Proven sound in `formal/lean/Planner.lean` (`interval_equiv_from_samples`).
 ///
-/// Proved and tested, but not applied: no path of an analysis calls it, and no mutant is
-/// dropped on its word. What an analysis drops for operands that are never equal is
-/// decided by [`never_equal`], and for values an expression cannot be by
-/// [`within_reach`]; both are checked against every case of a small integer type in the
-/// tests of this module. Before this is used to drop a mutant it needs the same check.
+/// The planner only coalesces operators when source syntax proves the domain.
 pub fn domain_equivalent(
     op: CmpOp,
     m1: Mutation,
@@ -556,6 +552,93 @@ pub fn domain_equivalent(
         }
     }
     true
+}
+
+// A bare cast target can name a local type, including an identity cast on a
+// type with heterogeneous PartialOrd. Require a primitive source as well as
+// a matching suffixed literal on the other side. A comparison always yields bool.
+fn unsigned_operand(expr: &syn::Expr) -> Option<(&str, bool)> {
+    use syn::{Expr, Lit, Type};
+    match expr {
+        Expr::Paren(p) if p.attrs.is_empty() => unsigned_operand(&p.expr),
+        Expr::Lit(lit) if lit.attrs.is_empty() => {
+            let Lit::Int(n) = &lit.lit else { return None };
+            matches!(n.suffix(), "u8" | "u16" | "u32" | "u64" | "u128" | "usize")
+                .then(|| (n.suffix(), n.base10_digits() == "0"))
+        }
+        Expr::Cast(c) if c.attrs.is_empty() => {
+            let Type::Path(t) = &*c.ty else { return None };
+            if t.qself.is_some() {
+                return None;
+            }
+            let mut source = &*c.expr;
+            while let Expr::Paren(p) = source {
+                source = &p.expr;
+            }
+            let primitive = match source {
+                Expr::Lit(l) => matches!(l.lit, Lit::Int(_) | Lit::Bool(_) | Lit::Char(_)),
+                Expr::Binary(b) => matches!(
+                    b.op,
+                    syn::BinOp::Eq(_)
+                        | syn::BinOp::Ne(_)
+                        | syn::BinOp::Lt(_)
+                        | syn::BinOp::Gt(_)
+                        | syn::BinOp::Le(_)
+                        | syn::BinOp::Ge(_)
+                ),
+                _ => false,
+            };
+            let name = ["u8", "u16", "u32", "u64", "u128", "usize"]
+                .into_iter()
+                .find(|name| t.path.is_ident(name))?;
+            primitive.then_some((name, false))
+        }
+        _ => None,
+    }
+}
+
+pub(crate) fn coalesce_unsigned(op: CmpOp, lhs: &str, rhs: &str, run: &mut Vec<Mutation>) {
+    if run.len() < 2
+        || !matches!(op, CmpOp::Gt | CmpOp::Lt)
+        || !(lhs.contains('0') || rhs.contains('0'))
+    {
+        return;
+    }
+    let (Ok(a), Ok(b)) = (
+        syn::parse_str::<syn::Expr>(lhs),
+        syn::parse_str::<syn::Expr>(rhs),
+    ) else {
+        return;
+    };
+    let (Some((l, left_zero)), Some((r, right_zero))) =
+        (unsigned_operand(&a), unsigned_operand(&b))
+    else {
+        return;
+    };
+    if l != r || !(left_zero || right_zero) {
+        return;
+    }
+    // Only the sign matters for these operators, even for u128 beyond i128::MAX.
+    let domain = if right_zero {
+        (0, i128::MAX)
+    } else {
+        (i128::MIN, 0)
+    };
+    let eligible = |m| matches!(m, Mutation::Negate | Mutation::Op(_));
+    let mut kept = 0;
+    for i in 0..run.len() {
+        let m = run[i];
+        if eligible(m)
+            && run[..kept]
+                .iter()
+                .any(|&prev| eligible(prev) && domain_equivalent(op, prev, m, domain, false))
+        {
+            continue;
+        }
+        run[kept] = m;
+        kept += 1;
+    }
+    run.truncate(kept);
 }
 
 /// The values of `D` on which `lhs op rhs` and `lhs op rhs + s` disagree.
@@ -3470,6 +3553,42 @@ mod tests {
                 assert_eq!(op.truth_mask() & bit != 0, table[idx], "{op:?} {rel:?}");
                 assert_eq!(op.eval_rel(rel), table[idx], "{op:?} {rel:?}");
             }
+        }
+    }
+
+    #[test]
+    fn unsigned_zero_classes() {
+        use Mutation::{Negate, Op};
+        for (op, left, right) in [
+            (CmpOp::Gt, "((x != 0) as u8)", "0u8"),
+            (CmpOp::Lt, "0u8", "((x != 0) as u8)"),
+        ] {
+            let mut run = vec![Negate, Op(CmpOp::Eq), Op(op.negated())];
+            coalesce_unsigned(op, left, right, &mut run);
+            assert_eq!(run, [Negate]);
+            for x in 0..=u8::MAX {
+                let d = if op == CmpOp::Gt {
+                    i128::from(x)
+                } else {
+                    -i128::from(x)
+                };
+                assert_eq!(eval_mutated_d(op, run[0], d), x == 0);
+            }
+        }
+        for left in [
+            "generic",
+            "x as u8",
+            "x as T",
+            "x.len()",
+            "x as i8",
+            "x as f32",
+            "x as u16",
+            "x + 1u8",
+            "x as u8 + y",
+        ] {
+            let mut run = vec![Negate, Op(CmpOp::Eq)];
+            coalesce_unsigned(CmpOp::Gt, left, "0u8", &mut run);
+            assert_eq!(run, [Negate, Op(CmpOp::Eq)], "{left}");
         }
     }
 

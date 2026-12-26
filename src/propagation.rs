@@ -5,10 +5,10 @@
 //! change did in those tests, which is where an assertion can catch it. If it did
 //! nothing, the tests do not use the result of the mutated code.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use crate::plan::{LogicObs, Obs, ReturnObs};
-use crate::trace::Trace;
+use crate::trace::{TestId, TestNames, Trace};
 
 /// One difference in one test, at a site other than the mutated one.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -47,12 +47,22 @@ struct Seen {
 type Sites = BTreeMap<u32, Seen>;
 type IndexedSites = Box<[(u32, Seen)]>;
 
-fn per_test(trace: &Trace) -> BTreeMap<&str, Sites> {
-    let mut all: BTreeMap<&str, Sites> = BTreeMap::new();
+fn per_test<'a>(trace: &'a Trace, names: &mut TestNames<'a>) -> Vec<Sites> {
+    let mut sites = Vec::new();
+    fn records<'a, 's>(
+        sites: &'s mut Vec<Sites>,
+        names: &mut TestNames<'a>,
+        name: &'a str,
+    ) -> &'s mut Sites {
+        let id = names.intern(name);
+        if id.0 == sites.len() {
+            sites.push(Sites::new());
+        }
+        &mut sites[id.0]
+    }
     for (site, tests) in &trace.reach {
         for test in tests {
-            all.entry(test)
-                .or_default()
+            records(&mut sites, names, test)
                 .entry(*site)
                 .or_default()
                 .reached = true;
@@ -61,7 +71,7 @@ fn per_test(trace: &Trace) -> BTreeMap<&str, Sites> {
     for (site, tests) in &trace.cmp {
         for (test, obs) in tests {
             let Obs { lt, eq, gt, un, .. } = *obs;
-            let seen = all.entry(test).or_default().entry(*site).or_default();
+            let seen = records(&mut sites, names, test).entry(*site).or_default();
             seen.reached |= obs.reached();
             // tmt:ignore the bits do not overlap, so `^` joins them just as well
             seen.outcomes |= lt as u8 | (eq as u8) << 1 | (gt as u8) << 2 | (un as u8) << 3;
@@ -76,7 +86,7 @@ fn per_test(trace: &Trace) -> BTreeMap<&str, Sites> {
                 // Not an outcome: it comes with every value the right operand gives.
                 rhs_started: _,
             } = *obs;
-            let seen = all.entry(test).or_default().entry(*site).or_default();
+            let seen = records(&mut sites, names, test).entry(*site).or_default();
             seen.reached |= obs.reached();
             // tmt:ignore the bits do not overlap, so `^` joins them just as well
             seen.outcomes |= short as u8 | (rhs_true as u8) << 1 | (rhs_false as u8) << 2;
@@ -84,8 +94,7 @@ fn per_test(trace: &Trace) -> BTreeMap<&str, Sites> {
     }
     for (site, tests) in &trace.arith {
         for (test, obs) in tests {
-            all.entry(test)
-                .or_default()
+            records(&mut sites, names, test)
                 .entry(*site)
                 .or_default()
                 .reached |= obs.same || obs.differs || obs.opaque;
@@ -97,13 +106,13 @@ fn per_test(trace: &Trace) -> BTreeMap<&str, Sites> {
                 saw_true,
                 saw_false,
             } = *obs;
-            let seen = all.entry(test).or_default().entry(*site).or_default();
+            let seen = records(&mut sites, names, test).entry(*site).or_default();
             seen.reached |= obs.reached();
             seen.returned_true |= saw_true;
             seen.returned_false |= saw_false;
         }
     }
-    all
+    sites
 }
 
 /// The changes per test between `original` and `mutated`, ignoring the mutated site itself
@@ -120,16 +129,25 @@ pub fn changes(
 
 /// Baseline observations grouped by test so survivor replays can look up only the tests
 /// they ran and share the index across comparisons.
-pub(crate) struct BaselineIndex(BTreeMap<String, IndexedSites>);
+pub(crate) struct BaselineIndex {
+    ids: HashMap<String, TestId>,
+    sites: Vec<IndexedSites>,
+}
 
 impl BaselineIndex {
     pub(crate) fn new(original: &Trace) -> Self {
-        Self(
-            per_test(original)
-                .into_iter()
-                .map(|(test, sites)| (test.to_owned(), sites.into_iter().collect()))
-                .collect(),
-        )
+        let mut names = TestNames::default();
+        let sites = per_test(original, &mut names)
+            .into_iter()
+            .map(|s| s.into_iter().collect())
+            .collect();
+        let ids = names
+            .names
+            .into_iter()
+            .enumerate()
+            .map(|(i, name)| (name.to_owned(), TestId(i)))
+            .collect();
+        Self { ids, sites }
     }
 
     pub(crate) fn changes(
@@ -142,9 +160,11 @@ impl BaselineIndex {
         if tests.is_some_and(BTreeSet::is_empty) {
             return out;
         }
-        let mut after = per_test(mutated);
-        let mut compare = |test: &str, was: Option<&[(u32, Seen)]>, now: Option<&Sites>| {
-            let found = compare_sites(was.unwrap_or_default(), now, mutated_site);
+        let mut names = TestNames::default();
+        let after = per_test(mutated, &mut names);
+        let mut compare = |test: &str, before: Option<TestId>, now: Option<&Sites>| {
+            let was = before.map_or(&[][..], |id| self.sites[id.0].as_ref());
+            let found = compare_sites(was, now, mutated_site);
             if !found.is_empty() {
                 out.insert(test.to_owned(), found);
             }
@@ -153,20 +173,23 @@ impl BaselineIndex {
             for test in tests {
                 compare(
                     test,
-                    self.0.get(test).map(Box::as_ref),
-                    after.get(test.as_str()),
+                    self.ids.get(test).copied(),
+                    names.get(test).map(|id| &after[id.0]),
                 );
             }
         } else {
-            for (test, was) in &self.0 {
-                compare(
-                    test,
-                    Some(was.as_ref()),
-                    after.remove(test.as_str()).as_ref(),
-                );
+            let mut visited = vec![false; self.sites.len()];
+            for (name, now) in names.names.into_iter().zip(&after) {
+                let before = self.ids.get(name).copied();
+                if let Some(id) = before {
+                    visited[id.0] = true;
+                }
+                compare(name, before, Some(now));
             }
-            for (test, now) in &after {
-                compare(test, None, Some(now));
+            for (test, &id) in &self.ids {
+                if !visited[id.0] {
+                    compare(test, Some(id), None);
+                }
             }
         }
         out
@@ -227,6 +250,19 @@ mod tests {
 
     fn only(test: &str) -> BTreeSet<String> {
         [test.to_string()].into_iter().collect()
+    }
+
+    #[test]
+    fn independent_name_orders_and_new_tests() {
+        let before = Trace::parse("R\t1\tz\t1\nR\t2\ta\t1\n");
+        let after = Trace::parse("R\t2\ta\t1\nR\t3\tm\t1\nR\t3\tm\t1\n");
+        let diff = changes(&before, &after, None, 0);
+        assert_eq!(diff.keys().collect::<Vec<_>>(), ["m", "z"]);
+        assert_eq!(diff["m"], BTreeSet::from([Change::NowRuns { site: 3 }]));
+        assert_eq!(
+            diff["z"],
+            BTreeSet::from([Change::NoLongerRuns { site: 1 }])
+        );
     }
 
     #[test]

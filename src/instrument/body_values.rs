@@ -203,6 +203,21 @@ pub fn body_values(output: &syn::ReturnType) -> Vec<String> {
     body_values_with_errors(output, &[], false, Names::Prelude)
 }
 
+fn opaque_output(output: &syn::ReturnType) -> bool {
+    matches!(output, syn::ReturnType::Type(_, ty) if has_ident(ty.to_token_stream(), "impl"))
+}
+
+/// Opaque returns cannot change concrete type in a probe. Numeric tuple
+/// wrappers have no collection constructors, so avoid a guaranteed repair.
+pub(super) fn can_probe_extended(output: &syn::ReturnType) -> bool {
+    let syn::ReturnType::Type(_, ty) = output else {
+        return false;
+    };
+    !opaque_output(output)
+        && !has_ident(ty.to_token_stream(), "Wrapping")
+        && !has_ident(ty.to_token_stream(), "Saturating")
+}
+
 pub(super) fn body_values_with_errors(
     output: &syn::ReturnType,
     error_values: &[&str],
@@ -214,7 +229,7 @@ pub(super) fn body_values_with_errors(
         syn::ReturnType::Type(_, ty) => {
             // What an `impl Trait` stands for is the type of the body: no other value
             // can be returned beside it.
-            if !extended && has_ident(ty.to_token_stream(), "impl") {
+            if !extended && opaque_output(output) {
                 return vec![];
             }
             values_of(ty, error_values, extended, names)

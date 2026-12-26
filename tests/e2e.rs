@@ -779,10 +779,10 @@ mod shared_nested { mod leaf; }
         ("src/engine.rs", false),
         ("src/primary_nested/leaf.rs", false),
         ("common/primary.rs", false),
-        ("src/cli_entry.rs", true),
-        ("src/secondary_nested/leaf.rs", true),
-        ("src/secondary_inactive.rs", true),
-        ("common/secondary.rs", true),
+        ("src/cli_entry.rs", false),
+        ("src/secondary_nested/leaf.rs", false),
+        ("src/secondary_inactive.rs", false),
+        ("common/secondary.rs", false),
         ("gated/entry.rs", true),
         ("gated/nested/leaf.rs", true),
         ("common/gated.rs", true),
@@ -832,22 +832,27 @@ fn checks_binary() {
 }
 "#,
     );
-    let run = tmt(
-        &dir,
-        &[
-            "--source-only",
-            "--json",
-            "--quiet",
-            "--test-target",
-            "process",
-            "--lines",
-            "src/cli_entry.rs:2",
-        ],
-    );
-    assert_eq!(run.code, 0, "{}", run.stderr);
-    let report: Value = serde_json::from_str(&run.stdout).unwrap();
-    assert_eq!(report["mutants_run"], 4, "{report:#}");
-    assert_eq!(report["mutants_killed"], 4, "{report:#}");
+    for file in ["src/cli_entry.rs:2", "src/secondary_nested/leaf.rs:2"] {
+        for source_only in [false, true] {
+            let mut args = vec![
+                "--json",
+                "--quiet",
+                "--test-target",
+                "process",
+                "--lines",
+                file,
+            ];
+            if source_only {
+                args.push("--source-only");
+            }
+            let run = tmt(&dir, &args);
+            assert_eq!(run.code, 0, "{}{}", run.stderr, run.stdout);
+            let report: Value = serde_json::from_str(&run.stdout).unwrap();
+            assert_eq!(report["mutants_not_built"], 0, "{report:#}");
+            assert_eq!(report["mutants_run"], 4, "{report:#}");
+            assert_eq!(report["mutants_killed"], 4, "{report:#}");
+        }
+    }
     for (file, code, killed, unevaluated) in [
         ("src/secondary_nested/leaf.rs", 0, 4, 0),
         ("src/secondary_inactive.rs", 3, 0, 4),

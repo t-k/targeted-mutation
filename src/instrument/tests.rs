@@ -3172,7 +3172,7 @@ fn which_fields_of_a_struct_update_are_probed_built_or_left_alone() {
 }
 
 #[test]
-fn body_values_that_are_only_built() {
+fn explicit_body_constructors_are_probed_but_opaque_values_are_rebuilt() {
     let bodies = |sites: &[Site]| -> Vec<String> {
         sites
             .iter()
@@ -3182,13 +3182,13 @@ fn body_values_that_are_only_built() {
             })
             .collect()
     };
-    // An unknown wrapper is probed with its default alone; its constructors are
-    // guesses that have to compile, except the one the body already is.
-    let found = discover("fn f() -> Wrapper<bool> { Wrapper::new() }", 0).unwrap();
-    assert_eq!(bodies(&found.sites), ["Default::default()"]);
-    assert_eq!(values("Wrapper<bool>"), ["Default::default()"]);
+    let source = "fn f() -> Wrapper<bool> { Wrapper::new() }";
+    let found = discover(source, 0).unwrap();
+    assert!(bodies(&found.rebuild_sites).is_empty());
+    let rendered = render(source, &found.sites, &|_| true);
+    assert!(rendered.text.contains("return Wrapper::new(true);"));
     assert_eq!(
-        bodies(&found.rebuild_sites),
+        bodies(&found.sites),
         [
             "Wrapper::from_iter([true])",
             "Wrapper::new(true)",
@@ -3196,8 +3196,12 @@ fn body_values_that_are_only_built() {
             "Wrapper::from_iter([false])",
             "Wrapper::new(false)",
             "Wrapper::from(false)",
+            "Default::default()",
         ]
     );
+    let found = discover("const fn f() -> Wrapper<bool> { todo!() }", 0).unwrap();
+    assert!(found.sites.is_empty());
+    assert!(bodies(&found.rebuild_sites).contains(&"Wrapper::new()".to_owned()));
     // An opaque type anywhere in the return type leaves nothing to probe.
     assert!(values("(bool, impl Iterator<Item = u8>)").is_empty());
     // Iterators of iterators are built, and not offered to who asks for the

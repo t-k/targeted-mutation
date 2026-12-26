@@ -764,6 +764,7 @@ impl Session {
                 if self.rules.is_active() {
                     cmp_plan = plan::select(cmp_plan, op, &selects);
                 }
+                plan::coalesce_unsigned(op, lhs, rhs, &mut cmp_plan.run);
                 let mut gaps = vec![];
                 let mut constant = false;
                 match &cmp_plan.gap {
@@ -1897,4 +1898,53 @@ impl report::Shard {
                 candidate / candidates.div_ceil(self.count)
             }) == self.index
     }
+}
+
+#[test]
+fn unsigned_zero_survival_keeps_the_first_witness_and_finding_id() {
+    use plan::CmpOp;
+    let lhs = "((x != 0) as u8)";
+    let rhs = "0u8";
+    let text = format!("{lhs} > {rhs}");
+    let site = Site {
+        id: 1,
+        line: 1,
+        column: 1,
+        start: 0,
+        end: text.len(),
+        text,
+        kind: SiteKind::Cmp {
+            op: CmpOp::Gt,
+            lhs: lhs.into(),
+            rhs: rhs.into(),
+            literal: LiteralSide::Rhs(0),
+            gap: (lhs.len(), lhs.len() + 3),
+            guarded_ne: false,
+            guarded_ne_if_primitive: false,
+        },
+    };
+    let mut obs = Obs::of_d(0);
+    obs.merge(&Obs::of_d(1));
+    let mut run = plan::plan_cmp(CmpOp::Gt, &obs, Some((0, 255))).run;
+    let report_for = |jobs: &[Mutation], survived: bool| {
+        let mut at = report::location("lib.rs", &site);
+        let names = jobs
+            .iter()
+            .filter(|&&m| survived && matches!(m, Mutation::Negate | Mutation::Op(CmpOp::Eq)))
+            .map(|&m| (report::describe(&site, m), report::describe(&site, m)))
+            .collect();
+        let shown = report::name_survivors(&mut at, names);
+        shown
+            .first()
+            .map(|first| (report::finding_id("assertion_gap", &at, 0), first.clone()))
+    };
+    let before = report_for(&run, true);
+    assert!(before.is_some());
+    let count = run.len();
+    assert!(run.contains(&Mutation::Op(CmpOp::Eq)));
+    plan::coalesce_unsigned(CmpOp::Gt, lhs, rhs, &mut run);
+    assert_eq!(run.len(), count - 1);
+    assert!(!run.contains(&Mutation::Op(CmpOp::Eq)));
+    assert_eq!(report_for(&run, true), before);
+    assert_eq!(report_for(&run, false), None);
 }

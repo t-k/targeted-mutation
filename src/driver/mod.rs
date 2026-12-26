@@ -1102,6 +1102,14 @@ fn run_package_inner(
     // 3. Walk all production roots. Other Cargo targets can include a production
     // module by path, so record them as consumers when deciding what can be probed.
     let mut roots = BTreeMap::new();
+    let virtual_workspace = !metadata
+        .packages
+        .iter()
+        .any(|p| p.manifest_path.parent() == Some(workspace.as_path()));
+    let enabled_features =
+        package.enabled_local_features_in_workspace(&workspace, &options.cargo, virtual_workspace);
+    let mut bin_roots = BTreeMap::new();
+    let mut seen_roots = HashSet::new();
     for owner in &metadata.packages {
         let manifest_dir = owner
             .manifest_path
@@ -1112,6 +1120,18 @@ fn run_package_inner(
             if let Ok(path) = in_copy(&target.src_path)
                 && path.is_file()
             {
+                if !seen_roots.insert(path.clone()) {
+                    bin_roots.remove(&path);
+                } else if production
+                    && path != root_file
+                    && is_kind(target, &["bin"])
+                    && target
+                        .required_features
+                        .iter()
+                        .all(|feature| enabled_features.contains(feature.as_str()))
+                {
+                    bin_roots.insert(path.clone(), &target.edition);
+                }
                 // A root shared by packages is a root of each, with its own
                 // `CARGO_MANIFEST_DIR`.
                 let selected = roots.entry((path, manifest_dir.clone())).or_insert(false);
@@ -1126,6 +1146,12 @@ fn run_package_inner(
         &copy,
         |path| state.original(path, &workspace),
     )?;
+    // A bin root included by another target cannot host a private runtime.
+    bin_roots.retain(|path, _| {
+        paths
+            .get(path)
+            .is_some_and(|owners| owners.consumers.len() == 1 && owners.consumers.contains(path))
+    });
     let analysed_graph: HashSet<PathBuf> = paths.keys().cloned().collect();
     let unresolved_production_include = paths
         .values()
@@ -1696,7 +1722,12 @@ fn run_package_inner(
                 next_id += found.sites.len() as u32;
                 fixed_operands.insert(path.clone(), std::mem::take(&mut found.fixed));
                 not_constant.append(&mut found.not_constant);
-                if owners.consumers.len() != 1 || !owners.consumers.contains(&root_file) {
+                if owners.consumers.len() != 1
+                    || !owners
+                        .consumers
+                        .iter()
+                        .any(|root| root == &root_file || bin_roots.contains_key(root))
+                {
                     found.rebuild_sites.append(&mut found.sites);
                 }
                 let places = if options.list {
@@ -2453,6 +2484,48 @@ fn run_package_inner(
         }
     };
 
+    // Only inject into bins that still have probes after scope and rule filtering.
+    // Relative paths also work in the private copies used for parallel rebuilds.
+    let mut bin_suffixes = BTreeMap::new();
+    for (root, edition) in bin_roots {
+        if !files
+            .iter()
+            .any(|file| !file.sites.is_empty() && file.compiled_by.contains(&root))
+        {
+            continue;
+        }
+        let original = state
+            .original(&root, &workspace)?
+            .with_context(|| format!("missing bin root {}", root.display()))?;
+        let mut runtime = source_dir.join(format!("{RUNTIME_MOD}.rs"));
+        if edition != &root_target.edition {
+            runtime = source_dir.join(format!("{RUNTIME_MOD}_{edition}.rs"));
+            state.write(&runtime, &instrument::runtime_source(edition))?;
+        }
+        let path = relative_source(&runtime, root.parent().context("missing bin directory")?);
+        let alias = format!("extern crate std as {STD_ALIAS};");
+        let mut suffix = if original.contains(&alias) {
+            String::new()
+        } else {
+            format!("\n#[doc(hidden)]\n{alias}\n")
+        };
+        suffix.push_str(&format!(
+            "\n#[doc(hidden)]\n#[path = {path:?}]\nmod {RUNTIME_MOD};\n"
+        ));
+        if !files.iter().any(|file| file.path == root) {
+            state.write(&root, &format!("{original}{suffix}"))?;
+        }
+        bin_suffixes.insert(root, suffix);
+    }
+    let bin_suffix = |file: &SourceFile| bin_suffixes.get(&file.path).map_or("", String::as_str);
+    let suffix_for = |file: &SourceFile| {
+        if file.path == root_file {
+            root_suffix.as_str()
+        } else {
+            bin_suffix(file)
+        }
+    };
+
     // 4. Build, disabling the sites whose probe does not compile (formal/tla/RepairLoop.tla).
     clock.enter(Stage::Build);
     let mut disabled: HashSet<u32> = HashSet::new();
@@ -2472,10 +2545,6 @@ fn run_package_inner(
     } else {
         None
     };
-    let virtual_workspace = !metadata
-        .packages
-        .iter()
-        .any(|p| p.manifest_path.parent() == Some(workspace.as_path()));
     let target_flags = test_build_flags(
         &test_packages,
         selection,
@@ -2689,11 +2758,7 @@ fn run_package_inner(
     let mut newly_disabled = HashSet::new();
     let (build, baseline_build, first_rebuild) = loop {
         for file in &mut files {
-            let suffix = if file.path == root_file {
-                root_suffix.as_str()
-            } else {
-                ""
-            };
+            let suffix = suffix_for(file);
             write_rendered(file, &state, suffix, &disabled, &newly_disabled)?;
         }
         if !files.iter().any(|f| f.path == root_file) {
@@ -4208,13 +4273,6 @@ fn run_package_inner(
         scheduled_beyond_sites.contains(&w.site.id) && w.gaps.iter().any(|(_, c, _)| !c.is_empty())
     });
 
-    let suffix_for = |file: &SourceFile| {
-        if file.path == root_file {
-            root_suffix.as_str()
-        } else {
-            ""
-        }
-    };
     let build_earlier_sources = || -> Option<Vec<(&SourceFile, String)>> {
         if !earlier_test_modules_valid {
             return None;
@@ -5736,7 +5794,7 @@ fn run_package_inner(
             if file.path == root_file {
                 format!("{text}{suffix}")
             } else {
-                text.to_string()
+                format!("{text}{}", bin_suffix(file))
             }
         };
         // All tests are run against each of them; the quick ones first, since one
@@ -6448,7 +6506,11 @@ fn run_package_inner(
                 // Through the check that the next build compiles what was written, the
                 // text undone and the text put back alike.
                 let write = |file: &SourceFile, text: &str, suffix: &str| -> Result<()> {
-                    let suffix = if file.path == root_file { suffix } else { "" };
+                    let suffix = if file.path == root_file {
+                        suffix
+                    } else {
+                        bin_suffix(file)
+                    };
                     changed_sources.write(
                         &state,
                         &file.path,

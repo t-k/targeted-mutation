@@ -22,7 +22,7 @@
 //! A process killed mid-write can leave a truncated last line; malformed lines are skipped
 //! and counted rather than trusted.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use crate::plan::{ArithObs, LitSetObs, LogicObs, Obs, ReturnObs};
 
@@ -56,6 +56,59 @@ pub struct Trace {
     /// or `None` when observed as non-primitive or polymorphically across distinct types.
     pub cast_bounds: BTreeMap<(u32, u32), Option<(i128, i128)>>,
     pub malformed_lines: usize,
+}
+
+// IDs belong to one input. Use a native index so even an input with more than
+// u32::MAX distinct names cannot alias two tests.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(crate) struct TestId(pub(crate) usize);
+
+#[derive(Default)]
+pub(crate) struct TestNames<'a> {
+    ids: HashMap<&'a str, TestId>,
+    pub(crate) names: Vec<&'a str>,
+}
+
+impl<'a> TestNames<'a> {
+    pub(crate) fn intern(&mut self, name: &'a str) -> TestId {
+        *self.ids.entry(name).or_insert_with(|| {
+            self.names.push(name);
+            TestId(self.names.len() - 1)
+        })
+    }
+
+    pub(crate) fn get(&self, name: &str) -> Option<TestId> {
+        self.ids.get(name).copied()
+    }
+
+    fn expand<T>(
+        &self,
+        records: BTreeMap<u32, BTreeMap<TestId, T>>,
+    ) -> BTreeMap<u32, BTreeMap<String, T>> {
+        records
+            .into_iter()
+            .map(|(site, tests)| {
+                (
+                    site,
+                    tests
+                        .into_iter()
+                        .map(|(id, value)| (self.names[id.0].to_owned(), value))
+                        .collect(),
+                )
+            })
+            .collect()
+    }
+}
+
+#[derive(Default)]
+struct Parsed<'a> {
+    names: TestNames<'a>,
+    cmp: BTreeMap<u32, BTreeMap<TestId, Obs>>,
+    logic: BTreeMap<u32, BTreeMap<TestId, LogicObs>>,
+    arith: BTreeMap<u32, BTreeMap<TestId, ArithObs>>,
+    returns: BTreeMap<u32, BTreeMap<TestId, ReturnObs>>,
+    lit_set: BTreeMap<u32, BTreeMap<TestId, LitSetObs>>,
+    reach: BTreeMap<u32, BTreeSet<TestId>>,
 }
 
 fn parse_u32_ascii(text: &str) -> Option<u32> {
@@ -259,6 +312,7 @@ impl Trace {
 
     pub fn parse(text: &str) -> Trace {
         let mut trace = Trace::default();
+        let mut parsed = Parsed::default();
         let bytes = text.as_bytes();
         let mut pos = 0;
         while pos < bytes.len() {
@@ -267,7 +321,7 @@ impl Trace {
             if line_end < bytes.len() && end > pos && bytes[end - 1] == b'\r' {
                 end -= 1;
             }
-            if trace.parse_line(&text[pos..end]).is_none() {
+            if trace.parse_line(&text[pos..end], &mut parsed).is_none() {
                 trace.malformed_lines += 1;
             }
             pos = if line_end < bytes.len() {
@@ -276,10 +330,29 @@ impl Trace {
                 bytes.len()
             };
         }
+        let names = parsed.names;
+        trace.cmp = names.expand(parsed.cmp);
+        trace.logic = names.expand(parsed.logic);
+        trace.arith = names.expand(parsed.arith);
+        trace.returns = names.expand(parsed.returns);
+        trace.lit_set = names.expand(parsed.lit_set);
+        trace.reach = parsed
+            .reach
+            .into_iter()
+            .map(|(site, tests)| {
+                (
+                    site,
+                    tests
+                        .into_iter()
+                        .map(|id| names.names[id.0].to_owned())
+                        .collect(),
+                )
+            })
+            .collect();
         trace
     }
 
-    fn parse_line(&mut self, line: &str) -> Option<()> {
+    fn parse_line<'a>(&mut self, line: &'a str, parsed: &mut Parsed<'a>) -> Option<()> {
         // The comparison record is the widest. Reject extra fields without allocating.
         let mut cols = [""; 10];
         let mut len = 0;
@@ -330,12 +403,13 @@ impl Trace {
                 };
                 let site = parse_u32_ascii(site)?;
                 (!test.is_empty()).then_some(())?;
-                let tests = self.cmp.entry(site).or_default();
-                if let Some(existing) = tests.get_mut(test) {
-                    existing.merge(&obs);
-                } else {
-                    tests.insert(test.to_owned(), obs);
-                }
+                parsed
+                    .cmp
+                    .entry(site)
+                    .or_default()
+                    .entry(parsed.names.intern(test))
+                    .and_modify(|existing| existing.merge(&obs))
+                    .or_insert(obs);
             }
             [kind @ ("R" | "L" | "A" | "B"), site, test, bits] => {
                 let site = parse_u32_ascii(site)?;
@@ -354,37 +428,41 @@ impl Trace {
                         if bits & 2 != 0 {
                             self.ranges_at_top.insert(site);
                         }
-                        let tests = self.reach.entry(site).or_default();
-                        if !tests.contains(test) {
-                            tests.insert(test.to_owned());
-                        }
+                        parsed
+                            .reach
+                            .entry(site)
+                            .or_default()
+                            .insert(parsed.names.intern(test));
                     }
                     "B" => {
                         let obs = ReturnObs::from_bits(bits);
-                        let tests = self.returns.entry(site).or_default();
-                        if let Some(existing) = tests.get_mut(test) {
-                            existing.merge(&obs);
-                        } else {
-                            tests.insert(test.to_owned(), obs);
-                        }
+                        parsed
+                            .returns
+                            .entry(site)
+                            .or_default()
+                            .entry(parsed.names.intern(test))
+                            .and_modify(|existing| existing.merge(&obs))
+                            .or_insert(obs);
                     }
                     "L" => {
                         let obs = LogicObs::from_bits(bits);
-                        let tests = self.logic.entry(site).or_default();
-                        if let Some(existing) = tests.get_mut(test) {
-                            existing.merge(&obs);
-                        } else {
-                            tests.insert(test.to_owned(), obs);
-                        }
+                        parsed
+                            .logic
+                            .entry(site)
+                            .or_default()
+                            .entry(parsed.names.intern(test))
+                            .and_modify(|existing| existing.merge(&obs))
+                            .or_insert(obs);
                     }
                     _ => {
                         let obs = ArithObs::from_bits(bits);
-                        let tests = self.arith.entry(site).or_default();
-                        if let Some(existing) = tests.get_mut(test) {
-                            existing.merge(&obs);
-                        } else {
-                            tests.insert(test.to_owned(), obs);
-                        }
+                        parsed
+                            .arith
+                            .entry(site)
+                            .or_default()
+                            .entry(parsed.names.intern(test))
+                            .and_modify(|existing| existing.merge(&obs))
+                            .or_insert(obs);
                     }
                 }
             }
@@ -395,12 +473,13 @@ impl Trace {
                     .filter(|b| (1..1024).contains(b))?;
                 (!test.is_empty()).then_some(())?;
                 let obs = LitSetObs::from_bits(bits);
-                let tests = self.lit_set.entry(site).or_default();
-                if let Some(existing) = tests.get_mut(test) {
-                    existing.merge(&obs);
-                } else {
-                    tests.insert(test.to_owned(), obs);
-                }
+                parsed
+                    .lit_set
+                    .entry(site)
+                    .or_default()
+                    .entry(parsed.names.intern(test))
+                    .and_modify(|existing| existing.merge(&obs))
+                    .or_insert(obs);
             }
             ["Z", site, test, "1"] => {
                 (!test.is_empty()).then_some(())?;
