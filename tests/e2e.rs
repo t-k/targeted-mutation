@@ -7696,3 +7696,101 @@ fn ambiguous_same_version_transitive_dependency() {
         );
     }
 }
+
+#[test]
+fn source_workers_lib_test_invoking_bin_preserves_survivor() {
+    let dir = fixture("countdown", "source-worker-lib-bin");
+    let mut lib = String::from(
+        r#"
+pub fn helper(x: u64) -> bool {
+    // Weakly tested: x == 100 is not checked, so `>` -> `>=` survives.
+    x > 100
+}
+"#,
+    );
+    for i in 0..4 {
+        lib.push_str(&format!(
+            "pub fn f{i}(x: u64) -> bool {{ x > {} }}\n",
+            10 + i
+        ));
+    }
+    lib.push_str(
+        r#"
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn invokes_built_binary() {
+        let exe = std::env::current_exe().unwrap();
+        let bin = exe
+            .ancestors()
+            .find(|p| p.file_name() == Some(std::ffi::OsStr::new("debug")))
+            .unwrap()
+            .join(format!("countdown{}", std::env::consts::EXE_SUFFIX));
+        let out = std::process::Command::new(&bin).output().unwrap();
+        assert!(out.status.success());
+        assert!(helper(200));
+        assert!(!helper(50));
+    }
+}
+"#,
+    );
+    fs::write(dir.join("src/lib.rs"), lib).unwrap();
+    fs::write(dir.join("src/main.rs"), "fn main() {}\n").unwrap();
+    fs::create_dir(dir.join("tests")).unwrap();
+    fs::write(
+        dir.join("tests/other.rs"),
+        "#[test] fn other() { assert!(countdown::f0(100)); }\n",
+    )
+    .unwrap();
+    let work = dir.with_file_name("worker-lib-bin-analysis");
+    let run = |jobs| {
+        let result = tmt(
+            &dir,
+            &[
+                "--source-only",
+                "--jobs",
+                jobs,
+                "--lines",
+                "src/lib.rs",
+                "--json",
+                "--work-dir",
+                work.to_str().unwrap(),
+            ],
+        );
+        assert!(
+            !result.stderr.contains("running source mutants serially"),
+            "{}",
+            result.stderr
+        );
+        (
+            result.code,
+            but_how(
+                serde_json::from_str(&result.stdout)
+                    .unwrap_or_else(|_| panic!("{}", result.stderr)),
+            ),
+        )
+    };
+    let serial = run("1");
+    assert!(
+        serial.1["mutants_survived"].as_u64().unwrap() >= 1,
+        "{:#}",
+        serial.1
+    );
+    assert_eq!(run("4"), serial);
+    assert!(work.join("source-workers").is_dir());
+}
+
+#[test]
+fn bracket_and_special_chars_in_work_dir_match_package() {
+    let dir = fixture("countdown", "bracket-work-dir");
+    let work = dir.with_file_name("work [1]^c %#日本");
+    let result = tmt(&dir, &["--json", "--work-dir", work.to_str().unwrap()]);
+    let report: Value =
+        serde_json::from_str(&result.stdout).unwrap_or_else(|_| panic!("{}", result.stderr));
+    assert!(
+        report["mutants_run"].as_u64().unwrap() > 0,
+        "{}",
+        result.stderr
+    );
+}

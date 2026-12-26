@@ -43,38 +43,82 @@ pub(super) struct CargoPackageSpec {
 impl CargoPackageSpec {
     pub(super) fn at(&self, copy: &Path) -> String {
         let dir = copy.join(&self.relative);
-        let path = dir.to_string_lossy();
-        let url = cargo_path_url(
-            path.trim_end_matches(std::path::MAIN_SEPARATOR),
-            cfg!(windows),
-        );
+        #[cfg(unix)]
+        let url = {
+            use std::os::unix::ffi::OsStrExt;
+            let mut bytes = dir.as_os_str().as_bytes();
+            while bytes.len() > 1 && bytes.last() == Some(&b'/') {
+                bytes = &bytes[..bytes.len() - 1];
+            }
+            let mut url = String::from("path+file://");
+            push_url_path_bytes(&mut url, bytes);
+            url
+        };
+        #[cfg(not(unix))]
+        let url = cargo_path_url(&dir.to_string_lossy(), cfg!(windows));
         format!("{url}#{}", self.fragment)
     }
 }
 
-pub(super) fn cargo_path_url(path: &str, windows: bool) -> String {
+fn push_url_path_bytes(url: &mut String, bytes: &[u8]) {
     use std::fmt::Write;
-    let normalized;
-    let path = if windows {
-        normalized = path
-            .strip_prefix(r"\\?\")
-            .unwrap_or(path)
-            .replace('\\', "/");
-        &normalized
-    } else {
-        path
-    };
-    let mut url = String::from("path+file://");
-    if windows && !path.starts_with('/') {
-        url.push('/');
-    }
-    for byte in path.bytes() {
-        if byte.is_ascii_alphanumeric() || b"/-._~:!$&'()*+,;=@".contains(&byte) {
+    for &byte in bytes {
+        // Matches WHATWG PATH_SEGMENT (used by `url::Url::from_file_path`) plus `\`.
+        if (0x21..=0x7E).contains(&byte) && !b"\"#%<>?\\`{}".contains(&byte) {
             url.push(byte as char);
         } else {
             write!(url, "%{byte:02X}").unwrap();
         }
     }
+}
+
+#[cfg(any(test, not(unix)))]
+pub(super) fn cargo_path_url(path: &str, windows: bool) -> String {
+    let mut url = String::from("path+file://");
+    if !windows {
+        let mut bytes = path.as_bytes();
+        while bytes.len() > 1 && bytes.last() == Some(&b'/') {
+            bytes = &bytes[..bytes.len() - 1];
+        }
+        push_url_path_bytes(&mut url, bytes);
+        return url;
+    }
+    let unc = if path.len() >= 8 && path[..8].eq_ignore_ascii_case(r"\\?\UNC\") {
+        Some(&path[8..])
+    } else if !path.starts_with(r"\\?\") {
+        path.strip_prefix(r"\\")
+    } else {
+        None
+    };
+    if let Some(unc) = unc {
+        let normalized = unc.replace('\\', "/");
+        let trimmed = normalized.trim_end_matches('/');
+        let (host, rest) = trimmed.split_once('/').unwrap_or((trimmed, ""));
+        url.push_str(&host.to_ascii_lowercase());
+        url.push('/');
+        push_url_path_bytes(&mut url, rest.as_bytes());
+        return url;
+    }
+    let normalized = path
+        .strip_prefix(r"\\?\")
+        .unwrap_or(path)
+        .replace('\\', "/");
+    let trimmed =
+        if normalized.len() == 3 && normalized.as_bytes()[1] == b':' && normalized.ends_with('/') {
+            normalized.as_str()
+        } else {
+            let stripped = normalized.trim_end_matches('/');
+            if stripped.len() == 2 && stripped.as_bytes()[1] == b':' {
+                // Preserve the slash for drive roots such as `C:\`.
+                &normalized[..3]
+            } else {
+                stripped
+            }
+        };
+    if !trimmed.starts_with('/') {
+        url.push('/');
+    }
+    push_url_path_bytes(&mut url, trimmed.as_bytes());
     url
 }
 

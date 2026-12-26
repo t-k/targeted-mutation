@@ -8559,8 +8559,21 @@ fn cargo_spec_encodes_copy_paths() {
         "path+file:///a%20b/%25%23%3F%E6%97%A5%E6%9C%AC"
     );
     assert_eq!(
+        cargo_path_url(r"/tmp/ci[1]/a^b|c\d", false),
+        "path+file:///tmp/ci[1]/a^b|c%5Cd"
+    );
+    assert_eq!(
         cargo_path_url(r"\\?\C:\my repo\a%", true),
         "path+file:///C:/my%20repo/a%25"
+    );
+    assert_eq!(cargo_path_url(r"\\?\C:\", true), "path+file:///C:/");
+    assert_eq!(
+        cargo_path_url(r"\\?\UNC\SERVER\share\my repo\pkg", true),
+        "path+file://server/share/my%20repo/pkg"
+    );
+    assert_eq!(
+        cargo_path_url(r"\\SERVER\share\pkg", true),
+        "path+file://server/share/pkg"
     );
     let package: Package = serde_json::from_str(
         r#"{"name":"pkg","manifest_path":"Cargo.toml","features":{},"targets":[]}"#,

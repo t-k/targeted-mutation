@@ -6265,20 +6265,44 @@ fn run_package_inner(
                     let local = dir.join("src").join(&relative_copy);
                     copy_build_cache(&build_target, &target)?;
                     // Cargo may reuse integration tests with the parent's CARGO_BIN_EXE_*
-                    // embedded when only the binary changes. Keep dependency artifacts.
+                    // embedded when only the binary changes, and `clean -p` also removes
+                    // binary/example artifacts that library tests may invoke. Clean target
+                    // packages (keeping dependency artifacts) and rebuild once unmutated.
                     let mut clean = Command::new("cargo");
                     isolate_copy_command(&mut clean, &dir);
+                    for lock in member_lock.iter().chain(target_lock.iter()) {
+                        lock.retain_for(&mut clean);
+                    }
                     clean
                         .arg("clean")
                         .args(package_flags(&test_package_specs, &local))
+                        .args(options.cargo.locked.then_some("--locked"))
                         .current_dir(&local)
                         .env("CARGO_TARGET_DIR", &target)
                         .env("CARGO_BUILD_BUILD_DIR", &target);
-                    let output = runner::output_interruptible(&mut clean)?;
+                    let output = runner::output_within(&mut clean, Some(Duration::from_secs(120)))?;
                     if !output.status.success() {
                         bail!(
                             "cargo clean failed: {}",
                             String::from_utf8_lossy(&output.stderr)
+                        );
+                    }
+                    let lint = LintCap::for_directory(&local);
+                    let rebuild = compile_tests(
+                        &dir,
+                        &local,
+                        &target,
+                        &lint,
+                        CompileMode::Full,
+                        None,
+                        false,
+                        None,
+                        &mut |_| {},
+                    )?;
+                    if !rebuild.status.success() {
+                        bail!(
+                            "worker initial build failed: {}",
+                            String::from_utf8_lossy(&rebuild.stderr)
                         );
                     }
                     let bins = by_speed
@@ -6289,6 +6313,12 @@ fn run_package_inner(
                 };
                 let prepared = match (0..workers).map(prepare).collect::<Result<Vec<_>>>() {
                     Ok(prepared) => prepared,
+                    Err(error)
+                        if crate::interrupt::is_interrupted()
+                            || crate::interrupt::is_interrupted_err(&error) =>
+                    {
+                        return consume(&mut serial);
+                    }
                     Err(error) => {
                         eprintln!("tmt: running source mutants serially: {error:#}");
                         return consume(&mut serial);
@@ -7246,9 +7276,9 @@ fn run_package_inner(
                                 phase.record(index, &WitnessTrial::Inapplicable)?;
                             }
                             if was_cached {
-                                progress.complete_cached(progress::Outcome::Unable);
+                                progress.complete_cached(progress::Outcome::Unviable);
                             } else {
-                                progress.complete(progress::Outcome::Unable);
+                                progress.complete(progress::Outcome::Unviable);
                             }
                             continue;
                         }
