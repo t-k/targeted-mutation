@@ -11,11 +11,27 @@ use crate::git_index;
 
 use super::*;
 
+pub(super) fn copy_preserving_time(from: &Path, to: &Path) -> Result<()> {
+    fs::copy(from, to)?;
+    set_copy_modified(to, fs::metadata(from)?.modified()?)
+}
+
+fn set_copy_modified(to: &Path, time: std::time::SystemTime) -> Result<()> {
+    #[cfg(not(unix))]
+    let permissions = fs::metadata(to)?.permissions();
+    #[cfg(not(unix))]
+    owner_writable(to)?;
+    let result = OnDisk { copy: to }.set_modified(to, time);
+    #[cfg(not(unix))]
+    fs::set_permissions(to, permissions)?;
+    result?;
+    Ok(())
+}
+
 /// Copies a stable worker template into a new directory. Never follow links
 /// in the template. The caller owns any partial destination on failure.
-#[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn clone_dir_tree(src: &Path, dst: &Path) -> Result<()> {
-    fn copy_entries(src: &Path, dst: &Path) -> Result<()> {
+    fn copy_entries(src: &Path, dst: &Path, original: &Path, root: &Path) -> Result<()> {
         for entry in fs::read_dir(src)? {
             let entry = entry?;
             let from = entry.path();
@@ -23,9 +39,20 @@ pub(super) fn clone_dir_tree(src: &Path, dst: &Path) -> Result<()> {
             let kind = entry.file_type()?;
             if kind.is_dir() {
                 fs::create_dir(&to).with_context(|| format!("creating {}", to.display()))?;
-                copy_entries(&from, &to)?;
+                copy_entries(&from, &to, original, root)?;
             } else if kind.is_file() {
-                fs::copy(&from, &to)
+                if entry.file_name() == "Cargo.toml" {
+                    let text = fs::read_to_string(&from)?;
+                    let (manifest, _) =
+                        absolutize_path_dependencies_with_externals(&text, src, original, root)?;
+                    if let Some(updated) = manifest
+                        && updated != text
+                    {
+                        fs::write(&to, updated)?;
+                        continue;
+                    }
+                }
+                copy_preserving_time(&from, &to)
                     .with_context(|| format!("copying {} to {}", from.display(), to.display()))?;
             } else {
                 bail!("cannot clone symlink or special file {}", from.display());
@@ -50,7 +77,7 @@ pub(super) fn clone_dir_tree(src: &Path, dst: &Path) -> Result<()> {
             src.display()
         );
     }
-    copy_entries(src, dst)
+    copy_entries(src, dst, src, dst)
         .with_context(|| format!("cloning {} to {}", src.display(), dst.display()))
 }
 
@@ -485,9 +512,7 @@ pub(super) fn real_dir(dir: &Path, state: &WorkCopy) -> Result<()> {
 /// makes a copy writable only when it writes it (`WorkCopy::write`).
 pub(super) fn copy_as_new(src: &Path, dst: &Path) -> Result<()> {
     fs::copy(src, dst).with_context(|| format!("copying {}", src.display()))?;
-    // Opened for reading: the owner may set the time of a read-only file.
-    fs::File::open(dst)
-        .and_then(|file| file.set_modified(std::time::SystemTime::now()))
+    set_copy_modified(dst, std::time::SystemTime::now())
         .with_context(|| format!("touching {}", dst.display()))
 }
 
@@ -1431,7 +1456,13 @@ pub(super) fn absolutize_path_dependencies(
 /// it is one. Anything else of that name (a file, a link) is somebody's, in a directory
 /// that was given to work in before it was this tool's: it is left alone and said.
 pub(super) fn marks_dir(work: &Path) -> Result<PathBuf> {
-    work_directory(work, "marks")
+    let marks = work_directory(work, "marks")?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&marks, fs::Permissions::from_mode(0o700))?;
+    }
+    Ok(marks)
 }
 
 pub(super) fn work_directory(work: &Path, name: &str) -> Result<PathBuf> {
@@ -1515,7 +1546,32 @@ mod graph_tests {
         let (src, dst) = (base.join("src"), base.join("dst"));
         fs::create_dir_all(src.join("nested/empty")).unwrap();
         fs::write(src.join("nested/file"), "before").unwrap();
+        fs::write(
+            src.join("Cargo.toml"),
+            format!(
+                "[dependencies]\nlocal = {{path = {:?}}}\n",
+                src.join("nested")
+            ),
+        )
+        .unwrap();
+        let modified = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_600_000_000);
+        set_copy_modified(&src.join("nested/file"), modified).unwrap();
         clone_dir_tree(&src, &dst).unwrap();
+        assert_eq!(
+            fs::metadata(dst.join("nested/file"))
+                .unwrap()
+                .modified()
+                .unwrap(),
+            modified
+        );
+        let manifest = fs::read_to_string(dst.join("Cargo.toml"))
+            .unwrap()
+            .parse::<toml_edit::DocumentMut>()
+            .unwrap();
+        assert_eq!(
+            manifest["dependencies"]["local"]["path"].as_str(),
+            dst.join("nested").to_str()
+        );
         fs::write(src.join("nested/file"), "after").unwrap();
         assert_eq!(fs::read(dst.join("nested/file")).unwrap(), b"before");
         assert!(dst.join("nested/empty").is_dir());
@@ -1525,6 +1581,33 @@ mod graph_tests {
             std::os::unix::fs::symlink(&dst, src.join("link")).unwrap();
             assert!(clone_dir_tree(&src, &base.join("linked")).is_err());
         }
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn worker_cache_retargets_internal_links_and_rejects_external_links() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let base = std::env::temp_dir().join(format!("tmt-worker-cache-{}", std::process::id()));
+        let src = base.join("target");
+        let dst = base.join("worker");
+        fs::create_dir_all(src.join("tmp")).unwrap();
+        fs::write(src.join("tmp/stale"), "").unwrap();
+        fs::write(src.join(".tmt-lock"), "").unwrap();
+        fs::write(src.join("artifact"), "old").unwrap();
+        symlink(src.join("artifact"), src.join("link")).unwrap();
+        copy_build_cache(&src, &dst).unwrap();
+        assert!(!dst.join("tmp/stale").exists());
+        assert!(!dst.join(".tmt-lock").exists());
+        fs::write(dst.join("artifact"), "new").unwrap();
+        assert_eq!(fs::read(dst.join("link")).unwrap(), b"new");
+        assert_eq!(fs::read(src.join("link")).unwrap(), b"old");
+        symlink(&base, src.join("outside")).unwrap();
+        assert!(copy_build_cache(&src, &base.join("bad")).is_err());
+        assert!(clear_scratch(&src.join("outside")).is_err());
+        fs::set_permissions(&dst, fs::Permissions::from_mode(0o500)).unwrap();
+        clear_scratch(&dst).unwrap();
+        assert!(!dst.exists());
         fs::remove_dir_all(base).unwrap();
     }
 

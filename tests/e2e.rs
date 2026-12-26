@@ -7295,8 +7295,56 @@ fn boundary() {
     assert!(!work.join("source-workers").exists());
     assert!(serial.1["mutants_run"].as_u64().unwrap() >= 2);
     assert_eq!(serial.1["mutants_run"], serial.1["mutants_killed"]);
+    let stale = work.join("source-workers/0");
+    fs::create_dir_all(&stale).unwrap();
+    fs::write(stale.join("stale"), "old").unwrap();
     assert_eq!(run("2"), serial);
+    assert!(!stale.exists());
     assert!(work.join("source-workers").is_dir());
+}
+
+#[test]
+fn source_workers_recheck_timeouts_without_parallel_load() {
+    let dir = fixture("multi", "source-timeout-recheck").join("ws/core");
+    append(
+        &dir.join("src/lib.rs"),
+        r#"
+#[test]
+fn stalls_only_in_a_worker() {
+    if std::path::Path::new(env!("CARGO_MANIFEST_DIR")).components().any(|part| part.as_os_str() == "source-workers") {
+        std::thread::sleep(std::time::Duration::from_secs(10));
+    }
+}
+"#,
+    );
+    for policy in ["none", "serial"] {
+        let run = tmt(
+            &dir,
+            &[
+                "--source-only",
+                "--jobs",
+                "2",
+                "--timeout",
+                "1",
+                "--timeout-recheck",
+                policy,
+                "--quiet",
+                "--json",
+            ],
+        );
+        let report: Value =
+            serde_json::from_str(&run.stdout).unwrap_or_else(|_| panic!("{}", run.stderr));
+        let counts = &report["timeout_rechecks"];
+        assert!(counts["first_pass"].as_u64().unwrap() > 0, "{report:#}");
+        assert_eq!(report["mutants_timed_out"], 0, "{report:#}");
+        if policy == "none" {
+            assert_eq!(counts["unconfirmed"], counts["first_pass"]);
+            assert_eq!(report["mutants_not_evaluated"], counts["first_pass"]);
+        } else {
+            assert_eq!(counts["recovered"], counts["first_pass"]);
+            assert_eq!(report["mutants_not_evaluated"], 0);
+        }
+    }
 }
 
 #[test]
@@ -7340,6 +7388,10 @@ fn member_paths() {
         .unwrap();
     }
     let work = dir.parent().unwrap().join("analysis");
+    for tmp in [".shared-target/tmp", ".shared-target/target/tmp"] {
+        fs::create_dir_all(work.join(tmp)).unwrap();
+        fs::write(work.join(tmp).join("owner"), "stale").unwrap();
+    }
     let batch = tmt(
         &dir,
         &[
@@ -7387,7 +7439,8 @@ fn member_paths() {
         assert!(work.join(name).join("src").is_dir());
     }
     assert_eq!(batch.code, code);
-    assert!(work.join(".shared-target/debug").is_dir());
+    assert!(work.join(".shared-target/target/debug").is_dir());
+    assert!(!work.join(".shared-target/tmp/owner").exists());
 }
 
 #[test]
@@ -7409,6 +7462,26 @@ fn source_workers_lib_kill_precedes_integration_codegen() {
 const _: () = assert!(!ws_core::is_large(10) && ws_core::is_large(5000));
 #[test]
 fn boundary() { assert!(!ws_core::is_large(1000)); }
+"#,
+    )
+    .unwrap();
+    let run = tmt(&dir, &["--rebuild", "--jobs", "2", "--json", "--quiet"]);
+    let report: Value =
+        serde_json::from_str(&run.stdout).unwrap_or_else(|_| panic!("{}", run.stderr));
+    assert!(
+        report["unviable_mutants"].as_u64().unwrap() >= 2,
+        "{report:#}"
+    );
+    // This assertion is evaluated only when rustc generates code for the generic
+    // function. A library kill must pass cargo check without reaching that step.
+    fs::write(
+        dir.join("tests/compile.rs"),
+        r#"
+fn require<const OK: bool>() { const { assert!(OK) }; }
+#[test]
+fn ok() {
+    require::<{ !ws_core::is_large(10) && ws_core::is_large(5000) }>();
+}
 "#,
     )
     .unwrap();

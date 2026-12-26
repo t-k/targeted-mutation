@@ -479,6 +479,26 @@ pub(crate) struct Checkpoint {
     applied: AtomicUsize,
 }
 
+struct FlushGuard<'a> {
+    checkpoint: &'a Checkpoint,
+    armed: bool,
+}
+
+impl Drop for FlushGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            let mut log = self
+                .checkpoint
+                .log
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            log.syncing = false;
+            log.write_failed = true;
+            self.checkpoint.flushed.notify_all();
+        }
+    }
+}
+
 pub(crate) struct Phase<'a> {
     checkpoint: &'a Checkpoint,
     phase: String,
@@ -701,16 +721,21 @@ impl Phase<'_> {
             let batch = std::mem::take(&mut log.queued);
             let file = Arc::clone(&log.file);
             drop(log);
-            let written = (&*file).write_all(&batch).and_then(|()| file.sync_data());
-            log = self.checkpoint.writer()?;
-            log.syncing = false;
-            if written.is_ok() {
-                log.committed += 1;
-            } else {
-                log.write_failed = true;
-            }
+            let mut guard = FlushGuard {
+                checkpoint: self.checkpoint,
+                armed: true,
+            };
+            (&*file)
+                .write_all(&batch)
+                .and_then(|()| file.sync_data())
+                .context("persisting checkpoint record")?;
+            // Drop this lock before the guard if publishing the batch panics.
+            let mut completed = self.checkpoint.writer()?;
+            completed.committed += 1;
+            completed.syncing = false;
             flushed.notify_all();
-            written.context("persisting checkpoint record")?;
+            guard.armed = false;
+            log = completed;
         }
         Ok(())
     }
@@ -995,6 +1020,26 @@ mod tests {
             .lines()
             .map(|line| serde_json::from_str(line).unwrap())
             .collect()
+    }
+
+    #[test]
+    fn abandoned_flush_marks_the_log_failed() {
+        let dir = Scratch::new();
+        let checkpoint = Checkpoint::open(&dir.path()).unwrap();
+        checkpoint.writer().unwrap().syncing = true;
+        assert!(
+            std::panic::catch_unwind(|| {
+                let _guard = FlushGuard {
+                    checkpoint: &checkpoint,
+                    armed: true,
+                };
+                panic!("interrupted flush");
+            })
+            .is_err()
+        );
+        let log = checkpoint.log.lock().unwrap();
+        assert!(!log.syncing);
+        assert!(log.write_failed);
     }
 
     #[test]

@@ -425,6 +425,7 @@ struct CatalogueSnapshot {
 
 struct WorkspaceBatch<'a> {
     shared_target: Option<PathBuf>,
+    target_lock: Option<Arc<WorkLock>>,
     metadata: &'a Metadata,
     work: &'a Path,
     catalogue: Option<CatalogueSnapshot>,
@@ -686,9 +687,20 @@ pub fn run_packages_each_with(
     } else {
         None
     };
-    let _target_lock = shared_target.as_deref().map(WorkLock::take).transpose()?;
+    let target_lock = shared_target
+        .as_deref()
+        .map(WorkLock::take)
+        .transpose()?
+        .map(Arc::new);
+    if let Some(dir) = &shared_target {
+        clear_scratch(&dir.join("tmp"))?;
+    }
+    let shared_target = shared_target
+        .map(|dir| work_directory(&dir, "target"))
+        .transpose()?;
     let batch = WorkspaceBatch {
         shared_target,
+        target_lock,
         metadata: &metadata,
         work: &base,
         catalogue,
@@ -2454,6 +2466,7 @@ fn run_package_inner(
     // current member even when its dependency artifacts are shared.
     let _member_tmp = if batch.is_some_and(|b| b.shared_target.is_some()) {
         let tmp = build_target.join("tmp");
+        clear_scratch(&tmp)?;
         fs::create_dir(&tmp).with_context(|| format!("creating {}", tmp.display()))?;
         Some(ScratchDir(tmp))
     } else {
@@ -2510,24 +2523,43 @@ fn run_package_inner(
         .filter(|p| dependents.contains(&p.name) || test_packages.iter().any(|t| t.name == p.name))
         .filter_map(|p| Some(comparable_path(&in_copy(&p.manifest_path).ok()?)))
         .collect();
+    let member_lock = work_lock;
+    let target_lock = batch.and_then(|b| b.target_lock.clone());
+    let work_lock = target_lock.clone().or_else(|| member_lock.clone());
+    #[derive(Clone, Copy, PartialEq)]
+    enum CompileMode {
+        Lib,
+        Full,
+        Check,
+    }
     let compile_tests = |work: &Path,
                          copy: &Path,
                          build_target: &Path,
                          lint_cap: &LintCap,
-                         lib: bool,
+                         mode: CompileMode,
+                         jobs: Option<usize>,
                          progress: bool,
                          limit: Option<Duration>,
                          line: &mut dyn FnMut(&str)|
      -> Result<std::process::Output> {
         let mut command = Command::new("cargo");
         isolate_copy_command(&mut command, work);
-        if let Some(lock) = &work_lock {
+        for lock in member_lock.iter().chain(target_lock.iter()) {
             lock.retain_for(&mut command);
         }
+        if let Some(jobs) = jobs {
+            command.env("CARGO_BUILD_JOBS", jobs.to_string());
+        }
+        let lib = mode == CompileMode::Lib;
         command
-            .args(["test", "--no-run", "--message-format=json"])
+            .args(if mode == CompileMode::Check {
+                ["check", "--tests"]
+            } else {
+                ["test", "--no-run"]
+            })
+            .arg("--message-format=json")
             .args(test_package_specs.iter().flat_map(|p| ["-p", p.as_str()]))
-            .args(if lib {
+            .args(if mode != CompileMode::Full {
                 &[][..]
             } else {
                 target_flags.as_deref().unwrap_or_default()
@@ -2537,7 +2569,7 @@ fn run_package_inner(
             .current_dir(copy)
             .env("CARGO_TARGET_DIR", build_target)
             .env("CARGO_BUILD_BUILD_DIR", build_target)
-            .envs(profile_env(options.opt_level));
+            .envs(profile_env_for(options.opt_level, copy));
         lint_cap.apply(&mut command);
         run_cargo_with_progress(&mut command, progress, limit, line)
     };
@@ -2553,7 +2585,12 @@ fn run_package_inner(
                 &copy,
                 &build_target,
                 &lint_cap,
-                observer && can_build_only_observer,
+                if observer && can_build_only_observer {
+                    CompileMode::Lib
+                } else {
+                    CompileMode::Full
+                },
+                None,
                 progress,
                 limit,
                 &mut |line| {
@@ -5720,11 +5757,12 @@ fn run_package_inner(
             })
             .collect();
         type Attempt = (SourceVerdict, Option<String>);
-        type Compile<'a> = dyn Fn(bool, Duration) -> Result<std::process::Output> + 'a;
+        type Compile<'a> = dyn Fn(CompileMode, Duration) -> Result<std::process::Output> + 'a;
         let evaluate = |index: usize,
                         state: &WorkCopy,
                         changed: &ChangedSources<'_>,
                         bins: &[&TestBinary],
+                        sharing: usize,
                         compile: &Compile<'_>|
          -> Result<Attempt> {
             let (file, _, mutant, _) = &built[index];
@@ -5757,33 +5795,111 @@ fn run_package_inner(
             let mut mutate = || write(&mutated, root_mutant_suffix);
             let attempt = (|| {
                 mutate()?;
-                // A partial build cannot settle changes for the other targets. Only
-                // a kill from the actual emitted library executable is conclusive.
-                if !lib_slots.is_empty()
-                    && let (SourceBuild::Built, Some(out)) =
-                        changed.build(false, |limit| compile(true, limit))?
+                let run = |bins: &[&TestBinary]| -> Result<Outcome> {
+                    if sharing == 1 {
+                        return run_source_tests(bins);
+                    }
+                    for bin in bins {
+                        bin.warn_timeout_conflict(None);
+                        let outcome = run_binary(
+                            bin,
+                            None,
+                            &[],
+                            bin.mutant_limit(bin.baseline),
+                            RunOutput::FirstFailure,
+                            sharing,
+                        )?;
+                        if outcome != Outcome::Pass {
+                            return Ok(outcome);
+                        }
+                    }
+                    Ok(Outcome::Pass)
+                };
+                let mut confirmed = None;
+                let mut full = || {
+                    changed.build_confirming(
+                        true,
+                        |limit| compile(CompileMode::Full, limit),
+                        &mut restore,
+                        &mut mutate,
+                        &mut confirmed,
+                    )
+                };
+                let mut killed = false;
+                let (status, output) = if !lib_slots.is_empty()
+                    && file.compiled_by.contains(&root_file)
                 {
                     let partial =
-                        parse_build_output(&String::from_utf8_lossy(&out.stdout), &[&package.name]);
-                    let lib: Vec<_> = lib_slots.iter().map(|&i| bins[i]).collect();
-                    if let Some(exe) = root_test_exe(&partial)
-                        && lib[0].runner.executable() == Some(exe.as_path())
-                        && let outcome @ (Outcome::Fail | Outcome::Timeout) =
-                            run_source_tests(&lib)?
-                    {
-                        return Ok(((Some(outcome), None), None));
+                        changed.build_library(|limit| compile(CompileMode::Lib, limit))?;
+                    if let (SourceBuild::Built, Some(out)) = &partial {
+                        let parsed = parse_build_output(
+                            &String::from_utf8_lossy(&out.stdout),
+                            &[&package.name],
+                        );
+                        let exe =
+                            root_test_exe(&parsed).context("missing library test executable")?;
+                        let lib: Vec<_> = lib_slots
+                            .iter()
+                            .map(|&i| bins[i].with_executable(exe.clone()))
+                            .collect();
+                        match run(&lib.iter().collect::<Vec<_>>())? {
+                            Outcome::Fail => {
+                                // Type-check integration tests and the non-test library before accepting a kill.
+                                killed = true;
+                                match compile(CompileMode::Check, changed.build_limit()) {
+                                    Ok(out) => {
+                                        (source_build(&out, Some(&state.copy_root)), Some(out))
+                                    }
+                                    Err(e)
+                                        if build_timed_out(&e).is_some()
+                                            || runner::output_kept_open(&e).is_some() =>
+                                    {
+                                        (SourceBuild::Failed(e.to_string()), None)
+                                    }
+                                    Err(e) => return Err(e),
+                                }
+                            }
+                            Outcome::Timeout => return Ok(((Some(Outcome::Timeout), None), None)),
+                            _ => full()?,
+                        }
+                    } else {
+                        partial
                     }
-                }
-                let mut confirmed = None;
-                let (status, output) = changed.build_confirming(
-                    true,
-                    |limit| compile(false, limit),
-                    &mut restore,
-                    &mut mutate,
-                    &mut confirmed,
-                )?;
+                } else {
+                    full()?
+                };
                 Ok(match status {
-                    SourceBuild::Built => ((Some(run_source_tests(bins)?), None), None),
+                    SourceBuild::Built if killed => ((Some(Outcome::Fail), None), None),
+                    SourceBuild::Built if sharing > 1 => {
+                        let out = output.context("missing worker build output")?;
+                        let names: Vec<_> = test_packages.iter().map(|p| p.name.as_str()).collect();
+                        let parsed =
+                            parse_build_output(&String::from_utf8_lossy(&out.stdout), &names);
+                        let actual = bins
+                            .iter()
+                            .zip(&by_speed)
+                            .map(|(bin, original)| -> Result<_> {
+                                let Some(path) = original.runner.executable() else {
+                                    return Ok(bin.with_executable(PathBuf::new()));
+                                };
+                                let (name, _, owner, kind) = build
+                                    .test_binaries
+                                    .iter()
+                                    .find(|(_, exe, _, _)| {
+                                        comparable_path(exe) == comparable_path(path)
+                                    })
+                                    .context("unknown original test executable")?;
+                                let (_, exe, _, _) = parsed
+                                    .test_binaries
+                                    .iter()
+                                    .find(|(n, _, o, k)| n == name && o == owner && k == kind)
+                                    .context("missing rebuilt worker test executable")?;
+                                Ok(bin.with_executable(exe.clone()))
+                            })
+                            .collect::<Result<Vec<_>>>()?;
+                        ((Some(run(&actual.iter().collect::<Vec<_>>())?), None), None)
+                    }
+                    SourceBuild::Built => ((Some(run(bins)?), None), None),
                     SourceBuild::Refused => {
                         let diagnostic = output.and_then(|out| {
                             parse_build_output(&String::from_utf8_lossy(&out.stdout), &[])
@@ -6005,57 +6121,84 @@ fn run_package_inner(
                 }
                 Ok(())
             };
-            if workers == 1 {
-                consume(&mut |index| {
-                    evaluate(index, &state, &changed_sources, &by_speed, &|lib, limit| {
-                        if lib {
+            let mut serial = |index| {
+                evaluate(
+                    index,
+                    &state,
+                    &changed_sources,
+                    &by_speed,
+                    1,
+                    &|mode, limit| {
+                        if mode == CompileMode::Full {
+                            build_test_binaries(false, Some(limit))
+                        } else {
                             compile_tests(
                                 &work,
                                 &copy,
                                 &build_target,
                                 &lint_cap,
-                                true,
+                                mode,
+                                None,
                                 false,
                                 Some(limit),
                                 &mut |_| {},
                             )
-                        } else {
-                            build_test_binaries(false, Some(limit))
                         }
-                    })
-                })?;
+                    },
+                )
+            };
+            if workers == 1 {
+                consume(&mut serial)?;
             } else {
                 let parent = work_directory(&work, "source-workers")?;
                 let src = work.join("src");
-                let worker = |slot: usize,
-                              send: &std::sync::mpsc::SyncSender<Result<Attempt>>|
-                 -> Result<()> {
+                let prepare = |slot: usize| -> Result<_> {
                     let dir = parent.join(slot.to_string());
+                    clear_scratch(&dir)?;
                     fs::create_dir(&dir)?;
-                    let _cleanup = ScratchDir(dir.clone());
-                    let root = dir.join("src");
-                    let local = root.join(copy.strip_prefix(&src)?);
-                    let target = dir.join("target");
-                    let state = WorkCopy::open_with_copy_root(&dir, &root, &local);
-                    copy_tree(&src, &root, &src, &|_| false, &state)?;
-                    copy_build_cache(&build_target, &target)?;
+                    let cleanup = ScratchDir(dir.clone());
+                    clone_dir_tree(&src, &dir.join("src"))?;
+                    copy_build_cache(&build_target, &dir.join("target"))?;
                     let bins = by_speed
                         .iter()
                         .map(|bin| source_worker_binary(bin, &src, &build_target, &dir))
                         .collect::<Result<Vec<_>>>()?;
+                    Ok((cleanup, bins))
+                };
+                let prepared = match (0..workers).map(prepare).collect::<Result<Vec<_>>>() {
+                    Ok(prepared) => prepared,
+                    Err(error) => {
+                        eprintln!("tmt: running source mutants serially: {error:#}");
+                        return consume(&mut serial);
+                    }
+                };
+                let longest = changed_sources.longest_rebuild.get();
+                let jobs =
+                    (std::thread::available_parallelism().map_or(1, usize::from) / workers).max(1);
+                let worker = |slot: usize,
+                              (cleanup, bins): (ScratchDir, Vec<TestBinary>),
+                              send: &std::sync::mpsc::SyncSender<Result<Attempt>>|
+                 -> Result<()> {
+                    let dir = &cleanup.0;
+                    let root = dir.join("src");
+                    let local = root.join(worker_relative(&copy, &src)?);
+                    let target = dir.join("target");
+                    let state = WorkCopy::open_with_copy_root(dir, &root, &local);
                     let bins: Vec<_> = bins.iter().collect();
                     let disk = OnDisk { copy: &local };
                     let changed = ChangedSources::new(&disk).within(&local);
+                    changed.longest_rebuild.set(longest);
                     let lint = LintCap::for_directory(&local);
                     let root_path = local.join(root_file.strip_prefix(&copy)?);
-                    let compile = |lib, limit| {
+                    let compile = |mode, limit| {
                         let start = Instant::now();
                         let out = compile_tests(
-                            &dir,
+                            dir,
                             &local,
                             &target,
                             &lint,
-                            lib,
+                            mode,
+                            Some(jobs),
                             false,
                             Some(limit),
                             &mut |_| {},
@@ -6073,7 +6216,7 @@ fn run_package_inner(
                         if crate::interrupt::is_interrupted() {
                             break;
                         }
-                        let result = evaluate(index, &state, &changed, &bins, &compile)?;
+                        let result = evaluate(index, &state, &changed, &bins, workers, &compile)?;
                         if send.send(Ok(result)).is_err() {
                             break;
                         }
@@ -6084,22 +6227,59 @@ fn run_package_inner(
                 // on the calling thread, in catalogue order, even on interruption.
                 std::thread::scope(|scope| {
                     let worker = &worker;
-                    let receivers: Vec<_> = (0..workers)
-                        .map(|slot| {
+                    let receivers: Vec<_> = prepared
+                        .into_iter()
+                        .enumerate()
+                        .map(|(slot, prepared)| {
                             let (tx, rx) = std::sync::mpsc::sync_channel(0);
                             scope.spawn(move || {
-                                if let Err(error) = worker(slot, &tx) {
+                                if let Err(error) = worker(slot, prepared, &tx) {
                                     let _ = tx.send(Err(error));
                                 }
                             });
                             rx
                         })
                         .collect();
-                    let mut position = 0;
-                    consume(&mut |_| {
-                        let rx = &receivers[position % workers];
-                        position += 1;
-                        rx.recv().context("source worker stopped")?
+                    let mut pending = std::collections::VecDeque::new();
+                    let mut remaining = (0..live.len()).map(|position| {
+                        receivers[position % workers]
+                            .recv()
+                            .context("source worker stopped")?
+                    });
+                    consume(&mut |index| {
+                        let attempt = pending
+                            .pop_front()
+                            .or_else(|| remaining.next())
+                            .context("missing source result")??;
+                        if attempt.0.0 != Some(Outcome::Timeout) {
+                            return Ok(attempt);
+                        }
+                        report.timeout_rechecks.first_pass += 1;
+                        if !options.serial_timeout_rechecks {
+                            report.timeout_rechecks.unconfirmed += 1;
+                            return Ok(((Some(Outcome::Unable), None), None));
+                        }
+                        // Drain all bounded channels before rechecking without competition.
+                        pending.extend(remaining.by_ref());
+                        for rx in &receivers {
+                            // Disconnection also waits for the worker's scratch cleanup.
+                            if let Ok(extra) = rx.recv() {
+                                extra?;
+                                bail!("unexpected extra source result");
+                            }
+                        }
+                        if crate::interrupt::is_interrupted() {
+                            return Err(crate::interrupt::Interrupted.into());
+                        }
+                        let result = serial(index)?;
+                        match result.0.0 {
+                            Some(Outcome::Timeout) => report.timeout_rechecks.confirmed += 1,
+                            Some(Outcome::Unable) | None => {
+                                report.timeout_rechecks.unconfirmed += 1
+                            }
+                            _ => report.timeout_rechecks.recovered += 1,
+                        }
+                        Ok(result)
                     })
                 })?;
             }
@@ -8899,29 +9079,100 @@ fn effects_budget_only_changes_trace_metadata() {
     }
 }
 
-// Scratch directories are created exclusively. Never reuse or remove a pre-existing tree.
+// Only called for reserved scratch paths under the corresponding work lock.
+fn clear_scratch(path: &Path) -> Result<()> {
+    fn prepare(path: &Path) -> Result<()> {
+        let meta = fs::symlink_metadata(path)?;
+        if !meta.is_dir() {
+            bail!("expected a real scratch directory at {}", path.display());
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = meta.permissions().mode();
+            if mode & 0o700 != 0o700 {
+                fs::set_permissions(path, fs::Permissions::from_mode(mode | 0o700))?;
+            }
+        }
+        #[cfg(not(unix))]
+        if meta.permissions().readonly() {
+            let mut permissions = meta.permissions();
+            #[allow(clippy::permissions_set_readonly_false)]
+            permissions.set_readonly(false);
+            fs::set_permissions(path, permissions)?;
+        }
+        for entry in fs::read_dir(path)? {
+            let entry = entry?;
+            if entry.file_type()?.is_dir() {
+                prepare(&entry.path())?;
+            }
+            #[cfg(not(unix))]
+            owner_writable(&entry.path())?;
+        }
+        Ok(())
+    }
+    match fs::symlink_metadata(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        result => {
+            result?;
+        }
+    }
+    prepare(path)?;
+    fs::remove_dir_all(path)?;
+    Ok(())
+}
+
 struct ScratchDir(PathBuf);
 
 impl Drop for ScratchDir {
     fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
+        let _ = clear_scratch(&self.0);
     }
 }
 
 fn copy_build_cache(from: &Path, to: &Path) -> Result<()> {
-    fs::create_dir(to)?;
-    for entry in fs::read_dir(from)? {
-        let entry = entry?;
-        let dst = to.join(entry.file_name());
-        let kind = entry.file_type()?;
-        if kind.is_dir() {
-            copy_build_cache(&entry.path(), &dst)?;
-        } else if kind.is_file() {
-            fs::copy(entry.path(), &dst)?;
-            fs::File::open(dst)?.set_modified(entry.metadata()?.modified()?)?;
+    fn visit(from: &Path, to: &Path, src: &Path, dst: &Path) -> Result<()> {
+        fs::create_dir(to)?;
+        for entry in fs::read_dir(from)? {
+            let entry = entry?;
+            let name = entry.file_name();
+            if name == ".tmt-lock" || name == "tmp" {
+                continue;
+            }
+            let path = to.join(name);
+            let kind = entry.file_type()?;
+            if kind.is_dir() {
+                visit(&entry.path(), &path, src, dst)?;
+            } else if kind.is_file() {
+                copy_preserving_time(&entry.path(), &path)?;
+            } else if kind.is_symlink() {
+                let resolved = entry.path().canonicalize()?;
+                let local = dst.join(resolved.strip_prefix(src)?);
+                #[cfg(unix)]
+                std::os::unix::fs::symlink(local, path)?;
+                #[cfg(windows)]
+                if resolved.is_dir() {
+                    std::os::windows::fs::symlink_dir(local, path)?;
+                } else {
+                    std::os::windows::fs::symlink_file(local, path)?;
+                }
+                #[cfg(not(any(unix, windows)))]
+                bail!("cannot copy cache link {}", path.display());
+            } else {
+                bail!("unsupported cache entry {}", entry.path().display());
+            }
         }
+        Ok(())
     }
+    visit(from, to, &from.canonicalize()?, &std::path::absolute(to)?)?;
+    fs::create_dir(to.join("tmp"))?;
     Ok(())
+}
+
+fn worker_relative(path: &Path, base: &Path) -> Result<PathBuf> {
+    Ok(comparable_path(&std::path::absolute(path)?)
+        .strip_prefix(comparable_path(&std::path::absolute(base)?))?
+        .to_owned())
 }
 
 fn source_worker_binary(
@@ -8931,9 +9182,9 @@ fn source_worker_binary(
     work: &Path,
 ) -> Result<TestBinary> {
     let source =
-        |path: &Path| -> Result<PathBuf> { Ok(work.join("src").join(path.strip_prefix(src)?)) };
+        |path: &Path| -> Result<PathBuf> { Ok(work.join("src").join(worker_relative(path, src)?)) };
     let exe = match bin.runner.executable() {
-        Some(exe) => work.join("target").join(exe.strip_prefix(target)?),
+        Some(exe) => work.join("target").join(worker_relative(exe, target)?),
         None => PathBuf::new(),
     };
     let mut local = bin.with_executable(exe);

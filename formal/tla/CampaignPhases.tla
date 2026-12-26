@@ -210,7 +210,7 @@ BoundedWorkers ==
     /\ Cardinality(active) <= CASE phase = "recheck" -> 1
                                 [] phase = "pairs" -> RetryLimit
                                 [] OTHER -> workers
-    /\ phase = "pairs" => workers >= RoomForPairs /\ 2 * Cardinality(active) <= workers /\ Cardinality(active) <= 4
+    /\ phase = "pairs" => workers >= RoomForPairs /\ 2 * Cardinality(active) <= workers /\ Cardinality(active) <= PairLimit
 Policy == policy = "serial" => \A m \in Mutants : jobs[m] # "unconfirmed"
 \* A mutant counts as timed out only by a run that had time enough: it was alone, or it
 \* computed for the whole limit beside one other.

@@ -41,6 +41,34 @@ fn profile_debug_defaults_respect_each_explicit_setting() {
 }
 
 #[test]
+fn profile_debug_respects_workspace_files() {
+    let root = scratch("profile-debug");
+    fs::create_dir_all(root.join(".cargo")).unwrap();
+    for file in ["Cargo.toml", ".cargo/config.toml"] {
+        for (profile, value) in [("dev", "0"), ("dev", "2"), ("test", "false")] {
+            fs::write(
+                root.join(file),
+                format!("[profile.{profile}]\ndebug = {value}"),
+            )
+            .unwrap();
+            let env = profile_env_for(Some(1), &root);
+            for (name, key) in [
+                ("dev", "CARGO_PROFILE_DEV_DEBUG"),
+                ("test", "CARGO_PROFILE_TEST_DEBUG"),
+            ] {
+                assert_eq!(
+                    env.iter().any(|(k, _)| *k == key),
+                    name != profile && std::env::var_os(key).is_none(),
+                    "{file} {profile} {value} {key}"
+                );
+            }
+            fs::remove_file(root.join(file)).unwrap();
+        }
+    }
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn a_target_is_selected_by_the_first_of_its_kinds() {
     let target = |kinds: &[&str]| Target {
         name: "tool".to_string(),

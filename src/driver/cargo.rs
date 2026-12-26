@@ -1032,8 +1032,10 @@ pub(super) struct ChangedSources<'a> {
     /// The changed files, each with the roots of the targets it may belong to and
     /// whether a build has to compile it in one of them at least (`required`).
     pending: RefCell<BTreeMap<PathBuf, (BTreeSet<PathBuf>, bool)>>,
+    /// Outputs rebuilt since the last write, including a preceding library build.
+    partial: RefCell<BTreeSet<Vec<PathBuf>>>,
     /// The longest build so far in which the mutated target was compiled.
-    longest_rebuild: std::cell::Cell<Option<std::time::Duration>>,
+    pub(super) longest_rebuild: std::cell::Cell<Option<std::time::Duration>>,
     /// How long the builds of everything the tests run took together, each of a changed
     /// source, and how many there were.
     rebuilds: std::cell::Cell<(std::time::Duration, u32)>,
@@ -1050,6 +1052,7 @@ impl<'a> ChangedSources<'a> {
         Self {
             disk,
             pending: RefCell::default(),
+            partial: RefCell::default(),
             longest_rebuild: std::cell::Cell::new(None),
             rebuilds: std::cell::Cell::default(),
             root: None,
@@ -1088,6 +1091,7 @@ impl<'a> ChangedSources<'a> {
     }
 
     fn note_change(&self, path: &Path, owners: &BTreeSet<PathBuf>, required: bool) {
+        self.partial.borrow_mut().clear();
         self.pending.borrow_mut().insert(
             comparable_path(path),
             (
@@ -1207,6 +1211,24 @@ impl<'a> ChangedSources<'a> {
     pub(super) fn build(
         &self,
         settles: bool,
+        build: impl FnMut(std::time::Duration) -> Result<std::process::Output>,
+    ) -> Result<(SourceBuild, Option<std::process::Output>)> {
+        self.build_units(settles, false, build)
+    }
+
+    /// Unlike an observer build, the library test uses the same source and
+    /// compilation units as the full test build immediately following it.
+    pub(super) fn build_library(
+        &self,
+        build: impl FnMut(std::time::Duration) -> Result<std::process::Output>,
+    ) -> Result<(SourceBuild, Option<std::process::Output>)> {
+        self.build_units(false, true, build)
+    }
+
+    fn build_units(
+        &self,
+        settles: bool,
+        library: bool,
         mut build: impl FnMut(std::time::Duration) -> Result<std::process::Output>,
     ) -> Result<(SourceBuild, Option<std::process::Output>)> {
         let mut timed = |limit| {
@@ -1235,7 +1257,7 @@ impl<'a> ChangedSources<'a> {
         };
         let mut built = source_build(&output, self.root.as_deref());
         if built == SourceBuild::Built {
-            let mut compiled = BTreeSet::new();
+            let mut compiled = self.partial.take();
             let reused = self.reused(&String::from_utf8_lossy(&output.stdout), &mut compiled);
             if !reused.is_empty() {
                 for (file, outputs) in &reused {
@@ -1260,6 +1282,9 @@ impl<'a> ChangedSources<'a> {
                         Some(output),
                     ));
                 }
+            }
+            if library && built == SourceBuild::Built {
+                self.partial.replace(compiled);
             }
         }
         if built == SourceBuild::Built && settles {
@@ -2225,4 +2250,48 @@ pub(super) fn cargo_metadata(dir: &Path, cargo: &CargoConfig) -> Result<Metadata
         );
     }
     serde_json::from_slice(&output.stdout).context("parsing cargo metadata")
+}
+
+#[test]
+fn partial_build_outputs_count_only_until_the_next_source_change() {
+    let disk = OnDisk {
+        copy: Path::new("."),
+    };
+    let changes = ChangedSources::new(&disk);
+    let root = PathBuf::from("example/src/lib.rs");
+    let owners = BTreeSet::from([root.clone()]);
+    let artifact = |file: &str, fresh: bool| {
+        serde_json::json!({
+            "reason": "compiler-artifact",
+            "target": {"name": "example", "kind": ["lib"], "src_path": root},
+            "filenames": [file], "fresh": fresh,
+        })
+        .to_string()
+    };
+    let output = |json: String| {
+        Ok(std::process::Output {
+            status: std::process::ExitStatus::default(),
+            stdout: json.into_bytes(),
+            stderr: vec![],
+        })
+    };
+    for rewrite in [false, true] {
+        changes.changed(&root, &owners);
+        let partial = changes
+            .build_library(|_| output(artifact("unit", false)))
+            .unwrap();
+        assert_eq!(partial.0, SourceBuild::Built);
+        if rewrite {
+            changes.changed(&root, &owners);
+        }
+        let mut calls = 0;
+        let result = changes
+            .build(true, |_| {
+                calls += 1;
+                output([artifact("unit", calls == 1), artifact("rlib", calls != 1)].join("\n"))
+            })
+            .unwrap();
+        assert_eq!(result.0, SourceBuild::Built);
+        assert_eq!(calls, if rewrite { 2 } else { 1 });
+    }
 }

@@ -933,7 +933,7 @@ pub(super) fn list_nextest_tests(
         .current_dir(copy)
         .env("CARGO_TARGET_DIR", target_dir)
         .env("CARGO_BUILD_BUILD_DIR", target_dir)
-        .envs(profile_env(opt_level));
+        .envs(profile_env_for(opt_level, copy));
     lint_cap.apply(&mut cmd);
     isolate_copy_command(&mut cmd, git_ceiling);
     if let Some(lock) = work_lock {
@@ -954,7 +954,39 @@ pub(super) fn list_nextest_tests(
 /// What makes cargo build the tests (and what they depend on) at an optimisation level.
 /// Overflow checks and debug assertions stay as the profile has them.
 pub(super) fn profile_env(opt_level: Option<u8>) -> Vec<(&'static str, String)> {
-    profile_env_with(opt_level, |key| std::env::var_os(key).is_some())
+    // Without the command's working directory we cannot rule out explicit debug settings.
+    profile_env_with(opt_level, |_| true)
+}
+
+pub(super) fn profile_env_for(
+    opt_level: Option<u8>,
+    workspace_root: &Path,
+) -> Vec<(&'static str, String)> {
+    let mut dev = false;
+    let mut test = false;
+    for file in ["Cargo.toml", ".cargo/config.toml", ".cargo/config"] {
+        let text = match fs::read_to_string(workspace_root.join(file)) {
+            Ok(text) => text,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(_) => return profile_env(opt_level),
+        };
+        let Ok(doc) = text.parse::<toml_edit::DocumentMut>() else {
+            return profile_env(opt_level);
+        };
+        if let Some(profiles) = doc.get("profile") {
+            let explicit = |name: &str| profiles.get(name).and_then(|p| p.get("debug")).is_some();
+            dev |= explicit("dev");
+            test |= explicit("test");
+        }
+    }
+    profile_env_with(opt_level, |key| {
+        std::env::var_os(key).is_some()
+            || match key {
+                "CARGO_PROFILE_DEV_DEBUG" => dev,
+                "CARGO_PROFILE_TEST_DEBUG" => test,
+                _ => false,
+            }
+    })
 }
 
 pub(super) fn profile_env_with(
@@ -1168,7 +1200,7 @@ pub(super) fn run_binary_timed(
                 .current_dir(copy)
                 .env("CARGO_TARGET_DIR", target_dir)
                 .env("CARGO_BUILD_BUILD_DIR", target_dir)
-                .envs(profile_env(*opt_level));
+                .envs(profile_env_for(*opt_level, copy));
             lint_cap.apply(&mut cmd);
             cmd
         }
@@ -1186,7 +1218,7 @@ pub(super) fn run_binary_timed(
                 .current_dir(copy)
                 .env("CARGO_TARGET_DIR", target_dir)
                 .env("CARGO_BUILD_BUILD_DIR", target_dir)
-                .envs(profile_env(*opt_level));
+                .envs(profile_env_for(*opt_level, copy));
             lint_cap.apply(&mut cmd);
             cmd
         }
