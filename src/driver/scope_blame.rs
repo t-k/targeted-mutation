@@ -1335,14 +1335,29 @@ pub(super) fn is_non_probe_error(error: &CompileError, files: &[SourceFile], cop
         || msg.starts_with("file not found for module ")
 }
 
-/// The sites to disable for one compile error, from the most to the least specific guess:
-/// the innermost site at a primary span, at a secondary span, any site on the line of a
-/// primary span, and finally every site of the file.
+#[cfg(test)]
 pub(super) fn blame_error(
     error: &CompileError,
     files: &[SourceFile],
     copy: &Path,
     disabled: &HashSet<u32>,
+) -> Vec<u32> {
+    blame_with_exact(error, files, copy, disabled, &mut HashSet::new())
+}
+
+pub(super) fn unviable_body(site: &Site, exact: &HashSet<u32>) -> bool {
+    matches!(site.kind, SiteKind::Body { .. }) && exact.contains(&site.id)
+}
+
+/// The sites to disable for one compile error, from the most to the least specific guess:
+/// the innermost site at a primary span, at a secondary span, any site on the line of a
+/// primary span, and finally every site of the file.
+pub(super) fn blame_with_exact(
+    error: &CompileError,
+    files: &[SourceFile],
+    copy: &Path,
+    disabled: &HashSet<u32>,
+    exact: &mut HashSet<u32>,
 ) -> Vec<u32> {
     if is_non_probe_error(error, files, copy) {
         return vec![];
@@ -1352,7 +1367,7 @@ pub(super) fn blame_error(
         let path = copy.join(&span.file);
         files.iter().find(|f| f.path == path)
     };
-    let innermost = |spans: &[ErrorSpan]| -> Vec<u32> {
+    let mut innermost = |spans: &[ErrorSpan]| -> Vec<u32> {
         let mut ids = vec![];
         for span in spans {
             if let Some(file) = file_of(span) {
@@ -1362,7 +1377,10 @@ pub(super) fn blame_error(
                     .inserted_by(span.byte_start)
                     .filter(|id| enabled(*id))
                 {
-                    Some(id) => ids.push(id),
+                    Some(id) => {
+                        exact.insert(id);
+                        ids.push(id);
+                    }
                     None => ids.extend(instrument::blame(
                         &file.sites,
                         &enabled,
@@ -1862,5 +1880,48 @@ mod since_tests {
         // And a revision that is not in the repository at all.
         assert!(text_at(&dir, &"0".repeat(40), "src/lib.rs").is_err());
         fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+#[test]
+fn only_inserted_body_text_proves_a_body_unviable() {
+    let copy = Path::new("/work");
+    let source = "pub fn f(n: u32) -> u32 { n + 2 }";
+    let mut sites = instrument::discover(source, 0).unwrap().sites;
+    sites.retain(|s| matches!(s.kind, SiteKind::Body { .. }));
+    let id = sites[0].id;
+    let rendered = instrument::render(source, &sites, &|_| true);
+    let probe = (0..rendered.text.len())
+        .find(|&i| rendered.inserted_by(i) == Some(id))
+        .unwrap();
+    let files = [SourceFile {
+        display: "lib.rs".into(),
+        path: copy.join("lib.rs"),
+        owners: BTreeSet::new(),
+        compiled_by: BTreeSet::new(),
+        lines: scope::LineIndex::new(source),
+        original: source.into(),
+        places: vec![],
+        sites,
+        rebuild_sites: vec![],
+        rendered: Some(rendered),
+    }];
+    for (byte_start, unviable) in [(0, false), (probe, true)] {
+        let error = CompileError {
+            code: None,
+            message: String::new(),
+            primary: vec![ErrorSpan {
+                file: "lib.rs".into(),
+                byte_start,
+                line: 1,
+            }],
+            secondary: vec![],
+            notes: vec![],
+            rendered: String::new(),
+        };
+        let mut exact = HashSet::new();
+        let ids = blame_with_exact(&error, &files, copy, &HashSet::new(), &mut exact);
+        assert!(ids.contains(&id));
+        assert_eq!(unviable_body(&files[0].sites[0], &exact), unviable);
     }
 }

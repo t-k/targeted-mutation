@@ -2,7 +2,7 @@
 
 use std::time::{Duration, Instant};
 
-use crate::report::Timings;
+use crate::report::{MutantsTimings, Timings};
 
 /// The phases of a run, as [`Timings`] reports them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -24,6 +24,7 @@ pub(super) enum Stage {
 pub(super) struct StageClock {
     stage: Stage,
     entered: Instant,
+    mutants: Option<[Duration; 3]>,
     spent: [Duration; Stage::Report as usize + 1],
 }
 
@@ -32,6 +33,7 @@ impl StageClock {
         Self {
             stage: Stage::Setup,
             entered: Instant::now(),
+            mutants: None,
             spent: Default::default(),
         }
     }
@@ -47,9 +49,36 @@ impl StageClock {
         self.entered = now;
     }
 
-    pub(super) fn timings(mut self) -> Timings {
-        self.enter(self.stage);
-        timings_of(&self.spent)
+    // These intervals overlap the stage clock and never advance it.
+    pub(super) fn add_mutants_first_pass(&mut self, elapsed: Duration) {
+        self.mutants.get_or_insert_default()[0] += elapsed;
+    }
+
+    pub(super) fn add_mutants_recheck(&mut self, elapsed: Duration) {
+        self.mutants.get_or_insert_default()[1] += elapsed;
+    }
+
+    pub(super) fn add_mutants_premeasure(&mut self, elapsed: Duration) {
+        self.mutants.get_or_insert_default()[2] += elapsed;
+    }
+
+    pub(super) fn timings(self) -> Timings {
+        self.timings_at(Instant::now())
+    }
+
+    fn timings_at(mut self, now: Instant) -> Timings {
+        self.enter_at(self.stage, now);
+        let mut timings = timings_of(&self.spent);
+        timings.mutants_detail = self.mutants.map(|times| {
+            let [first_pass_seconds, recheck_seconds, premeasure_seconds] =
+                times.map(|time| (time.as_secs_f64() * 1000.0).round() / 1000.0);
+            MutantsTimings {
+                first_pass_seconds,
+                recheck_seconds,
+                premeasure_seconds,
+            }
+        });
+        timings
     }
 }
 
@@ -61,6 +90,7 @@ fn timings_of(spent: &[Duration; Stage::Report as usize + 1]) -> Timings {
         setup_seconds: seconds(Stage::Setup),
         build_seconds: seconds(Stage::Build),
         baseline_seconds: seconds(Stage::Baseline),
+        mutants_detail: None,
         mutants_seconds: seconds(Stage::Mutants),
         audit_seconds: seconds(Stage::Audit),
         effects_seconds: seconds(Stage::Effects),
@@ -75,6 +105,30 @@ fn timings_of(spent: &[Duration; Stage::Report as usize + 1]) -> Timings {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mutant_details_accumulate_before_rounding_without_changing_totals() {
+        let mut clock = StageClock::start();
+        clock.enter(Stage::Mutants);
+        for _ in 0..2 {
+            clock.add_mutants_first_pass(Duration::from_micros(400));
+            clock.add_mutants_recheck(Duration::from_millis(2));
+            clock.add_mutants_premeasure(Duration::from_millis(3));
+        }
+        clock.enter_at(Stage::Report, clock.entered + Duration::from_millis(11));
+        let expected = timings_of(&clock.spent);
+        let now = clock.entered;
+        let mut actual = clock.timings_at(now);
+        let value = serde_json::to_value(actual).unwrap();
+        assert_eq!(
+            value["mutants_detail"],
+            serde_json::json!({
+                "first_pass_seconds": 0.001, "recheck_seconds": 0.004, "premeasure_seconds": 0.006
+            })
+        );
+        actual.mutants_detail = None;
+        assert_eq!(actual, expected);
+    }
 
     #[test]
     fn every_moment_counts_for_the_stage_entered_last() {

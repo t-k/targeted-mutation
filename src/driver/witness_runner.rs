@@ -26,6 +26,32 @@ pub(super) fn observe_witness(
     in_root: bool,
     listing_limit: Duration,
 ) -> Result<Option<witness::Observation>> {
+    observe_listed(
+        baseline,
+        exe,
+        wrapper,
+        scenario,
+        name,
+        compares,
+        in_root,
+        listing_limit,
+        &mut None,
+    )
+}
+
+// A listing lives for exactly one shared compilation, even when cargo reuses a path.
+#[allow(clippy::too_many_arguments)]
+fn observe_listed(
+    baseline: &TestBinary,
+    exe: PathBuf,
+    wrapper: Option<&Path>,
+    scenario: &witness::Scenario,
+    name: &str,
+    compares: bool,
+    in_root: bool,
+    listing_limit: Duration,
+    listing: &mut Option<BTreeSet<String>>,
+) -> Result<Option<witness::Observation>> {
     use std::io::Read as _;
     let test_name = scenario.test_name(name);
     // In a file that is a module the test is under the module's name, which the
@@ -34,18 +60,21 @@ pub(super) fn observe_witness(
         test_name
     } else {
         let inner = format!("::{test_name}");
-        let listed = list_tests(
-            &exe,
-            &baseline.cwd,
-            &baseline.git_ceiling,
-            false,
-            false,
-            baseline.work_lock.as_deref(),
-            listing_limit,
-        )?;
-        let mut named = listed.into_iter().filter(|test| test.ends_with(&inner));
+        let listed = match listing {
+            Some(tests) => tests,
+            None => listing.insert(list_tests(
+                &exe,
+                &baseline.cwd,
+                &baseline.git_ceiling,
+                false,
+                false,
+                baseline.work_lock.as_deref(),
+                listing_limit,
+            )?),
+        };
+        let mut named = listed.iter().filter(|test| test.ends_with(&inner));
         match (named.next(), named.next()) {
-            (Some(only), None) => only,
+            (Some(only), None) => only.clone(),
             _ => return Ok(None),
         }
     };
@@ -469,10 +498,11 @@ pub(super) fn shared_witnesses(
             note("shared witness build failed, trying inputs individually");
             continue;
         };
+        let mut listing = None;
         let observed: Vec<_> = batch
             .iter()
             .filter_map(|(index, scenario, runner, name)| {
-                let value = observe_witness(
+                let value = observe_listed(
                     runner,
                     exe.clone(),
                     wrapper,
@@ -481,6 +511,7 @@ pub(super) fn shared_witnesses(
                     false,
                     in_root,
                     listing_limit,
+                    &mut listing,
                 )
                 .ok()??
                 .value;
@@ -508,8 +539,9 @@ pub(super) fn shared_witnesses(
                 continue;
             }
         };
+        let mut listing = None;
         for (index, scenario, runner, name, value) in observed {
-            let checked = observe_witness(
+            let checked = observe_listed(
                 runner,
                 saved.path.clone(),
                 wrapper,
@@ -518,6 +550,7 @@ pub(super) fn shared_witnesses(
                 true,
                 in_root,
                 listing_limit,
+                &mut listing,
             );
             if checked.is_ok_and(|value_read| {
                 value_read

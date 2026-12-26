@@ -684,6 +684,8 @@ impl TimeoutRechecks {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum EffectsMissing {
+    /// The phase budget was exhausted before this trace started.
+    Budget,
     /// The tests ran out of time while they were recorded.
     Timeout,
     /// A test failed while it was recorded, though it passes otherwise.
@@ -695,7 +697,8 @@ pub enum EffectsMissing {
 }
 
 impl EffectsMissing {
-    pub const ALL: [EffectsMissing; 4] = [
+    pub const ALL: [EffectsMissing; 5] = [
+        Self::Budget,
         Self::Timeout,
         Self::TestFailed,
         Self::Unable,
@@ -705,6 +708,7 @@ impl EffectsMissing {
     /// The reason as JSON spells it.
     pub fn as_str(self) -> &'static str {
         match self {
+            Self::Budget => "budget",
             Self::Timeout => "timeout",
             Self::TestFailed => "test_failed",
             Self::Unable => "unable",
@@ -715,6 +719,7 @@ impl EffectsMissing {
     /// The reason in words, for the text formats.
     pub fn describe(self) -> &'static str {
         match self {
+            Self::Budget => "the effect tracing budget was exhausted",
             Self::Timeout => {
                 "the tests timed out while they were recorded (a longer `--timeout` may help)"
             }
@@ -723,6 +728,14 @@ impl EffectsMissing {
             Self::IncompleteTrace => "the record of the tests is empty or incomplete",
         }
     }
+}
+
+/// Optional breakdown within the mutant stage, in wall-clock seconds.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize)]
+pub struct MutantsTimings {
+    pub first_pass_seconds: f64,
+    pub recheck_seconds: f64,
+    pub premeasure_seconds: f64,
 }
 
 /// How long each phase of a run took, by the clock. A phase that did not run took 0, and
@@ -738,6 +751,9 @@ pub struct Timings {
     /// Planning and running the mutants that are switched on in the built tests, with
     /// their timeout rechecks and the checks for weakened tests.
     pub mutants_seconds: f64,
+    /// Already included in `mutants_seconds`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mutants_detail: Option<MutantsTimings>,
     /// The checks of `--audit` that need no build.
     pub audit_seconds: f64,
     /// Following the surviving mutants through the tests.

@@ -197,6 +197,10 @@ pub struct Options {
     pub dependents: bool,
     /// Trace surviving mutants to say what they change in the tests.
     pub effects: bool,
+    /// Seconds available to start traces for this package.
+    pub effects_budget: Option<u64>,
+    /// Allow a speed hint for human-readable output.
+    pub speed_hint: bool,
     /// Build and run, one by one, the mutants that cannot be switched at run time.
     pub rebuild: bool,
     /// Rust expressions used as the payload of a Result error mutation.
@@ -423,6 +427,7 @@ struct WorkspaceBatch<'a> {
     metadata: &'a Metadata,
     work: &'a Path,
     catalogue: Option<CatalogueSnapshot>,
+    speed_hint_shown: std::cell::Cell<bool>,
 }
 
 /// Returns the Cargo package name that `run` would select for `dir` when no `--package`
@@ -672,6 +677,7 @@ pub fn run_packages_each_with(
         metadata: &metadata,
         work: &base,
         catalogue,
+        speed_hint_shown: Default::default(),
     };
     let Some(shard) = options.shard else {
         for (name, member) in member_options {
@@ -2423,6 +2429,7 @@ fn run_package_inner(
     // 4. Build, disabling the sites whose probe does not compile (formal/tla/RepairLoop.tla).
     clock.enter(Stage::Build);
     let mut disabled: HashSet<u32> = HashSet::new();
+    let mut exact = HashSet::new();
     let mut repairs = BTreeMap::new();
     let build_target = work_directory(&work, "target")?;
     let virtual_workspace = !metadata
@@ -2665,7 +2672,7 @@ fn run_package_inner(
         let before = disabled.len();
         let mut blamed_now: HashSet<u32> = HashSet::new();
         for error in &build.errors {
-            let blamed = blame_error(error, &files, &copy, &disabled);
+            let blamed = blame_with_exact(error, &files, &copy, &disabled, &mut exact);
             if std::env::var_os("TMT_DEBUG").is_some() {
                 eprintln!(
                     "tmt: debug: blaming {blamed:?} for\n{}",
@@ -3592,16 +3599,16 @@ fn run_package_inner(
                 let is_beyond = beyond.contains(&site.id);
                 let fallback = options.rebuild
                     && !is_beyond
-                    && !matches!(site.kind, SiteKind::Body { .. })
+                    && !unviable_body(site, &exact)
                     && !instrument::source_mutants(site).is_empty();
-                let is_body = matches!(site.kind, SiteKind::Body { .. });
-                match site.kind {
-                    SiteKind::Body { .. } => report.unviable_mutants += 1,
-                    _ if fallback => {}
-                    _ => report.skipped_sites += 1,
+                let unviable = unviable_body(site, &exact);
+                if unviable {
+                    report.unviable_mutants += 1;
+                } else if !fallback {
+                    report.skipped_sites += 1;
                 }
                 if is_beyond {
-                    disabled_beyond_skipped.push((report.skipped.len(), is_body));
+                    disabled_beyond_skipped.push((report.skipped.len(), unviable));
                 }
                 report.skipped.push(report::SkippedSite::new(
                     report::location(&file.display, site),
@@ -4086,8 +4093,8 @@ fn run_package_inner(
         report.sites = report.sites.saturating_sub(dropped_beyond_sites);
     }
     if weakened_narrowed && !disabled_beyond_skipped.is_empty() {
-        for &(idx, is_body) in disabled_beyond_skipped.iter().rev() {
-            if is_body {
+        for &(idx, unviable) in disabled_beyond_skipped.iter().rev() {
+            if unviable {
                 report.unviable_mutants = report.unviable_mutants.saturating_sub(1);
             } else {
                 report.skipped_sites = report.skipped_sites.saturating_sub(1);
@@ -4515,6 +4522,8 @@ fn run_package_inner(
         .collect();
     let mut beyond_slots: Vec<Option<JobResult>> = vec![None; beyond_order.len()];
 
+    let local_hint = std::cell::Cell::new(false);
+    let hinted = batch.map_or(&local_hint, |workspace| &workspace.speed_hint_shown);
     let emit_probe_estimate =
         |batch: &[Job], cp: Option<&crate::checkpoint::Phase<'_>>, label: &str| -> Result<()> {
             if !options.progress {
@@ -4533,6 +4542,14 @@ fn run_package_inner(
                     total_work = total_work.saturating_add(session.job_work(job));
                 }
             }
+            if options.speed_hint
+                && options.jobs == 1
+                && options.opt_level.is_none()
+                && total_work.least > Duration::from_secs(30)
+                && !hinted.replace(true)
+            {
+                session.note("tip: try --jobs 2 and --opt-level 1 to speed up long runs");
+            }
             if let Some(msg) = progress::format_initial_estimate(
                 true,
                 label,
@@ -4550,7 +4567,13 @@ fn run_package_inner(
     if beyond_order.is_empty() && skipped_beyond_jobs.is_empty() {
         let probe_checkpoint = probe_phase("probe", &jobs)?;
         emit_probe_estimate(&jobs, probe_checkpoint.as_ref(), "mutant(s)")?;
-        results = session.run_jobs(&jobs, options.jobs, "mutants", probe_checkpoint.as_ref())?;
+        results = session.run_jobs_timed(
+            &jobs,
+            options.jobs,
+            "mutants",
+            probe_checkpoint.as_ref(),
+            &mut clock,
+        )?;
         if crate::interrupt::is_interrupted() {
             report.interrupted = true;
         }
@@ -4577,11 +4600,12 @@ fn run_package_inner(
                 .collect();
             let scoped_cp = probe_phase("probe", &scoped_jobs)?;
             emit_probe_estimate(&scoped_jobs, scoped_cp.as_ref(), "scoped mutant(s)")?;
-            let scoped_results = session.run_jobs(
+            let scoped_results = session.run_jobs_timed(
                 &scoped_jobs,
                 options.jobs,
                 "scoped mutants",
                 scoped_cp.as_ref(),
+                &mut clock,
             )?;
             for (&orig_idx, res) in scoped_indices.iter().zip(scoped_results) {
                 report.timeout_rechecks.include(&res);
@@ -5359,6 +5383,7 @@ fn run_package_inner(
             &effect_jobs,
             &scratch,
             options.jobs,
+            options.effects_budget,
             &mut report.findings,
         ) {
             Ok(()) => {}
@@ -5397,7 +5422,7 @@ fn run_package_inner(
                     !beyond.contains(&site.id)
                         && disabled.contains(&site.id)
                         && !not_evaluated.contains(&site.id)
-                        && !matches!(site.kind, SiteKind::Body { .. })
+                        && !unviable_body(site, &exact)
                 })
                 .map(|site| source_mutants(file, site, true).len())
                 .sum::<usize>();
@@ -5405,7 +5430,7 @@ fn run_package_inner(
         let retried = file.sites.iter().filter(|site| {
             (retry_from_source || !options.rebuild)
                 && !beyond.contains(&site.id)
-                && ((disabled.contains(&site.id) && !matches!(site.kind, SiteKind::Body { .. }))
+                && ((disabled.contains(&site.id) && !unviable_body(site, &exact))
                     || not_evaluated.contains(&site.id))
         });
         // A site without probes is built whole. Its id is not one of the probed sites'
@@ -7726,6 +7751,7 @@ fn run_audit_phase(
     Ok(audit)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_effects_phase(
     session: &Session,
     files: &[SourceFile],
@@ -7733,8 +7759,21 @@ fn run_effects_phase(
     effect_jobs: &[(usize, usize)],
     scratch: &Path,
     workers: usize,
+    budget: Option<u64>,
     findings: &mut [Finding],
 ) -> Result<()> {
+    if budget == Some(0) {
+        for &(index, _) in effect_jobs {
+            if let Finding::AssertionGap {
+                effects_missing, ..
+            } = &mut findings[index]
+            {
+                *effects_missing = Some(report::EffectsMissing::Budget);
+            }
+        }
+        return Ok(());
+    }
+    let started = Instant::now();
     session.note(&format!("tracing {} surviving mutants", effect_jobs.len()));
     let sites: BTreeMap<u32, (&str, &Site)> = files
         .iter()
@@ -7742,6 +7781,10 @@ fn run_effects_phase(
         .collect();
     let traced = progress::track_effects(session.progress, effect_jobs.len(), |progress| {
         run_pool(effect_jobs.len(), workers, |index| {
+            if budget.is_some_and(|seconds| started.elapsed().as_secs() >= seconds) {
+                progress.complete(progress::Outcome::Unable);
+                return Ok(Err(report::EffectsMissing::Budget));
+            }
             let job = &jobs[effect_jobs[index].1];
             // What happens inside the mutated code itself is not an effect of it: deleting
             // a statement trivially stops the expressions in it from running.
@@ -8601,6 +8644,64 @@ fn skipped_probe_diagnostic(site: &Site, reason: Option<&str>) -> Option<String>
             .filter(|r| !r.is_empty())
             .unwrap_or("probe did not compile")
     ))
+}
+
+#[test]
+fn effects_budget_only_changes_trace_metadata() {
+    let session = Session {
+        rules: Default::default(),
+        progress: false,
+        serial_timeout_rechecks: false,
+        package_dir: PathBuf::new(),
+        binaries: vec![],
+    };
+    let jobs = [Job {
+        site: 1,
+        mutation: Mutation::Negate,
+        tests: vec![],
+    }];
+    for (limit, missing) in [(Some(0), true), (Some(60), false), (None, false)] {
+        let mut report = Report::default();
+        report.findings.push(Finding::AssertionGap {
+            at: Default::default(),
+            survivors: vec!["negate".into()],
+            tests: vec!["t".into()],
+            effects: vec![],
+            effects_of: None,
+            effects_missing: None,
+            witness: None,
+            likely_equivalent: None,
+        });
+        let before = serde_json::to_value(&report.findings).unwrap();
+        run_effects_phase(
+            &session,
+            &[],
+            &jobs,
+            &[(0, 0)],
+            Path::new("."),
+            1,
+            limit,
+            &mut report.findings,
+        )
+        .unwrap();
+        assert!(report.has_open_gaps(false));
+        let Finding::AssertionGap {
+            effects,
+            effects_missing,
+            ..
+        } = &mut report.findings[0]
+        else {
+            panic!()
+        };
+        // A completed trace describes even an empty change set.
+        assert_eq!(effects.is_empty(), missing);
+        effects.clear();
+        assert_eq!(
+            effects_missing.take(),
+            missing.then_some(report::EffectsMissing::Budget)
+        );
+        assert_eq!(serde_json::to_value(&report.findings).unwrap(), before);
+    }
 }
 
 #[cfg(test)]

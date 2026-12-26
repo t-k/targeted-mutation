@@ -114,12 +114,20 @@ pub(super) fn effect_runs(job: &Job, binaries: &[TestBinary]) -> Vec<EffectRun> 
             None => {
                 // More tests than can be selected, or some that go by no name. A few quick
                 // ones that reach the place may do.
-                let mut reaching: Vec<(Duration, &String)> = (times.iter())
-                    .filter(|(name, _)| {
-                        bin.tests.contains(*name)
-                            && bin.trace.site_reached_by(job.site, |test| test == *name)
-                    })
-                    .map(|(name, time)| (*time, name))
+                if times.is_empty() {
+                    runs.push(run(None, true));
+                    continue;
+                }
+                let mut reached = HashSet::new();
+                bin.trace.site_reached_by(job.site, |name| {
+                    if let Some(name) = bin.tests.get(name) {
+                        reached.insert(name);
+                    }
+                    false // Visit every trace map.
+                });
+                let mut reaching: Vec<(Duration, &String)> = reached
+                    .into_iter()
+                    .filter_map(|name| Some((*times.get(name)?, name)))
                     .collect();
                 reaching.sort();
                 reaching.truncate(MAX_TEST_FILTERS);
@@ -519,6 +527,33 @@ mod tests {
             }
         }
         assert!(rows >= 48, "{rows}");
+    }
+
+    #[test]
+    fn whole_binary_shortlist_deduplicates_and_breaks_ties_by_name() {
+        let names: Vec<_> = (0..202).map(|i| format!("test_{i:03}")).collect();
+        let mut bin = binary(
+            &names
+                .iter()
+                .map(|s| (s.as_str(), QUICK))
+                .collect::<Vec<_>>(),
+            true,
+        );
+        bin.traced = SLOW;
+        bin.tests.remove("test_000");
+        bin.trace
+            .reach
+            .entry(7)
+            .or_default()
+            .insert("test_001".into());
+        let job = Job {
+            site: 7,
+            mutation: Mutation::Negate,
+            tests: vec![(0, None)],
+        };
+        let runs = effect_runs(&job, &[bin]);
+        assert_eq!(runs[0].tests.as_deref(), Some(&names[1..=200]));
+        assert_eq!(runs[1].tests, None);
     }
 
     #[test]

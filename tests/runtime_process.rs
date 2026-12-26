@@ -471,7 +471,12 @@ fn main() {
                     let mut wrong = 0;
                     for round in 0..2000u32 {
                         let value = unsafe { access(missing.as_ptr(), 0) };
-                        if is_minus_one(round, value) {
+                        use crate::__tmt_rt::{ADD, ArithNum, ret};
+                        ret(2001, true);
+                        // Both replacements differ first. Later agreement with multiplication is redundant.
+                        let (a, b) = if round == 0 { (3, 1) } else { (2, 2) };
+                        i32::tmt_run(2002, ADD, a, b);
+                        if is_minus_one(round, value) && is_minus_one(round, value) {
                             let error = std::io::Error::last_os_error();
                             wrong += (error.kind() != std::io::ErrorKind::NotFound) as u32;
                         }
@@ -503,6 +508,12 @@ fn a_probe_leaves_errno_as_the_failed_call_set_it() {
         assert_eq!(ended.stdout, "wrong 0\n", "{}", ended.stderr);
         let recorded = fs::read_to_string(&trace).unwrap();
         assert_eq!(recorded.matches("O\t").count(), 16 * 2000);
+        let arithmetic: Vec<_> = recorded
+            .lines()
+            .filter(|line| line.starts_with("A\t2002\t"))
+            .collect();
+        assert_eq!(arithmetic.len(), 16);
+        assert!(arithmetic.iter().all(|line| line.ends_with("\t18")));
     }
 }
 

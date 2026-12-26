@@ -70,6 +70,7 @@ pub struct Settings {
     pub literal_operators: Option<bool>,
     pub verify: Option<bool>,
     pub effects: Option<bool>,
+    pub effects_budget: Option<u64>,
     pub weakened_tests: Option<crate::weakened_scope::WeakenedTestsMode>,
     pub max_weakened_mutants: Option<usize>,
     pub audit: Option<usize>,
@@ -1026,6 +1027,7 @@ impl Settings {
             literal_operators: upper.literal_operators.or(self.literal_operators),
             verify: upper.verify.or(self.verify),
             effects: upper.effects.or(self.effects),
+            effects_budget: upper.effects_budget.or(self.effects_budget),
             weakened_tests: upper.weakened_tests.or(self.weakened_tests),
             max_weakened_mutants: upper.max_weakened_mutants.or(self.max_weakened_mutants),
             audit: upper.audit.or(self.audit),
@@ -2226,12 +2228,16 @@ max_weakened_mutants = 120
                 "not_a_table" => text.insert_str(0, "rust = 2\n"),
                 "unknown_key" => tables.push_str("[rust]\njbos = 2\n"),
                 "wrong_type" => tables.push_str("[rust]\njobs = \"two\"\n"),
+                "budget_zero" => tables.push_str("[rust]\neffects_budget = 0\n"),
+                "budget_negative" => tables.push_str("[rust]\neffects_budget = -1\n"),
                 "bad_value" => tables.push_str("[rust]\njobs = 0\n"),
                 other => panic!("own {other}"),
             }
             match package {
                 "none" => {}
-                "settings" => tables.push_str("[rust.package.core]\njobs = 3\n"),
+                "settings" => {
+                    tables.push_str("[rust.package.core]\njobs = 3\neffects_budget = 5\n")
+                }
                 "unknown_key" => tables.push_str("[rust.package.core]\njbos = 3\n"),
                 "unknown_subsection" => tables.push_str("[rust.pakcage.core]\njobs = 3\n"),
                 other => panic!("package {other}"),
@@ -2260,7 +2266,10 @@ max_weakened_mutants = 120
             let shared = own != "none" || package != "none" || sibling != "none";
             let valid = toml == "valid"
                 && sibling != "not_a_table"
-                && matches!(own, "none" | "empty" | "settings" | "inline")
+                && matches!(
+                    own,
+                    "none" | "empty" | "settings" | "inline" | "budget_zero"
+                )
                 && matches!(package, "none" | "settings")
                 && match top {
                     "none" => true,
@@ -2285,6 +2294,14 @@ max_weakened_mutants = 120
                 _ => None,
             };
             assert_eq!(of_core, expected, "{ctx}");
+            let budget = (own == "budget_zero").then_some(0);
+            assert_eq!(file.defaults.effects_budget, budget, "{ctx}");
+            if package == "settings" {
+                assert_eq!(
+                    file.defaults.overlay(&file.package["core"]).effects_budget,
+                    Some(5)
+                );
+            }
         }
         assert!(rows > 40, "the PICT table looks truncated: {rows} rows");
     }

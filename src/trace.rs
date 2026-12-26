@@ -467,6 +467,40 @@ mod tests {
     }
 
     #[test]
+    fn arithmetic_saturation_preserves_planning_infection_and_reach() {
+        use crate::plan::{ArithObs, plan_arith};
+        use tmt_rt::*;
+        for op in ADD..=SHR {
+            let second = arith_swapped2(op);
+            let mask = arith_saturation_mask(second);
+            assert_eq!(mask, if op >= SHL { 2 } else { 18 });
+            for bits in 0u8..32 {
+                // A later observation may come from another thread, including opaque operands.
+                for later in 0u8..32 {
+                    let full = ArithObs::from_bits(bits | later);
+                    let skipped = if bits & mask == mask {
+                        ARITH_SAME | if second.is_some() { ARITH_SAME2 } else { 0 }
+                    } else {
+                        0
+                    };
+                    let fast = ArithObs::from_bits(bits | (later & !skipped));
+                    let decisions = |obs: ArithObs| {
+                        (
+                            plan_arith(&obs),
+                            plan_arith(&obs.second()),
+                            obs.infected_by(Mutation::ArithSwap),
+                            obs.infected_by(Mutation::ArithSwap2),
+                            obs.same || obs.differs || obs.opaque,
+                            obs.opaque,
+                        )
+                    };
+                    assert_eq!(decisions(full), decisions(fast), "{op} {bits} {later}");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn a_test_binary_writes_its_trace_in_few_pieces_of_whole_lines() {
         let lines: Vec<String> = (0..10_000).map(|n| format!("R\t{n}\ttest\t1\n")).collect();
         for at_once in [false, true] {

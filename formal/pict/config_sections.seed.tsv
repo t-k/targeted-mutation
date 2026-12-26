@@ -12,3 +12,5 @@ settings	none	none	setting	valid
 none	none	unknown_to_us	setting	valid
 settings	none	none	package	valid
 none	none	unknown_to_us	none	duplicate_key
+budget_zero	settings	none	none	valid
+budget_negative	none	none	none	valid

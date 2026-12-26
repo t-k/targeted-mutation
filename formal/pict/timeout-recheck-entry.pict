@@ -4,12 +4,12 @@
 #   Cores:  plenty (a processor for every test thread); shared (two threads for each);
 #           crowded (sixteen); too-few (not enough for two mutants either)
 #   Cpu:    part of the limit that the busiest thread computed for: none, a third, two
-#           thirds, all of it, or not known
+#           thirds, 95%, all of it, or not known
 #   Wanted: the same with the time it waited for a processor
 #   Memory: of the test program, below or at the bound
 Run: first,beside
 Cores: plenty,shared,crowded,too-few
-Cpu: unknown,none,third,most,all
+Cpu: unknown,none,third,most,near,all
 Wanted: unknown,same,all
 Memory: unknown,little,much
 Limit: ours,user

@@ -1271,12 +1271,24 @@ pub fn bits_known(kind: u8, site: u32, bits: u8) -> bool {
 }
 
 fn bits_known_u16(kind: u8, site: u32, bits: u16) -> bool {
-    // The first look at the table of a thread may allocate (its end is registered).
-    let _inside = Inside::enter();
-    if !_inside.had_open(TABLE_BITS) && tracer().is_none() {
-        return false;
+    if table_ready(TABLE_BITS) {
+        return cached_bits(kind, site, bits);
     }
-    mark_table_open(TABLE_BITS);
+    let inside = Inside::enter();
+    open_table(&inside, TABLE_BITS) && cached_bits(kind, site, bits)
+}
+
+// Only an already registered table can be read without allocating or touching errno.
+// Leave first access, growth and all recording to the guarded path.
+#[inline]
+fn table_ready(table: u8) -> bool {
+    INSIDE
+        .try_with(|flags| flags.get() & (table | INSIDE_BIT) == table)
+        .unwrap_or(false)
+}
+
+#[inline]
+fn cached_bits(kind: u8, site: u32, bits: u16) -> bool {
     let slot = bits_slot(kind, site);
     SEEN_BITS
         .try_with(|seen| {
@@ -1420,6 +1432,9 @@ fn record_bits(kind: u8, site: u32, bits: u8) {
 
 /// Records up to 16 observation bits of a site (e.g. `S` literal-set sites).
 fn record_bits_u16(kind: u8, site: u32, bits: u16) {
+    if table_ready(TABLE_BITS) && cached_bits(kind, site, bits) {
+        return;
+    }
     let _inside = Inside::enter();
     if state().tracer.is_none() || !open_table(&_inside, TABLE_BITS) {
         return;
@@ -1454,6 +1469,20 @@ fn record_bits_u16(kind: u8, site: u32, bits: u16) {
 }
 
 fn record_cmp(site: u32, rel: u8, d: Diff, av: Val, bv: Val) {
+    // Test a copy so a closer distance still reaches the backlog below.
+    if table_ready(TABLE_CMP)
+        && SEEN_CMP
+            .try_with(|seen| {
+                seen.borrow()
+                    .get(site as usize)
+                    .copied()
+                    .flatten()
+                    .is_some_and(|mut summary| summary.news(rel, d) == News::Nothing)
+            })
+            .unwrap_or(false)
+    {
+        return;
+    }
     let _inside = Inside::enter();
     if !open_table(&_inside, TABLE_CMP) {
         return;
@@ -1798,6 +1827,13 @@ pub fn arith_swapped2(op: u8) -> Option<u8> {
     })
 }
 
+// Once every replacement differs, later agreements cannot change the plan,
+// infection or reach. Opaque operands are recorded independently.
+#[inline]
+pub fn arith_saturation_mask(second: Option<u8>) -> u8 {
+    ARITH_DIFFERS | if second.is_some() { ARITH_DIFFERS2 } else { 0 }
+}
+
 pub trait ArithNum: Copy {
     fn tmt_real(op: u8, a: Self, b: Self) -> Self;
     /// The result as bits, or `None` where the real operator would overflow or divide by zero.
@@ -1836,15 +1872,7 @@ pub trait ArithNum: Copy {
             (Some(Mutant::ArithSwap2), Some(other)) => return Self::tmt_real(other, a, b),
             _ => {}
         }
-        // Nothing to learn where both answers were seen for every replacement.
-        let everything = ARITH_SAME
-            | ARITH_DIFFERS
-            | if second.is_some() {
-                ARITH_SAME2 | ARITH_DIFFERS2
-            } else {
-                0
-            };
-        if st.tracer.is_some() && !bits_known(b'A', site, everything) {
+        if st.tracer.is_some() && !bits_known(b'A', site, arith_saturation_mask(second)) {
             if matches!(op, BITOR | BITXOR) {
                 if let Some((min, max)) = Self::tmt_bounds() {
                     with_tracer(|t, _| {

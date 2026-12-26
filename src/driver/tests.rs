@@ -469,16 +469,16 @@ fn mutant_timeout_uses_the_measured_filter_and_an_explicit_override_wins() {
     };
     // Whatever the run of `fast` took on this machine, it is less than the 70 seconds
     // of the whole binary: a bound in seconds would fail on a loaded machine.
-    assert!(bin.filtered_limit(Some(&["fast".to_string()]), false, 1) < Duration::from_secs(355));
+    assert!(bin.filtered_limit(Some(&["fast".to_string()]), 1).unwrap() < Duration::from_secs(355));
+    assert_eq!(bin.filtered_limit(Some(&["slow".to_string()]), 1), None);
     assert_eq!(
-        bin.filtered_limit(Some(&["slow".to_string()]), false, 1),
+        bin.filtered_limit(None, 1).unwrap(),
         Duration::from_secs(355)
     );
-    assert_eq!(bin.filtered_limit(None, false, 1), Duration::from_secs(355));
     assert_eq!(bin.filtered_timings.lock().unwrap().len(), 2);
     bin.timeout = Some(Duration::from_secs(8));
     assert_eq!(
-        bin.filtered_limit(Some(&["fast".to_string()]), false, 1),
+        bin.filtered_limit(Some(&["fast".to_string()]), 1).unwrap(),
         Duration::from_secs(8)
     );
     fs::remove_dir_all(dir).unwrap();
@@ -1384,12 +1384,12 @@ fn only_a_timeout_that_is_confirmed_later_may_come_early() {
         bin.baseline = quick;
         let limits = |bin: &TestBinary| {
             [
-                bin.limit_under_mutant(None, 2, true),
+                bin.limit_under_mutant(None, 2, true).unwrap(),
                 // Nothing confirms these: a run by itself, the confirming one included,
                 // and any run without rechecks.
-                bin.limit_under_mutant(None, 1, true),
-                bin.limit_under_mutant(None, 2, false),
-                bin.limit_under_mutant(None, 1, false),
+                bin.limit_under_mutant(None, 1, true).unwrap(),
+                bin.limit_under_mutant(None, 2, false).unwrap(),
+                bin.limit_under_mutant(None, 1, false).unwrap(),
             ]
         };
         let first = if short { early } else { full };
@@ -1398,8 +1398,14 @@ fn only_a_timeout_that_is_confirmed_later_may_come_early() {
         bin.timeout = Some(Duration::from_secs(9));
         assert_eq!(limits(&bin), [Duration::from_secs(9); 4], "{name}");
         bin.timeout = None;
-        bin.baseline = QUICK_BASELINE;
-        assert_eq!(limits(&bin), [mutant_timeout(QUICK_BASELINE); 4], "{name}");
+        for millis in [199, 200, 201, 3000] {
+            bin.baseline = Duration::from_millis(millis);
+            let mut expected = [mutant_timeout(bin.baseline); 4];
+            if short {
+                expected[0] = provisional_timeout(bin.baseline);
+            }
+            assert_eq!(limits(&bin), expected, "{name}");
+        }
     }
 }
 
@@ -1491,7 +1497,8 @@ fn a_run_spent_its_limit_only_if_the_limit_was_long_enough_for_a_run_beside_anot
     let used = |seconds: f64| Some(Duration::from_secs_f64(seconds));
     let exe = PathBuf::from("/nonexistent/tests");
     let mut bin = quick_binary(Runner::Exe(exe.clone()));
-    assert!(bin.spent_its_limit(limit, used(9.0)));
+    assert!(!bin.spent_its_limit(limit, used(9.0)));
+    assert!(bin.spent_its_limit(limit, Some(limit)));
     assert!(bin.spent_its_limit(limit, used(31.0)));
     assert!(!bin.spent_its_limit(limit, used(8.9)));
     assert!(!bin.spent_its_limit(limit, None));
@@ -1504,6 +1511,180 @@ fn a_run_spent_its_limit_only_if_the_limit_was_long_enough_for_a_run_beside_anot
     assert!(!bin.spent_its_limit(limit, used(10.0)));
 }
 
+#[test]
+fn finite_cpu_work_finishes_alone_after_a_near_limit_pair() {
+    let bin = quick_binary(Runner::Exe(PathBuf::from("unused")));
+    let limit = Duration::from_secs(10);
+    let results = evaluate_jobs(2, 4, true, false, "finite", None, &|_, attempt| {
+        let alone = attempt.sharing == 1;
+        let usage = cpu_time::Usage {
+            computed: Some(limit - Duration::from_millis(2)),
+            wanted: Some(limit),
+            resident: None,
+        };
+        Ok(JobResult {
+            timed_out: !alone,
+            survived: alone.then(Vec::new),
+            spent: bin.computed_all_along(attempt, limit, &usage, 4),
+            ..JobResult::not_evaluated()
+        })
+    })
+    .unwrap();
+    assert!(
+        results
+            .iter()
+            .all(|r| r.first_pass_timeout && r.survived.is_some() && !r.timed_out)
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn dependent_subset_is_checked_once_and_retried_with_initialization() {
+    let dir = scratch("dependent-subset");
+    let mut bin = script_binary(
+        &dir,
+        r#"
+        [ -n "$TMT_MUTANT" ] || echo check >> checks
+        test_a() { initialized=yes; }
+        test_b() { [ "$initialized" = yes ]; }
+        initialized=no
+        if [ "$3" != B ]; then test_a; fi
+        test_b
+    "#,
+    );
+    bin.tests = ["A".into(), "B".into()].into_iter().collect();
+    bin.baseline = Duration::from_secs(3);
+    bin.test_times
+        .set(BTreeMap::from([("B".into(), Duration::from_millis(20))]))
+        .unwrap();
+    let subset = vec!["B".to_string()];
+    assert_eq!(
+        bin.limit_under_mutant(Some(&subset), 2, true).unwrap(),
+        Duration::from_millis(1100)
+    );
+    assert!(bin.filtered_timings.lock().unwrap().is_empty());
+    let session = Session {
+        rules: Default::default(),
+        progress: false,
+        serial_timeout_rechecks: true,
+        package_dir: dir.clone(),
+        binaries: vec![bin],
+    };
+    let jobs = [1, 2].map(|site| Job {
+        site,
+        mutation: Mutation::Const(true),
+        tests: vec![(0, Some(subset.clone()))],
+    });
+    let results = session.run_jobs(&jobs, 2, "subset", None).unwrap();
+    assert!(
+        results
+            .iter()
+            .all(|r| r.survived == Some(vec![all_tests_of("runner")]))
+    );
+    assert_eq!(
+        fs::read_to_string(dir.join("work/src/checks")).unwrap(),
+        "check\n"
+    );
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn passing_subsets_and_effect_traces_skip_unmutated_timing() {
+    let dir = scratch("deferred-subset");
+    let mut bin = script_binary(
+        &dir,
+        r#"[ -n "$TMT_MUTANT" ] || echo timing >> timings
+        exit 0"#,
+    );
+    bin.tests = ["A".into(), "B".into()].into_iter().collect();
+    bin.traced = Duration::from_secs(4);
+    bin.baseline = Duration::from_secs(3);
+    let session = Session {
+        rules: Default::default(),
+        progress: false,
+        serial_timeout_rechecks: true,
+        package_dir: dir.clone(),
+        binaries: vec![bin],
+    };
+    let jobs = [1, 2].map(|site| Job {
+        site,
+        mutation: Mutation::Const(true),
+        tests: vec![(0, Some(vec!["A".into()]))],
+    });
+    let results = session.run_jobs(&jobs, 2, "passing", None).unwrap();
+    assert!(results.iter().all(|r| r.survived.is_some()));
+    let _ = session.trace_job(&jobs[0], &dir, 2, &|_| true).unwrap();
+    assert!(!dir.join("work/src/timings").exists());
+    assert!(
+        session.binaries[0]
+            .filtered_timings
+            .lock()
+            .unwrap()
+            .is_empty()
+    );
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn rechecks_keep_the_passed_prefix_and_resume_at_the_timeout() {
+    let dir = scratch("resume-timeout");
+    let mut slow = script_binary(
+        &dir,
+        "if [ ! -f retry ]; then touch retry; exec sleep 4; fi",
+    );
+    let Runner::Exe(exe) = &mut slow.runner else {
+        unreachable!()
+    };
+    let renamed = exe.with_file_name("slow");
+    fs::rename(&*exe, &renamed).unwrap();
+    *exe = renamed;
+    slow.name = "slow".into();
+    slow.baseline = Duration::from_millis(1);
+    let fast = script_binary(&dir, "echo passed >> runs");
+    let session = Session {
+        rules: Default::default(),
+        progress: false,
+        serial_timeout_rechecks: true,
+        package_dir: dir.clone(),
+        binaries: vec![slow, fast],
+    };
+    let jobs = [Job {
+        site: 1,
+        mutation: Mutation::Const(true),
+        tests: vec![(0, None), (1, None)],
+    }];
+    let run = session.job_runner(&jobs);
+    assert!(run(0, Attempt::first(2)).unwrap().timed_out);
+    assert_eq!(
+        run(0, Attempt::confirming(1)).unwrap().survived,
+        Some(vec![all_tests_of("runner"), all_tests_of("slow")])
+    );
+    assert_eq!(
+        fs::read_to_string(dir.join("work/src/runs")).unwrap(),
+        "passed\n"
+    );
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn baseline_watcher_drains_the_last_test_at_exit() {
+    let dir = scratch("watch-exit");
+    let bin = script_binary(&dir, "echo 'test final ... ok'");
+    run_baseline(
+        &bin,
+        &[("TMT_TRACE", "trace")],
+        Duration::from_secs(5),
+        &dir.join("log"),
+        false,
+    )
+    .unwrap();
+    assert!(bin.test_times.get().unwrap().contains_key("final"));
+    fs::remove_dir_all(dir).unwrap();
+}
+
 /// Which mutants are run again beside another, and which timeouts count there.
 #[test]
 fn timeout_recheck_entry_matches_the_coverage_table() {
@@ -1513,7 +1694,8 @@ fn timeout_recheck_entry_matches_the_coverage_table() {
         "none" => Some(limit.mul_f64(0.02)),
         "third" => Some(limit.mul_f64(0.33)),
         "most" => Some(limit.mul_f64(0.6)),
-        "all" => Some(limit.mul_f64(0.95)),
+        "near" => Some(limit.mul_f64(0.95)),
+        "all" => Some(limit),
         _ => panic!("invalid part: {name}"),
     };
     let rows = include_str!("../../tests/data/timeout-recheck-entry.pict.tsv");
@@ -1551,7 +1733,9 @@ fn timeout_recheck_entry_matches_the_coverage_table() {
         let enough = match (first, room, wanted) {
             // What confirms goes by the time computed alone, and so does a first run where
             // two mutants do not have the cores.
-            (false, ..) | (_, "too-few", _) => computed == "all",
+            (false, ..) => computed == "all",
+            (_, _, _) if computed == "near" => true,
+            (_, "too-few", _) => computed == "all",
             (_, _, "same" | "all") => wanted == "all",
             (_, "plenty", _) => computed == "all",
             (_, "shared", _) => matches!(computed, "most" | "all"),
@@ -1615,8 +1799,8 @@ fn loops_that_shared_the_cores_are_confirmed_two_at_a_time() {
     // The time computed in the first run, with that of waiting for a processor, the time
     // computed beside one other, and the memory.
     let mutants = [
-        (0.5, 0.98, 0.97, 10 << 20),
-        (0.7, 1.0, 0.95, 10 << 20),
+        (0.5, 0.98, 1.0, 10 << 20),
+        (0.7, 1.0, 1.0, 10 << 20),
         // Beside the other it waits, for a lock or for a processor.
         (0.6, 0.97, 0.6, 10 << 20),
         // It sleeps.
@@ -1729,7 +1913,7 @@ fn only_a_thread_that_computed_all_the_time_spent_the_limit() {
     let bin = quick_binary(Runner::Exe(PathBuf::from("/nonexistent/tests")));
     let limit = Duration::from_secs(3);
     std::thread::scope(|scope| {
-        for (threads, millis, spent) in [(2, 1500, false), (1, 3000, true), (3, 3000, true)] {
+        for (threads, millis, spent) in [(2, 1500, false), (1, 3200, true), (3, 3200, true)] {
             let bin = &bin;
             scope.spawn(move || {
                 let mut command = Command::new(std::env::current_exe().unwrap());
@@ -1864,7 +2048,7 @@ fn a_loop_that_holds_much_memory_is_confirmed_alone() {
     bin.git_ceiling = dir.clone();
     // Two seconds to take the memory in, on a busy machine.
     bin.baseline = Duration::from_millis(199);
-    let limit = bin.limit_under_mutant(None, 4, true);
+    let limit = bin.limit_under_mutant(None, 4, true).unwrap();
     let jobs: Vec<Job> = (0..3)
         .map(|site| Job {
             site,
@@ -1911,11 +2095,12 @@ fn a_loop_that_holds_much_memory_is_confirmed_alone() {
         binaries: vec![bin],
     };
     let alone = std::sync::Mutex::new(vec![]);
+    let run_job = session.job_runner(&jobs);
     let run = |index: usize, attempt: Attempt| {
         if attempt.confirming && index == 0 {
             alone.lock().unwrap().push(attempt.sharing);
         }
-        session.run_job(&jobs[index], attempt)
+        run_job(index, attempt)
     };
     let results = evaluate_jobs(3, 4, true, false, "test", None, &run).unwrap();
     for result in &results {
@@ -1961,13 +2146,14 @@ fn endless_loops_are_confirmed_two_at_a_time() {
     // leaves: counted, so that the time is only compared where it says something.
     let (confirmed, alone) = (AtomicUsize::new(0), AtomicUsize::new(0));
     let started = std::sync::Mutex::new(None);
+    let run_job = session.job_runner(&jobs);
     let run = |index: usize, attempt: Attempt| {
         if attempt.confirming {
             started.lock().unwrap().get_or_insert_with(Instant::now);
             confirmed.fetch_add(1, Ordering::SeqCst);
             alone.fetch_add(usize::from(attempt.sharing == 1), Ordering::SeqCst);
         }
-        session.run_job(&jobs[index], attempt)
+        run_job(index, attempt)
     };
     let results = evaluate_jobs(4, 4, true, false, "test", None, &run).unwrap();
     let took = started.lock().unwrap().unwrap().elapsed();
@@ -3883,25 +4069,25 @@ fn a_filter_is_timed_only_for_a_slow_libtest_binary_without_a_given_limit() {
     // A limit that was given is the limit: nothing is run to find one.
     let given = binary(slow, Some(Duration::from_secs(8)));
     assert_eq!(
-        given.filtered_limit(Some(&fast), false, 1),
+        given.filtered_limit(Some(&fast), 1).unwrap(),
         Duration::from_secs(8)
     );
     assert_eq!(timed(&given), 0);
     // Tests that are fast as a whole are not timed again in parts.
     let quick = binary(Duration::from_secs(1), None);
     assert_eq!(
-        quick.filtered_limit(Some(&fast), false, 1),
+        quick.filtered_limit(Some(&fast), 1).unwrap(),
         Duration::from_secs(10)
     );
     assert_eq!(timed(&quick), 0);
     // From two seconds on they are.
     let at_the_threshold = binary(SLOW_TRACE, None);
-    at_the_threshold.filtered_limit(Some(&fast), false, 1);
+    at_the_threshold.filtered_limit(Some(&fast), 1).unwrap();
     assert_eq!(timed(&at_the_threshold), 1);
     // A runner that is not the libtest binary itself cannot be asked for a part.
     let one_by_one = isolated(binary(slow, None));
     assert_eq!(
-        one_by_one.filtered_limit(Some(&fast), false, 1),
+        one_by_one.filtered_limit(Some(&fast), 1).unwrap(),
         Duration::from_secs(355)
     );
     assert_eq!(timed(&one_by_one), 0);
@@ -3909,7 +4095,7 @@ fn a_filter_is_timed_only_for_a_slow_libtest_binary_without_a_given_limit() {
     let whole = binary(slow, None);
     for filter in [&[][..], &all[..]] {
         assert_eq!(
-            whole.filtered_limit(Some(filter), false, 1),
+            whole.filtered_limit(Some(filter), 1).unwrap(),
             Duration::from_secs(355),
             "{filter:?}"
         );

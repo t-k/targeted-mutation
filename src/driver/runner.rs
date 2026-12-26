@@ -87,7 +87,7 @@ pub(super) fn explicit_timeout_conflict(
 }
 
 pub(super) type FilteredTimings =
-    std::sync::Mutex<BTreeMap<(usize, Vec<String>), std::sync::Arc<std::sync::OnceLock<Duration>>>>;
+    std::sync::Mutex<BTreeMap<Vec<String>, Arc<std::sync::OnceLock<Option<Duration>>>>>;
 
 #[derive(Debug, Default)]
 pub(super) struct WrapperGraceCounter {
@@ -263,11 +263,6 @@ impl TestBinary {
             },
             other => other.clone(),
         };
-        let cached_timings = self
-            .filtered_timings
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
         Self {
             name: self.name.clone(),
             cwd: self.cwd.clone(),
@@ -286,7 +281,7 @@ impl TestBinary {
             report_slow: self.report_slow,
             disable_proptest_persistence: self.disable_proptest_persistence,
             baseline_threads: self.baseline_threads,
-            filtered_timings: std::sync::Mutex::new(cached_timings),
+            filtered_timings: Default::default(),
             test_times: Default::default(),
             trace: Trace::default(),
             effects_baseline: std::sync::OnceLock::new(),
@@ -300,7 +295,7 @@ impl TestBinary {
     /// The time limit of a run of a mutant while `sharing` of them run at the same time.
     ///
     /// The first timeout beside others is no verdict: the mutant is run again with the
-    /// whole limit, if timeouts are rechecked. The first run of quick tests can therefore
+    /// whole limit, if timeouts are rechecked. The first run of the tests can therefore
     /// be given up early. Not with a limit of the user's, nor with a runner whose own work
     /// (cargo's, a wrapper's) is part of the time.
     pub(super) fn limit_under_mutant(
@@ -308,12 +303,24 @@ impl TestBinary {
         filter: Option<&[String]>,
         sharing: usize,
         rechecks: bool,
-    ) -> Duration {
-        let confirmed_later = sharing > 1 && rechecks;
-        if confirmed_later && self.limit_is_ours() && self.baseline < QUICK_BASELINE {
-            return provisional_timeout(self.baseline);
+    ) -> Option<Duration> {
+        if sharing > 1 && rechecks && self.limit_is_ours() {
+            let estimate = filter
+                .filter(|names| !names.is_empty())
+                .and_then(|names| {
+                    let times = self.test_times.get()?;
+                    names
+                        .iter()
+                        .map(|name| times.get(name).copied())
+                        .sum::<Option<Duration>>()
+                })
+                .unwrap_or(self.baseline);
+            return Some(
+                self.mutant_limit(self.baseline)
+                    .min(provisional_timeout(estimate)),
+            );
         }
-        self.filtered_limit(filter, false, sharing)
+        self.filtered_limit(filter, sharing)
     }
 
     /// Whether the time limit is this program's to set and all of it is the tests' own: it
@@ -330,11 +337,11 @@ impl TestBinary {
 
     /// Whether a run that was stopped at `limit`, one thread of which had computed for
     /// `used`, had what a run by itself would have had. That thread did not wait, for a lock
-    /// or a port that another mutant holds or for a processor: it computed for (nearly) the
+    /// or a port that another mutant holds or for a processor: it computed for the
     /// whole time. The time of all threads together would not tell: two that compute for
     /// half of the time and then wait have the same sum.
     pub(super) fn spent_its_limit(&self, limit: Duration, used: Option<Duration>) -> bool {
-        self.limit_is_ours() && used.is_some_and(|used| used >= limit.mul_f64(SPENT))
+        self.limit_is_ours() && used.is_some_and(|used| used >= limit)
     }
 
     /// Whether a mutant that was stopped at `limit` is taken for one that computes for ever.
@@ -364,10 +371,10 @@ impl TestBinary {
         // Where two mutants have too few cores as well, one that computed for less now would
         // not compute all the time then either, and would have to be run a third time.
         if self.processor_share(cores, 2) < 1.0 {
-            return self.spent_its_limit(limit, usage.computed);
+            return self.spent_its_limit(limit.mul_f64(SPENT), usage.computed);
         }
         if usage.wanted.is_some() {
-            return self.spent_its_limit(limit, usage.wanted);
+            return self.spent_its_limit(limit.mul_f64(SPENT), usage.wanted);
         }
         let part = (SPENT * self.processor_share(cores, attempt.sharing)).max(LEAST_SPENT);
         self.limit_is_ours()
@@ -431,56 +438,59 @@ impl TestBinary {
             .unwrap_or_else(|| test_threads(cores, sharing))
     }
 
+    /// None means the subset could not run on its own. Use the whole binary instead.
     pub(super) fn filtered_limit(
         &self,
         filter: Option<&[String]>,
-        traced: bool,
         sharing: usize,
-    ) -> Duration {
-        let baseline = if traced { self.traced } else { self.baseline };
-        let Some(filter) =
+    ) -> Option<Duration> {
+        let baseline = if self.timeout.is_none()
+            && self.baseline >= SLOW_TRACE
+            && matches!(self.runner, Runner::Exe(_))
+        {
+            self.check_filter(filter, sharing)?
+        } else {
+            self.baseline
+        };
+        Some(self.mutant_limit(baseline))
+    }
+
+    /// Timing a subset also validates it. Concurrent failures of the same subset
+    /// share the unmutated run, including an unsuccessful result.
+    pub(super) fn check_filter(
+        &self,
+        filter: Option<&[String]>,
+        sharing: usize,
+    ) -> Option<Duration> {
+        let Some(names) =
             filter.filter(|names| !names.is_empty() && names.len() < self.tests.len())
         else {
-            return self.mutant_limit(baseline);
+            return Some(self.baseline);
         };
-        if self.timeout.is_some() || baseline < SLOW_TRACE || !matches!(self.runner, Runner::Exe(_))
-        {
-            return self.mutant_limit(baseline);
-        }
-        let threads = self.libtest_threads(sharing);
-        let timed = {
-            let mut groups = self
-                .filtered_timings
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            groups
-                .entry((threads, filter.to_vec()))
-                .or_default()
-                .clone()
-        };
-        let timing = *timed.get_or_init(|| {
-            let untraced = self.baseline;
+        let timed = self
+            .filtered_timings
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entry(names.to_vec())
+            .or_default()
+            .clone();
+        *timed.get_or_init(|| {
             let started = Instant::now();
-            // One measured group is shared by all jobs with this exact filter.
-            // A failing or inconclusive timing run keeps the conservative limit.
-            match run_binary(
+            let outcome = run_binary(
                 self,
-                Some(filter),
+                Some(names),
                 &[],
-                untraced,
+                mutant_timeout(self.baseline),
                 RunOutput::Quiet,
-                sharing.max(1),
-            ) {
-                Ok(Outcome::Pass) => started.elapsed(),
-                _ => untraced,
+                sharing,
+            );
+            match outcome {
+                Ok(Outcome::Pass) => Some(started.elapsed()),
+                _ => {
+                    eprintln!("tmt: warning: unmutated test subset for `{}` did not pass; running all tests", crate::report::sanitize_inline(&self.name));
+                    None
+                }
             }
-        });
-        self.mutant_limit(if traced {
-            timing.max(
-                timing.mul_f64(self.traced.as_secs_f64() / self.baseline.as_secs_f64().max(0.001)),
-            )
-        } else {
-            timing
         })
     }
 }
@@ -948,9 +958,7 @@ pub(super) fn mutant_timeout(baseline: Duration) -> Duration {
     Duration::from_secs(5) + baseline * 5
 }
 
-/// The part of its limit that a run has to compute for, to be stopped for nothing else than
-/// not coming to an end. Starting the program and being looked at now and then takes a
-/// little of the time.
+/// Scheduling heuristic only. Confirming a timeout requires the entire CPU budget.
 const SPENT: f64 = 0.9;
 
 /// The least part of its limit that a first run has to compute for, however many share the
@@ -962,12 +970,7 @@ const LEAST_SPENT: f64 = 0.25;
 /// memory of the machine, which two of them do in half the time.
 pub(super) const MUCH_MEMORY: u64 = 256 << 20;
 
-/// Tests quicker than this are stopped early under a mutant that is run again if it times
-/// out.
-pub(super) const QUICK_BASELINE: Duration = Duration::from_millis(200);
-
-/// The limit of a first run that decides nothing if it times out, for tests quicker than
-/// [`QUICK_BASELINE`]. A busy machine can exceed it.
+/// The limit of a first run that decides nothing if it times out.
 pub(super) fn provisional_timeout(baseline: Duration) -> Duration {
     Duration::from_secs(1) + baseline * 5
 }
@@ -2279,6 +2282,70 @@ fn read_log_tail_summary(log: &mut fs::File) -> Result<Vec<String>> {
     Ok(summarize_baseline_log(&text))
 }
 
+/// Unparking the reader avoids waiting for the next polling interval. A final
+/// snapshot includes everything written before the exit notification.
+fn watch_baseline(
+    path: &Path,
+    started: Instant,
+    done: &std::sync::atomic::AtomicBool,
+) -> Vec<(String, Duration)> {
+    use std::io::Read;
+    use std::sync::atomic::Ordering;
+    let finished = || {
+        if !done.load(Ordering::Acquire) {
+            std::thread::park_timeout(Duration::from_millis(10));
+        }
+        done.load(Ordering::Acquire)
+    };
+    if finished() {
+        // Short runs need just one read of the completed log.
+        return effects::watch_tests(path, started, done);
+    }
+    let mut ends = Vec::new();
+    let Ok(mut file) = fs::File::open(path) else {
+        return ends;
+    };
+    let mut read = 0;
+    let mut line = Vec::new();
+    let mut last = false;
+    loop {
+        let Ok(meta) = file.metadata() else {
+            return ends;
+        };
+        let now = started.elapsed();
+        let mut snapshot = (&mut file).take(meta.len().saturating_sub(read));
+        let mut chunk = [0; 16384];
+        while let Ok(n) = snapshot.read(&mut chunk) {
+            if n == 0 {
+                break;
+            }
+            read += n as u64;
+            for &byte in &chunk[..n] {
+                if byte == b'\n' {
+                    if let Ok(text) = std::str::from_utf8(&line)
+                        && let Some((name, outcome)) = text
+                            .strip_prefix("test ")
+                            .and_then(|s| s.split_once(" ... "))
+                        && ["ok", "ignored", "FAILED"]
+                            .iter()
+                            .any(|s| outcome.starts_with(s))
+                    {
+                        let name = name.split_once(" - ").map_or(name, |(name, _)| name);
+                        ends.push((name.to_owned(), now));
+                    }
+                    line.clear();
+                } else if line.len() < 4096 {
+                    line.push(byte);
+                }
+            }
+        }
+        if last {
+            return ends;
+        }
+        last = finished();
+    }
+}
+
 /// Keeps diagnostics on disk so a descendant holding stdout open cannot hold up the driver.
 pub(super) fn run_baseline(
     bin: &TestBinary,
@@ -2314,11 +2381,12 @@ pub(super) fn run_baseline(
     let result = if recording && matches!(bin.runner, Runner::Exe(_)) {
         let done = std::sync::atomic::AtomicBool::new(false);
         std::thread::scope(|scope| {
-            let watch = scope.spawn(|| effects::watch_tests(&path, started, &done));
+            let watch = scope.spawn(|| watch_baseline(&path, started, &done));
             let result = {
                 let _done = effects::DoneOnDrop(&done);
                 run()
             };
+            watch.thread().unpark();
             // Without the times the tests are recorded in no particular order.
             let ends = watch.join().unwrap_or_default();
             let _ = (bin.test_times).set(effects::times_from_ends(&ends, bin.libtest_threads(1)));

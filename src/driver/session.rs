@@ -1118,32 +1118,73 @@ impl Session {
         }))
     }
 
-    /// Runs one mutant against its tests, stopping at the first test that fails.
-    pub(super) fn run_job(&self, job: &Job, attempt: Attempt) -> Result<JobResult> {
+    /// Only timeouts need to retain the prefix, and only within this campaign.
+    pub(super) fn job_runner<'a>(
+        &'a self,
+        jobs: &'a [Job],
+    ) -> impl Fn(usize, Attempt) -> Result<JobResult> + Sync + 'a {
+        let resumes = std::sync::Mutex::new(BTreeMap::new());
+        move |index, attempt| {
+            let mut prefix = if attempt.confirming {
+                resumes.lock().unwrap().remove(&index).unwrap_or_default()
+            } else {
+                Default::default()
+            };
+            let result = self.run_job(&jobs[index], attempt, &mut prefix)?;
+            if result.timed_out && attempt.sharing > 1 && self.serial_timeout_rechecks {
+                resumes.lock().unwrap().insert(index, prefix);
+            }
+            Ok(result)
+        }
+    }
+
+    fn run_job(
+        &self,
+        job: &Job,
+        attempt: Attempt,
+        prefix: &mut (usize, Vec<String>),
+    ) -> Result<JobResult> {
         let sharing = attempt.sharing;
         let spec = format!("{}:{}", job.site, job.mutation.encode());
-        let mut passed = vec![];
+        let (start, mut passed) = std::mem::take(prefix);
         // One failure is enough: the quick binaries first.
-        let mut tests: Vec<&(usize, Option<Vec<String>>)> = job.tests.iter().collect();
+        let mut tests: Vec<_> = job.tests.iter().collect();
         tests.sort_by_key(|(index, _)| self.binaries[*index].baseline);
-        for (index, filter) in tests {
+        for (position, (index, selected)) in tests.into_iter().enumerate().skip(start) {
             let bin = &self.binaries[*index];
-            let limit = if attempt.confirming {
-                bin.filtered_limit(filter.as_deref(), false, sharing)
-            } else {
-                bin.limit_under_mutant(filter.as_deref(), sharing, self.serial_timeout_rechecks)
+            let mut filter = selected.as_deref();
+            let (outcome, limit, used) = loop {
+                let Some(limit) = bin.limit_under_mutant(
+                    filter,
+                    sharing,
+                    !attempt.confirming && self.serial_timeout_rechecks,
+                ) else {
+                    filter = None;
+                    continue;
+                };
+                let mut used = cpu_time::Usage::default();
+                let outcome = run_binary_timed(
+                    bin,
+                    filter,
+                    &[("TMT_MUTANT", &spec)],
+                    limit,
+                    RunOutput::FirstFailure,
+                    sharing,
+                    &mut used,
+                )?;
+                if outcome == Outcome::Fail
+                    && filter.is_some()
+                    && bin.check_filter(filter, sharing).is_none()
+                {
+                    filter = None;
+                    continue;
+                }
+                break (outcome, limit, used);
             };
-            let mut used = cpu_time::Usage::default();
-            let outcome = run_binary_timed(
-                bin,
-                filter.as_deref(),
-                &[("TMT_MUTANT", &spec)],
-                limit,
-                RunOutput::FirstFailure,
-                sharing,
-                &mut used,
-            )?;
             if outcome != Outcome::Pass {
+                if outcome == Outcome::Timeout {
+                    *prefix = (position, passed);
+                }
                 return Ok(JobResult {
                     first_pass_timeout: false,
                     unconfirmed_timeout: false,
@@ -1195,12 +1236,7 @@ impl Session {
             let path = scratch.join(format!("effects-{}-{}.tsv", job.site, run.bin));
             let _ = fs::remove_file(&path);
             let trace_env = path.to_string_lossy().into_owned();
-            let measured = run.all.map(|all| bin.mutant_limit(all));
-            let limit = match measured {
-                // Not worth a run to time them.
-                Some(limit) if !run.last => limit,
-                _ => (bin.filtered_limit(tests, true, sharing)).max(measured.unwrap_or_default()),
-            };
+            let limit = bin.mutant_limit(bin.traced);
             let outcome = run_binary(
                 bin,
                 tests,
@@ -1241,6 +1277,28 @@ impl Session {
         label: &str,
         checkpoint: Option<&Phase<'_>>,
     ) -> Result<Vec<JobResult>> {
+        self.run_jobs_with_clock(jobs, workers, label, checkpoint, None)
+    }
+
+    pub(super) fn run_jobs_timed(
+        &self,
+        jobs: &[Job],
+        workers: usize,
+        label: &str,
+        checkpoint: Option<&Phase<'_>>,
+        clock: &mut stages::StageClock,
+    ) -> Result<Vec<JobResult>> {
+        self.run_jobs_with_clock(jobs, workers, label, checkpoint, Some(clock))
+    }
+
+    fn run_jobs_with_clock(
+        &self,
+        jobs: &[Job],
+        workers: usize,
+        label: &str,
+        checkpoint: Option<&Phase<'_>>,
+        mut clock: Option<&mut stages::StageClock>,
+    ) -> Result<Vec<JobResult>> {
         if self
             .binaries
             .first()
@@ -1250,7 +1308,7 @@ impl Session {
                 self.binaries[*index].warn_timeout_conflict(filter.as_deref());
             }
         }
-        if workers > 1 {
+        if workers > 1 && !self.serial_timeout_rechecks {
             // Measure unique slow filtered baselines serially for uncached jobs before
             // spawning parallel workers, using the same thread-sharing budget that the
             // parallel pool will use so timings are neither contended nor optimistic.
@@ -1267,6 +1325,7 @@ impl Session {
                 })
                 .collect();
             if pending.len() > 1 {
+                let premeasure_start = Instant::now();
                 let parallel_sharing = workers.clamp(1, jobs.len().max(1));
                 let interrupted_partial = || -> Result<Vec<JobResult>> {
                     (0..jobs.len())
@@ -1290,29 +1349,36 @@ impl Session {
                 };
                 for index in pending {
                     if crate::interrupt::is_interrupted() {
+                        if let Some(c) = clock.as_deref_mut() {
+                            c.add_mutants_premeasure(premeasure_start.elapsed());
+                        }
                         return interrupted_partial();
                     }
                     for (bin_index, filter) in &jobs[index].tests {
                         if crate::interrupt::is_interrupted() {
+                            if let Some(c) = clock.as_deref_mut() {
+                                c.add_mutants_premeasure(premeasure_start.elapsed());
+                            }
                             return interrupted_partial();
                         }
-                        self.binaries[*bin_index].filtered_limit(
-                            filter.as_deref(),
-                            false,
-                            parallel_sharing,
-                        );
+                        let _ = self.binaries[*bin_index]
+                            .filtered_limit(filter.as_deref(), parallel_sharing);
                     }
+                }
+                if let Some(c) = clock.as_deref_mut() {
+                    c.add_mutants_premeasure(premeasure_start.elapsed());
                 }
             }
         }
-        let run = |index: usize, attempt| self.run_job(&jobs[index], attempt);
-        evaluate_jobs(
+        let run = self.job_runner(jobs);
+        evaluate_jobs_with_clock(
             jobs.len(),
             workers,
             self.serial_timeout_rechecks,
             self.progress,
             label,
             checkpoint,
+            clock,
             &run,
         )
     }
@@ -1352,7 +1418,7 @@ impl Session {
                 }
             }
         }
-        if workers > 1 && stop_on_survivor_where.is_none() {
+        if workers > 1 && !self.serial_timeout_rechecks && stop_on_survivor_where.is_none() {
             let uncached: Vec<usize> = todo
                 .iter()
                 .copied()
@@ -1377,11 +1443,8 @@ impl Session {
                         if crate::interrupt::is_interrupted() {
                             return Ok(());
                         }
-                        self.binaries[*bin_index].filtered_limit(
-                            filter.as_deref(),
-                            false,
-                            parallel_sharing,
-                        );
+                        let _ = self.binaries[*bin_index]
+                            .filtered_limit(filter.as_deref(), parallel_sharing);
                     }
                 }
             }
@@ -1397,6 +1460,7 @@ impl Session {
                 && stop_on_survivor_where.is_some_and(|pred| pred(index))
         };
 
+        let run = self.job_runner(jobs);
         type ResumableOutcome = (usize, Result<(JobResult, bool)>);
         let partial = progress::track(self.progress, label, todo.len(), |progress| {
             let done = super::runner::pool_until(todo.len(), workers, &stop_flag, |pos| {
@@ -1418,7 +1482,7 @@ impl Session {
                     }
                     return Ok((cached, false));
                 }
-                let mut result = self.run_job(&jobs[index], Attempt::first(sharing))?;
+                let mut result = run(index, Attempt::first(sharing))?;
                 if sharing > 1 && result.timed_out {
                     result.first_pass_timeout = true;
                     result.unconfirmed_timeout = true;
@@ -1468,7 +1532,6 @@ impl Session {
         // Always finish the rechecks for candidates that already timed out in the parallel
         // pass so no started candidate is stranded in `None` with an unrecorded first-pass timeout.
         if !pending_indices.is_empty() && self.serial_timeout_rechecks {
-            let run = |index: usize, attempt| self.run_job(&jobs[index], attempt);
             let confirmed = recheck_timeouts(
                 &pending_indices,
                 workers,
@@ -1485,6 +1548,7 @@ impl Session {
     }
 }
 
+#[cfg(test)]
 pub(super) fn evaluate_jobs(
     count: usize,
     workers: usize,
@@ -1494,7 +1558,31 @@ pub(super) fn evaluate_jobs(
     checkpoint: Option<&Phase<'_>>,
     run: &(impl Fn(usize, Attempt) -> Result<JobResult> + Sync),
 ) -> Result<Vec<JobResult>> {
+    evaluate_jobs_with_clock(
+        count,
+        workers,
+        serial_rechecks,
+        progress_enabled,
+        label,
+        checkpoint,
+        None,
+        run,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn evaluate_jobs_with_clock(
+    count: usize,
+    workers: usize,
+    serial_rechecks: bool,
+    progress_enabled: bool,
+    label: &str,
+    checkpoint: Option<&Phase<'_>>,
+    mut clock: Option<&mut stages::StageClock>,
+    run: &(impl Fn(usize, Attempt) -> Result<JobResult> + Sync),
+) -> Result<Vec<JobResult>> {
     let sharing = workers.clamp(1, count.max(1));
+    let first_pass_start = Instant::now();
     let mut results = progress::track(progress_enabled, label, count, |progress| {
         run_pool_partial(count, workers, |index| {
             if let Some(cached) = checkpoint
@@ -1529,6 +1617,9 @@ pub(super) fn evaluate_jobs(
             Ok((result, pending))
         })
     })?;
+    if let Some(c) = clock.as_deref_mut() {
+        c.add_mutants_first_pass(first_pass_start.elapsed());
+    }
     if crate::interrupt::is_interrupted() {
         return Ok(results
             .into_iter()
@@ -1547,8 +1638,14 @@ pub(super) fn evaluate_jobs(
         })
         .collect();
     if serial_rechecks {
+        let recheck_start = Instant::now();
         let confirmed =
             recheck_timeouts(&pending, workers, progress_enabled, label, checkpoint, run)?;
+        if let Some(c) = clock
+            && !pending.is_empty()
+        {
+            c.add_mutants_recheck(recheck_start.elapsed());
+        }
         for (index, result) in confirmed {
             results[index] = Some((result, false));
         }

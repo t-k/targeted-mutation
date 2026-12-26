@@ -376,6 +376,10 @@ struct Cli {
     #[arg(long, help_heading = HEADING_MUTATION)]
     no_effects: bool,
 
+    /// Stop starting effect traces after this many seconds (0 skips all, default unlimited).
+    #[arg(long, value_name = "SECONDS", help_heading = HEADING_MUTATION)]
+    effects_budget: Option<u64>,
+
     /// Audit up to N survivors and probe mutants against full test runs.
     ///
     /// Re-runs up to N surviving mutants against every test binary, compares up to N
@@ -794,6 +798,7 @@ impl Cli {
             literal_operators: self.literal_operators.then_some(true),
             verify: self.no_verify.then_some(false),
             effects: self.no_effects.then_some(false),
+            effects_budget: self.effects_budget,
             weakened_tests: if self.no_weakened_tests {
                 Some(targeted_mutation::weakened_scope::WeakenedTestsMode::Off)
             } else {
@@ -968,6 +973,8 @@ fn build_driver_options(
         also_test: effective.also_test.clone().unwrap_or_default(),
         dependents: effective.dependents.unwrap_or(false),
         effects: effective.effects.unwrap_or(true),
+        effects_budget: effective.effects_budget,
+        speed_hint: output_format == OutputFormat::Text,
         rebuild: effective.rebuild.unwrap_or(false),
         error_values: effective.error.clone().unwrap_or_default(),
         source_only,
@@ -3012,6 +3019,7 @@ mod tests {
             "also-test",
             "dependents",
             "no-effects",
+            "effects-budget",
             "rebuild",
             "error",
             "source-only",
@@ -3171,6 +3179,37 @@ mod tests {
         );
         rep.timeout_rechecks.unconfirmed = 1;
         assert_eq!(report_exit(&rep, report::GatePolicy::default()), 3);
+    }
+
+    #[test]
+    fn effect_budgets_leave_the_gap_gate_unchanged() {
+        for seconds in [None, Some("0"), Some("5")] {
+            let mut args = vec!["tmt"];
+            if let Some(value) = seconds {
+                args.extend(["--effects-budget", value]);
+            }
+            let cli = Cli::try_parse_from(args).unwrap();
+            let opts = build_driver_options(&cli, &cli.to_settings(), true).unwrap();
+            assert_eq!(opts.effects_budget, seconds.map(|s| s.parse().unwrap()));
+            let mut result = report::Report::default();
+            result.findings.push(report::Finding::AssertionGap {
+                at: Default::default(),
+                survivors: vec!["negate".into()],
+                tests: vec!["t".into()],
+                effects: vec![],
+                effects_of: None,
+                effects_missing: opts.effects_budget.map(|_| report::EffectsMissing::Budget),
+                witness: None,
+                likely_equivalent: None,
+            });
+            for fail_on_gaps in [true, false] {
+                let gate = report::GatePolicy {
+                    fail_on_gaps,
+                    ..Default::default()
+                };
+                assert_eq!(report_exit(&result, gate), if fail_on_gaps { 2 } else { 0 });
+            }
+        }
     }
 
     #[test]
