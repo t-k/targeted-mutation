@@ -5,17 +5,31 @@ All notable changes to `targeted-mutation` (`cargo tmt`) are documented in this 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.33.0] - 2026-12-27
+
+### Added
+
+- **`--effects-budget SECONDS` (`effects_budget` in `tmt.toml`).** Caps the wall-clock time spent starting survivor effect traces per package so large survivor sets do not stall the end of a run.
+- **Mutant execution breakdown in `timings.mutants_detail`.** JSON and SARIF reports break down mutant evaluation into first pass, paired/parallel rechecks, serial rechecks, and confirmation passes.
+- **Additional runtime probes and binary root instrumentation.** Runtime probes now cover more function body replacements (such as `Option`, `Result`, `bool`, and common collection/string return types) and eligible single-consumer binary roots, reducing the number of mutants that require per-mutant recompilation.
 
 ### Changed
 
-- **Phase 1.** Parallel probes use provisional limits based on test timings. Reports break down mutant execution in `timings.mutants_detail`. Use `--effects-budget` or `effects_budget` to bound survivor tracing.
-- **Phase 2.** CPU-bound timeout rechecks scale to four workers. Source builds can run in parallel and test the library first. Workspace members reuse build artifacts, and checkpoints batch writes.
-- **Phase 3.** Added body probes and instrumentation for eligible additional binary roots. Interned test identifiers reduce memory use, and static unsigned bounds identify more equivalent mutants.
+- **Faster parallel mutant execution and timeout rechecks.**
+  - Parallel probes use provisional limits based on baseline test timings instead of a fixed 200ms cliff, and cache unmutated subset runs per thread so repeated failures/timeouts avoid redundant work.
+  - CPU-bound timeout rechecks scale up to four concurrent workers on multi-core machines, and require pure CPU time (without runnable wait) to confirm a parallel timeout so CPU-oversubscribed runs do not produce false timeouts.
+  - Parallel source-mutant evaluation (`--source-only` / `--rebuild` with `--jobs N`) uses a dynamic work queue across up to four isolated worker copies (activated when at least 16 source mutants are pending), compiles and tests the library target first before building integration tests, and uses `line-tables-only` debug info unless overridden by the manifest or Cargo config.
+- **Workspace build cache sharing and batched checkpoints.** `--workspace` runs reuse compiled dependency artifacts across members via a shared target directory, and checkpoint writes are batched across concurrent workers.
+- **Reduced memory and tracing overhead.** Test identifiers are interned across trace analysis and propagation, effect tracing avoids quadratic scans over surviving mutants, and static unsigned bounds recognize more equivalent mutants without running them.
+- **Single-job speed hint and cleaner progress output.** Single-job text runs suggest raising `--jobs` once when estimated or actual mutant time exceeds 30 seconds or at least two mutants time out. Progress lines separate `unviable` outcomes from `unable` and truncate long waiting-mutant lists after five entries.
 
 ### Fixed
 
-- **Round 1.** Source workers share relative Cargo vendor directories and stay serial below 16 pending candidates. Parallel Unix probe runs terminated by `SIGKILL` are retried alone when rechecks are enabled. Single-job text runs suggest raising `--jobs` once when estimated or actual mutant time exceeds 30 seconds or at least two mutants time out.
+- **Parallel source workers isolate compiled `CARGO_BIN_EXE_*` paths and rebuild binary targets.** Each parallel source worker cleans and rebuilds target packages (keeping compiled dependencies) so integration tests invoke the worker's own mutated binary instead of the parent's unmutated binary, and library unit tests that invoke built binaries do not false-kill survivors.
+- **Disambiguated Cargo package selection with `path+file://` specs.** Package flags (`-p`) now use full `path+file://` package ID specifications matching Cargo's URL encoding, preventing ambiguity errors when a transitive dev-dependency depends on the same crate name and version as the package under test.
+- **Relative Cargo vendor directories in worker copies.** Worker copies rewrite relative `.cargo/config(.toml)` vendor paths to absolute paths so offline and vendored workspaces build cleanly in parallel source workers.
+- **External `SIGKILL` recovery in parallel runs.** Parallel Unix probe and source runs terminated by an external `SIGKILL` (such as OOM) are retried serially when timeout rechecks are enabled instead of failing or misclassifying the mutant.
+- **Accurate partial-evaluation wording for source-only timeouts.** Text and Markdown reports now accurately state when a run is partial because source-only mutants timed out.
 
 ## [0.32.0] - 2026-12-24
 
