@@ -7279,9 +7279,9 @@ fn run_package_inner(
                         let outcome = match trial {
                             WitnessTrial::Inapplicable => {
                                 if was_cached {
-                                    progress.complete_cached(progress::Outcome::Unable);
+                                    progress.complete_cached(progress::Outcome::Unviable);
                                 } else {
-                                    progress.complete(progress::Outcome::Unable);
+                                    progress.complete(progress::Outcome::Unviable);
                                 }
                                 continue;
                             }

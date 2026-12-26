@@ -4752,7 +4752,10 @@ pub fn render_text(report: &Report, show_unreached: bool) -> String {
         ));
     }
     if report.evaluation == Some(Evaluation::Partial) {
-        out.push_str("(partial evaluation: some mutants were not built or evaluated)\n");
+        out.push_str(&format!(
+            "(partial evaluation: {})\n",
+            partial_evaluation_reason(report)
+        ));
     }
     if report.evaluation == Some(Evaluation::NoSites) {
         out.push_str(&empty_sites_note(report, false));
@@ -5106,6 +5109,32 @@ pub fn render_markdown_summary(report: &Report, show_unreached: bool) -> String 
     render_markdown_impl(report, show_unreached, true)
 }
 
+fn partial_evaluation_reason(report: &Report) -> &'static str {
+    let other_incomplete = report.interrupted
+        || report.mutants_not_built > 0
+        || report.mutants_not_evaluated > 0
+        || report.failed_builds > 0
+        || report.skipped_sites > 0
+        || report.timeout_rechecks.unconfirmed > 0
+        || report.survivor_breakdown.unchanged_not_compared > 0
+        || report
+            .weakened_checks
+            .as_ref()
+            .is_some_and(WeakenedChecks::is_incomplete)
+        || report.has_unsettled_results()
+        || report.skipped.iter().any(|entry| {
+            matches!(
+                entry.reason,
+                SkipReason::UnparseableSource | SkipReason::ChangeNotEvaluated
+            )
+        });
+    if report.analysis.source_only && report.mutants_timed_out > 0 && !other_incomplete {
+        "some source-only mutants timed out"
+    } else {
+        "some mutants were not built or evaluated"
+    }
+}
+
 fn render_markdown_impl(report: &Report, show_unreached: bool, compact: bool) -> String {
     let mut out = String::new();
     out.push_str(&format!(
@@ -5119,7 +5148,10 @@ fn render_markdown_impl(report: &Report, show_unreached: bool, compact: bool) ->
         );
     }
     if report.evaluation == Some(Evaluation::Partial) {
-        out.push_str("> **Partial evaluation**: some mutants were not built or evaluated.\n\n");
+        out.push_str(&format!(
+            "> **Partial evaluation**: {}.\n\n",
+            partial_evaluation_reason(report)
+        ));
     } else if report.evaluation == Some(Evaluation::NoSites) {
         let filters = active_scope_filters(&report.analysis);
         if !filters.is_empty() {
