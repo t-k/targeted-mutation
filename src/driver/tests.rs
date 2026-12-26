@@ -485,7 +485,7 @@ fn campaign_phase_combinations() {
         let others = workers > 1 && serial && other == "endless";
         let computed = matches!(verdict, "endless" | "slow" | "unable");
         let sharing = if workers == 4 && again && others && computed {
-            2
+            recheck_workers(4).min(2)
         } else {
             1
         };

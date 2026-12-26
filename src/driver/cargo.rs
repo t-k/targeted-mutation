@@ -1959,6 +1959,13 @@ impl BuiltSources {
         (built, unread)
     }
 
+    /// Whether `root` itself compiled `file` in the baseline build.
+    pub(super) fn root_compiles(&self, root: &Path, file: &Path) -> bool {
+        self.files
+            .get(&comparable_path(root))
+            .is_some_and(|files| files.contains(&comparable_path(file)))
+    }
+
     pub(super) fn from_artifacts(
         artifacts: &[(PathBuf, Vec<PathBuf>)],
         features: &[(PathBuf, Vec<String>, Option<bool>)],

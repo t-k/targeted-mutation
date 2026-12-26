@@ -5929,7 +5929,7 @@ fn run_package_inner(
                 };
                 let mut killed = false;
                 let (status, output) = if !lib_slots.is_empty()
-                    && file.compiled_by.contains(&root_file)
+                    && built_sources.root_compiles(&root_file, &file.path)
                 {
                     let partial =
                         changed.build_library(|limit| compile(CompileMode::Lib, limit))?;

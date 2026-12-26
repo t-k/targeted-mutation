@@ -7784,7 +7784,8 @@ mod tests {
 #[test]
 fn bracket_and_special_chars_in_work_dir_match_package() {
     let dir = fixture("countdown", "bracket-work-dir");
-    let work = dir.with_file_name("work [1]^c %#日本");
+    // Avoid `%` here: Linux `rust-lld` expands `%` in parent directory paths as temp-file templates.
+    let work = dir.with_file_name("work [1]^c #日本");
     let result = tmt(&dir, &["--json", "--work-dir", work.to_str().unwrap()]);
     let report: Value =
         serde_json::from_str(&result.stdout).unwrap_or_else(|_| panic!("{}", result.stderr));
