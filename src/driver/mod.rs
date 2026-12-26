@@ -4711,6 +4711,16 @@ fn run_package_inner(
 
     let local_hint = std::cell::Cell::new(false);
     let hinted = batch.map_or(&local_hint, |workspace| &workspace.speed_hint_shown);
+    let speed_hint = |elapsed: Duration, timeouts: usize| {
+        if options.progress
+            && options.speed_hint
+            && options.jobs == 1
+            && (elapsed > Duration::from_secs(30) || timeouts >= 2)
+            && !hinted.replace(true)
+        {
+            session.note("tip: try --jobs 2 (or higher) to speed up long runs");
+        }
+    };
     let emit_probe_estimate =
         |batch: &[Job], cp: Option<&crate::checkpoint::Phase<'_>>, label: &str| -> Result<()> {
             if !options.progress {
@@ -4729,14 +4739,7 @@ fn run_package_inner(
                     total_work = total_work.saturating_add(session.job_work(job));
                 }
             }
-            if options.speed_hint
-                && options.jobs == 1
-                && options.opt_level.is_none()
-                && total_work.least > Duration::from_secs(30)
-                && !hinted.replace(true)
-            {
-                session.note("tip: try --jobs 2 and --opt-level 1 to speed up long runs");
-            }
+            speed_hint(total_work.least, 0);
             if let Some(msg) = progress::format_initial_estimate(
                 true,
                 label,
@@ -4751,6 +4754,7 @@ fn run_package_inner(
             Ok(())
         };
 
+    let probe_start = Instant::now();
     if beyond_order.is_empty() && skipped_beyond_jobs.is_empty() {
         let probe_checkpoint = probe_phase("probe", &jobs)?;
         emit_probe_estimate(&jobs, probe_checkpoint.as_ref(), "mutant(s)")?;
@@ -5042,6 +5046,7 @@ fn run_package_inner(
         }
     }
 
+    let probe_elapsed = probe_start.elapsed();
     // 6b. On request, check what the run rests on: that the tests chosen for a mutant
     // are the ones that could fail with it, and that the tests do the same twice.
     if !report.interrupted
@@ -5296,6 +5301,7 @@ fn run_package_inner(
         .filter(|(j, r)| !skipped_beyond_jobs.contains(j) && r.timed_out && !r.unconfirmed_timeout)
         .count();
 
+    speed_hint(probe_elapsed, report.mutants_timed_out);
     if !beyond.is_empty() {
         let mut beyond_evaluated = 0usize;
         let mut beyond_killed = 0usize;
@@ -5801,7 +5807,7 @@ fn run_package_inner(
         }
         let remaining = live.len();
         let workers = if build_regular_mutants {
-            options.jobs.min(4).min(remaining).max(1)
+            source_worker_count(remaining, options.jobs)
         } else {
             1
         };
@@ -6371,7 +6377,12 @@ fn run_package_inner(
             }
             Ok(())
         };
+        let source_start = Instant::now();
         progress::track(options.progress, "source mutants", to_run, run_sources)?;
+        speed_hint(
+            probe_elapsed + source_start.elapsed(),
+            report.mutants_timed_out,
+        );
         if !report.interrupted
             && let Some(phase) = &source_checkpoint
         {
@@ -9257,6 +9268,10 @@ fn copy_build_cache(from: &Path, to: &Path) -> Result<()> {
     visit(from, to, &from.canonicalize()?, &std::path::absolute(to)?)?;
     fs::create_dir(to.join("tmp"))?;
     Ok(())
+}
+
+fn source_worker_count(live: usize, jobs: usize) -> usize {
+    (live / 8).clamp(1, jobs.clamp(1, 4))
 }
 
 fn worker_relative(path: &Path, base: &Path) -> Result<PathBuf> {

@@ -1122,8 +1122,14 @@ pub(super) fn run_binary(
         timeout,
         output,
         sharing,
-        &mut cpu_time::Usage::default(),
+        &mut RunStats::default(),
     )
+}
+
+#[derive(Default)]
+pub(super) struct RunStats {
+    pub(super) usage: cpu_time::Usage,
+    pub(super) external_kill: bool,
 }
 
 /// `used`: what a run that is stopped at its limit has used by then, where it is known.
@@ -1134,7 +1140,7 @@ pub(super) fn run_binary_timed(
     timeout: Duration,
     output: RunOutput<'_>,
     sharing: usize,
-    used: &mut cpu_time::Usage,
+    used: &mut RunStats,
 ) -> Result<Outcome> {
     crate::interrupt::check()?;
     let threads = bin.libtest_threads(sharing);
@@ -1331,6 +1337,11 @@ pub(super) fn run_binary_timed(
         let cleanup_group = matches!(bin.runner, Runner::Isolated { .. } | Runner::Custom { .. })
             || output_to_watch.is_some();
         if let Some(status) = try_reap_child(&mut child, group, cleanup_group)? {
+            #[cfg(unix)]
+            {
+                use std::os::unix::process::ExitStatusExt;
+                used.external_kill = status.signal() == Some(9);
+            }
             if nextest {
                 let text = if let Some(path) = nextest_log_path.as_deref() {
                     fs::read_to_string(path).ok()
@@ -1384,7 +1395,7 @@ pub(super) fn run_binary_timed(
         }
         // tmt:ignore at exactly the limit either is right, and no test can stop the clock there
         if elapsed >= timeout {
-            *used = cpu_time::Usage::of(group);
+            used.usage = cpu_time::Usage::of(group);
             if cfg!(unix) && !bin.wrapper_grace.is_zero() && bin.runner.wrapper().is_some() {
                 signal_test_group(group, 15);
                 let began = Instant::now();

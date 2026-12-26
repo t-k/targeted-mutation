@@ -7263,9 +7263,25 @@ fn examples() {
     );
 }
 
+fn add_source_worker_candidates(dir: &std::path::Path) {
+    for i in 0..7 {
+        append(
+            &dir.join("src/lib.rs"),
+            &format!(
+                r#"
+pub fn large_{i}(x: u64) -> bool {{ x > 1000 }}
+#[test]
+fn check_{i}() {{ assert!(!large_{i}(1000)); assert!(large_{i}(1001)); }}
+"#
+            ),
+        );
+    }
+}
+
 #[test]
 fn source_workers_match_serial_and_fall_back_to_integration_tests() {
     let dir = fixture("multi", "source-workers").join("ws/core");
+    add_source_worker_candidates(&dir);
     fs::create_dir(dir.join("tests")).unwrap();
     fs::write(
         dir.join("tests/boundary.rs"),
@@ -7298,7 +7314,7 @@ fn boundary() {
     };
     let serial = run("1");
     assert!(!work.join("source-workers").exists());
-    assert!(serial.1["mutants_run"].as_u64().unwrap() >= 2);
+    assert!(serial.1["mutants_run"].as_u64().unwrap() >= 16);
     assert_eq!(serial.1["mutants_run"], serial.1["mutants_killed"]);
     let stale = work.join("source-workers/0");
     fs::create_dir_all(&stale).unwrap();
@@ -7311,6 +7327,7 @@ fn boundary() {
 #[test]
 fn source_workers_recheck_timeouts_without_parallel_load() {
     let dir = fixture("multi", "source-timeout-recheck").join("ws/core");
+    add_source_worker_candidates(&dir);
     append(
         &dir.join("src/lib.rs"),
         r#"

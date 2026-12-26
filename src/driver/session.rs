@@ -1164,7 +1164,7 @@ impl Session {
                     filter = None;
                     continue;
                 };
-                let mut used = cpu_time::Usage::default();
+                let mut used = RunStats::default();
                 let wall_limit = if attempt.confirming && sharing > 1 {
                     limit.saturating_add(limit / 10)
                 } else {
@@ -1179,6 +1179,22 @@ impl Session {
                     sharing,
                     &mut used,
                 )?;
+                // A concurrent OOM kill must bypass the CPU-bound retry pool.
+                if used.external_kill
+                    && sharing > 1
+                    && self.serial_timeout_rechecks
+                    && outcome != Outcome::Unable
+                {
+                    *prefix = (position, passed);
+                    return Ok(JobResult {
+                        timed_out: true,
+                        spent: false,
+                        survived: None,
+                        unable: false,
+                        first_pass_timeout: false,
+                        unconfirmed_timeout: false,
+                    });
+                }
                 let final_timeout = outcome == Outcome::Timeout
                     && (attempt.confirming || sharing == 1 || !self.serial_timeout_rechecks);
                 if (outcome == Outcome::Fail || final_timeout)
@@ -1188,7 +1204,7 @@ impl Session {
                     filter = None;
                     continue;
                 }
-                break (outcome, limit, used);
+                break (outcome, limit, used.usage);
             };
             if outcome != Outcome::Pass {
                 if outcome == Outcome::Timeout {

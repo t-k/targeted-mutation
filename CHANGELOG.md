@@ -5,6 +5,18 @@ All notable changes to `targeted-mutation` (`cargo tmt`) are documented in this 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Changed
+
+- **Phase 1.** Parallel probes use provisional limits based on test timings. Reports break down mutant execution in `timings.mutants_detail`. Use `--effects-budget` or `effects_budget` to bound survivor tracing.
+- **Phase 2.** CPU-bound timeout rechecks scale to four workers. Source builds can run in parallel and test the library first. Workspace members reuse build artifacts, and checkpoints batch writes.
+- **Phase 3.** Added body probes and instrumentation for eligible additional binary roots. Interned test identifiers reduce memory use, and static unsigned bounds identify more equivalent mutants.
+
+### Fixed
+
+- **Round 1.** Source workers share relative Cargo vendor directories and stay serial below 16 pending candidates. Parallel Unix probe runs terminated by `SIGKILL` are retried alone when rechecks are enabled. Single-job text runs suggest raising `--jobs` once when estimated or actual mutant time exceeds 30 seconds or at least two mutants time out.
+
 ## [0.32.0] - 2026-12-24
 
 This version follows the specification that the TMT tools for all languages share: one configuration file, the same exit codes, rule names and option meanings. The changes under “Changed” can alter what an existing setup does.

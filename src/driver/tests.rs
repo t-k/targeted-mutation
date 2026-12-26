@@ -2145,7 +2145,7 @@ fn a_loop_that_holds_much_memory_is_confirmed_alone() {
             tests: vec![(0, None)],
         })
         .collect();
-    let mut usage = cpu_time::Usage::default();
+    let mut usage = RunStats::default();
     let spec = format!("0:{}", jobs[0].mutation.encode());
     let outcome = run_binary_timed(
         &bin,
@@ -2157,6 +2157,7 @@ fn a_loop_that_holds_much_memory_is_confirmed_alone() {
         &mut usage,
     )
     .unwrap();
+    let usage = usage.usage;
     assert_eq!(outcome, Outcome::Timeout);
     assert!(
         usage.resident.is_some_and(|bytes| bytes >= 320 << 20),
@@ -8439,5 +8440,83 @@ fn trace_limit_covers_serial_time_and_expired_budget_stops_runs() {
     assert!(matches!(result, Err(report::EffectsMissing::Budget)));
     assert_eq!(calls, 1);
     assert!(!dir.join("work/src/started").exists());
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn source_workers_scale_with_live_candidates() {
+    for (live, jobs, expected) in [
+        (0, 4, 1),
+        (15, 4, 1),
+        (16, 4, 2),
+        (24, 4, 3),
+        (32, 8, 4),
+        (32, 2, 2),
+    ] {
+        assert_eq!(source_worker_count(live, jobs), expected);
+    }
+}
+
+#[test]
+fn source_workers_share_relative_vendor_directories() {
+    let dir = scratch("worker-vendor");
+    for name in ["config", "config.toml"] {
+        let src = dir.join(name);
+        let dst = dir.join(format!("worker-{name}"));
+        fs::create_dir_all(src.join(".cargo")).unwrap();
+        fs::create_dir_all(src.join("deps/vendor")).unwrap();
+        let config = Path::new(".cargo").join(name);
+        let original = "[source.vendored]\ndirectory = './deps/vendor'\n";
+        fs::write(src.join(&config), original).unwrap();
+        clone_dir_tree(&src, &dst).unwrap();
+        assert!(!dst.join("deps/vendor").exists());
+        let doc = fs::read_to_string(dst.join(&config))
+            .unwrap()
+            .parse::<toml_edit::DocumentMut>()
+            .unwrap();
+        assert_eq!(
+            doc["source"]["vendored"]["directory"].as_str(),
+            src.join("deps/vendor").to_str()
+        );
+        assert_eq!(fs::read_to_string(src.join(config)).unwrap(), original);
+    }
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn external_sigkill_requires_an_uncontended_retry() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let dir = scratch("external-kill");
+    let exe = dir.join("kill.sh");
+    fs::write(&exe, "#!/bin/sh\nkill -9 $$\n").unwrap();
+    fs::set_permissions(&exe, fs::Permissions::from_mode(0o755)).unwrap();
+    let mut bin = quick_binary(Runner::Custom { exe, wrapper: None });
+    bin.cwd = dir.clone();
+    bin.marks = dir.clone();
+    bin.git_ceiling = dir.clone();
+    let mut session = Session {
+        rules: Default::default(),
+        progress: false,
+        serial_timeout_rechecks: true,
+        package_dir: dir.clone(),
+        binaries: vec![bin],
+    };
+    let jobs = [Job {
+        site: 0,
+        mutation: Mutation::Const(true),
+        tests: vec![(0, None)],
+    }];
+    for (enabled, attempt, retry) in [
+        (true, Attempt::first(4), true),
+        (true, Attempt::confirming(2), true),
+        (true, Attempt::confirming(1), false),
+        (false, Attempt::first(2), false),
+    ] {
+        session.serial_timeout_rechecks = enabled;
+        let result = session.job_runner(&jobs)(0, attempt).unwrap();
+        assert_eq!(result.timed_out, retry);
+        assert!(!result.spent && !result.unable && result.survived.is_none());
+    }
     fs::remove_dir_all(dir).unwrap();
 }

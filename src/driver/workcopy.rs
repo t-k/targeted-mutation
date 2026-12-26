@@ -28,18 +28,87 @@ fn set_copy_modified(to: &Path, time: std::time::SystemTime) -> Result<()> {
     Ok(())
 }
 
+#[derive(Default)]
+struct WorkerSources {
+    config: Option<(PathBuf, String)>,
+    shared: HashSet<PathBuf>,
+}
+
+impl WorkerSources {
+    fn read(root: &Path, canonical: &Path) -> Result<Self> {
+        let mut sources = Self::default();
+        let cargo = root.join(".cargo");
+        if !cargo.symlink_metadata().is_ok_and(|m| m.is_dir()) {
+            return Ok(sources);
+        }
+        // Cargo prefers the extensionless file when both are present.
+        let Some(path) = ["config", "config.toml"]
+            .into_iter()
+            .map(|name| cargo.join(name))
+            .find(|path| path.symlink_metadata().is_ok_and(|m| m.is_file()))
+        else {
+            return Ok(sources);
+        };
+        let mut doc = fs::read_to_string(&path)?.parse::<toml_edit::DocumentMut>()?;
+        if let Some(table) = doc
+            .get_mut("source")
+            .and_then(|item| item.as_table_like_mut())
+        {
+            for (_, source) in table.iter_mut() {
+                let Some(directory) = source.get_mut("directory") else {
+                    continue;
+                };
+                let Some(relative) = directory.as_str().filter(|s| Path::new(s).is_relative())
+                else {
+                    continue;
+                };
+                let Ok(full) = root.join(relative).canonicalize() else {
+                    continue;
+                };
+                if let Ok(local) = full.strip_prefix(canonical)
+                    && !local.as_os_str().is_empty()
+                    && full.is_dir()
+                    && let Some(absolute) = full.to_str()
+                {
+                    *directory = toml_edit::value(absolute);
+                    sources.shared.insert(root.join(local));
+                }
+            }
+        }
+        if !sources.shared.is_empty() {
+            sources.config = Some((path, doc.to_string()));
+        }
+        Ok(sources)
+    }
+}
+
 /// Copies a stable worker template into a new directory. Never follow links
 /// in the template. The caller owns any partial destination on failure.
 pub(super) fn clone_dir_tree(src: &Path, dst: &Path) -> Result<()> {
-    fn copy_entries(src: &Path, dst: &Path, original: &Path, root: &Path) -> Result<()> {
+    fn copy_entries(
+        src: &Path,
+        dst: &Path,
+        original: &Path,
+        root: &Path,
+        sources: &WorkerSources,
+    ) -> Result<()> {
         for entry in fs::read_dir(src)? {
             let entry = entry?;
             let from = entry.path();
             let to = dst.join(entry.file_name());
+            if sources.shared.contains(&from) {
+                continue;
+            }
+            if let Some((path, contents)) = &sources.config
+                && path == &from
+            {
+                fs::write(&to, contents)?;
+                continue;
+            }
             let kind = entry.file_type()?;
             if kind.is_dir() {
                 fs::create_dir(&to).with_context(|| format!("creating {}", to.display()))?;
-                copy_entries(&from, &to, original, root)?;
+                copy_entries(&from, &to, original, root, sources)?;
             } else if kind.is_file() {
                 if entry.file_name() == "Cargo.toml" {
                     let text = fs::read_to_string(&from)?;
@@ -69,7 +138,7 @@ pub(super) fn clone_dir_tree(src: &Path, dst: &Path) -> Result<()> {
     }
     let source = src.canonicalize()?;
     fs::create_dir(dst).with_context(|| format!("creating {}", dst.display()))?;
-    if dst.canonicalize()?.starts_with(source) {
+    if dst.canonicalize()?.starts_with(&source) {
         fs::remove_dir(dst)?;
         bail!(
             "clone destination {} is inside {}",
@@ -77,7 +146,7 @@ pub(super) fn clone_dir_tree(src: &Path, dst: &Path) -> Result<()> {
             src.display()
         );
     }
-    copy_entries(src, dst, src, dst)
+    copy_entries(src, dst, src, dst, &WorkerSources::read(src, &source)?)
         .with_context(|| format!("cloning {} to {}", src.display(), dst.display()))
 }
 
