@@ -3,6 +3,44 @@ use crate::instrument::LiteralSide;
 use super::*;
 
 #[test]
+fn recheck_workers_reserve_two_cores_per_parallel_retry() {
+    for (n, expected) in [
+        (1, 1),
+        (2, 1),
+        (3, 1),
+        (4, 2),
+        (5, 2),
+        (6, 3),
+        (7, 3),
+        (8, 4),
+        (16, 4),
+    ] {
+        assert_eq!(recheck_workers_for(n, 16), expected);
+        assert_eq!(recheck_workers_for(16, n), expected);
+        assert_eq!(recheck_workers_for(n, n), expected);
+    }
+}
+
+#[test]
+fn profile_debug_defaults_respect_each_explicit_setting() {
+    let dev = "CARGO_PROFILE_DEV_DEBUG";
+    let test = "CARGO_PROFILE_TEST_DEBUG";
+    for configured in [vec![], vec![dev], vec![test], vec![dev, test]] {
+        let env = profile_env_with(None, |key| configured.contains(&key));
+        for key in [dev, test] {
+            let value = env
+                .iter()
+                .find(|(name, _)| *name == key)
+                .map(|(_, v)| v.as_str());
+            assert_eq!(
+                value,
+                (!configured.contains(&key)).then_some("line-tables-only")
+            );
+        }
+    }
+}
+
+#[test]
 fn a_target_is_selected_by_the_first_of_its_kinds() {
     let target = |kinds: &[&str]| Target {
         name: "tool".to_string(),
@@ -1493,6 +1531,13 @@ fn a_timeout_beside_another_counts_only_where_it_computed_all_the_time() {
             .all(|r| r.first_pass_timeout && !r.unconfirmed_timeout)
     );
     let mut runs = runs.into_inner().unwrap();
+    if recheck_workers(4) == 1 {
+        runs.sort_by_key(|(index, attempt)| (attempt.confirming, *index));
+        let first = (0..3).map(|index| (index, Attempt::first(3)));
+        let alone = (0..3).map(|index| (index, Attempt::confirming(1)));
+        assert_eq!(runs, first.chain(alone).collect::<Vec<_>>());
+        return;
+    }
     // Alone, and after all the others.
     assert_eq!(runs.pop(), Some((0, Attempt::confirming(1))));
     runs.sort_by_key(|(index, attempt)| (attempt.confirming, *index));
@@ -1847,6 +1892,10 @@ fn loops_that_shared_the_cores_are_confirmed_two_at_a_time() {
             );
         }
         let mut runs = runs.into_inner().unwrap();
+        if recheck_workers(4) == 1 {
+            assert_eq!(runs, [(0, 1), (1, 1), (2, 1), (3, 1), (4, 1)]);
+            continue;
+        }
         // The pairs come first, in either order.
         runs[..3].sort_unstable();
         assert_eq!(

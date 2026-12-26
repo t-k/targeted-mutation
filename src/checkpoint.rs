@@ -6,7 +6,7 @@ use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -297,7 +297,10 @@ impl State {
 
 struct Log {
     state: State,
-    file: File,
+    file: Arc<File>,
+    queued: Vec<u8>,
+    syncing: bool,
+    committed: u64,
     write_failed: bool,
 }
 
@@ -313,8 +316,7 @@ impl Log {
         let mut line = serde_json::to_vec(&event)?;
         line.push(b'\n');
         self.state.apply(event)?;
-        let written = self
-            .file
+        let written = (&*self.file)
             .write_all(&line)
             .and_then(|()| self.file.sync_data());
         self.write_failed = written.is_err();
@@ -473,6 +475,7 @@ fn open_locked(path: &Path, needed: bool) -> Result<File> {
 /// that directory's lock as well.
 pub(crate) struct Checkpoint {
     log: Mutex<Log>,
+    flushed: Condvar,
     applied: AtomicUsize,
 }
 
@@ -526,9 +529,13 @@ impl Checkpoint {
             Ok(Self {
                 log: Mutex::new(Log {
                     state,
-                    file,
+                    file: Arc::new(file),
+                    queued: Vec::new(),
+                    syncing: false,
+                    committed: 0,
                     write_failed: false,
                 }),
+                flushed: Condvar::new(),
                 applied: AtomicUsize::new(0),
             })
         };
@@ -540,6 +547,18 @@ impl Checkpoint {
     }
 
     fn lock(&self) -> Result<MutexGuard<'_, Log>> {
+        // State includes queued outcomes. Readers and transitions must see only durable ones.
+        let log = self
+            .flushed
+            .wait_while(self.writer()?, |log| {
+                !log.write_failed && (log.syncing || !log.queued.is_empty())
+            })
+            .map_err(|_| anyhow::anyhow!("checkpoint writer panicked"))?;
+        ensure!(!log.write_failed, "a previous checkpoint write failed");
+        Ok(log)
+    }
+
+    fn writer(&self) -> Result<MutexGuard<'_, Log>> {
         let log = self
             .log
             .lock()
@@ -649,14 +668,51 @@ impl Phase<'_> {
     }
 
     pub(crate) fn record(&self, index: usize, outcome: &impl Serialize) -> Result<()> {
-        let mut log = self.lock()?;
-        let key = log.state.phase(&self.phase)?.key(index)?.to_owned();
-        log.append(Event::Outcome {
+        let outcome = serde_json::to_value(outcome)?;
+        let mut log = self.checkpoint.writer()?;
+        ensure!(
+            log.state.epoch == self.epoch,
+            "checkpoint phase belongs to a previous campaign"
+        );
+        let event = Event::Outcome {
             phase: self.phase.clone(),
             candidate: index,
-            key,
-            outcome: serde_json::to_value(outcome)?,
-        })
+            key: log.state.phase(&self.phase)?.key(index)?.to_owned(),
+            outcome,
+        };
+        let mut line = serde_json::to_vec(&event)?;
+        line.push(b'\n');
+        log.state.apply(event)?;
+        log.queued.extend_from_slice(&line);
+
+        // An in-flight batch is already sealed. One waiter takes over as leader
+        // after each sync, so a busy queue cannot hold the first caller forever.
+        let target = log.committed + 1 + u64::from(log.syncing);
+        let flushed = &self.checkpoint.flushed;
+        while log.committed < target {
+            ensure!(!log.write_failed, "a previous checkpoint write failed");
+            if log.syncing {
+                log = flushed
+                    .wait(log)
+                    .map_err(|_| anyhow::anyhow!("checkpoint writer panicked"))?;
+                continue;
+            }
+            log.syncing = true;
+            let batch = std::mem::take(&mut log.queued);
+            let file = Arc::clone(&log.file);
+            drop(log);
+            let written = (&*file).write_all(&batch).and_then(|()| file.sync_data());
+            log = self.checkpoint.writer()?;
+            log.syncing = false;
+            if written.is_ok() {
+                log.committed += 1;
+            } else {
+                log.write_failed = true;
+            }
+            flushed.notify_all();
+            written.context("persisting checkpoint record")?;
+        }
+        Ok(())
     }
 
     #[cfg(test)]
@@ -939,6 +995,80 @@ mod tests {
             .lines()
             .map(|line| serde_json::from_str(line).unwrap())
             .collect()
+    }
+
+    #[test]
+    fn queued_records_wait_for_their_own_batch_and_share_its_result() {
+        for fail in [false, true] {
+            let dir = Scratch::new();
+            let path = dir.path();
+            let log = Checkpoint::open(&path).unwrap();
+            log.start("run", Value::Null).unwrap();
+            let phase = log.begin("source", "ctx", keys(&["a", "b"])).unwrap();
+            // Hold a simulated first sync until both callers have queued their lines.
+            log.writer().unwrap().syncing = true;
+            std::thread::scope(|scope| {
+                let a = scope.spawn(|| phase.record(0, &1));
+                let b = scope.spawn(|| phase.record(1, &2));
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+                loop {
+                    let mut writer = log.writer().unwrap();
+                    if writer.state.phase("source").unwrap().pending() == 0 {
+                        assert!(!a.is_finished() && !b.is_finished());
+                        if fail {
+                            writer.file = Arc::new(File::open(&path).unwrap());
+                        }
+                        writer.committed += 1;
+                        writer.syncing = false;
+                        log.flushed.notify_all();
+                        break;
+                    }
+                    if std::time::Instant::now() >= deadline {
+                        writer.write_failed = true;
+                        log.flushed.notify_all();
+                        panic!("records did not enter the queue");
+                    }
+                    drop(writer);
+                    std::thread::yield_now();
+                }
+                assert_eq!(a.join().unwrap().is_err(), fail);
+                assert_eq!(b.join().unwrap().is_err(), fail);
+            });
+            assert_eq!(log.log.lock().unwrap().committed, if fail { 1 } else { 2 });
+            assert_eq!(events(&path).len(), if fail { 3 } else { 5 });
+        }
+    }
+
+    #[test]
+    fn concurrent_records_survive_reopening() {
+        let dir = Scratch::new();
+        let path = dir.path();
+        let keys = || (0..400).map(|i| i.to_string()).collect();
+        {
+            let log = Checkpoint::open(&path).unwrap();
+            log.start("run", Value::Null).unwrap();
+            let phase = log.begin("source", "ctx", keys()).unwrap();
+            let barrier = std::sync::Barrier::new(8);
+            std::thread::scope(|scope| {
+                for worker in 0..8 {
+                    let (phase, barrier) = (&phase, &barrier);
+                    scope.spawn(move || {
+                        barrier.wait();
+                        for i in worker * 50..worker * 50 + 50 {
+                            phase.record(i, &i).unwrap();
+                        }
+                    });
+                }
+            });
+        }
+        assert_eq!(events(&path).len(), 403);
+        let log = Checkpoint::open(&path).unwrap();
+        log.start("run", Value::Null).unwrap();
+        let phase = log.begin("source", "ctx", keys()).unwrap();
+        assert_eq!(phase.reused(), 400);
+        for i in 0..400 {
+            assert_eq!(phase.get::<usize>(i).unwrap(), Some(i));
+        }
     }
 
     #[test]
@@ -1242,7 +1372,7 @@ mod tests {
         let persisted = fs::read(&path).unwrap();
 
         // A handle that cannot write stands in for a full disk.
-        log.log.lock().unwrap().file = File::open(&path).unwrap();
+        log.log.lock().unwrap().file = Arc::new(File::open(&path).unwrap());
         let error = phase.record(1, &2).unwrap_err();
         assert!(
             error.to_string().contains("persisting checkpoint record"),

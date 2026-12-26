@@ -1717,11 +1717,18 @@ fn evaluate_jobs_with_clock(
         .collect())
 }
 
-/// How many mutants that timed out are run again at the same time, when the campaign runs
-/// `workers`. Two, and only where there is room for four: a run beside one other is slowed
-/// down to half its speed at most, and has the time of five.
 pub(super) fn recheck_workers(workers: usize) -> usize {
-    if workers >= 4 { 2 } else { 1 }
+    let cores = std::thread::available_parallelism().map_or(1, usize::from);
+    recheck_workers_for(workers, cores)
+}
+
+/// Leave at least two cores per parallel retry, with at most four retries at once.
+pub(super) fn recheck_workers_for(workers: usize, cores: usize) -> usize {
+    if workers < 4 || cores < 4 {
+        1
+    } else {
+        (workers / 2).min(cores / 2).clamp(2, 4)
+    }
 }
 
 /// Runs the mutants that timed out beside others again, each with its whole limit, and
@@ -1729,7 +1736,7 @@ pub(super) fn recheck_workers(workers: usize) -> usize {
 /// each whether it computed whenever it could, without holding much memory
 /// (formal/tla/CampaignPhases.tla).
 ///
-/// Those that did are most likely endless loops, and run two at a time where there is room.
+/// Those that did are most likely endless loops, and run concurrently where there is room.
 /// A timeout there counts only if the mutant computed for the whole limit: it was kept from
 /// nothing by the other. Any other timeout can be a wait for something that the other has (a
 /// lock, a port), and is settled by a run alone, like all that did not compute in the first

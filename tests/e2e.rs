@@ -7257,3 +7257,167 @@ fn examples() {
             .any(|e| e["id"] == id && e["reason"] == "The first deferred run is excluded")
     );
 }
+
+#[test]
+fn source_workers_match_serial_and_fall_back_to_integration_tests() {
+    let dir = fixture("multi", "source-workers").join("ws/core");
+    fs::create_dir(dir.join("tests")).unwrap();
+    fs::write(
+        dir.join("tests/boundary.rs"),
+        r#"
+#[test]
+fn boundary() {
+    assert!(!ws_core::is_large(1000));
+    assert!(ws_core::is_large(1001));
+}
+"#,
+    )
+    .unwrap();
+    let work = dir.parent().unwrap().join("analysis");
+    let run = |jobs| {
+        let result = tmt(
+            &dir,
+            &[
+                "--source-only",
+                "--jobs",
+                jobs,
+                "--quiet",
+                "--json",
+                "--work-dir",
+                work.to_str().unwrap(),
+            ],
+        );
+        let report =
+            serde_json::from_str(&result.stdout).unwrap_or_else(|_| panic!("{}", result.stderr));
+        (result.code, but_how(report))
+    };
+    let serial = run("1");
+    assert!(!work.join("source-workers").exists());
+    assert!(serial.1["mutants_run"].as_u64().unwrap() >= 2);
+    assert_eq!(serial.1["mutants_run"], serial.1["mutants_killed"]);
+    assert_eq!(run("2"), serial);
+    assert!(work.join("source-workers").is_dir());
+}
+
+#[test]
+fn workspace_shared_target_matches_individual_packages() {
+    let dir = fixture("multi", "shared-target").join("ws");
+    let manifest = dir.join("core/Cargo.toml");
+    let mut content = fs::read_to_string(&manifest).unwrap();
+    content.push_str("\n[dependencies]\noutside = { path = \"../../outside\" }\n");
+    fs::write(manifest, content).unwrap();
+    let outside = dir.parent().unwrap().join("outside");
+    fs::write(outside.join("build.rs"), r#"
+fn main() {
+    use std::io::Write;
+    println!("cargo:rerun-if-changed=build.rs");
+    writeln!(std::fs::OpenOptions::new().create(true).append(true).open("builds").unwrap(), "built").unwrap();
+}
+"#).unwrap();
+    for member in ["app", "core"] {
+        let root = dir.join(member);
+        fs::create_dir_all(root.join("src/bin")).unwrap();
+        fs::create_dir_all(root.join("tests")).unwrap();
+        fs::write(
+            root.join("src/bin/helper.rs"),
+            r#"fn main() { println!("{}", env!("CARGO_PKG_NAME")); }"#,
+        )
+        .unwrap();
+        fs::write(
+            root.join("tests/paths.rs"),
+            r#"
+#[test]
+fn member_paths() {
+    let owner = env!("CARGO_PKG_NAME");
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_helper")).output().unwrap();
+    assert_eq!(String::from_utf8(out.stdout).unwrap().trim(), owner);
+    let file = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("owner");
+    if file.exists() { assert_eq!(std::fs::read_to_string(&file).unwrap(), owner); }
+    std::fs::write(file, owner).unwrap();
+}
+"#,
+        )
+        .unwrap();
+    }
+    let work = dir.parent().unwrap().join("analysis");
+    let batch = tmt(
+        &dir,
+        &[
+            "--workspace",
+            "--json",
+            "--quiet",
+            "--work-dir",
+            work.to_str().unwrap(),
+        ],
+    );
+    let report: Value =
+        serde_json::from_str(&batch.stdout).unwrap_or_else(|_| panic!("{}", batch.stderr));
+    let packages = report["packages"].as_array().unwrap();
+    assert_eq!(packages.len(), 2, "{report:#} {}", batch.stderr);
+    assert_eq!(
+        fs::read_to_string(outside.join("builds"))
+            .unwrap()
+            .lines()
+            .count(),
+        1
+    );
+    let mut code = 0;
+    for member in packages {
+        let name = member["package"].as_str().unwrap();
+        let private = dir.parent().unwrap().join(name);
+        let single = tmt(
+            &dir,
+            &[
+                "-p",
+                name,
+                "--quiet",
+                "--json",
+                "--work-dir",
+                private.to_str().unwrap(),
+            ],
+        );
+        code = code.max(single.code);
+        assert_eq!(
+            but_how(member.clone()),
+            but_how(
+                serde_json::from_str(&single.stdout)
+                    .unwrap_or_else(|_| panic!("{}", single.stderr))
+            )
+        );
+        assert!(work.join(name).join("src").is_dir());
+    }
+    assert_eq!(batch.code, code);
+    assert!(work.join(".shared-target/debug").is_dir());
+}
+
+#[test]
+fn source_workers_lib_kill_precedes_integration_codegen() {
+    let dir = fixture("multi", "lib-kill").join("ws/core");
+    let lib = dir.join("src/lib.rs");
+    fs::write(
+        &lib,
+        fs::read_to_string(&lib)
+            .unwrap()
+            .replace("pub fn", "pub const fn"),
+    )
+    .unwrap();
+    fs::create_dir(dir.join("tests")).unwrap();
+    // A full build would reject any mutant killed by the library assertions.
+    fs::write(
+        dir.join("tests/compile.rs"),
+        r#"
+const _: () = assert!(!ws_core::is_large(10) && ws_core::is_large(5000));
+#[test]
+fn boundary() { assert!(!ws_core::is_large(1000)); }
+"#,
+    )
+    .unwrap();
+    let run = tmt(&dir, &["--rebuild", "--jobs", "2", "--json", "--quiet"]);
+    let report: Value =
+        serde_json::from_str(&run.stdout).unwrap_or_else(|_| panic!("{}", run.stderr));
+    assert_eq!(report["unviable_mutants"], 0, "{report:#}");
+    assert!(
+        report["mutants_killed"].as_u64().unwrap() >= 2,
+        "{report:#}"
+    );
+}

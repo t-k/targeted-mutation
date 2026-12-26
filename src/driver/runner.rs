@@ -954,12 +954,25 @@ pub(super) fn list_nextest_tests(
 /// What makes cargo build the tests (and what they depend on) at an optimisation level.
 /// Overflow checks and debug assertions stay as the profile has them.
 pub(super) fn profile_env(opt_level: Option<u8>) -> Vec<(&'static str, String)> {
-    opt_level.map_or(vec![], |level| {
+    profile_env_with(opt_level, |key| std::env::var_os(key).is_some())
+}
+
+pub(super) fn profile_env_with(
+    opt_level: Option<u8>,
+    configured: impl Fn(&str) -> bool,
+) -> Vec<(&'static str, String)> {
+    let mut env = opt_level.map_or(vec![], |level| {
         vec![
             ("CARGO_PROFILE_DEV_OPT_LEVEL", level.to_string()),
             ("CARGO_PROFILE_TEST_OPT_LEVEL", level.to_string()),
         ]
-    })
+    });
+    for key in ["CARGO_PROFILE_DEV_DEBUG", "CARGO_PROFILE_TEST_DEBUG"] {
+        if !configured(key) {
+            env.push((key, "line-tables-only".to_owned()));
+        }
+    }
+    env
 }
 
 /// A trace run longer than this is followed by a run without recording, for the timing.

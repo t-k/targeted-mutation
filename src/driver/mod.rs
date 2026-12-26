@@ -424,6 +424,7 @@ struct CatalogueSnapshot {
 }
 
 struct WorkspaceBatch<'a> {
+    shared_target: Option<PathBuf>,
     metadata: &'a Metadata,
     work: &'a Path,
     catalogue: Option<CatalogueSnapshot>,
@@ -673,7 +674,21 @@ pub fn run_packages_each_with(
     } else {
         None
     };
+    let shared_target = if member_options.len() > 1 && !options.list {
+        let target = base.join(".shared-target");
+        if used_work_dirs
+            .iter()
+            .any(|(_, dir)| dir.starts_with(&target) || target.starts_with(dir))
+        {
+            bail!("member work directory overlaps {}", target.display());
+        }
+        Some(work_directory(&base, ".shared-target")?)
+    } else {
+        None
+    };
+    let _target_lock = shared_target.as_deref().map(WorkLock::take).transpose()?;
     let batch = WorkspaceBatch {
+        shared_target,
         metadata: &metadata,
         work: &base,
         catalogue,
@@ -2431,7 +2446,19 @@ fn run_package_inner(
     let mut disabled: HashSet<u32> = HashSet::new();
     let mut exact = HashSet::new();
     let mut repairs = BTreeMap::new();
-    let build_target = work_directory(&work, "target")?;
+    let build_target = match batch.and_then(|b| b.shared_target.as_ref()) {
+        Some(target) => target.clone(),
+        None => work_directory(&work, "target")?,
+    };
+    // Cargo embeds target/tmp in integration tests. Keep it private to the
+    // current member even when its dependency artifacts are shared.
+    let _member_tmp = if batch.is_some_and(|b| b.shared_target.is_some()) {
+        let tmp = build_target.join("tmp");
+        fs::create_dir(&tmp).with_context(|| format!("creating {}", tmp.display()))?;
+        Some(ScratchDir(tmp))
+    } else {
+        None
+    };
     let virtual_workspace = !metadata
         .packages
         .iter()
@@ -2483,34 +2510,58 @@ fn run_package_inner(
         .filter(|p| dependents.contains(&p.name) || test_packages.iter().any(|t| t.name == p.name))
         .filter_map(|p| Some(comparable_path(&in_copy(&p.manifest_path).ok()?)))
         .collect();
+    let compile_tests = |work: &Path,
+                         copy: &Path,
+                         build_target: &Path,
+                         lint_cap: &LintCap,
+                         lib: bool,
+                         progress: bool,
+                         limit: Option<Duration>,
+                         line: &mut dyn FnMut(&str)|
+     -> Result<std::process::Output> {
+        let mut command = Command::new("cargo");
+        isolate_copy_command(&mut command, work);
+        if let Some(lock) = &work_lock {
+            lock.retain_for(&mut command);
+        }
+        command
+            .args(["test", "--no-run", "--message-format=json"])
+            .args(test_package_specs.iter().flat_map(|p| ["-p", p.as_str()]))
+            .args(if lib {
+                &[][..]
+            } else {
+                target_flags.as_deref().unwrap_or_default()
+            })
+            .args(lib.then_some("--lib"))
+            .args(options.cargo.flags())
+            .current_dir(copy)
+            .env("CARGO_TARGET_DIR", build_target)
+            .env("CARGO_BUILD_BUILD_DIR", build_target)
+            .envs(profile_env(options.opt_level));
+        lint_cap.apply(&mut command);
+        run_cargo_with_progress(&mut command, progress, limit, line)
+    };
     let build_test_binaries =
         |observer: bool, limit: Option<Duration>| -> Result<std::process::Output> {
-            let mut command = Command::new("cargo");
-            isolate_copy_command(&mut command, &work);
-            if let Some(lock) = &work_lock {
-                lock.retain_for(&mut command);
-            }
-            command
-                .args(["test", "--no-run", "--message-format=json"])
-                .args(test_package_specs.iter().flat_map(|p| ["-p", p.as_str()]))
-                .args(target_flags.as_deref().unwrap_or_default())
-                .args((observer && can_build_only_observer).then_some("--lib"))
-                .args(options.cargo.flags())
-                .current_dir(&copy)
-                .env("CARGO_TARGET_DIR", &build_target)
-                .env("CARGO_BUILD_BUILD_DIR", &build_target)
-                .envs(profile_env(options.opt_level));
-            lint_cap.apply(&mut command);
             let started = Instant::now();
             // When the last of what is compiled only once was done: the rest of the build is
             // what a mutant repeats.
             let mut once = Duration::ZERO;
             let progress = options.progress && !observer;
-            let output = run_cargo_with_progress(&mut command, progress, limit, |line| {
-                if progress && compiled_only_once(line, &repeated_manifests) {
-                    once = started.elapsed();
-                }
-            })?;
+            let output = compile_tests(
+                &work,
+                &copy,
+                &build_target,
+                &lint_cap,
+                observer && can_build_only_observer,
+                progress,
+                limit,
+                &mut |line| {
+                    if progress && compiled_only_once(line, &repeated_manifests) {
+                        once = started.elapsed();
+                    }
+                },
+            )?;
             repeated.set(started.elapsed().saturating_sub(once));
             if output.status.success() {
                 changed_sources.timed(
@@ -2751,7 +2802,15 @@ fn run_package_inner(
         BuiltSources::from_artifacts(&build.artifacts, &build.features, &reported, &copy)
     };
     let left_out = LeftOut::of(&built_sources);
-    output_fixture::stage(&workspace, &work, &build_target, &options.output_fixtures)?;
+    // Ownership follows the target so the next member can retire stale fixtures.
+    output_fixture::stage(
+        &workspace,
+        build_target
+            .parent()
+            .expect("target is inside a work directory"),
+        &build_target,
+        &options.output_fixtures,
+    )?;
     let checkpoint_path = report.analysis.checkpoint.as_deref();
     let checkpoint = match named_checkpoint {
         Some(checkpoint) => Some(checkpoint),
@@ -2817,8 +2876,9 @@ fn run_package_inner(
             })
             .map(|(_, exe, _, _)| exe.clone())
     };
+    let source_lib_exe = root_test_exe(&build);
     let root_exe = (!witness_candidates.is_empty())
-        .then(|| root_test_exe(&build))
+        .then(|| source_lib_exe.clone())
         .flatten();
     let mut discovered_tests: Vec<String> = vec![];
     let mut empty_bin_targets: Vec<(String, String)> = vec![];
@@ -5604,31 +5664,36 @@ fn run_package_inner(
             .map(|(file, site, _, _)| left_out.has_no_mutant(file, (site.start, site.end)))
             .collect();
         let to_run = not_compiled.iter().filter(|left_out| !**left_out).count();
-        if options.progress {
-            let mut remaining = 0usize;
-            for (index, (_, _, _, twin)) in built.iter().enumerate() {
-                if not_compiled[index] {
-                    continue;
-                }
-                let cached = match (source_checkpoint.as_ref(), source_cp_index[index]) {
-                    (Some(phase), Some(ci)) => phase.get::<SourceVerdict>(ci)?,
-                    _ => None,
-                };
-                if twin.is_some() || cached.is_none() {
-                    remaining += 1;
-                }
+        let mut cache = Vec::with_capacity(built.len());
+        let mut live = Vec::new();
+        for (index, &ci) in source_cp_index.iter().enumerate() {
+            let cached = match (source_checkpoint.as_ref(), ci) {
+                (Some(phase), Some(ci)) => phase.get::<SourceVerdict>(ci)?,
+                _ => None,
+            };
+            if cached.is_none() && !not_compiled[index] {
+                live.push(index);
             }
-            if let Some(msg) = progress::format_initial_estimate(
+            cache.push(cached);
+        }
+        let remaining = live.len();
+        let workers = if build_regular_mutants {
+            options.jobs.min(4).min(remaining).max(1)
+        } else {
+            1
+        };
+        if options.progress
+            && let Some(msg) = progress::format_initial_estimate(
                 true,
                 "source mutant(s)",
                 remaining,
-                1,
+                workers,
                 baseline_build,
                 baseline_test,
                 source_work(remaining),
-            ) {
-                session.note(&msg);
-            }
+            )
+        {
+            session.note(&msg);
         }
         let instrumented = |file: &SourceFile, text: &str, suffix: &str| {
             if file.path == root_file {
@@ -5642,11 +5707,98 @@ fn run_package_inner(
         let mut error_expr_stats: BTreeMap<String, (usize, usize, Option<String>)> =
             BTreeMap::new();
         let mut survivors: Vec<(report::Location, Vec<String>)> = vec![];
-        progress::track(
-            options.progress,
-            "source mutants",
-            to_run,
-            |progress| -> Result<()> {
+        let lib_exe = (by_speed.len() > 1
+            && test_packages.len() == 1
+            && root_target.test_build_arg() == Some(("--lib", None)))
+        .then_some(source_lib_exe)
+        .flatten();
+        let lib_slots: Vec<_> = by_speed
+            .iter()
+            .enumerate()
+            .filter_map(|(i, bin)| {
+                (lib_exe.is_some() && bin.runner.executable() == lib_exe.as_deref()).then_some(i)
+            })
+            .collect();
+        type Attempt = (SourceVerdict, Option<String>);
+        type Compile<'a> = dyn Fn(bool, Duration) -> Result<std::process::Output> + 'a;
+        let evaluate = |index: usize,
+                        state: &WorkCopy,
+                        changed: &ChangedSources<'_>,
+                        bins: &[&TestBinary],
+                        compile: &Compile<'_>|
+         -> Result<Attempt> {
+            let (file, _, mutant, _) = &built[index];
+            let relocate = |path: &Path| -> Result<PathBuf> {
+                Ok(state.copy_root.join(path.strip_prefix(&copy)?))
+            };
+            let path = relocate(&file.path)?;
+            let owners = file
+                .compiled_by
+                .iter()
+                .map(|p| relocate(p))
+                .collect::<Result<BTreeSet<_>>>()?;
+            let mutated = format!(
+                "{}{}{}",
+                &file.original[..mutant.start],
+                mutant.replacement,
+                &file.original[mutant.end..]
+            );
+            let rendered = file.rendered.as_ref().expect("rendered before building");
+            let write = |text: &str, suffix: &str| {
+                changed.write(
+                    state,
+                    &path,
+                    &owners,
+                    true,
+                    &instrumented(file, text, suffix),
+                )
+            };
+            let mut restore = || write(&rendered.text, &root_suffix);
+            let mut mutate = || write(&mutated, root_mutant_suffix);
+            let attempt = (|| {
+                mutate()?;
+                // A partial build cannot settle changes for the other targets. Only
+                // a kill from the actual emitted library executable is conclusive.
+                if !lib_slots.is_empty()
+                    && let (SourceBuild::Built, Some(out)) =
+                        changed.build(false, |limit| compile(true, limit))?
+                {
+                    let partial =
+                        parse_build_output(&String::from_utf8_lossy(&out.stdout), &[&package.name]);
+                    let lib: Vec<_> = lib_slots.iter().map(|&i| bins[i]).collect();
+                    if let Some(exe) = root_test_exe(&partial)
+                        && lib[0].runner.executable() == Some(exe.as_path())
+                        && let outcome @ (Outcome::Fail | Outcome::Timeout) =
+                            run_source_tests(&lib)?
+                    {
+                        return Ok(((Some(outcome), None), None));
+                    }
+                }
+                let mut confirmed = None;
+                let (status, output) = changed.build_confirming(
+                    true,
+                    |limit| compile(false, limit),
+                    &mut restore,
+                    &mut mutate,
+                    &mut confirmed,
+                )?;
+                Ok(match status {
+                    SourceBuild::Built => ((Some(run_source_tests(bins)?), None), None),
+                    SourceBuild::Refused => {
+                        let diagnostic = output.and_then(|out| {
+                            parse_build_output(&String::from_utf8_lossy(&out.stdout), &[])
+                                .refusal_summary(&state.copy_root, confirmed.as_ref())
+                        });
+                        ((None, diagnostic), None)
+                    }
+                    SourceBuild::Failed(why) => ((Some(Outcome::Unable), None), Some(why)),
+                })
+            })();
+            restore()?;
+            attempt
+        };
+        let run_sources = |progress: &progress::Progress| -> Result<()> {
+            let mut consume = |next: &mut dyn FnMut(usize) -> Result<Attempt>| -> Result<()> {
                 for (index, (file, site, mutant, twin)) in built.iter().enumerate() {
                     if crate::interrupt::is_interrupted() {
                         report.mutants_not_evaluated += built[index..]
@@ -5663,10 +5815,7 @@ fn run_package_inner(
                         break;
                     }
                     let cp_idx = source_cp_index[index];
-                    let cached = match (source_checkpoint.as_ref(), cp_idx) {
-                        (Some(phase), Some(ci)) => phase.get::<SourceVerdict>(ci)?,
-                        _ => None,
-                    };
+                    let cached = cache[index].take();
                     let was_cached = cached.is_some();
                     if not_compiled[index] {
                         if let (Some(phase), Some(ci)) = (source_checkpoint.as_ref(), cp_idx)
@@ -5692,73 +5841,11 @@ fn run_package_inner(
                             .copied(),
                         _ => None,
                     };
-                    let mut refusal_diag: Option<String> = None;
-                    let outcome = if let Some((cached, diagnostic)) = cached {
-                        refusal_diag = diagnostic;
-                        cached
+                    let (outcome, refusal_diag) = if let Some(verdict) = cached {
+                        verdict
                     } else {
-                        let mutated = format!(
-                            "{}{}{}",
-                            &file.original[..mutant.start],
-                            mutant.replacement,
-                            &file.original[mutant.end..]
-                        );
-                        // `None`: it does not build. Otherwise what stopped it, if anything did.
-                        let rendered = file.rendered.as_ref().expect("rendered before building");
-                        let write_mutant = || {
-                            changed_sources.write(
-                                &state,
-                                &file.path,
-                                &file.compiled_by,
-                                true,
-                                &instrumented(file, &mutated, root_mutant_suffix),
-                            )
-                        };
-                        let write_rendered = || {
-                            changed_sources.write(
-                                &state,
-                                &file.path,
-                                &file.compiled_by,
-                                true,
-                                &instrumented(file, &rendered.text, &root_suffix),
-                            )
-                        };
-                        let mut attempt = || -> Result<Option<Outcome>> {
-                            write_mutant()?;
-                            let mut confirmed = None;
-                            let (built, build_out) =
-                                confirm(&mut confirmed, &mut || write_rendered(), &mut || {
-                                    write_mutant()
-                                })?;
-                            match built {
-                                SourceBuild::Built => run_source_tests(&by_speed).map(Some),
-                                SourceBuild::Refused => {
-                                    if let Some(build_out) = &build_out {
-                                        let parsed = parse_build_output(
-                                            &String::from_utf8_lossy(&build_out.stdout),
-                                            &[],
-                                        );
-                                        refusal_diag =
-                                            parsed.refusal_summary(&copy, confirmed.as_ref());
-                                    }
-                                    Ok(None)
-                                }
-                                // Nothing is known of the mutant: not one that does not
-                                // compile, and not one to remember as such.
-                                SourceBuild::Failed(why) => {
-                                    failed_builds.set(failed_builds.get() + 1);
-                                    session.note(&format!(
-                                        "a build failed without the compiler refusing the code; its mutant is not evaluated: {why}"
-                                    ));
-                                    Ok(Some(Outcome::Unable))
-                                }
-                            }
-                        };
-                        let attempted = attempt();
-                        // The file as it was, before another one is changed and whatever went wrong.
-                        write_rendered()?;
-                        let outcome = match attempted {
-                            Ok(outcome) => outcome,
+                        let ((outcome, refusal_diag), failure) = match next(index) {
+                            Ok(result) => result,
                             Err(err)
                                 if crate::interrupt::is_interrupted()
                                     || crate::interrupt::is_interrupted_err(&err) =>
@@ -5778,6 +5865,10 @@ fn run_package_inner(
                             }
                             Err(err) => return Err(err),
                         };
+                        if let Some(why) = failure {
+                            failed_builds.set(failed_builds.get() + 1);
+                            session.note(&format!("a build failed without the compiler refusing the code; its mutant is not evaluated: {why}"));
+                        }
                         // A run that could not be judged is tried again when the campaign
                         // is taken up: only what was established is kept.
                         if let (Some(phase), Some(ci)) = (source_checkpoint.as_ref(), cp_idx)
@@ -5785,7 +5876,7 @@ fn run_package_inner(
                         {
                             phase.record(ci, &(outcome, &refusal_diag))?;
                         }
-                        outcome
+                        (outcome, refusal_diag)
                     };
                     if let Some(expr) = matched_error_expr {
                         let entry = error_expr_stats.entry(expr.to_string()).or_default();
@@ -5913,8 +6004,108 @@ fn run_package_inner(
                     }
                 }
                 Ok(())
-            },
-        )?;
+            };
+            if workers == 1 {
+                consume(&mut |index| {
+                    evaluate(index, &state, &changed_sources, &by_speed, &|lib, limit| {
+                        if lib {
+                            compile_tests(
+                                &work,
+                                &copy,
+                                &build_target,
+                                &lint_cap,
+                                true,
+                                false,
+                                Some(limit),
+                                &mut |_| {},
+                            )
+                        } else {
+                            build_test_binaries(false, Some(limit))
+                        }
+                    })
+                })?;
+            } else {
+                let parent = work_directory(&work, "source-workers")?;
+                let src = work.join("src");
+                let worker = |slot: usize,
+                              send: &std::sync::mpsc::SyncSender<Result<Attempt>>|
+                 -> Result<()> {
+                    let dir = parent.join(slot.to_string());
+                    fs::create_dir(&dir)?;
+                    let _cleanup = ScratchDir(dir.clone());
+                    let root = dir.join("src");
+                    let local = root.join(copy.strip_prefix(&src)?);
+                    let target = dir.join("target");
+                    let state = WorkCopy::open_with_copy_root(&dir, &root, &local);
+                    copy_tree(&src, &root, &src, &|_| false, &state)?;
+                    copy_build_cache(&build_target, &target)?;
+                    let bins = by_speed
+                        .iter()
+                        .map(|bin| source_worker_binary(bin, &src, &build_target, &dir))
+                        .collect::<Result<Vec<_>>>()?;
+                    let bins: Vec<_> = bins.iter().collect();
+                    let disk = OnDisk { copy: &local };
+                    let changed = ChangedSources::new(&disk).within(&local);
+                    let lint = LintCap::for_directory(&local);
+                    let root_path = local.join(root_file.strip_prefix(&copy)?);
+                    let compile = |lib, limit| {
+                        let start = Instant::now();
+                        let out = compile_tests(
+                            &dir,
+                            &local,
+                            &target,
+                            &lint,
+                            lib,
+                            false,
+                            Some(limit),
+                            &mut |_| {},
+                        )?;
+                        if out.status.success() {
+                            changed.timed(
+                                &String::from_utf8_lossy(&out.stdout),
+                                &root_path,
+                                start.elapsed(),
+                            );
+                        }
+                        Ok(out)
+                    };
+                    for &index in live.iter().skip(slot).step_by(workers) {
+                        if crate::interrupt::is_interrupted() {
+                            break;
+                        }
+                        let result = evaluate(index, &state, &changed, &bins, &compile)?;
+                        if send.send(Ok(result)).is_err() {
+                            break;
+                        }
+                    }
+                    Ok(())
+                };
+                // A bounded channel per worker keeps all checkpoint and report updates
+                // on the calling thread, in catalogue order, even on interruption.
+                std::thread::scope(|scope| {
+                    let worker = &worker;
+                    let receivers: Vec<_> = (0..workers)
+                        .map(|slot| {
+                            let (tx, rx) = std::sync::mpsc::sync_channel(0);
+                            scope.spawn(move || {
+                                if let Err(error) = worker(slot, &tx) {
+                                    let _ = tx.send(Err(error));
+                                }
+                            });
+                            rx
+                        })
+                        .collect();
+                    let mut position = 0;
+                    consume(&mut |_| {
+                        let rx = &receivers[position % workers];
+                        position += 1;
+                        rx.recv().context("source worker stopped")?
+                    })
+                })?;
+            }
+            Ok(())
+        };
+        progress::track(options.progress, "source mutants", to_run, run_sources)?;
         if !report.interrupted
             && let Some(phase) = &source_checkpoint
         {
@@ -7345,12 +7536,6 @@ fn validate_package_options(options: &Options) -> Result<Vec<&str>> {
     if options.doc && selection.enabled() {
         bail!("--doc cannot be combined with isolated test selection");
     }
-    if options.source_only && options.jobs > 1 {
-        eprintln!(
-            "tmt: warning: --source-only runs mutants serially in one working copy; ignoring --jobs {}",
-            options.jobs
-        );
-    }
     Ok(error_values)
 }
 
@@ -8712,6 +8897,72 @@ fn effects_budget_only_changes_trace_metadata() {
         );
         assert_eq!(serde_json::to_value(&report.findings).unwrap(), before);
     }
+}
+
+// Scratch directories are created exclusively. Never reuse or remove a pre-existing tree.
+struct ScratchDir(PathBuf);
+
+impl Drop for ScratchDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn copy_build_cache(from: &Path, to: &Path) -> Result<()> {
+    fs::create_dir(to)?;
+    for entry in fs::read_dir(from)? {
+        let entry = entry?;
+        let dst = to.join(entry.file_name());
+        let kind = entry.file_type()?;
+        if kind.is_dir() {
+            copy_build_cache(&entry.path(), &dst)?;
+        } else if kind.is_file() {
+            fs::copy(entry.path(), &dst)?;
+            fs::File::open(dst)?.set_modified(entry.metadata()?.modified()?)?;
+        }
+    }
+    Ok(())
+}
+
+fn source_worker_binary(
+    bin: &TestBinary,
+    src: &Path,
+    target: &Path,
+    work: &Path,
+) -> Result<TestBinary> {
+    let source =
+        |path: &Path| -> Result<PathBuf> { Ok(work.join("src").join(path.strip_prefix(src)?)) };
+    let exe = match bin.runner.executable() {
+        Some(exe) => work.join("target").join(exe.strip_prefix(target)?),
+        None => PathBuf::new(),
+    };
+    let mut local = bin.with_executable(exe);
+    local.cwd = source(&bin.cwd)?;
+    local.marks = marks_dir(work)?;
+    local.git_ceiling = work.to_owned();
+    match &mut local.runner {
+        Runner::Custom { wrapper, .. } | Runner::Isolated { wrapper, .. } => {
+            *wrapper = wrapper.as_deref().map(source).transpose()?;
+        }
+        Runner::Doc {
+            copy,
+            target_dir,
+            lint_cap,
+            ..
+        }
+        | Runner::Nextest {
+            copy,
+            target_dir,
+            lint_cap,
+            ..
+        } => {
+            *copy = source(copy)?;
+            *target_dir = work.join("target");
+            *lint_cap = LintCap::for_directory(copy);
+        }
+        Runner::Exe(_) => {}
+    }
+    Ok(local)
 }
 
 #[cfg(test)]

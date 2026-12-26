@@ -11,6 +11,49 @@ use crate::git_index;
 
 use super::*;
 
+/// Copies a stable worker template into a new directory. Never follow links
+/// in the template. The caller owns any partial destination on failure.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(super) fn clone_dir_tree(src: &Path, dst: &Path) -> Result<()> {
+    fn copy_entries(src: &Path, dst: &Path) -> Result<()> {
+        for entry in fs::read_dir(src)? {
+            let entry = entry?;
+            let from = entry.path();
+            let to = dst.join(entry.file_name());
+            let kind = entry.file_type()?;
+            if kind.is_dir() {
+                fs::create_dir(&to).with_context(|| format!("creating {}", to.display()))?;
+                copy_entries(&from, &to)?;
+            } else if kind.is_file() {
+                fs::copy(&from, &to)
+                    .with_context(|| format!("copying {} to {}", from.display(), to.display()))?;
+            } else {
+                bail!("cannot clone symlink or special file {}", from.display());
+            }
+        }
+        Ok(())
+    }
+
+    if !fs::symlink_metadata(src)
+        .with_context(|| format!("inspecting {}", src.display()))?
+        .is_dir()
+    {
+        bail!("expected a real directory at {}", src.display());
+    }
+    let source = src.canonicalize()?;
+    fs::create_dir(dst).with_context(|| format!("creating {}", dst.display()))?;
+    if dst.canonicalize()?.starts_with(source) {
+        fs::remove_dir(dst)?;
+        bail!(
+            "clone destination {} is inside {}",
+            dst.display(),
+            src.display()
+        );
+    }
+    copy_entries(src, dst)
+        .with_context(|| format!("cloning {} to {}", src.display(), dst.display()))
+}
+
 /// Prepares a command run in the working copy (a build, a listing, a test, a wrapper):
 /// git stays inside the copy, and cargo-tmt's own protocol variables
 /// (`campaign_identity::PROTOCOL_ENV`) reach it only where it is given them: never with
@@ -1464,6 +1507,26 @@ pub(super) fn release_mark(mark: &Path) -> Result<bool> {
 #[cfg(test)]
 mod graph_tests {
     use super::*;
+
+    #[test]
+    fn cloned_tree_is_independent() {
+        let base = std::env::temp_dir().join(format!("tmt-clone-tree-{}", std::process::id()));
+        fs::create_dir(&base).unwrap();
+        let (src, dst) = (base.join("src"), base.join("dst"));
+        fs::create_dir_all(src.join("nested/empty")).unwrap();
+        fs::write(src.join("nested/file"), "before").unwrap();
+        clone_dir_tree(&src, &dst).unwrap();
+        fs::write(src.join("nested/file"), "after").unwrap();
+        assert_eq!(fs::read(dst.join("nested/file")).unwrap(), b"before");
+        assert!(dst.join("nested/empty").is_dir());
+        assert!(clone_dir_tree(&src, &src.join("child")).is_err());
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&dst, src.join("link")).unwrap();
+            assert!(clone_dir_tree(&src, &base.join("linked")).is_err());
+        }
+        fs::remove_dir_all(base).unwrap();
+    }
 
     #[test]
     fn a_file_an_earlier_run_wrote_is_read_once_from_the_users_tree_for_the_whole_run() {

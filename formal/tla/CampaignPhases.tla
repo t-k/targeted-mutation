@@ -9,7 +9,7 @@
    a timeout under the short limit counts at once.
 
    Retries (recheck_timeouts in src/driver/session.rs) have the whole limit. The mutants
-   that seemed to compute for ever in their first run (`spent`) are run again two at a time
+   that seemed to compute for ever in their first run (`spent`) are run again up to PairLimit at a time
    where the campaign has RoomForPairs workers. A timeout there counts if the mutant computed
    all the time; any other is settled by a run alone. With PairIsFinal every timeout of a
    pair counts.
@@ -59,7 +59,11 @@ Init ==
     /\ hungry = [m \in Mutants |-> FALSE]
 
 ShortLimit == shorter /\ policy = "serial" /\ workers > 1
-PairLimit == IF workers >= RoomForPairs THEN 2 ELSE 1
+\* Negative configurations keep the original two-way limit. The main configuration
+\* overrides this constant operator to model a machine with eight available cores.
+PairLimit == 2
+RetryLimit == IF workers < RoomForPairs THEN 1
+              ELSE IF workers \div 2 < PairLimit THEN workers \div 2 ELSE PairLimit
 
 \* How a run of m can come to its limit, by whether it is found to have computed all the time
 \* (none: it ends before), and what else it can come to.
@@ -136,12 +140,12 @@ paired == {m \in Mutants : jobs[m] = "pending" /\ spent[m]}
 StartRetries ==
     /\ phase = "first"
     /\ \A m \in Mutants : jobs[m] \notin {"waiting", "active"}
-    /\ phase' = IF PairLimit > 1 /\ Cardinality(paired) > 1 THEN "pairs" ELSE "recheck"
+    /\ phase' = IF RetryLimit > 1 /\ Cardinality(paired) > 1 THEN "pairs" ELSE "recheck"
     /\ UNCHANGED <<base, jobs, recorded, hasty, spent, hungry, settings>>
 
 PairBegin ==
     /\ phase = "pairs"
-    /\ Cardinality(active) < PairLimit
+    /\ Cardinality(active) < RetryLimit
     /\ \E m \in paired :
         /\ jobs' = [jobs EXCEPT ![m] = "active"]
         /\ hasty' = [hasty EXCEPT ![m] = TRUE]
@@ -204,9 +208,9 @@ BaselineRequired == phase \in {"first", "pairs", "recheck", "done"} =>
 BoundedWorkers ==
     /\ Cardinality(activeBaselines) <= BaselineLimit
     /\ Cardinality(active) <= CASE phase = "recheck" -> 1
-                                [] phase = "pairs" -> 2
+                                [] phase = "pairs" -> RetryLimit
                                 [] OTHER -> workers
-    /\ phase = "pairs" => workers >= RoomForPairs
+    /\ phase = "pairs" => workers >= RoomForPairs /\ 2 * Cardinality(active) <= workers /\ Cardinality(active) <= 4
 Policy == policy = "serial" => \A m \in Mutants : jobs[m] # "unconfirmed"
 \* A mutant counts as timed out only by a run that had time enough: it was alone, or it
 \* computed for the whole limit beside one other.
