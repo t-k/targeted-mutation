@@ -8469,7 +8469,7 @@ fn source_workers_share_relative_vendor_directories() {
         let original = "[source.vendored]\ndirectory = './deps/vendor'\n";
         fs::write(src.join(&config), original).unwrap();
         clone_dir_tree(&src, &dst).unwrap();
-        assert!(!dst.join("deps/vendor").exists());
+        assert!(dst.join("deps/vendor").is_dir());
         let doc = fs::read_to_string(dst.join(&config))
             .unwrap()
             .parse::<toml_edit::DocumentMut>()
@@ -8511,7 +8511,7 @@ fn external_sigkill_requires_an_uncontended_retry() {
         (true, Attempt::first(4), true),
         (true, Attempt::confirming(2), true),
         (true, Attempt::confirming(1), false),
-        (false, Attempt::first(2), false),
+        (false, Attempt::first(2), true),
     ] {
         session.serial_timeout_rechecks = enabled;
         let result = session.job_runner(&jobs)(0, attempt).unwrap();

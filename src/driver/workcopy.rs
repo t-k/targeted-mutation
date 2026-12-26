@@ -31,7 +31,20 @@ fn set_copy_modified(to: &Path, time: std::time::SystemTime) -> Result<()> {
 #[derive(Default)]
 struct WorkerSources {
     config: Option<(PathBuf, String)>,
-    shared: HashSet<PathBuf>,
+}
+
+fn strip_verbatim(path: &Path) -> PathBuf {
+    #[cfg(windows)]
+    {
+        let raw = path.to_string_lossy();
+        if let Some(rest) = raw.strip_prefix(r"\\?\UNC\") {
+            return PathBuf::from(format!(r"\\{rest}"));
+        }
+        if let Some(rest) = raw.strip_prefix(r"\\?\") {
+            return PathBuf::from(rest);
+        }
+    }
+    path.to_path_buf()
 }
 
 impl WorkerSources {
@@ -49,7 +62,13 @@ impl WorkerSources {
         else {
             return Ok(sources);
         };
+        let config_path = path
+            .canonicalize()
+            .ok()
+            .and_then(|c| c.strip_prefix(canonical).ok().map(|rel| root.join(rel)))
+            .unwrap_or_else(|| path.clone());
         let mut doc = fs::read_to_string(&path)?.parse::<toml_edit::DocumentMut>()?;
+        let mut changed = false;
         if let Some(table) = doc
             .get_mut("source")
             .and_then(|item| item.as_table_like_mut())
@@ -68,15 +87,17 @@ impl WorkerSources {
                 if let Ok(local) = full.strip_prefix(canonical)
                     && !local.as_os_str().is_empty()
                     && full.is_dir()
-                    && let Some(absolute) = full.to_str()
                 {
-                    *directory = toml_edit::value(absolute);
-                    sources.shared.insert(root.join(local));
+                    let clean = strip_verbatim(&full);
+                    if let Some(absolute) = clean.to_str() {
+                        *directory = toml_edit::value(absolute);
+                        changed = true;
+                    }
                 }
             }
         }
-        if !sources.shared.is_empty() {
-            sources.config = Some((path, doc.to_string()));
+        if changed {
+            sources.config = Some((config_path, doc.to_string()));
         }
         Ok(sources)
     }
@@ -96,9 +117,6 @@ pub(super) fn clone_dir_tree(src: &Path, dst: &Path) -> Result<()> {
             let entry = entry?;
             let from = entry.path();
             let to = dst.join(entry.file_name());
-            if sources.shared.contains(&from) {
-                continue;
-            }
             if let Some((path, contents)) = &sources.config
                 && path == &from
             {

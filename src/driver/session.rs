@@ -1179,12 +1179,9 @@ impl Session {
                     sharing,
                     &mut used,
                 )?;
-                // A concurrent OOM kill must bypass the CPU-bound retry pool.
-                if used.external_kill
-                    && sharing > 1
-                    && self.serial_timeout_rechecks
-                    && outcome != Outcome::Unable
-                {
+                // A concurrent OOM kill must bypass the CPU-bound retry pool, and
+                // under `--timeout-recheck none` it stays unconfirmed rather than a kill.
+                if used.external_kill && sharing > 1 && outcome != Outcome::Unable {
                     *prefix = (position, passed);
                     return Ok(JobResult {
                         timed_out: true,

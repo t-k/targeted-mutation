@@ -5893,14 +5893,19 @@ fn run_package_inner(
                     }
                     for bin in bins {
                         bin.warn_timeout_conflict(None);
-                        let outcome = run_binary(
+                        let mut stats = RunStats::default();
+                        let outcome = run_binary_timed(
                             bin,
                             None,
                             &[],
                             bin.mutant_limit(bin.baseline),
                             RunOutput::FirstFailure,
                             sharing,
+                            &mut stats,
                         )?;
+                        if stats.external_kill && outcome != Outcome::Unable {
+                            return Ok(Outcome::Timeout);
+                        }
                         if outcome != Outcome::Pass {
                             return Ok(outcome);
                         }
