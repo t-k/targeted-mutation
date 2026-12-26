@@ -277,7 +277,7 @@ fn mutant_line(
     elapsed: Duration,
 ) -> String {
     let completed = counts.completed();
-    let eta = if completed - counts.cached >= workers {
+    let eta = if completed.saturating_sub(counts.cached) >= workers {
         format_eta(completed, counts.cached, total, elapsed)
     } else {
         String::new()

@@ -6313,6 +6313,15 @@ fn run_package_inner(
                             }
                             Ok(out)
                         };
+                        struct StopOnPanic<'a>(&'a std::sync::atomic::AtomicBool);
+                        impl Drop for StopOnPanic<'_> {
+                            fn drop(&mut self) {
+                                if std::thread::panicking() {
+                                    self.0.store(true, Ordering::Relaxed);
+                                }
+                            }
+                        }
+                        let _panic_guard = StopOnPanic(&stopped);
                         while !stopped.load(Ordering::Relaxed)
                             && !crate::interrupt::is_interrupted()
                         {
@@ -7278,9 +7287,9 @@ fn run_package_inner(
                             }
                             WitnessTrial::Unviable => {
                                 if was_cached {
-                                    progress.complete_cached(progress::Outcome::Unable);
+                                    progress.complete_cached(progress::Outcome::Unviable);
                                 } else {
-                                    progress.complete(progress::Outcome::Unable);
+                                    progress.complete(progress::Outcome::Unviable);
                                 }
                                 report.unviable_mutants += usize::from(!candidate.existing);
                                 continue;
@@ -9283,13 +9292,26 @@ fn ordered_source_results<T>(
     count: usize,
 ) -> impl Iterator<Item = Result<T>> {
     let mut buffered = BTreeMap::new();
-    (0..count).map(move |next_to_consume| {
+    let mut next_to_consume = 0usize;
+    let mut disconnected = false;
+    std::iter::from_fn(move || {
+        if disconnected || next_to_consume >= count {
+            return None;
+        }
         loop {
             if let Some(result) = buffered.remove(&next_to_consume) {
-                return result;
+                next_to_consume += 1;
+                return Some(result);
             }
-            let (position, result) = rx.recv().context("source worker stopped")?;
-            buffered.insert(position, result);
+            match rx.recv() {
+                Ok((position, result)) => {
+                    buffered.insert(position, result);
+                }
+                Err(_) => {
+                    disconnected = true;
+                    return Some(Err(anyhow::anyhow!("source worker stopped")));
+                }
+            }
         }
     })
 }
