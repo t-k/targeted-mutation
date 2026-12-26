@@ -592,9 +592,14 @@ fn a_run_says_how_far_it_is_how_long_it_took_and_where_code_ends() {
         );
     }
     assert_eq!(seconds("audit_seconds"), 0.0, "{timings:?}");
+    if let Some(detail) = timings.get("mutants_detail") {
+        for (name, value) in detail.as_object().unwrap() {
+            assert!(value.as_f64().is_some_and(|v| v >= 0.0), "{name}: {value}");
+        }
+    }
     let sum: f64 = timings
         .iter()
-        .filter(|(name, _)| *name != "total_seconds")
+        .filter(|(name, _)| !matches!(name.as_str(), "total_seconds" | "mutants_detail"))
         .map(|(_, time)| time.as_f64().unwrap())
         .sum();
     assert!(

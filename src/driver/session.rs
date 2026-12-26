@@ -1158,23 +1158,31 @@ impl Session {
                     filter,
                     sharing,
                     !attempt.confirming && self.serial_timeout_rechecks,
-                ) else {
+                )?
+                else {
                     filter = None;
                     continue;
                 };
                 let mut used = cpu_time::Usage::default();
+                let wall_limit = if attempt.confirming && sharing > 1 {
+                    limit.saturating_add(limit / 10)
+                } else {
+                    limit
+                };
                 let outcome = run_binary_timed(
                     bin,
                     filter,
                     &[("TMT_MUTANT", &spec)],
-                    limit,
+                    wall_limit,
                     RunOutput::FirstFailure,
                     sharing,
                     &mut used,
                 )?;
-                if outcome == Outcome::Fail
+                let final_timeout = outcome == Outcome::Timeout
+                    && (attempt.confirming || sharing == 1 || !self.serial_timeout_rechecks);
+                if (outcome == Outcome::Fail || final_timeout)
                     && filter.is_some()
-                    && bin.check_filter(filter, sharing).is_none()
+                    && bin.check_filter(filter, sharing)?.is_none()
                 {
                     filter = None;
                     continue;
@@ -1221,6 +1229,7 @@ impl Session {
     /// effect ([`effects::effect_runs`]). The reason instead when no run showed one and the
     /// trace of one could not be compared (not read whole, or the run did not pass): nothing
     /// can then be said of the mutant, not even that it changed nothing.
+    #[cfg(test)]
     pub(super) fn trace_job(
         &self,
         job: &Job,
@@ -1228,15 +1237,32 @@ impl Session {
         sharing: usize,
         counts: &dyn Fn(&Change) -> bool,
     ) -> Result<std::result::Result<effects::Changes, EffectsMissing>> {
+        self.trace_job_until(job, scratch, sharing, counts, None)
+    }
+
+    pub(super) fn trace_job_until(
+        &self,
+        job: &Job,
+        scratch: &Path,
+        sharing: usize,
+        counts: &dyn Fn(&Change) -> bool,
+        deadline: Option<Instant>,
+    ) -> Result<std::result::Result<effects::Changes, EffectsMissing>> {
         let spec = format!("{}:{}", job.site, job.mutation.encode());
         let runs = effects::effect_runs(job, &self.binaries);
         effects::first_effects(&runs, |run| {
-            let tests = run.tests.as_deref();
             let bin = &self.binaries[run.bin];
+            let tests = run
+                .tests
+                .as_deref()
+                .filter(|names| !bin.invalid_filter(Some(names), sharing));
             let path = scratch.join(format!("effects-{}-{}.tsv", job.site, run.bin));
             let _ = fs::remove_file(&path);
             let trace_env = path.to_string_lossy().into_owned();
-            let limit = bin.mutant_limit(bin.traced);
+            let limit = run.limit(bin);
+            if deadline.is_some_and(|end| Instant::now() >= end) {
+                return Ok(Err(EffectsMissing::Budget));
+            }
             let outcome = run_binary(
                 bin,
                 tests,
@@ -1361,8 +1387,17 @@ impl Session {
                             }
                             return interrupted_partial();
                         }
-                        let _ = self.binaries[*bin_index]
-                            .filtered_limit(filter.as_deref(), parallel_sharing);
+                        if let Err(err) = self.binaries[*bin_index]
+                            .filtered_limit(filter.as_deref(), parallel_sharing)
+                        {
+                            if crate::interrupt::is_interrupted_err(&err) {
+                                if let Some(c) = clock.as_deref_mut() {
+                                    c.add_mutants_premeasure(premeasure_start.elapsed());
+                                }
+                                return interrupted_partial();
+                            }
+                            return Err(err);
+                        }
                     }
                 }
                 if let Some(c) = clock.as_deref_mut() {
@@ -1443,8 +1478,14 @@ impl Session {
                         if crate::interrupt::is_interrupted() {
                             return Ok(());
                         }
-                        let _ = self.binaries[*bin_index]
-                            .filtered_limit(filter.as_deref(), parallel_sharing);
+                        if let Err(err) = self.binaries[*bin_index]
+                            .filtered_limit(filter.as_deref(), parallel_sharing)
+                        {
+                            if crate::interrupt::is_interrupted_err(&err) {
+                                return Ok(());
+                            }
+                            return Err(err);
+                        }
                     }
                 }
             }

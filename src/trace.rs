@@ -229,9 +229,19 @@ impl Trace {
     /// How many records (what one test saw at one site) are not the same in two traces
     /// of the same tests. Tests that always do the same give none.
     pub fn differences(&self, other: &Trace) -> usize {
+        // A thread can skip SAME once the corresponding replacement differs.
+        let normalize = |(key, obs): (_, &ArithObs)| {
+            let mut obs = *obs;
+            obs.same &= !obs.differs;
+            obs.same2 &= !obs.differs2;
+            (key, obs)
+        };
         differing(records(&self.cmp), records(&other.cmp))
             + differing(records(&self.logic), records(&other.logic))
-            + differing(records(&self.arith), records(&other.arith))
+            + differing(
+                records(&self.arith).map(normalize),
+                records(&other.arith).map(normalize),
+            )
             + differing(records(&self.returns), records(&other.returns))
             + differing(records(&self.lit_set), records(&other.lit_set))
             + differing(reached_records(&self.reach), reached_records(&other.reach))
@@ -1478,6 +1488,22 @@ mod tests {
         assert_eq!(trace.arith[&1]["t"], seen(18));
         assert!(trace.arith.contains_key(&2) && !trace.arith.contains_key(&3));
         assert_eq!(trace.malformed_lines, 1);
+    }
+
+    #[test]
+    fn audit_ignores_same_only_for_the_replacement_that_differs() {
+        use tmt_rt::{ARITH_DIFFERS, ARITH_DIFFERS2, ARITH_OPAQUE, ARITH_SAME, ARITH_SAME2};
+        let trace = |bits: u8| Trace::parse(&format!("A\t3\ta\t{bits}\n"));
+        for (differs, same, other) in [
+            (ARITH_DIFFERS, ARITH_SAME, ARITH_SAME2),
+            (ARITH_DIFFERS2, ARITH_SAME2, ARITH_SAME),
+        ] {
+            let base = trace(differs);
+            assert_eq!(base.differences(&trace(differs | same)), 0);
+            assert_eq!(trace(differs | same).differences(&base), 0);
+            assert_eq!(base.differences(&trace(differs | other)), 1);
+            assert_eq!(base.differences(&trace(differs | ARITH_OPAQUE)), 1);
+        }
     }
 
     /// A probe in a loop asks the tracer only when it has something new to say.

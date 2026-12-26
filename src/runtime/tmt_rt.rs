@@ -1271,20 +1271,38 @@ pub fn bits_known(kind: u8, site: u32, bits: u8) -> bool {
 }
 
 fn bits_known_u16(kind: u8, site: u32, bits: u16) -> bool {
-    if table_ready(TABLE_BITS) {
-        return cached_bits(kind, site, bits);
+    if let Some(known) = with_ready_table(TABLE_BITS, || cached_bits(kind, site, bits)) {
+        return known;
     }
     let inside = Inside::enter();
     open_table(&inside, TABLE_BITS) && cached_bits(kind, site, bits)
 }
 
-// Only an already registered table can be read without allocating or touching errno.
-// Leave first access, growth and all recording to the guarded path.
+// A registered table needs no allocation or errno handling, but a signal
+// must still see the runtime as busy while the RefCell is borrowed.
+struct TableRead<'a>(&'a Cell<u8>);
+
+impl Drop for TableRead<'_> {
+    #[inline]
+    fn drop(&mut self) {
+        self.0.set(self.0.get() & !INSIDE_BIT);
+    }
+}
+
 #[inline]
-fn table_ready(table: u8) -> bool {
+fn with_ready_table(table: u8, read: impl FnOnce() -> bool) -> Option<bool> {
     INSIDE
-        .try_with(|flags| flags.get() & (table | INSIDE_BIT) == table)
-        .unwrap_or(false)
+        .try_with(|flags| {
+            let current = flags.get();
+            if current & (table | INSIDE_BIT) != table {
+                return None;
+            }
+            flags.set(current | INSIDE_BIT);
+            let _guard = TableRead(flags);
+            Some(read())
+        })
+        .ok()
+        .flatten()
 }
 
 #[inline]
@@ -1432,7 +1450,7 @@ fn record_bits(kind: u8, site: u32, bits: u8) {
 
 /// Records up to 16 observation bits of a site (e.g. `S` literal-set sites).
 fn record_bits_u16(kind: u8, site: u32, bits: u16) {
-    if table_ready(TABLE_BITS) && cached_bits(kind, site, bits) {
+    if with_ready_table(TABLE_BITS, || cached_bits(kind, site, bits)) == Some(true) {
         return;
     }
     let _inside = Inside::enter();
@@ -1470,8 +1488,8 @@ fn record_bits_u16(kind: u8, site: u32, bits: u16) {
 
 fn record_cmp(site: u32, rel: u8, d: Diff, av: Val, bv: Val) {
     // Test a copy so a closer distance still reaches the backlog below.
-    if table_ready(TABLE_CMP)
-        && SEEN_CMP
+    if with_ready_table(TABLE_CMP, || {
+        SEEN_CMP
             .try_with(|seen| {
                 seen.borrow()
                     .get(site as usize)
@@ -1480,6 +1498,7 @@ fn record_cmp(site: u32, rel: u8, d: Diff, av: Val, bv: Val) {
                     .is_some_and(|mut summary| summary.news(rel, d) == News::Nothing)
             })
             .unwrap_or(false)
+    }) == Some(true)
     {
         return;
     }

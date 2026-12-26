@@ -20,7 +20,7 @@ use crate::instrument::RUNTIME_MOD;
 use super::{CargoConfig, SourceFile, WorkCopy};
 
 const CACHE_FILE: &str = ".tmt-repair-cache.json";
-const CACHE_VERSION: u32 = 3;
+const CACHE_VERSION: u32 = 4;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub(super) struct CachedSite {
@@ -31,6 +31,7 @@ pub(super) struct CachedSite {
     pub(super) text: String,
     pub(super) kind: String,
     pub(super) reason: String,
+    pub(super) exact: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -158,7 +159,7 @@ pub(super) fn compute_fingerprint(
     files: &[SourceFile],
 ) -> String {
     let mut hash = Sha256::new();
-    frame(&mut hash, b"tmt-repair-cache-v3");
+    frame(&mut hash, b"tmt-repair-cache-v4");
     frame(&mut hash, env!("CARGO_PKG_VERSION").as_bytes());
 
     if let Ok(output) = Command::new("rustc")
@@ -293,4 +294,24 @@ pub(super) fn save(work: &Path, fingerprint: &str, disabled: &[CachedSite]) -> R
         return Err(err.into());
     }
     Ok(())
+}
+
+#[test]
+fn round_trip_preserves_exact_and_approximate_sites() {
+    let work = std::env::temp_dir().join(format!("tmt-repair-exact-{}", std::process::id()));
+    fs::create_dir(&work).unwrap();
+    let sites = [true, false].map(|exact| CachedSite {
+        file: "lib.rs".into(),
+        site_index: usize::from(exact),
+        start: 0,
+        end: 1,
+        text: "x".into(),
+        kind: "Body".into(),
+        reason: "E0308".into(),
+        exact,
+    });
+    save(&work, "fp", &sites).unwrap();
+    let loaded = load(&work, "fp");
+    fs::remove_dir_all(work).unwrap();
+    assert_eq!(loaded, sites);
 }

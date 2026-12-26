@@ -87,7 +87,7 @@ pub(super) fn explicit_timeout_conflict(
 }
 
 pub(super) type FilteredTimings =
-    std::sync::Mutex<BTreeMap<Vec<String>, Arc<std::sync::OnceLock<Option<Duration>>>>>;
+    std::sync::Mutex<BTreeMap<(usize, Vec<String>), Option<Duration>>>;
 
 #[derive(Debug, Default)]
 pub(super) struct WrapperGraceCounter {
@@ -303,22 +303,21 @@ impl TestBinary {
         filter: Option<&[String]>,
         sharing: usize,
         rechecks: bool,
-    ) -> Option<Duration> {
+    ) -> Result<Option<Duration>> {
+        if self.invalid_filter(filter, sharing) {
+            return Ok(None);
+        }
         if sharing > 1 && rechecks && self.limit_is_ours() {
             let estimate = filter
                 .filter(|names| !names.is_empty())
                 .and_then(|names| {
                     let times = self.test_times.get()?;
-                    names
-                        .iter()
-                        .map(|name| times.get(name).copied())
-                        .sum::<Option<Duration>>()
+                    names.iter().try_fold(Duration::ZERO, |total, name| {
+                        Some(total.saturating_add(*times.get(name)?))
+                    })
                 })
                 .unwrap_or(self.baseline);
-            return Some(
-                self.mutant_limit(self.baseline)
-                    .min(provisional_timeout(estimate)),
-            );
+            return Ok(Some(provisional_timeout(estimate.min(self.baseline))));
         }
         self.filtered_limit(filter, sharing)
     }
@@ -443,55 +442,67 @@ impl TestBinary {
         &self,
         filter: Option<&[String]>,
         sharing: usize,
-    ) -> Option<Duration> {
+    ) -> Result<Option<Duration>> {
         let baseline = if self.timeout.is_none()
             && self.baseline >= SLOW_TRACE
             && matches!(self.runner, Runner::Exe(_))
         {
             self.check_filter(filter, sharing)?
         } else {
-            self.baseline
+            Some(self.baseline)
         };
-        Some(self.mutant_limit(baseline))
+        Ok(baseline.map(|time| self.mutant_limit(time)))
     }
 
-    /// Timing a subset also validates it. Concurrent failures of the same subset
-    /// share the unmutated run, including an unsuccessful result.
+    pub(super) fn invalid_filter(&self, filter: Option<&[String]>, sharing: usize) -> bool {
+        filter.is_some_and(|names| {
+            self.filtered_timings
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&(self.libtest_threads(sharing), names.to_vec()))
+                == Some(&None)
+        })
+    }
+
+    /// Serialize validation so concurrent failures share a completed result only.
     pub(super) fn check_filter(
         &self,
         filter: Option<&[String]>,
         sharing: usize,
-    ) -> Option<Duration> {
+    ) -> Result<Option<Duration>> {
         let Some(names) =
             filter.filter(|names| !names.is_empty() && names.len() < self.tests.len())
         else {
-            return Some(self.baseline);
+            return Ok(Some(self.baseline));
         };
-        let timed = self
+        let key = (self.libtest_threads(sharing), names.to_vec());
+        let mut timings = self
             .filtered_timings
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .entry(names.to_vec())
-            .or_default()
-            .clone();
-        *timed.get_or_init(|| {
-            let started = Instant::now();
-            let outcome = run_binary(
-                self,
-                Some(names),
-                &[],
-                mutant_timeout(self.baseline),
-                RunOutput::Quiet,
-                sharing,
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(timing) = timings.get(&key) {
+            return Ok(*timing);
+        }
+        let started = Instant::now();
+        let outcome = run_binary(
+            self,
+            Some(names),
+            &[],
+            self.mutant_limit(self.baseline),
+            RunOutput::Quiet,
+            sharing,
+        )?;
+        let timing = if outcome == Outcome::Pass {
+            Some(started.elapsed())
+        } else {
+            eprintln!(
+                "tmt: warning: unmutated test subset for `{}` did not pass; running all tests",
+                crate::report::sanitize_inline(&self.name)
             );
-            match outcome {
-                Ok(Outcome::Pass) => Some(started.elapsed()),
-                _ => {
-                    eprintln!("tmt: warning: unmutated test subset for `{}` did not pass; running all tests", crate::report::sanitize_inline(&self.name));
-                    None
-                }
-            }
-        })
+            None
+        };
+        timings.insert(key, timing);
+        Ok(timing)
     }
 }
 

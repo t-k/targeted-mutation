@@ -2583,6 +2583,9 @@ fn run_package_inner(
                     && format!("{:?}", site.kind) == entry.kind
                 {
                     disabled.insert(site.id);
+                    if entry.exact {
+                        exact.insert(site.id);
+                    }
                     repairs.entry(site.id).or_insert(entry.reason);
                 }
             }
@@ -2638,6 +2641,7 @@ fn run_package_inner(
                                 text: site.text.clone(),
                                 kind: format!("{:?}", site.kind),
                                 reason: repairs.get(&site.id).cloned().unwrap_or_default(),
+                                exact: exact.contains(&site.id),
                             })
                     })
                     .collect();
@@ -7774,6 +7778,7 @@ fn run_effects_phase(
         return Ok(());
     }
     let started = Instant::now();
+    let deadline = budget.map(|seconds| started + Duration::from_secs(seconds));
     session.note(&format!("tracing {} surviving mutants", effect_jobs.len()));
     let sites: BTreeMap<u32, (&str, &Site)> = files
         .iter()
@@ -7797,8 +7802,13 @@ fn run_effects_phase(
                 };
                 file != mutated_file || site.end <= mutated.start || mutated.end <= site.start
             };
-            let traced =
-                session.trace_job(job, scratch, workers.clamp(1, effect_jobs.len()), &outside)?;
+            let traced = session.trace_job_until(
+                job,
+                scratch,
+                workers.clamp(1, effect_jobs.len()),
+                &outside,
+                deadline,
+            )?;
             progress.complete(match &traced {
                 Ok(_) => progress::Outcome::Survived,
                 Err(_) => progress::Outcome::Unable,

@@ -1367,7 +1367,7 @@ pub(super) fn blame_with_exact(
         let path = copy.join(&span.file);
         files.iter().find(|f| f.path == path)
     };
-    let mut innermost = |spans: &[ErrorSpan]| -> Vec<u32> {
+    let mut innermost = |spans: &[ErrorSpan], primary: bool| -> Vec<u32> {
         let mut ids = vec![];
         for span in spans {
             if let Some(file) = file_of(span) {
@@ -1378,7 +1378,9 @@ pub(super) fn blame_with_exact(
                     .filter(|id| enabled(*id))
                 {
                     Some(id) => {
-                        exact.insert(id);
+                        if primary {
+                            exact.insert(id);
+                        }
                         ids.push(id);
                     }
                     None => ids.extend(instrument::blame(
@@ -1405,9 +1407,9 @@ pub(super) fn blame_with_exact(
         }
         ids
     };
-    [&error.primary, &error.secondary]
+    [(&error.primary, true), (&error.secondary, false)]
         .into_iter()
-        .map(|spans| innermost(spans))
+        .map(|(spans, primary)| innermost(spans, primary))
         .chain([0, NEARBY_LINES, usize::MAX].into_iter().map(widen))
         .find(|ids| !ids.is_empty())
         .unwrap_or_default()
@@ -1906,8 +1908,12 @@ fn only_inserted_body_text_proves_a_body_unviable() {
         rebuild_sites: vec![],
         rendered: Some(rendered),
     }];
-    for (byte_start, unviable) in [(0, false), (probe, true)] {
-        let error = CompileError {
+    for (byte_start, secondary, unviable) in [
+        (0, false, false),
+        (probe, false, true),
+        (probe, true, false),
+    ] {
+        let mut error = CompileError {
             code: None,
             message: String::new(),
             primary: vec![ErrorSpan {
@@ -1919,6 +1925,9 @@ fn only_inserted_body_text_proves_a_body_unviable() {
             notes: vec![],
             rendered: String::new(),
         };
+        if secondary {
+            error.secondary = std::mem::take(&mut error.primary);
+        }
         let mut exact = HashSet::new();
         let ids = blame_with_exact(&error, &files, copy, &HashSet::new(), &mut exact);
         assert!(ids.contains(&id));

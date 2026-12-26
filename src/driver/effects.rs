@@ -52,6 +52,12 @@ pub(super) struct EffectRun {
     pub(super) last: bool,
 }
 
+impl EffectRun {
+    pub(super) fn limit(&self, bin: &TestBinary) -> Duration {
+        bin.mutant_limit(bin.traced.max(self.all.unwrap_or_default()))
+    }
+}
+
 fn much_slower(time: Duration, quick: Duration) -> bool {
     time >= SLOW_TEST && time >= quick * MUCH_SLOWER
 }
@@ -168,6 +174,7 @@ pub(super) fn first_effects(
     for run in runs {
         match record(run)? {
             Ok(changes) if !changes.is_empty() => return Ok(Ok(changes)),
+            Err(EffectsMissing::Budget) => return Ok(Err(EffectsMissing::Budget)),
             Err(why) if run.last => missing = missing.or(Some(why)),
             Ok(_) | Err(_) => {}
         }

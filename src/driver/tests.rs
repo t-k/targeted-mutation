@@ -469,16 +469,26 @@ fn mutant_timeout_uses_the_measured_filter_and_an_explicit_override_wins() {
     };
     // Whatever the run of `fast` took on this machine, it is less than the 70 seconds
     // of the whole binary: a bound in seconds would fail on a loaded machine.
-    assert!(bin.filtered_limit(Some(&["fast".to_string()]), 1).unwrap() < Duration::from_secs(355));
-    assert_eq!(bin.filtered_limit(Some(&["slow".to_string()]), 1), None);
+    assert!(
+        bin.filtered_limit(Some(&["fast".to_string()]), 1)
+            .unwrap()
+            .unwrap()
+            < Duration::from_secs(355)
+    );
     assert_eq!(
-        bin.filtered_limit(None, 1).unwrap(),
+        bin.filtered_limit(Some(&["slow".to_string()]), 1).unwrap(),
+        None
+    );
+    assert_eq!(
+        bin.filtered_limit(None, 1).unwrap().unwrap(),
         Duration::from_secs(355)
     );
     assert_eq!(bin.filtered_timings.lock().unwrap().len(), 2);
     bin.timeout = Some(Duration::from_secs(8));
     assert_eq!(
-        bin.filtered_limit(Some(&["fast".to_string()]), 1).unwrap(),
+        bin.filtered_limit(Some(&["fast".to_string()]), 1)
+            .unwrap()
+            .unwrap(),
         Duration::from_secs(8)
     );
     fs::remove_dir_all(dir).unwrap();
@@ -1384,12 +1394,12 @@ fn only_a_timeout_that_is_confirmed_later_may_come_early() {
         bin.baseline = quick;
         let limits = |bin: &TestBinary| {
             [
-                bin.limit_under_mutant(None, 2, true).unwrap(),
+                bin.limit_under_mutant(None, 2, true).unwrap().unwrap(),
                 // Nothing confirms these: a run by itself, the confirming one included,
                 // and any run without rechecks.
-                bin.limit_under_mutant(None, 1, true).unwrap(),
-                bin.limit_under_mutant(None, 2, false).unwrap(),
-                bin.limit_under_mutant(None, 1, false).unwrap(),
+                bin.limit_under_mutant(None, 1, true).unwrap().unwrap(),
+                bin.limit_under_mutant(None, 2, false).unwrap().unwrap(),
+                bin.limit_under_mutant(None, 1, false).unwrap().unwrap(),
             ]
         };
         let first = if short { early } else { full };
@@ -1559,7 +1569,9 @@ fn dependent_subset_is_checked_once_and_retried_with_initialization() {
         .unwrap();
     let subset = vec!["B".to_string()];
     assert_eq!(
-        bin.limit_under_mutant(Some(&subset), 2, true).unwrap(),
+        bin.limit_under_mutant(Some(&subset), 2, true)
+            .unwrap()
+            .unwrap(),
         Duration::from_millis(1100)
     );
     assert!(bin.filtered_timings.lock().unwrap().is_empty());
@@ -2048,7 +2060,7 @@ fn a_loop_that_holds_much_memory_is_confirmed_alone() {
     bin.git_ceiling = dir.clone();
     // Two seconds to take the memory in, on a busy machine.
     bin.baseline = Duration::from_millis(199);
-    let limit = bin.limit_under_mutant(None, 4, true).unwrap();
+    let limit = bin.limit_under_mutant(None, 4, true).unwrap().unwrap();
     let jobs: Vec<Job> = (0..3)
         .map(|site| Job {
             site,
@@ -4069,14 +4081,14 @@ fn a_filter_is_timed_only_for_a_slow_libtest_binary_without_a_given_limit() {
     // A limit that was given is the limit: nothing is run to find one.
     let given = binary(slow, Some(Duration::from_secs(8)));
     assert_eq!(
-        given.filtered_limit(Some(&fast), 1).unwrap(),
+        given.filtered_limit(Some(&fast), 1).unwrap().unwrap(),
         Duration::from_secs(8)
     );
     assert_eq!(timed(&given), 0);
     // Tests that are fast as a whole are not timed again in parts.
     let quick = binary(Duration::from_secs(1), None);
     assert_eq!(
-        quick.filtered_limit(Some(&fast), 1).unwrap(),
+        quick.filtered_limit(Some(&fast), 1).unwrap().unwrap(),
         Duration::from_secs(10)
     );
     assert_eq!(timed(&quick), 0);
@@ -4087,7 +4099,7 @@ fn a_filter_is_timed_only_for_a_slow_libtest_binary_without_a_given_limit() {
     // A runner that is not the libtest binary itself cannot be asked for a part.
     let one_by_one = isolated(binary(slow, None));
     assert_eq!(
-        one_by_one.filtered_limit(Some(&fast), 1).unwrap(),
+        one_by_one.filtered_limit(Some(&fast), 1).unwrap().unwrap(),
         Duration::from_secs(355)
     );
     assert_eq!(timed(&one_by_one), 0);
@@ -4095,7 +4107,7 @@ fn a_filter_is_timed_only_for_a_slow_libtest_binary_without_a_given_limit() {
     let whole = binary(slow, None);
     for filter in [&[][..], &all[..]] {
         assert_eq!(
-            whole.filtered_limit(Some(filter), 1).unwrap(),
+            whole.filtered_limit(Some(filter), 1).unwrap().unwrap(),
             Duration::from_secs(355),
             "{filter:?}"
         );
@@ -4908,6 +4920,7 @@ fn repair_cache_matches_pict_table() {
             text: "a < b".into(),
             kind: "Cmp".into(),
             reason: "E0308".into(),
+            exact: false,
         };
         match cache_state {
             "miss" => {}
@@ -8207,4 +8220,147 @@ fn the_target_is_described_only_for_a_build_without_one() {
     assert!(of(&["wasm32-unknown-unknown/debug/deps/a.d"]).is_none());
     assert!(of(&["debug/deps/a.d", "wasm32-unknown-unknown/debug/deps/a.d"]).is_none());
     assert!(of(&["../elsewhere/a.d"]).is_none());
+}
+
+#[cfg(unix)]
+#[test]
+fn hanging_subset_retries_all_and_skips_known_bad_filter() {
+    let dir = scratch("hanging-subset");
+    let mut bin = script_binary(
+        &dir,
+        r#"
+        if [ "$3" = B ]; then
+            echo subset >> attempts
+            exec sleep 2
+        fi
+        echo all >> attempts
+    "#,
+    );
+    bin.tests = BTreeSet::from(["A".into(), "B".into()]);
+    bin.timeout = Some(Duration::from_millis(250));
+    let session = Session {
+        rules: Default::default(),
+        progress: false,
+        serial_timeout_rechecks: true,
+        package_dir: dir.clone(),
+        binaries: vec![bin],
+    };
+    let jobs = [1, 2].map(|site| Job {
+        site,
+        mutation: Mutation::Const(true),
+        tests: vec![(0, Some(vec!["B".into()]))],
+    });
+    let results = session.run_jobs(&jobs, 1, "hang", None).unwrap();
+    assert!(
+        results
+            .iter()
+            .all(|r| r.survived == Some(vec![all_tests_of("runner")]))
+    );
+    let _ = session.trace_job(&jobs[0], &dir, 1, &|_| true).unwrap();
+    assert_eq!(
+        fs::read_to_string(dir.join("work/src/attempts")).unwrap(),
+        "subset\nsubset\nall\nall\nall\n"
+    );
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn subset_cache_uses_effective_threads() {
+    let dir = scratch("subset-threads");
+    let mut bin = script_binary(&dir, "echo check >> checks");
+    bin.tests = BTreeSet::from(["A".into(), "B".into()]);
+    for (threads, sharing) in [(1, 1), (1, 2), (2, 2)] {
+        bin.baseline_threads = Some(threads);
+        assert!(
+            bin.check_filter(Some(&["A".into()]), sharing)
+                .unwrap()
+                .is_some()
+        );
+    }
+    assert_eq!(
+        fs::read_to_string(dir.join("work/src/checks")).unwrap(),
+        "check\ncheck\n"
+    );
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn interrupted_subset_is_not_cached() {
+    const CHILD: &str = "TMT_TEST_INTERRUPTED_SUBSET";
+    if std::env::var_os(CHILD).is_none() {
+        let output = Command::new(std::env::current_exe().unwrap())
+            .arg("interrupted_subset_is_not_cached")
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        return;
+    }
+    let dir = scratch("subset-interrupt");
+    let mut bin = script_binary(&dir, "exit 0");
+    bin.tests = BTreeSet::from(["A".into(), "B".into()]);
+    crate::interrupt::install();
+    assert!(
+        Command::new("kill")
+            .arg("-TERM")
+            .arg(std::process::id().to_string())
+            .status()
+            .unwrap()
+            .success()
+    );
+    let err = bin.check_filter(Some(&["A".into()]), 1).unwrap_err();
+    assert!(crate::interrupt::is_interrupted_err(&err));
+    assert!(bin.filtered_timings.lock().unwrap().is_empty());
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn trace_limit_covers_serial_time_and_expired_budget_stops_runs() {
+    let dir = scratch("trace-limit");
+    let mut bin = script_binary(&dir, "touch started");
+    bin.traced = Duration::from_secs(2);
+    bin.test_times
+        .set(BTreeMap::from([
+            ("A".into(), bin.traced),
+            ("B".into(), bin.traced),
+        ]))
+        .unwrap();
+    let session = Session {
+        rules: Default::default(),
+        progress: false,
+        serial_timeout_rechecks: true,
+        package_dir: dir.clone(),
+        binaries: vec![bin],
+    };
+    let job = Job {
+        site: 1,
+        mutation: Mutation::Const(true),
+        tests: vec![(0, Some(vec!["A".into(), "B".into()]))],
+    };
+    let runs = effects::effect_runs(&job, &session.binaries);
+    assert_eq!(
+        runs[0].limit(&session.binaries[0]),
+        mutant_timeout(Duration::from_secs(4))
+    );
+    assert!(matches!(
+        session
+            .trace_job_until(&job, &dir, 1, &|_| true, Some(Instant::now()))
+            .unwrap(),
+        Err(report::EffectsMissing::Budget)
+    ));
+    let mut first = runs[0].clone();
+    first.last = false;
+    let mut calls = 0;
+    let result = effects::first_effects(&[first, runs[0].clone()], |_| {
+        calls += 1;
+        Ok(Err(report::EffectsMissing::Budget))
+    })
+    .unwrap();
+    assert!(matches!(result, Err(report::EffectsMissing::Budget)));
+    assert_eq!(calls, 1);
+    assert!(!dir.join("work/src/started").exists());
+    fs::remove_dir_all(dir).unwrap();
 }
