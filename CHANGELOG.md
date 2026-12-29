@@ -5,6 +5,18 @@ All notable changes to `targeted-mutation` (`cargo tmt`) are documented in this 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.34.0] - 2026-12-29
+
+### Changed
+
+- An unresolved external SIGKILL now makes the run incomplete (exit code 3), including in serial runs and witness checks. JSON and SARIF report the count in `external_sigkills`. An interrupted check of an existing survivor leaves its mutant totals unchanged.
+- Changing `--jobs` starts a new `--source-only` checkpoint campaign.
+
+### Fixed
+
+- nextest crashes and leak failures count as failed tests. Captured test output cannot supply verdicts. Failure logs are read incrementally with a 64 KiB line limit.
+- Interrupted serial timeout rechecks now count as unconfirmed in `timeout_rechecks`.
+
 ## [0.33.0] - 2026-12-27
 
 ### Added

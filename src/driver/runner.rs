@@ -2,6 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs;
+use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
@@ -515,6 +516,8 @@ pub(super) enum Outcome {
     Timeout,
     /// The run gave up: it could not go on as the mutant it was started with.
     Unable,
+    /// The test process was killed from outside the driver.
+    ExternalKill,
 }
 
 impl From<Outcome> for progress::Outcome {
@@ -523,7 +526,7 @@ impl From<Outcome> for progress::Outcome {
             Outcome::Pass => Self::Survived,
             Outcome::Fail => Self::Failed,
             Outcome::Timeout => Self::TimedOut,
-            Outcome::Unable => Self::Unable,
+            Outcome::Unable | Outcome::ExternalKill => Self::Unable,
         }
     }
 }
@@ -1080,44 +1083,149 @@ pub(super) enum RunOutput<'a> {
     Capture(&'a fs::File),
 }
 
-pub(super) fn nextest_output_timed_out(output: &str) -> bool {
-    let mut saw_summary = false;
-    let mut summary_timed_out = false;
-    let mut saw_timeout_line = false;
-    let mut saw_fail_line = false;
-    for line in output.lines() {
-        let trimmed = line.trim_start();
-        if trimmed.starts_with("Summary [") {
-            saw_summary = true;
-            let has_timeout = trimmed.contains(" timed out") && !trimmed.contains(" 0 timed out");
-            let has_fail = trimmed.contains(" failed") && !trimmed.contains(" 0 failed");
-            if has_timeout && !has_fail {
-                summary_timed_out = true;
-            }
-        } else if trimmed.starts_with("TIMEOUT [") {
-            saw_timeout_line = true;
-        } else if trimmed.starts_with("FAIL [") {
-            saw_fail_line = true;
-        }
+// The progress counter is absent in the final report and changes between retries.
+fn nextest_test_id(text: &str) -> &str {
+    let text = text.trim();
+    if let Some((counter, id)) = text.strip_prefix('(').and_then(|s| s.split_once(')'))
+        && let Some((done, total)) = counter.split_once('/')
+        && done.trim().parse::<usize>().is_ok()
+        && total.trim().parse::<usize>().is_ok()
+    {
+        return id.trim();
     }
-    if saw_summary {
-        summary_timed_out
-    } else {
-        saw_timeout_line && !saw_fail_line
-    }
+    text
 }
 
-pub(super) fn nextest_outcome(code: Option<i32>, output: Option<&str>) -> Result<Outcome> {
+fn nextest_failure(mut output: impl BufRead) -> std::io::Result<Outcome> {
+    use std::io::Read as _;
+    const MAX_LINE: u64 = 64 * 1024;
+    let mut bytes = Vec::new();
+    let mut capture_indent = None;
+    // A final-status replay can supply a missing reason for the same attempt.
+    // A later attempt supersedes both the status and the reason.
+    let mut failures = BTreeMap::new();
+    let mut current = None;
+    let mut timed_out = false;
+    let mut summary = false;
+    loop {
+        bytes.clear();
+        let len = output
+            .by_ref()
+            .take(MAX_LINE + 1)
+            .read_until(b'\n', &mut bytes)?;
+        if len == 0 {
+            break;
+        }
+        if len as u64 > MAX_LINE {
+            // A suffix of an overlong line cannot start a new status.
+            if bytes.last() != Some(&b'\n') {
+                output.skip_until(b'\n')?;
+            }
+            current = None;
+            continue;
+        }
+        let raw = String::from_utf8_lossy(&bytes);
+        let line = raw.trim_start();
+        let indent = raw.len() - line.len();
+        let line = line.trim_end();
+        // Empty lines are part of the capture. Even a right-aligned status
+        // can be printed by a test, so wait for an actual dedent or divider.
+        if line.is_empty() || capture_indent.is_some_and(|start| indent > start) {
+            continue;
+        }
+        capture_indent = None;
+        if line.starts_with("stdout ─") || line.starts_with("stderr ─") {
+            capture_indent = Some(indent);
+            current = None;
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("Summary [") {
+            current = None;
+            summary = true;
+            timed_out |= rest.split_once(" timed out").is_some_and(|(prefix, _)| {
+                prefix
+                    .split_whitespace()
+                    .next_back()
+                    .and_then(|n| n.parse::<usize>().ok())
+                    .is_some_and(|n| n > 0)
+            });
+            continue;
+        }
+        if let Some((label, rest)) = line.split_once(" [")
+            && let Some((_, text)) = rest.split_once(']')
+        {
+            let (attempt, status) = label
+                .strip_prefix("TRY ")
+                .and_then(|s| s.trim_start().split_once(' '))
+                .and_then(|(n, status)| Some((n.parse::<usize>().ok()?, status.trim())))
+                .unwrap_or((0, label));
+            let id = nextest_test_id(text);
+            current = None;
+            if id.is_empty() {
+                continue;
+            }
+            let outcome = match status {
+                "TIMEOUT" | "TMT" => Outcome::Timeout,
+                "KILL" | "SIGKILL" => Outcome::ExternalKill,
+                "ABORT" | "XFAIL" => Outcome::Unable,
+                "FAIL" | "FAIL + LEAK" | "LEAK-FAIL" | "FL+LK" | "LKFAIL" | "FLKY-FL" => {
+                    Outcome::Fail
+                }
+                // Retry labels abbreviate Unix signals, e.g. TRY 2 ABRT.
+                "ABRT" | "ALRM" | "BUS" | "FPE" | "HUP" | "ILL" | "INT" | "PIPE" | "QUIT"
+                | "SEGV" | "SYS" | "TERM" | "TRAP" | "USR1" | "USR2" | "XCPU" | "XFSZ" => {
+                    Outcome::Fail
+                }
+                signal
+                    if signal.starts_with("SIG")
+                        && signal.len() > 3
+                        && signal
+                            .bytes()
+                            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit()) =>
+                {
+                    Outcome::Fail
+                }
+                "PASS" | "FLAKY" => {
+                    failures.remove(id);
+                    continue;
+                }
+                _ => continue,
+            };
+            let entry = failures.entry(id.to_owned()).or_insert((attempt, outcome));
+            if attempt > entry.0 {
+                *entry = (attempt, outcome);
+            } else if attempt < entry.0 && !(summary && attempt == 0) {
+                continue;
+            } else if outcome == Outcome::ExternalKill {
+                entry.1 = outcome;
+            }
+            current = Some(id.to_owned());
+        } else if (line.starts_with("(test aborted with signal 9:")
+            || line.starts_with("process didn't exit successfully (signal: 9, SIGKILL"))
+            && let Some(entry) = current.as_ref().and_then(|id| failures.get_mut(id))
+        {
+            entry.1 = Outcome::ExternalKill;
+        }
+    }
+    let has = |kind| failures.values().any(|&(_, outcome)| outcome == kind);
+    Ok(if has(Outcome::Fail) {
+        Outcome::Fail
+    } else if has(Outcome::ExternalKill) {
+        Outcome::ExternalKill
+    } else if has(Outcome::Timeout) || timed_out {
+        Outcome::Timeout
+    } else {
+        Outcome::Unable
+    })
+}
+
+pub(super) fn nextest_outcome(code: Option<i32>, output: Option<impl BufRead>) -> Result<Outcome> {
     match code {
         Some(0) => Ok(Outcome::Pass),
+        Some(100) => Ok(output
+            .and_then(|log| nextest_failure(log).ok())
+            .unwrap_or(Outcome::Unable)),
         // Other exit codes indicate infrastructure errors or no selected tests.
-        Some(100) => {
-            if output.is_some_and(nextest_output_timed_out) {
-                Ok(Outcome::Timeout)
-            } else {
-                Ok(Outcome::Fail)
-            }
-        }
         _ => bail!("cargo nextest failed outside a test (exit code {code:?})"),
     }
 }
@@ -1144,7 +1252,6 @@ pub(super) fn run_binary(
 #[derive(Default)]
 pub(super) struct RunStats {
     pub(super) usage: cpu_time::Usage,
-    pub(super) external_kill: bool,
 }
 
 /// `used`: what a run that is stopped at its limit has used by then, where it is known.
@@ -1214,7 +1321,23 @@ pub(super) fn run_binary_timed(
             lint_cap,
         } => {
             let mut cmd = Command::new("cargo");
-            cmd.args(["nextest", "run", "--no-tests=fail", "--color", "never"]);
+            cmd.args([
+                "nextest",
+                "run",
+                "--no-tests=fail",
+                "--color",
+                "never",
+                "--status-level=fail",
+                "--final-status-level=fail",
+                // Keep baseline diagnostics after the status stream. Mutant logs
+                // only need reporter output, never arbitrary captured test text.
+                if matches!(output, RunOutput::Capture(_)) {
+                    "--failure-output=final"
+                } else {
+                    "--failure-output=never"
+                },
+                "--success-output=never",
+            ]);
             if let Some(profile) = profile {
                 cmd.args(["--profile", profile]);
             }
@@ -1356,21 +1479,29 @@ pub(super) fn run_binary_timed(
             #[cfg(unix)]
             {
                 use std::os::unix::process::ExitStatusExt;
-                used.external_kill = status.signal() == Some(9);
+                // Our timeout and first-failure stops take separate paths below.
+                if status.signal() == Some(9) {
+                    if let Some(watch) = &mut output_to_watch
+                        && watch.drain_failed()?
+                    {
+                        return Ok(Outcome::Fail);
+                    }
+                    return Ok(Outcome::ExternalKill);
+                }
             }
             if nextest {
-                let text = if let Some(path) = nextest_log_path.as_deref() {
-                    fs::read_to_string(path).ok()
-                } else if let Some(file) = nextest_capture_file.as_mut() {
-                    use std::io::{Read as _, Seek as _, SeekFrom};
-                    let mut buf = String::new();
-                    let _ = file.seek(SeekFrom::Start(0));
-                    let _ = file.read_to_string(&mut buf);
-                    Some(buf)
-                } else {
+                let log = if status.code() != Some(100) {
                     None
+                } else if let Some(path) = nextest_log_path.as_deref() {
+                    fs::File::open(path).ok()
+                } else {
+                    nextest_capture_file.take().and_then(|mut file| {
+                        use std::io::Seek as _;
+                        file.rewind().ok()?;
+                        Some(file)
+                    })
                 };
-                return nextest_outcome(status.code(), text.as_deref());
+                return nextest_outcome(status.code(), log.map(BufReader::new));
             }
             return Ok(if status.success() {
                 Outcome::Pass
@@ -1504,6 +1635,7 @@ pub(super) fn run_binary_timed(
     // mark alone says so: a status is the tests' to choose, and one of them may well end
     // with the runtime's when it finds a mutant out.
     if release_mark(&unable_mark)? {
+        // The runtime's inability to apply the mutation takes precedence.
         return Ok(Outcome::Unable);
     }
     Ok(outcome)
@@ -1918,6 +2050,29 @@ impl FailureOutput {
     }
 
     pub(super) fn failed(&mut self) -> std::io::Result<bool> {
+        self.read_chunk().map(|(failed, _)| failed)
+    }
+
+    // Poll one chunk at a time while the test runs. After exit, read up to the
+    // observed end so even a descendant still writing cannot keep us here.
+    fn drain_failed(&mut self) -> std::io::Result<bool> {
+        use std::io::Seek as _;
+        let mut remaining = self
+            .file
+            .metadata()?
+            .len()
+            .saturating_sub(self.file.stream_position()?);
+        while remaining > 0 {
+            let (failed, read) = self.read_chunk()?;
+            if failed || read == 0 {
+                return Ok(failed);
+            }
+            remaining = remaining.saturating_sub(read as u64);
+        }
+        Ok(false)
+    }
+
+    fn read_chunk(&mut self) -> std::io::Result<(bool, usize)> {
         use std::io::Read as _;
         const MAX_LINE: usize = 8 * 1024;
         let mut chunk = [0; MAX_LINE];
@@ -1931,13 +2086,13 @@ impl FailureOutput {
                 if !self.discarded
                     && is_failure_line(String::from_utf8_lossy(&self.line).trim_end())
                 {
-                    return Ok(true);
+                    return Ok((true, read));
                 }
                 self.discarded = false;
                 self.line.clear();
             }
         }
-        Ok(false)
+        Ok((false, read))
     }
 }
 
@@ -2505,7 +2660,7 @@ pub(super) fn run_baseline(
     let reason = match result {
         Outcome::Pass | Outcome::Timeout => unreachable!("handled above"),
         Outcome::Fail => "do not pass on the unmutated code",
-        Outcome::Unable => "could not be evaluated on the unmutated code",
+        Outcome::Unable | Outcome::ExternalKill => "could not be evaluated on the unmutated code",
     };
     let log_summary = read_log_tail_summary(&mut log)?;
     Ok(BaselineRun::Failed {
@@ -2516,7 +2671,7 @@ pub(super) fn run_baseline(
     })
 }
 
-pub(super) fn run_source_tests(binaries: &[&TestBinary]) -> Result<Outcome> {
+pub(super) fn run_source_tests(binaries: &[&TestBinary], sharing: usize) -> Result<Outcome> {
     for bin in binaries {
         bin.warn_timeout_conflict(None);
         let outcome = run_binary(
@@ -2525,7 +2680,7 @@ pub(super) fn run_source_tests(binaries: &[&TestBinary]) -> Result<Outcome> {
             &[],
             bin.mutant_limit(bin.baseline),
             RunOutput::FirstFailure,
-            1,
+            sharing,
         )?;
         if outcome != Outcome::Pass {
             return Ok(outcome);

@@ -1302,6 +1302,16 @@ impl<'a> ChangedSources<'a> {
         self.build_units(settles, false, build)
     }
 
+    /// A previous mutant may have left a restored binary source pending.
+    /// Only a build including its owner can establish that it was recompiled.
+    pub(super) fn can_build_library(&self, root: &Path) -> bool {
+        let root = comparable_path(root);
+        self.pending
+            .borrow()
+            .values()
+            .all(|(owners, required)| !required || owners.contains(&root))
+    }
+
     /// Unlike an observer build, the library test uses the same source and
     /// compilation units as the full test build immediately following it.
     pub(super) fn build_library(

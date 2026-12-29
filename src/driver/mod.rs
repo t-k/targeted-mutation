@@ -896,7 +896,6 @@ fn run_package_inner(
     let _leftovers = LeftoverNote(options.progress);
     let error_values = validate_package_options(options)?;
     let selection = &options.test_selection;
-    let effective_jobs = if options.source_only { 1 } else { options.jobs };
     let note = |text: &str| {
         if options.progress {
             eprintln!("tmt: {}", report::sanitize_inline(text));
@@ -2621,7 +2620,28 @@ fn run_package_inner(
         Lib,
         Full,
         Check,
+        CheckTest,
     }
+    let selected = target_flags.as_deref().unwrap_or_default();
+    let needs_bins = selected
+        .iter()
+        .any(|arg| arg.starts_with("--test=") || arg.starts_with("--bench="));
+    let harness = |arg: &&String| arg.starts_with("--bin=") || arg.starts_with("--example=");
+    let needs_test_profile = selected.iter().any(|arg| harness(&arg));
+    // Without integration tests Cargo may omit ordinary bins altogether. It
+    // also builds test-enabled examples only as harnesses. Confirm a broader
+    // default check's rejection against the exact test build in either case.
+    let check_may_be_broader = selected.is_empty()
+        && test_packages.iter().any(|pkg| {
+            let has_integration = pkg
+                .targets
+                .iter()
+                .any(|t| t.is_integration_test() && t.test && t.required_features.is_empty());
+            pkg.targets.iter().any(|t| {
+                (t.is_bin() && !has_integration)
+                    || (t.test && matches!(t.test_build_arg(), Some(("--example", _))))
+            })
+        });
     let compile_tests = |work: &Path,
                          copy: &Path,
                          build_target: &Path,
@@ -2640,26 +2660,27 @@ fn run_package_inner(
         if let Some(jobs) = jobs {
             command.env("CARGO_BUILD_JOBS", jobs.to_string());
         }
-        let lib = mode == CompileMode::Lib;
-        command
-            .args(if mode == CompileMode::Check {
-                ["check", "--tests"]
-            } else {
-                ["test", "--no-run"]
-            })
-            .arg("--message-format=json")
-            .args(package_flags(&test_package_specs, copy))
-            .args(if mode != CompileMode::Full {
-                &[][..]
-            } else {
-                target_flags.as_deref().unwrap_or_default()
-            })
-            .args(lib.then_some("--lib"))
-            .args(options.cargo.flags())
-            .current_dir(copy)
-            .env("CARGO_TARGET_DIR", build_target)
-            .env("CARGO_BUILD_BUILD_DIR", build_target)
-            .envs(profile_env_for(options.opt_level, copy));
+        match mode {
+            CompileMode::Lib => command.args(["test", "--no-run", "--lib"]),
+            CompileMode::Full => command.args(["test", "--no-run"]).args(selected),
+            CompileMode::Check if selected.is_empty() => {
+                command.args(["check", "--tests", "--bins", "--examples"])
+            }
+            CompileMode::Check => command
+                .arg("check")
+                .args(selected.iter().filter(|arg| !harness(arg)))
+                .args(needs_bins.then_some("--bins")),
+            CompileMode::CheckTest => command
+                .args(["check", "--profile=test"])
+                .args(selected.iter().filter(harness)),
+        }
+        .arg("--message-format=json")
+        .args(package_flags(&test_package_specs, copy))
+        .args(options.cargo.flags())
+        .current_dir(copy)
+        .env("CARGO_TARGET_DIR", build_target)
+        .env("CARGO_BUILD_BUILD_DIR", build_target)
+        .envs(profile_env_for(options.opt_level, copy));
         lint_cap.apply(&mut command);
         run_cargo_with_progress(&mut command, progress, limit, line)
     };
@@ -3192,7 +3213,28 @@ fn run_package_inner(
         .iter()
         .any(|(_, runner, _)| matches!(runner, Runner::Exe(_)));
     let baseline_threads = if grouped {
-        baseline_thread_count(cores, baseline_jobs, effective_jobs)
+        // Base the budget on the full catalogue, never the shrinking queue
+        // of live candidates. Stop counting once all workers could be used.
+        let sharing = if options.source_only
+            && baseline_jobs > 1
+            && baseline_jobs < source_worker_limit(options.jobs)
+        {
+            let candidates = files
+                .iter()
+                .flat_map(|file| {
+                    file.rebuild_sites
+                        .iter()
+                        .flat_map(move |site| source_mutants(file, site, true))
+                })
+                .take(SOURCE_MUTANTS_PER_WORKER * source_worker_limit(options.jobs))
+                .count();
+            source_worker_count(candidates, options.jobs)
+        } else if options.source_only {
+            source_worker_limit(options.jobs)
+        } else {
+            options.jobs
+        };
+        baseline_thread_count(cores, baseline_jobs, sharing)
     } else {
         None
     };
@@ -3225,7 +3267,7 @@ fn run_package_inner(
             "build_scripts": build_inputs, "env_inputs": env_inputs,
             "compile_settings": build.compile_settings, "baseline_threads": baseline_threads, "cores": grouped.then_some(cores),
             "analysis": crate::campaign_identity::settings_of(&report.analysis)?,
-            "package": &package.name, "jobs": effective_jobs,
+            "package": &package.name, "jobs": options.jobs,
             "verify": options.verify, "audit": options.audit, "effects": options.effects,
             "all_files": options.all_files, "build_scope": build_scope,
             "runners": runners.iter().map(|(name, runner, cwd)| (name, runner.executable(), cwd)).collect::<Vec<_>>()
@@ -3863,7 +3905,7 @@ fn run_package_inner(
                     "package": &package.name,
                     "analysis": crate::campaign_identity::settings_of(&report.analysis)?,
                     "runners": session.binaries.iter().map(|bin| &bin.name).collect::<Vec<_>>(),
-                    "jobs": effective_jobs, "tool_version": env!("CARGO_PKG_VERSION")
+                    "jobs": options.jobs, "tool_version": env!("CARGO_PKG_VERSION")
                 }),
             ),
         )?;
@@ -4625,7 +4667,7 @@ fn run_package_inner(
                     EarlierPrecheck::NoneSelected
                 } else {
                     let all: Vec<&TestBinary> = earlier_session.binaries.iter().collect();
-                    match run_source_tests(&all)? {
+                    match run_source_tests(&all, 1)? {
                         Outcome::Pass => return Ok(Ok(earlier_session)),
                         outcome => EarlierPrecheck::Ran(outcome),
                     }
@@ -5292,6 +5334,14 @@ fn run_package_inner(
         report.mutants_not_evaluated =
             effective_beyond_pre_job_not_evaluated + beyond_unable + not_retried;
     }
+    // A source replacement owns the final verdict, including any further SIGKILL.
+    report.external_sigkills = results
+        .iter()
+        .enumerate()
+        .filter(|(j, result)| {
+            result.external_kill && !skipped_beyond_jobs.contains(j) && !replaced_jobs.contains(j)
+        })
+        .count();
     report.mutants_run = executed_jobs - unable;
     report.mutants_killed = results
         .iter()
@@ -5841,7 +5891,9 @@ fn run_package_inner(
         let mut error_expr_stats: BTreeMap<String, (usize, usize, Option<String>)> =
             BTreeMap::new();
         let mut survivors: Vec<(report::Location, Vec<String>)> = vec![];
+        let mut killed_audit_jobs = BTreeSet::new();
         let lib_exe = (by_speed.len() > 1
+            && (!selection.has_target_filters() || target_flags.is_some())
             && test_packages.len() == 1
             && root_target.test_build_arg() == Some(("--lib", None)))
         .then_some(source_lib_exe)
@@ -5892,31 +5944,7 @@ fn run_package_inner(
             let mut mutate = || write(&mutated, root_mutant_suffix);
             let attempt = (|| {
                 mutate()?;
-                let run = |bins: &[&TestBinary]| -> Result<Outcome> {
-                    if sharing == 1 {
-                        return run_source_tests(bins);
-                    }
-                    for bin in bins {
-                        bin.warn_timeout_conflict(None);
-                        let mut stats = RunStats::default();
-                        let outcome = run_binary_timed(
-                            bin,
-                            None,
-                            &[],
-                            bin.mutant_limit(bin.baseline),
-                            RunOutput::FirstFailure,
-                            sharing,
-                            &mut stats,
-                        )?;
-                        if stats.external_kill && outcome != Outcome::Unable {
-                            return Ok(Outcome::Timeout);
-                        }
-                        if outcome != Outcome::Pass {
-                            return Ok(outcome);
-                        }
-                    }
-                    Ok(Outcome::Pass)
-                };
+                let run = |bins: &[&TestBinary]| run_source_tests(bins, sharing);
                 let mut confirmed = None;
                 let mut full = || {
                     changed.build_confirming(
@@ -5927,9 +5955,17 @@ fn run_package_inner(
                         &mut confirmed,
                     )
                 };
+                // A fast-path refusal without a rustc code may come from the
+                // environment. Let the full build confirm it on unchanged source.
+                let needs_confirmation = |status: &SourceBuild, out: &std::process::Output| {
+                    *status == SourceBuild::Refused
+                        && uncoded_refusal(out, Some(&state.copy_root)).is_some()
+                };
                 let mut killed = false;
                 let (status, output) = if !lib_slots.is_empty()
+                    && lib_slots.len() < by_speed.len()
                     && built_sources.root_compiles(&root_file, &file.path)
+                    && changed.can_build_library(&relocate(&root_file)?)
                 {
                     let partial =
                         changed.build_library(|limit| compile(CompileMode::Lib, limit))?;
@@ -5946,11 +5982,29 @@ fn run_package_inner(
                             .collect();
                         match run(&lib.iter().collect::<Vec<_>>())? {
                             Outcome::Fail => {
-                                // Type-check integration tests and the non-test library before accepting a kill.
+                                // Integration tests and benches need ordinary binaries.
+                                // Only explicitly selected bin/example harnesses need CheckTest.
                                 killed = true;
-                                match compile(CompileMode::Check, changed.build_limit()) {
+                                let check = || {
+                                    if !needs_test_profile || needs_bins {
+                                        let out =
+                                            compile(CompileMode::Check, changed.build_limit())?;
+                                        if !needs_test_profile || !out.status.success() {
+                                            return Ok(out);
+                                        }
+                                    }
+                                    compile(CompileMode::CheckTest, changed.build_limit())
+                                };
+                                match check() {
                                     Ok(out) => {
-                                        (source_build(&out, Some(&state.copy_root)), Some(out))
+                                        let status = source_build(&out, Some(&state.copy_root));
+                                        if (check_may_be_broader && !out.status.success())
+                                            || needs_confirmation(&status, &out)
+                                        {
+                                            full()?
+                                        } else {
+                                            (status, Some(out))
+                                        }
                                     }
                                     Err(e)
                                         if build_timed_out(&e).is_some()
@@ -5961,9 +6015,18 @@ fn run_package_inner(
                                     Err(e) => return Err(e),
                                 }
                             }
-                            Outcome::Timeout => return Ok(((Some(Outcome::Timeout), None), None)),
-                            _ => full()?,
+                            other
+                            @ (Outcome::Timeout | Outcome::Unable | Outcome::ExternalKill) => {
+                                return Ok(((Some(other), None), None));
+                            }
+                            Outcome::Pass => full()?,
                         }
+                    } else if partial
+                        .1
+                        .as_ref()
+                        .is_some_and(|out| needs_confirmation(&partial.0, out))
+                    {
+                        full()?
                     } else {
                         partial
                     }
@@ -6016,22 +6079,27 @@ fn run_package_inner(
             attempt
         };
         let run_sources = |progress: &progress::Progress| -> Result<()> {
+            for (index, cached) in cache.iter().enumerate() {
+                if !not_compiled[index]
+                    && let Some((outcome, _)) = cached
+                {
+                    progress
+                        .complete_cached(outcome.map_or(progress::Outcome::Unviable, Into::into));
+                }
+            }
+            let record = |index: usize, (verdict, _): &Attempt| -> Result<()> {
+                // Only final, established verdicts can be reused on resume.
+                if let (Some(phase), Some(ci)) =
+                    (source_checkpoint.as_ref(), source_cp_index[index])
+                    && !matches!(verdict.0, Some(Outcome::Unable | Outcome::ExternalKill))
+                {
+                    phase.record(ci, verdict)?;
+                }
+                progress.complete(verdict.0.map_or(progress::Outcome::Unviable, Into::into));
+                Ok(())
+            };
             let mut consume = |next: &mut dyn FnMut(usize) -> Result<Attempt>| -> Result<()> {
                 for (index, (file, site, mutant, twin)) in built.iter().enumerate() {
-                    if crate::interrupt::is_interrupted() {
-                        report.mutants_not_evaluated += built[index..]
-                            .iter()
-                            .filter(|(_, _, _, t)| t.is_none())
-                            .count();
-                        if let Some(audit) = report.audit.as_mut() {
-                            audit.not_compared += built[index..]
-                                .iter()
-                                .filter(|(_, _, _, t)| t.is_some())
-                                .count();
-                        }
-                        report.interrupted = true;
-                        break;
-                    }
                     let cp_idx = source_cp_index[index];
                     let cached = cache[index].take();
                     let was_cached = cached.is_some();
@@ -6068,31 +6136,20 @@ fn run_package_inner(
                                 if crate::interrupt::is_interrupted()
                                     || crate::interrupt::is_interrupted_err(&err) =>
                             {
-                                report.mutants_not_evaluated += built[index..]
-                                    .iter()
-                                    .filter(|(_, _, _, t)| t.is_none())
-                                    .count();
-                                if let Some(audit) = report.audit.as_mut() {
-                                    audit.not_compared += built[index..]
-                                        .iter()
-                                        .filter(|(_, _, _, t)| t.is_some())
-                                        .count();
-                                }
+                                // Later slots may already be complete and durable.
                                 report.interrupted = true;
-                                break;
+                                if twin.is_none() {
+                                    report.mutants_not_evaluated += 1;
+                                } else if let Some(audit) = report.audit.as_mut() {
+                                    audit.not_compared += 1;
+                                }
+                                continue;
                             }
                             Err(err) => return Err(err),
                         };
                         if let Some(why) = failure {
                             failed_builds.set(failed_builds.get() + 1);
                             session.note(&format!("a build failed without the compiler refusing the code; its mutant is not evaluated: {why}"));
-                        }
-                        // A run that could not be judged is tried again when the campaign
-                        // is taken up: only what was established is kept.
-                        if let (Some(phase), Some(ci)) = (source_checkpoint.as_ref(), cp_idx)
-                            && outcome != Some(Outcome::Unable)
-                        {
-                            phase.record(ci, &(outcome, &refusal_diag))?;
                         }
                         (outcome, refusal_diag)
                     };
@@ -6107,17 +6164,11 @@ fn run_package_inner(
                                         .map(|d| format!("{}:{}: {d}", file.display, site.line));
                                 }
                             }
-                            Some(Outcome::Unable) => {}
+                            Some(Outcome::Unable | Outcome::ExternalKill) => {}
                             Some(_) => {
                                 entry.0 += 1;
                             }
                         }
-                    }
-                    let progress_outcome = outcome.map_or(progress::Outcome::Unviable, Into::into);
-                    if was_cached {
-                        progress.complete_cached(progress_outcome);
-                    } else {
-                        progress.complete(progress_outcome);
                     }
                     if let Some(job) = twin {
                         // Only compared: the probe's run is the one that is counted and reported.
@@ -6127,6 +6178,12 @@ fn run_package_inner(
                         };
                         // What does not build, what could not be evaluated, and an unconfirmed
                         // parallel timeout say nothing about agreement between probe and source.
+                        if outcome == Some(Outcome::ExternalKill)
+                            && !results[*job].external_kill
+                            && killed_audit_jobs.insert(*job)
+                        {
+                            report.external_sigkills += 1;
+                        }
                         match audit_source_comparison(&results[*job], outcome) {
                             Some(disagrees) => {
                                 audit.compared += 1;
@@ -6158,7 +6215,11 @@ fn run_package_inner(
                                 diagnostic: refusal_diag,
                             });
                         }
-                        Some(Outcome::Unable) => report.mutants_not_evaluated += 1,
+                        Some(Outcome::Unable | Outcome::ExternalKill) => {
+                            report.mutants_not_evaluated += 1;
+                            report.external_sigkills +=
+                                usize::from(outcome == Some(Outcome::ExternalKill));
+                        }
                         Some(outcome) => {
                             if was_cached && let Some(phase) = source_checkpoint.as_ref() {
                                 phase.mark_reused();
@@ -6224,7 +6285,8 @@ fn run_package_inner(
                 Ok(())
             };
             let mut serial = |index| {
-                evaluate(
+                crate::interrupt::check()?;
+                let attempt = evaluate(
                     index,
                     &state,
                     &changed_sources,
@@ -6247,7 +6309,9 @@ fn run_package_inner(
                             )
                         }
                     },
-                )
+                )?;
+                record(index, &attempt)?;
+                Ok(attempt)
             };
             if workers == 1 {
                 consume(&mut serial)?;
@@ -6401,41 +6465,51 @@ fn run_package_inner(
                         scope.spawn(move || worker(prepared, &tx));
                     }
                     drop(tx);
-                    let mut pending = std::collections::VecDeque::new();
-                    let mut remaining = ordered_source_results(&rx, live.len());
-                    let result = consume(&mut |index| {
-                        let attempt = pending
-                            .pop_front()
-                            .or_else(|| remaining.next())
-                            .context("missing source result")??;
+                    // Drain in completion order. Closing every sender also releases
+                    // the worker scratch directories before any serial recheck.
+                    let completed = ordered_source_results(rx, live.len(), |position, attempt| {
+                        if !matches!(attempt.0.0, Some(Outcome::Timeout | Outcome::ExternalKill)) {
+                            record(live[position], attempt)?;
+                        }
+                        Ok(())
+                    });
+                    if completed.is_err() {
+                        stopped.store(true, Ordering::Relaxed);
+                    }
+                    let mut remaining = completed?.into_iter();
+                    consume(&mut |index| {
+                        let Some(attempt) = remaining.next().context("missing source slot")? else {
+                            crate::interrupt::check()?;
+                            bail!("source worker stopped");
+                        };
+                        if attempt.0.0 == Some(Outcome::ExternalKill) {
+                            if options.serial_timeout_rechecks {
+                                return serial(index);
+                            }
+                            progress.complete(progress::Outcome::Unable);
+                            return Ok(attempt);
+                        }
                         if attempt.0.0 != Some(Outcome::Timeout) {
                             return Ok(attempt);
                         }
                         report.timeout_rechecks.first_pass += 1;
                         if !options.serial_timeout_rechecks {
                             report.timeout_rechecks.unconfirmed += 1;
+                            progress.complete(progress::Outcome::Unable);
                             return Ok(((Some(Outcome::Unable), None), None));
                         }
-                        // Wait for all scratch directories to be released before a serial retry.
-                        pending.extend(remaining.by_ref());
-                        if rx.recv().is_ok() {
-                            bail!("unexpected extra source result");
-                        }
-                        if crate::interrupt::is_interrupted() {
-                            return Err(crate::interrupt::Interrupted.into());
-                        }
-                        let result = serial(index)?;
-                        match result.0.0 {
-                            Some(Outcome::Timeout) => report.timeout_rechecks.confirmed += 1,
-                            Some(Outcome::Unable) | None => {
+                        let result = serial(index);
+                        match result.as_ref().map(|attempt| attempt.0.0) {
+                            Ok(Some(Outcome::Timeout)) => report.timeout_rechecks.confirmed += 1,
+                            Ok(Some(Outcome::Pass | Outcome::Fail)) => {
+                                report.timeout_rechecks.recovered += 1
+                            }
+                            Ok(Some(Outcome::Unable | Outcome::ExternalKill) | None) | Err(_) => {
                                 report.timeout_rechecks.unconfirmed += 1
                             }
-                            _ => report.timeout_rechecks.recovered += 1,
                         }
-                        Ok(result)
-                    });
-                    stopped.store(true, Ordering::Relaxed);
-                    result
+                        result
+                    })
                 })?;
             }
             Ok(())
@@ -6735,7 +6809,7 @@ fn run_package_inner(
                                     ));
                                         Some(Outcome::Unable)
                                     } else {
-                                        Some(run_source_tests(&by_speed)?)
+                                        Some(run_source_tests(&by_speed, 1)?)
                                     }
                                 }
                                 SourceBuild::Refused => None,
@@ -6759,7 +6833,11 @@ fn run_package_inner(
                 let mut judged = |outcome: Option<Outcome>, at: report::Location, what: String| {
                     match outcome {
                         None => report.unviable_mutants += 1,
-                        Some(Outcome::Unable) => report.mutants_not_evaluated += 1,
+                        Some(Outcome::Unable | Outcome::ExternalKill) => {
+                            report.mutants_not_evaluated += 1;
+                            report.external_sigkills +=
+                                usize::from(outcome == Some(Outcome::ExternalKill));
+                        }
                         Some(outcome) => {
                             report.mutants_run += 1;
                             report.mutants_killed += (outcome != Outcome::Pass) as usize;
@@ -7065,7 +7143,7 @@ fn run_package_inner(
                     write_edits(edits).map(drop)
                 })?;
                 Ok(match built {
-                    SourceBuild::Built => Some(run_source_tests(&by_speed)?),
+                    SourceBuild::Built => Some(run_source_tests(&by_speed, 1)?),
                     SourceBuild::Refused => None,
                     SourceBuild::Failed(why) => {
                         failed_builds.set(failed_builds.get() + 1);
@@ -7293,10 +7371,8 @@ fn run_package_inner(
                                         match compound_component(suite(std::slice::from_ref(edit))?)
                                         {
                                             Component::FoundOut => {}
-                                            Component::Unable => {
-                                                return Ok(WitnessTrial::Evaluated(
-                                                    Outcome::Unable,
-                                                ));
+                                            Component::Unable(reason) => {
+                                                return Ok(WitnessTrial::Evaluated(reason));
                                             }
                                             Component::SurvivesAlone => {
                                                 return Ok(WitnessTrial::Inapplicable);
@@ -7325,7 +7401,12 @@ fn run_package_inner(
                                 Err(err) => return Err(err),
                             };
                             if let Some(phase) = &witness_checkpoint
-                                && !matches!(trial, WitnessTrial::Evaluated(Outcome::Unable))
+                                && !matches!(
+                                    trial,
+                                    WitnessTrial::Evaluated(
+                                        Outcome::Unable | Outcome::ExternalKill
+                                    )
+                                )
                             {
                                 phase.record(index, &trial)?;
                             }
@@ -7356,9 +7437,14 @@ fn run_package_inner(
                         } else {
                             progress.complete(outcome.into());
                         }
+                        // A stopped witness leaves the run incomplete even when the
+                        // original survivor already contributed to the mutant totals.
+                        report.external_sigkills += usize::from(outcome == Outcome::ExternalKill);
                         if !candidate.existing {
                             match outcome {
-                                Outcome::Unable => report.mutants_not_evaluated += 1,
+                                Outcome::Unable | Outcome::ExternalKill => {
+                                    report.mutants_not_evaluated += 1;
+                                }
                                 Outcome::Pass => {
                                     if was_cached && let Some(phase) = witness_checkpoint.as_ref() {
                                         phase.mark_reused();
@@ -8218,6 +8304,10 @@ fn run_audit_phase(
         timeout_rechecks.include(&again);
         if again.unable || again.unconfirmed_timeout {
             audit.not_audited += 1;
+            if again.external_kill {
+                // A selective pass cannot settle an interrupted all-tests audit.
+                results[*job] = again;
+            }
         } else if audit_all_tests_disagrees(&again) {
             // The verdict of all tests is the one that counts.
             results[*job] = again;
@@ -8314,7 +8404,8 @@ fn run_effects_phase(
         return Ok(());
     }
     let started = Instant::now();
-    let deadline = budget.map(|seconds| started + Duration::from_secs(seconds));
+    // A budget beyond the clock's range is effectively unlimited.
+    let deadline = budget.and_then(|seconds| started.checked_add(Duration::from_secs(seconds)));
     session.note(&format!("tracing {} surviving mutants", effect_jobs.len()));
     let sites: BTreeMap<u32, (&str, &Site)> = files
         .iter()
@@ -8783,7 +8874,7 @@ fn earlier_skip(
                 Outcome::Pass => return None,
                 Outcome::Fail => failed,
                 Outcome::Timeout => Skip::PreviousTestsTimedOut,
-                Outcome::Unable => Skip::PreviousTestsUnable,
+                Outcome::Unable | Outcome::ExternalKill => Skip::PreviousTestsUnable,
             };
             (
                 reason,
@@ -9206,7 +9297,12 @@ fn effects_budget_only_changes_trace_metadata() {
         mutation: Mutation::Negate,
         tests: vec![],
     }];
-    for (limit, missing) in [(Some(0), true), (Some(60), false), (None, false)] {
+    for (limit, missing) in [
+        (Some(0), true),
+        (Some(60), false),
+        (Some(u64::MAX), false),
+        (None, false),
+    ] {
         let mut report = Report::default();
         report.findings.push(Finding::AssertionGap {
             at: Default::default(),
@@ -9340,39 +9436,45 @@ fn copy_build_cache(from: &Path, to: &Path) -> Result<()> {
     Ok(())
 }
 
-// Only live positions travel through the channel. The caller interleaves cached
-// verdicts and records checkpoints in the original catalogue order.
+// Publish each completed result before waiting for any earlier candidate.
+// Missing slots on interruption stay in place for the catalogue-order report.
 fn ordered_source_results<T>(
-    rx: &std::sync::mpsc::Receiver<(usize, Result<T>)>,
+    rx: std::sync::mpsc::Receiver<(usize, Result<T>)>,
     count: usize,
-) -> impl Iterator<Item = Result<T>> {
-    let mut buffered = BTreeMap::new();
-    let mut next_to_consume = 0usize;
-    let mut disconnected = false;
-    std::iter::from_fn(move || {
-        if disconnected || next_to_consume >= count {
-            return None;
-        }
-        loop {
-            if let Some(result) = buffered.remove(&next_to_consume) {
-                next_to_consume += 1;
-                return Some(result);
+    mut publish: impl FnMut(usize, &T) -> Result<()>,
+) -> Result<Vec<Option<T>>> {
+    let mut slots: Vec<_> = (0..count).map(|_| None).collect();
+    let mut failure = None;
+    for (position, result) in rx {
+        match result {
+            Ok(value) => {
+                publish(position, &value)?;
+                slots[position] = Some(value);
             }
-            match rx.recv() {
-                Ok((position, result)) => {
-                    buffered.insert(position, result);
-                }
-                Err(_) => {
-                    disconnected = true;
-                    return Some(Err(anyhow::anyhow!("source worker stopped")));
-                }
+            Err(err)
+                if crate::interrupt::is_interrupted()
+                    || crate::interrupt::is_interrupted_err(&err) => {}
+            Err(err) => {
+                failure.get_or_insert(err);
             }
         }
-    })
+    }
+    if let Some(err) = failure
+        && !crate::interrupt::is_interrupted()
+    {
+        return Err(err);
+    }
+    Ok(slots)
 }
 
+fn source_worker_limit(jobs: usize) -> usize {
+    jobs.clamp(1, 4)
+}
+
+const SOURCE_MUTANTS_PER_WORKER: usize = 8;
+
 fn source_worker_count(live: usize, jobs: usize) -> usize {
-    (live / 8).clamp(1, jobs.clamp(1, 4))
+    (live / SOURCE_MUTANTS_PER_WORKER).clamp(1, source_worker_limit(jobs))
 }
 
 fn worker_relative(path: &Path, base: &Path) -> Result<PathBuf> {

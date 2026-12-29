@@ -439,6 +439,7 @@ fn campaign_phase_combinations() {
                 };
                 let unable = index == 0 && verdict == "unable" && !first;
                 Ok(JobResult {
+                    external_kill: false,
                     first_pass_timeout: false,
                     unconfirmed_timeout: false,
                     survived: (!time_out && !unable).then(|| vec![index.to_string()]),
@@ -1544,6 +1545,7 @@ fn a_timeout_beside_another_counts_only_where_it_computed_all_the_time() {
             runs.lock().unwrap().push((index, attempt));
             let ends = index == 0 && attempt == Attempt::confirming(1);
             Ok(JobResult {
+                external_kill: false,
                 first_pass_timeout: false,
                 unconfirmed_timeout: false,
                 survived: ends.then(Vec::new),
@@ -2387,38 +2389,222 @@ fn stopping_nextest_reaps_a_runner_that_ignores_termination() {
     assert!(!status.success());
 }
 
+fn nextest_log_outcome(code: Option<i32>, log: Option<&[u8]>) -> Result<Outcome> {
+    nextest_outcome(code, log)
+}
+
 #[test]
 fn nextest_counts_only_a_test_failure_as_a_kill() {
-    assert_eq!(nextest_outcome(Some(0), None).unwrap(), Outcome::Pass);
-    assert_eq!(nextest_outcome(Some(100), None).unwrap(), Outcome::Fail);
+    assert_eq!(nextest_log_outcome(Some(0), None).unwrap(), Outcome::Pass);
     assert_eq!(
-        nextest_outcome(
+        nextest_log_outcome(Some(100), None).unwrap(),
+        Outcome::Unable
+    );
+    assert_eq!(
+        nextest_log_outcome(
             Some(100),
-            Some("     Summary [ 0.204s] 1 test run: 0 passed, 1 timed out, 0 skipped\n     TIMEOUT [ 0.204s] (1/1) looping tests::counts\n"),
+            Some(b"     Summary [ 0.204s] 1 test run: 0 passed, 1 timed out, 0 skipped\n     TIMEOUT [ 0.204s] (1/1) looping tests::counts\n"),
         )
         .unwrap(),
         Outcome::Timeout
     );
     assert_eq!(
-        nextest_outcome(
+        nextest_log_outcome(
             Some(100),
             Some(
-                "     Summary [ 0.204s] 2 tests run: 0 passed, 1 failed, 1 timed out, 0 skipped\n"
+                b"     Summary [ 0.204s] 2 tests run: 0 passed, 1 failed, 1 timed out, 0 skipped\nFAIL [ 0.01s] pkg real\n"
             ),
         )
         .unwrap(),
         Outcome::Fail
     );
     assert_eq!(
-        nextest_outcome(
+        nextest_log_outcome(
             Some(100),
-            Some("     Summary [ 0.050s] 1 test run: 0 passed, 1 failed, 0 skipped\n        FAIL [ 0.050s] (1/1) pkg tests::a\n"),
+            Some(b"     Summary [ 0.050s] 1 test run: 0 passed, 1 failed, 0 skipped\n        FAIL [ 0.050s] (1/1) pkg tests::a\n"),
         )
         .unwrap(),
         Outcome::Fail
     );
+    for output in [
+        "TRY 2 KILL [   0.003s] (1/1) signals stopped\n  stdout ───\n    running 1 test\n  stderr ───\n    body [user text]\n\n    (test aborted with signal 9: SIGKILL)\nSummary [ 0.020s] 1 test run: 0 passed, 1 failed\nTRY 2 KILL [ 0.003s] signals stopped",
+        "TRY 2 FAIL [ 0.01s] (1/1) pkg a\nSummary [ 0.01s] 1 test run: 1 failed\nFAIL [ 0.01s] pkg a\n  (test aborted with signal 9: SIGKILL)",
+        "SIGKILL [ 0.01s] (1/1) pkg tests::a\nSummary [ 0.01s] 1 test run: 1 failed",
+        "FAIL [ 0.01s] (1/1) pkg tests::a\n  (test aborted with signal 9: SIGKILL)",
+        "FAIL [ 0.01s] (1/1) pkg tests::a\n  process didn't exit successfully (signal: 9, SIGKILL: kill)",
+    ] {
+        assert_eq!(
+            nextest_log_outcome(Some(100), Some(output.as_bytes())).unwrap(),
+            Outcome::ExternalKill,
+            "{output}"
+        );
+    }
+    for output in [
+        "SIGKILL [ 0.01s] (1/2) pkg a\nFAIL [ 0.01s] (2/2) pkg b",
+        "FAIL [ 0.01s] (1/1) pkg tests::mentions_SIGKILL",
+        "FAIL [ 0.01s] (1/1) pkg a\nchild process didn't exit successfully (signal: 9, SIGKILL: kill)",
+        "FAIL [ 0.01s] (1/1) pkg a\n  stderr ───\n    process didn't exit successfully (signal: 9, SIGKILL: kill)",
+        "FAIL [ 0.01s] (1/2) pkg a\n  (test aborted with signal 9: SIGKILL)\nFAIL [ 0.01s] (2/2) pkg b",
+    ] {
+        assert_eq!(
+            nextest_log_outcome(Some(100), Some(output.as_bytes())).unwrap(),
+            Outcome::Fail,
+            "{output}"
+        );
+    }
+    for log in [b"".as_slice(), b"Summary [ 0.01s] 1 test run: 1 failed"] {
+        assert_eq!(
+            nextest_log_outcome(Some(100), Some(log)).unwrap(),
+            Outcome::Unable
+        );
+    }
+    assert_eq!(
+        nextest_log_outcome(
+            Some(100),
+            Some(b"FAIL [ 0.01s] pkg a\n\xff\n(test aborted with signal 9: SIGKILL)")
+        )
+        .unwrap(),
+        Outcome::ExternalKill
+    );
     for code in [Some(4), Some(101), Some(102), Some(105), None] {
-        assert!(nextest_outcome(code, None).is_err(), "{code:?}");
+        assert!(nextest_log_outcome(code, None).is_err(), "{code:?}");
+    }
+}
+
+#[test]
+fn nextest_capture_is_not_a_status_stream() {
+    for (status, expected) in [
+        ("KILL", Outcome::ExternalKill),
+        ("FAIL", Outcome::Fail),
+        ("XFAIL", Outcome::Unable),
+    ] {
+        let log = format!(
+            "  TRY 2 {status} [ 0.01s] (1/1) pkg a\n  stdout ───\n\n    FAIL [ 0.01s] pkg fake\n\n        FAIL [ 0.01s] (2/2) pkg fake2\n  stderr ───\n    PASS [ 0.01s] pkg a\n    Summary [ 0.01s] 1 timed out\n    TIMEOUT [ 0.01s] pkg timeout\n    (test aborted with signal 9: SIGKILL)\n"
+        );
+        assert_eq!(
+            nextest_log_outcome(Some(100), Some(log.as_bytes())).unwrap(),
+            expected,
+            "{log}"
+        );
+    }
+    let mut log = b"SIGKILL [ 0.01s] pkg a\nFAIL [ 0.01s] pkg oversized".to_vec();
+    log.resize(2 * 1024 * 1024, 0xff);
+    log.extend_from_slice(b"FAIL [ 0.02s] pkg suffix");
+    assert_eq!(
+        nextest_log_outcome(Some(100), Some(&log)).unwrap(),
+        Outcome::ExternalKill
+    );
+    log.extend_from_slice(b"\n  stdout ");
+    log.extend_from_slice("───\n    PASS [ 1s] pkg a\n────────────\n     Summary [ 0.01s] 2 failed\n        FAIL [ 0.01s] pkg real".as_bytes());
+    assert_eq!(
+        nextest_log_outcome(Some(100), Some(&log)).unwrap(),
+        Outcome::Fail
+    );
+    for status in ["TRY 2 ABRT", "TRY 2 SEGV", "SIGBUS", "SIGILL", "SIGFPE"] {
+        let log = format!("{status} [ 0.01s] pkg crash");
+        assert_eq!(
+            nextest_log_outcome(Some(100), Some(log.as_bytes())).unwrap(),
+            Outcome::Fail,
+            "{log}"
+        );
+    }
+}
+
+#[test]
+fn nextest_exit_uses_the_last_attempt_per_test() {
+    for row in include_str!("../../tests/data/nextest_exit.pict.tsv")
+        .lines()
+        .skip(1)
+    {
+        let fields: Vec<_> = row.split('\t').collect();
+        let [first, last, replay, other] = fields.as_slice() else {
+            panic!("{row}")
+        };
+        let reason = "  (test aborted with signal 9: SIGKILL)\n";
+        let mut log = String::new();
+        if *first != "none" {
+            log.push_str("TRY 1 FAIL [ 0.01s] (1/2) pkg a\n");
+            if *first == "kill" {
+                log.push_str(reason);
+            }
+        }
+        let prefix = if *first == "none" { "" } else { "TRY 2 " };
+        let status = match *last {
+            "signal" | "capture" => "SIGKILL",
+            "fail" | "reason" | "body" => "FAIL",
+            label => label,
+        };
+        log.push_str(&format!("{prefix}{status} [ 0.01s] (1/2) pkg a\n"));
+        match *last {
+            "reason" => log.push_str(reason),
+            "body" => log.push_str("  stderr ───\n    (test aborted with signal 9: SIGKILL)\n"),
+            "capture" => log.push_str("  stdout ───\n    FAIL [ 0.01s] pkg fake\n\n    Summary [ 0.01s] 1 timed out\n  stderr ───\n    PASS [ 0.01s] pkg a\n    TIMEOUT [ 0.01s] pkg fake2\n"),
+            _ => {}
+        }
+        match *other {
+            "yes" => log.push_str("FAIL [ 0.02s] (2/2) pkg b\n"),
+            "kill" => log.push_str("SIGKILL [ 0.02s] (2/2) pkg b\n"),
+            _ => {}
+        }
+        if *replay == "yes" {
+            let count = if *other == "no" { 1 } else { 2 };
+            log.push_str(&format!(
+                "Summary [ 0.03s] 2 tests run: {count} failed\n{status} [ 0.01s] pkg a\n"
+            ));
+        }
+        let expected = match (*last, *other) {
+            (_, "yes") => Outcome::Fail,
+            ("signal" | "reason" | "capture", _) | ("TMT" | "XFAIL", "kill") => {
+                Outcome::ExternalKill
+            }
+            ("TMT", _) => Outcome::Timeout,
+            ("XFAIL", _) => Outcome::Unable,
+            _ => Outcome::Fail,
+        };
+        assert_eq!(
+            nextest_log_outcome(Some(100), Some(log.as_bytes())).unwrap(),
+            expected,
+            "{row}: {log}"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn external_sigkill_drains_libtest_failures() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let dir = scratch("last-failure");
+    let exe = dir.join("failed.sh");
+    fs::write(
+        &exe,
+        "#!/bin/sh\nprintf '%20000s\\ntest earlier ... FAILED\\n' ''\nkill -9 $$\n",
+    )
+    .unwrap();
+    fs::set_permissions(&exe, fs::Permissions::from_mode(0o755)).unwrap();
+    let mut bin = quick_binary(Runner::Exe(exe));
+    bin.cwd = dir.clone();
+    bin.marks = dir.clone();
+    bin.git_ceiling = dir.clone();
+    assert_eq!(run_source_tests(&[&bin], 1).unwrap(), Outcome::Fail);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn external_sigkill_recovery_is_not_a_timeout() {
+    let results = evaluate_jobs(2, 2, true, false, "retry", None, &|_, attempt| {
+        Ok(JobResult {
+            external_kill: !attempt.confirming,
+            unable: !attempt.confirming,
+            survived: attempt.confirming.then(Vec::new),
+            ..JobResult::not_evaluated()
+        })
+    })
+    .unwrap();
+    for result in results {
+        assert!(
+            result.survived.is_some() && !result.first_pass_timeout,
+            "{result:?}"
+        );
     }
 }
 
@@ -3578,6 +3764,7 @@ fn what_the_runs_left_is_said_only_when_there_was_something() {
 #[test]
 fn a_predicted_survivor_is_unstable_only_when_a_re_run_was_found_out() {
     let run = |survived: bool, unable: bool, unconfirmed_timeout: bool| JobResult {
+        external_kill: false,
         first_pass_timeout: unconfirmed_timeout,
         unconfirmed_timeout,
         survived: survived.then(Vec::new),
@@ -5181,6 +5368,7 @@ fn a_checkpoint_gets_every_verdict_once_it_is_final() {
             runs.fetch_add(1, Ordering::SeqCst);
             let timed_out = index == 0 && attempt.sharing > 1;
             Ok(JobResult {
+                external_kill: false,
                 first_pass_timeout: false,
                 unconfirmed_timeout: false,
                 survived: (!timed_out).then(|| vec![index.to_string()]),
@@ -5392,6 +5580,7 @@ fn audit_verdict_pict_table() {
         ("unable", "pass", "all_tests"),
     ];
     let job_of = |state: &str| JobResult {
+        external_kill: false,
         first_pass_timeout: false,
         unconfirmed_timeout: state == "unconfirmed_timeout",
         survived: (state == "pass").then(|| vec!["bin".to_string()]),
@@ -5412,6 +5601,7 @@ fn audit_verdict_pict_table() {
         match mode {
             "all_tests" => {
                 let again = JobResult {
+                    external_kill: false,
                     first_pass_timeout: false,
                     unconfirmed_timeout: false,
                     survived: (built_outcome == "pass").then(|| vec!["bin".to_string()]),
@@ -5445,6 +5635,10 @@ fn audit_verdict_pict_table() {
         }
     }
     assert!(!audit_all_tests_disagrees(&job_of("unconfirmed_timeout")));
+    assert_eq!(
+        audit_source_comparison(&job_of("pass"), Some(Outcome::ExternalKill)),
+        None
+    );
 }
 
 #[test]
@@ -7515,7 +7709,7 @@ fn a_mutated_trace_is_compared_only_when_it_was_read_whole() {
         let missing = match outcome {
             Outcome::Fail => Some(report::EffectsMissing::TestFailed),
             Outcome::Timeout => Some(report::EffectsMissing::Timeout),
-            Outcome::Unable => Some(report::EffectsMissing::Unable),
+            Outcome::Unable | Outcome::ExternalKill => Some(report::EffectsMissing::Unable),
             Outcome::Pass => (!whole).then_some(report::EffectsMissing::IncompleteTrace),
         };
         assert_eq!(compared.as_ref().err(), missing.as_ref(), "{line}");
@@ -7678,7 +7872,11 @@ fn a_component_of_a_compound_mutant_that_times_out_alone_is_found_out() {
     let cases = [
         (Some(Outcome::Fail), Component::FoundOut),
         (Some(Outcome::Timeout), Component::FoundOut),
-        (Some(Outcome::Unable), Component::Unable),
+        (Some(Outcome::Unable), Component::Unable(Outcome::Unable)),
+        (
+            Some(Outcome::ExternalKill),
+            Component::Unable(Outcome::ExternalKill),
+        ),
         (Some(Outcome::Pass), Component::SurvivesAlone),
         (None, Component::SurvivesAlone),
     ];
@@ -7998,6 +8196,12 @@ fn the_check_of_the_tests_as_they_were_says_why_it_skips_the_weakened_test_check
         (
             EarlierPrecheck::Ran(Outcome::Unable),
             false,
+            Some(Skip::PreviousTestsUnable),
+            "the tests as they were fail",
+        ),
+        (
+            EarlierPrecheck::Ran(Outcome::ExternalKill),
+            true,
             Some(Skip::PreviousTestsUnable),
             "the tests as they were fail",
         ),
@@ -8457,6 +8661,14 @@ fn trace_limit_covers_serial_time_and_expired_budget_stops_runs() {
 
 #[test]
 fn source_workers_scale_with_live_candidates() {
+    assert_eq!(
+        baseline_thread_count(16, 2, source_worker_limit(8)),
+        Some(4)
+    );
+    assert_eq!(
+        baseline_thread_count(16, 2, source_worker_limit(2)),
+        Some(8)
+    );
     for (live, jobs, expected) in [
         (0, 4, 1),
         (15, 4, 1),
@@ -8500,10 +8712,10 @@ fn source_workers_share_relative_vendor_directories() {
 fn external_sigkill_requires_an_uncontended_retry() {
     use std::os::unix::fs::PermissionsExt as _;
     let dir = scratch("external-kill");
-    let exe = dir.join("kill.sh");
-    fs::write(&exe, "#!/bin/sh\nkill -9 $$\n").unwrap();
-    fs::set_permissions(&exe, fs::Permissions::from_mode(0o755)).unwrap();
-    let mut bin = quick_binary(Runner::Custom { exe, wrapper: None });
+    let mut bin = quick_binary(Runner::Custom {
+        exe: PathBuf::new(),
+        wrapper: None,
+    });
     bin.cwd = dir.clone();
     bin.marks = dir.clone();
     bin.git_ceiling = dir.clone();
@@ -8519,16 +8731,144 @@ fn external_sigkill_requires_an_uncontended_retry() {
         mutation: Mutation::Const(true),
         tests: vec![(0, None)],
     }];
-    for (enabled, attempt, retry) in [
-        (true, Attempt::first(4), true),
-        (true, Attempt::confirming(2), true),
-        (true, Attempt::confirming(1), false),
-        (false, Attempt::first(2), true),
-    ] {
-        session.serial_timeout_rechecks = enabled;
+    for (index, row) in include_str!("../../tests/data/mutant_exit.pict.tsv")
+        .lines()
+        .skip(1)
+        .enumerate()
+    {
+        let fields: Vec<_> = row.split('\t').collect();
+        let [exit, kind, sharing, recheck] = fields.as_slice() else {
+            panic!("{row}")
+        };
+        let sharing = sharing.parse().unwrap();
+        let attempt = if *kind == "first" {
+            Attempt::first(sharing)
+        } else {
+            Attempt::confirming(sharing)
+        };
+        let command = match *exit {
+            "pass" => "exit 0",
+            "fail" => "exit 1",
+            "kill" => "kill -9 $$",
+            "timeout" => "exec sleep 10",
+            _ => panic!("{row}"),
+        };
+        let exe = dir.join(format!("exit-{index}.sh"));
+        fs::write(&exe, format!("#!/bin/sh\n{command}\n")).unwrap();
+        fs::set_permissions(&exe, fs::Permissions::from_mode(0o755)).unwrap();
+        session.binaries[0].runner = Runner::Custom { exe, wrapper: None };
+        session.binaries[0].timeout = Some(if *exit == "timeout" {
+            Duration::from_millis(500)
+        } else {
+            Duration::from_secs(10)
+        });
+        session.serial_timeout_rechecks = *recheck == "yes";
         let result = session.job_runner(&jobs)(0, attempt).unwrap();
-        assert_eq!(result.timed_out, retry);
-        assert!(!result.spent && !result.unable && result.survived.is_none());
+        assert_eq!(result.timed_out, *exit == "timeout", "{row}");
+        assert_eq!(result.external_kill, *exit == "kill", "{row}");
+        assert_eq!(result.unable, *exit == "kill", "{row}");
+        assert_eq!(result.survived.is_some(), *exit == "pass", "{row}");
+        if *exit == "kill" {
+            assert!(!result.spent, "{row}");
+        }
+
+        // Replay the measured result through the scheduler. Seed a CPU-bound
+        // timeout for confirmation rows so a pair can run on larger machines.
+        let workers = if attempt.confirming {
+            (sharing * 2).max(2)
+        } else {
+            sharing
+        };
+        let paired = attempt.confirming && sharing > 1 && recheck_workers(workers) > 1;
+        let width = if paired { recheck_workers(workers) } else { 1 };
+        let calls = std::sync::Mutex::new(Vec::new());
+        let checkpoint = Checkpoint::open(&dir.join(format!("checkpoint-{index}"))).unwrap();
+        checkpoint.start("campaign", serde_json::json!({})).unwrap();
+        let phase = checkpoint
+            .begin(
+                "mutants",
+                "jobs",
+                (0..workers).map(|i| i.to_string()).collect(),
+            )
+            .unwrap();
+        let results = evaluate_jobs(
+            workers,
+            workers,
+            session.serial_timeout_rechecks,
+            false,
+            "test",
+            Some(&phase),
+            &|i, step| {
+                if i == 0 {
+                    calls.lock().unwrap().push(step);
+                }
+                if attempt.confirming && !step.confirming {
+                    return Ok(JobResult {
+                        unable: false,
+                        timed_out: true,
+                        spent: paired,
+                        ..JobResult::not_evaluated()
+                    });
+                }
+                if paired && step.sharing == 1 {
+                    return Ok(JobResult {
+                        unable: false,
+                        survived: Some(vec![]),
+                        ..JobResult::not_evaluated()
+                    });
+                }
+                Ok(result.clone())
+            },
+        )
+        .unwrap();
+        let mut history = vec![Attempt::first(workers)];
+        let fallback = paired && (result.external_kill || (result.timed_out && !result.spent));
+        if attempt.confirming
+            || (sharing > 1 && *recheck == "yes" && (result.timed_out || result.external_kill))
+        {
+            history.push(Attempt::confirming(width));
+        }
+        if fallback {
+            history.push(Attempt::confirming(1));
+        }
+        assert_eq!(calls.into_inner().unwrap(), history, "{row}");
+        let verdict = &results[0];
+        assert_eq!(
+            verdict.external_kill,
+            result.external_kill && !fallback,
+            "{row}"
+        );
+        assert_eq!(verdict.timed_out, result.timed_out && !fallback, "{row}");
+        assert_eq!(
+            verdict.survived.is_some(),
+            result.survived.is_some() || fallback,
+            "{row}"
+        );
+        assert_eq!(
+            phase.get::<JobResult>(0).unwrap().as_ref(),
+            (!verdict.unable).then_some(verdict),
+            "{row}"
+        );
+        let mut counts = report::TimeoutRechecks::default();
+        counts.include(verdict);
+        let first = attempt.confirming || (sharing > 1 && result.timed_out);
+        let unconfirmed = first && (*recheck == "no" || verdict.external_kill);
+        let confirmed = first && !unconfirmed && verdict.timed_out;
+        assert_eq!(
+            (
+                counts.first_pass,
+                counts.confirmed,
+                counts.recovered,
+                counts.unconfirmed
+            ),
+            (
+                usize::from(first),
+                usize::from(confirmed),
+                usize::from(first && !unconfirmed && !confirmed),
+                usize::from(unconfirmed)
+            ),
+            "{row}"
+        );
     }
     fs::remove_dir_all(dir).unwrap();
 }
@@ -8547,9 +8887,56 @@ fn source_results_follow_catalogue_order_even_when_drained() {
         tx.send((i, Ok(i))).unwrap();
     }
     drop(tx);
-    let mut results = ordered_source_results(&rx, 3);
-    assert_eq!(results.next().unwrap().unwrap(), 0);
-    assert_eq!(results.collect::<Result<Vec<_>>>().unwrap(), [1, 2]);
+    let mut recorded = vec![];
+    let results = ordered_source_results(rx, 3, |position, result| {
+        recorded.push((position, *result));
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(recorded, [(2, 2), (0, 0), (1, 1)]);
+    assert_eq!(results, [Some(0), Some(1), Some(2)]);
+}
+
+#[cfg(unix)]
+#[test]
+fn interrupted_source_results_keep_completed_slots_on_worker_error() {
+    const CHILD: &str = "TMT_TEST_SOURCE_WORKER_INTERRUPT";
+    if std::env::var_os(CHILD).is_none() {
+        let output = Command::new(std::env::current_exe().unwrap())
+            .arg("interrupted_source_results_keep_completed_slots_on_worker_error")
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        return;
+    }
+    crate::interrupt::install();
+    let (tx, rx) = std::sync::mpsc::channel();
+    tx.send((1, Ok(42))).unwrap();
+    tx.send((0, Err(anyhow::anyhow!("worker stopped"))))
+        .unwrap();
+    drop(tx);
+    let results = ordered_source_results(rx, 2, |_, _| {
+        assert!(
+            Command::new("kill")
+                .arg("-TERM")
+                .arg(std::process::id().to_string())
+                .status()?
+                .success()
+        );
+        // The sender can exit before another thread runs the signal handler.
+        let start = Instant::now();
+        while !crate::interrupt::is_interrupted() {
+            assert!(
+                start.elapsed() < Duration::from_secs(5),
+                "SIGTERM was not delivered"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(results, [None, Some(42)]);
 }
 
 #[test]

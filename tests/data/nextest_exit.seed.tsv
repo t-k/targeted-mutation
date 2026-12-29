@@ -1,0 +1,16 @@
+First	Final	Replay	OtherFailure
+none	reason	yes	no
+none	body	no	no
+kill	fail	yes	no
+fail	reason	yes	no
+kill	signal	no	no
+kill	reason	yes	yes
+none	SIGABRT	no	no
+none	SIGABRT	yes	kill
+none	SIGSEGV	yes	no
+none	FAIL + LEAK	no	no
+kill	FL+LK	yes	no
+none	capture	yes	no
+fail	capture	no	yes
+fail	TMT	yes	no
+none	XFAIL	no	no

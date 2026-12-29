@@ -1,0 +1,4 @@
+First: none, kill, fail
+Final: signal, reason, fail, body, SIGABRT, SIGSEGV, FAIL + LEAK, LEAK-FAIL, FL+LK, LKFAIL, FLKY-FL, TMT, XFAIL, capture
+Replay: yes, no
+OtherFailure: yes, no, kill

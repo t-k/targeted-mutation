@@ -7795,3 +7795,514 @@ fn bracket_and_special_chars_in_work_dir_match_package() {
         result.stderr
     );
 }
+
+#[test]
+fn source_checkpoint_binds_requested_jobs_even_for_small_batches() {
+    let dir = fixture("multi", "source-jobs").join("ws/core");
+    fs::create_dir(dir.join("tests")).unwrap();
+    fs::write(
+        dir.join("tests/budget.rs"),
+        r#"
+#[test]
+fn budget() {
+    let cores = std::thread::available_parallelism().map_or(2, usize::from);
+    let expected = format!("--test-threads={}", (cores / 2).max(2));
+    assert!(std::env::args().any(|arg| arg == expected));
+}
+"#,
+    )
+    .unwrap();
+    let work = dir.parent().unwrap().join("work");
+    let run = |jobs| {
+        let result = tmt(
+            &dir,
+            &[
+                "--source-only",
+                "--baseline-jobs",
+                "2",
+                "-j",
+                jobs,
+                "--checkpoint",
+                "--work-dir",
+                work.to_str().unwrap(),
+                "--json",
+                "--quiet",
+            ],
+        );
+        let report = serde_json::from_str::<Value>(&result.stdout)
+            .unwrap_or_else(|_| panic!("{}", result.stderr));
+        // Opening the log again may compact away earlier starts.
+        let context = fs::read_to_string(work.join("checkpoint.jsonl"))
+            .unwrap()
+            .lines()
+            .rev()
+            .map(|s| serde_json::from_str::<Value>(s).unwrap())
+            .find(|e| e["event"] == "campaign_started")
+            .unwrap()["context"]
+            .clone();
+        (report, context)
+    };
+    let (first, original) = run("4");
+    assert!(first["mutants_run"].as_u64().unwrap() > 0);
+    let (resumed, same) = run("4");
+    assert_eq!(original, same);
+    assert_eq!(resumed["checkpoint_reused"], first["mutants_run"]);
+    let (changed, different) = run("1");
+    assert_ne!(original, different);
+    assert!(changed.get("checkpoint_reused").is_none());
+}
+
+#[test]
+fn source_lib_first_checks_only_selected_targets() {
+    let dir = fixture("multi", "selected-lib-check").join("ws/core");
+    fs::create_dir(dir.join("tests")).unwrap();
+    fs::write(dir.join("tests/selected.rs"), "#[test] fn selected() {}").unwrap();
+    fs::write(
+        dir.join("tests/other.rs"),
+        "compile_error!(\"not selected\");",
+    )
+    .unwrap();
+    for args in [
+        &[
+            "--source-only",
+            "--lib",
+            "--test",
+            "selected",
+            "--json",
+            "--quiet",
+        ][..],
+        &[
+            "--source-only",
+            "--lib",
+            "--isolate-tests",
+            "--json",
+            "--quiet",
+        ],
+    ] {
+        let run = tmt(&dir, args);
+        let report: Value =
+            serde_json::from_str(&run.stdout).unwrap_or_else(|_| panic!("{}", run.stderr));
+        assert_eq!(report["unviable_mutants"], 0, "{report:#}");
+        assert_eq!(report["mutants_not_evaluated"], 0, "{report:#}");
+        assert!(
+            report["mutants_killed"].as_u64().unwrap() >= 2,
+            "{report:#}"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn external_sigkill_in_source_workers_is_rechecked_without_timeout_statistics() {
+    let dir = fixture("multi", "source-worker-kill").join("ws/core");
+    let mut lib = String::new();
+    for i in 0..16 {
+        lib.push_str(&format!(
+            "pub fn positive_{i}(x: i32) -> bool {{ x >= 1 }}\n"
+        ));
+    }
+    lib.push_str(r#"
+#[test]
+fn check() {
+    let worker = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).components()
+        .any(|part| part.as_os_str() == "source-workers");
+    if positive_0(0) || (worker && positive_1(0)) {
+        std::process::Command::new("kill").arg("-9").arg(std::process::id().to_string()).status().unwrap();
+    }
+"#);
+    for i in 0..16 {
+        lib.push_str(&format!(
+            "assert!(!positive_{i}(0)); assert!(positive_{i}(1));\n"
+        ));
+    }
+    lib.push_str("}\n");
+    fs::write(dir.join("src/lib.rs"), lib).unwrap();
+    for (policy, unresolved) in [("serial", 1), ("none", 2)] {
+        let run = tmt(
+            &dir,
+            &[
+                "--source-only",
+                "--rule",
+                "comparison-negation",
+                "-j",
+                "2",
+                "--timeout-recheck",
+                policy,
+                "--json",
+                "--quiet",
+            ],
+        );
+        let report: Value =
+            serde_json::from_str(&run.stdout).unwrap_or_else(|_| panic!("{}", run.stderr));
+        assert_eq!(run.code, 3, "{report:#}");
+        assert_eq!(report["external_sigkills"], unresolved, "{report:#}");
+        assert_eq!(report["mutants_not_evaluated"], unresolved, "{report:#}");
+        assert_eq!(report["mutants_killed"], 16 - unresolved, "{report:#}");
+        assert_eq!(report["mutants_timed_out"], 0);
+        assert!(report.get("timeout_rechecks").is_none(), "{report:#}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn external_sigkill_during_audit_leaves_the_mutant_unsettled() {
+    let dir = fixture("namesake", "audit-sigkill");
+    let lib = dir.join("src/lib.rs");
+    let code = fs::read_to_string(&lib).unwrap().replace("assert!(seen);", r#"
+        if !seen && std::env::var_os("TMT_MUTANT").is_some() {
+            std::process::Command::new("kill").arg("-9").arg(std::process::id().to_string()).status().unwrap();
+        }"#);
+    fs::write(lib, code).unwrap();
+    let run = tmt(&dir, &["--json", "--quiet", "--audit", "100"]);
+    let report: Value =
+        serde_json::from_str(&run.stdout).unwrap_or_else(|_| panic!("{}", run.stderr));
+    assert_eq!(run.code, 3, "{report:#}");
+    assert_eq!(report["audit"]["not_audited"], 4, "{report:#}");
+    assert_eq!(report["external_sigkills"], 4, "{report:#}");
+    assert_eq!(report["mutants_not_evaluated"], 4, "{report:#}");
+    assert!(report.get("timeout_rechecks").is_none(), "{report:#}");
+}
+
+#[cfg(unix)]
+#[test]
+fn external_sigkill_leaves_mutants_unevaluated() {
+    let dir = fixture("multi", "external-sigkill").join("ws/core");
+    fs::write(dir.join("src/lib.rs"), r#"
+pub fn positive(x: i32) -> bool { x > 0 }
+#[test]
+fn check() {
+    if positive(-1) {
+        eprintln!("FAIL [ 0.01s] pkg fake");
+        std::process::Command::new("kill").arg("-9").arg(std::process::id().to_string()).status().unwrap();
+    }
+    assert!(positive(1));
+    assert!(!positive(0));
+}
+"#).unwrap();
+    let mut cases = vec![
+        &["--json", "--quiet", "-j", "1"][..],
+        &["--json", "--quiet", "-j", "1", "--source-only"],
+        &["--json", "--quiet", "-j", "2"],
+    ];
+    if Command::new("cargo")
+        .args(["nextest", "--version"])
+        .output_within_limit()
+        .is_ok_and(|out| out.status.success())
+    {
+        let config = dir.parent().unwrap().join(".config");
+        fs::create_dir_all(&config).unwrap();
+        fs::write(config.join("nextest.toml"), "[profile.default]\nstatus-level='none'\nfinal-status-level='none'\nfailure-output='never'\nretries=1\n").unwrap();
+        let nextest: &[&str] = &[
+            "--json",
+            "--quiet",
+            "-j",
+            "1",
+            "--source-only",
+            "--test-tool",
+            "nextest",
+        ];
+        let lib = dir.join("src/lib.rs");
+        let original = fs::read_to_string(&lib).unwrap();
+        fs::write(
+            &lib,
+            original.replace(
+                "if positive(-1) {",
+                "if positive(-1) { std::process::abort();",
+            ),
+        )
+        .unwrap();
+        let crash = tmt(&dir, nextest);
+        assert_eq!(crash.code, 0, "{} {}", crash.stderr, crash.stdout);
+        let report: Value = serde_json::from_str(&crash.stdout).unwrap();
+        assert_eq!(report["mutants_not_evaluated"], 0);
+        assert_eq!(report["mutants_run"], report["mutants_killed"]);
+        fs::write(lib, original).unwrap();
+        cases.push(nextest);
+    }
+    for args in cases {
+        let run = tmt(&dir, args);
+        let report: Value =
+            serde_json::from_str(&run.stdout).unwrap_or_else(|_| panic!("{}", run.stderr));
+        assert_eq!(run.code, 3, "{report:#}");
+        assert_eq!(report["mutants_timed_out"], 0);
+        assert!(
+            report["external_sigkills"].as_u64().unwrap() > 0,
+            "{report:#}"
+        );
+        assert_eq!(report["mutants_not_evaluated"], report["external_sigkills"]);
+        assert!(report["mutants_killed"].as_u64().unwrap() > 0);
+    }
+}
+
+#[test]
+fn source_lib_first_checks_binary_dependencies_and_test_harnesses() {
+    let dir = fixture("multi", "lib-check-bin").join("ws/core");
+    fs::create_dir(dir.join("tests")).unwrap();
+    fs::create_dir(dir.join("src/bin")).unwrap();
+    fs::write(dir.join("tests/selected.rs"), "#[test] fn selected() {}").unwrap();
+    let lib = dir.join("src/lib.rs");
+    fs::write(
+        &lib,
+        fs::read_to_string(&lib)
+            .unwrap()
+            .replace("pub fn", "pub const fn"),
+    )
+    .unwrap();
+    fs::create_dir(dir.join("examples")).unwrap();
+    let manifest = fs::read_to_string(dir.join("Cargo.toml")).unwrap();
+    let cases = include_str!("data/lib_first.pict.tsv").lines().skip(1);
+    // Also exercise the unscoped path where a previous edit may have touched a bin.
+    for row in cases.chain([
+        "all\tbin\tnormal",
+        "disabled\tbin\tnormal",
+        "tested\texample\tnormal",
+    ]) {
+        let fields: Vec<_> = row.split('\t').collect();
+        let [selection, broken, mode] = fields.as_slice() else {
+            panic!("{row}")
+        };
+        let normal = *mode == "normal";
+        let mut args = vec!["--source-only", "--json", "--quiet"];
+        if *selection != "all" {
+            args.extend(["--lines", "src/lib.rs:2"]);
+        }
+        let rejected = match *selection {
+            "default" => *broken == "bin" || normal,
+            "all" | "integration" => {
+                args.extend(["--lib", "--test", "selected"]);
+                *broken == "bin" && normal
+            }
+            "bin" => {
+                args.extend(["--lib", "--test-target", "x"]);
+                *broken == "bin" && !normal
+            }
+            "example" => {
+                args.extend(["--lib", "--test-target", "demo"]);
+                *broken == "example" && !normal
+            }
+            "disabled" | "tested" => false,
+            _ => panic!("{row}"),
+        };
+        let extra = match *selection {
+            "example" | "tested" => "\n[[example]]\nname='demo'\ntest=true\n",
+            "disabled" => {
+                fs::remove_file(dir.join("tests/selected.rs")).unwrap();
+                "\n[[bin]]\nname='x'\ntest=false\n[[bin]]\nname='other'\n"
+            }
+            _ => "",
+        };
+        fs::write(dir.join("Cargo.toml"), format!("{manifest}{extra}")).unwrap();
+        if *selection == "disabled" {
+            fs::write(
+                dir.join("src/bin/other.rs"),
+                "fn main() {}\n#[test] fn other() {}",
+            )
+            .unwrap();
+        }
+        for (target, path) in [("bin", "src/bin/x.rs"), ("example", "examples/demo.rs")] {
+            let mut text = "fn main() {}\n#[test] fn smoke() {}\n".to_owned();
+            if target == *broken {
+                let cfg = if normal { "not(test)" } else { "test" };
+                text.push_str(&format!("#[cfg({cfg})] const _: [(); 1] = [(); (!ws_core::is_large(10) && ws_core::is_large(5000)) as usize];"));
+            }
+            fs::write(dir.join(path), text).unwrap();
+        }
+        let run = tmt(&dir, &args);
+        let report: Value =
+            serde_json::from_str(&run.stdout).unwrap_or_else(|_| panic!("{row}: {}", run.stderr));
+        if args.contains(&"--lib") {
+            let selection = &report["analysis"]["test_selection"];
+            assert_eq!(selection["build_scope"], "selected_targets");
+            assert_eq!(
+                selection["tests"].as_array().unwrap().len(),
+                2,
+                "{row}: {report:#}"
+            );
+        }
+        assert_eq!(report["mutants_not_evaluated"], 0, "{row}: {report:#}");
+        if rejected {
+            assert_eq!(report["mutants_killed"], 0, "{row}: {report:#}");
+            assert!(
+                report["unviable_edits"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .filter(|edit| edit["file"] == "src/lib.rs")
+                    .count()
+                    >= 2,
+                "{row}: {report:#}"
+            );
+        } else {
+            assert!(
+                report["mutants_killed"].as_u64().unwrap() >= 2,
+                "{row}: {report:#}"
+            );
+            assert_eq!(report["unviable_mutants"], 0, "{row}: {report:#}");
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn external_sigkill_retries_on_resume_and_can_recover_from_source() {
+    let dir = fixture("multi", "sigkill-resume").join("ws/core");
+    let work = dir.parent().unwrap().join("work");
+    let marker = dir.parent().unwrap().join("attempts");
+    fs::write(dir.join("src/lib.rs"), format!(r#"
+pub fn positive(x: i32) -> bool {{ x > 0 }}
+#[test]
+fn check() {{
+    if positive(-1) && std::env::var_os("TMT_MUTANT").is_some() {{
+        std::fs::write({marker:?}, "ran").unwrap();
+        std::process::Command::new("kill").arg("-9").arg(std::process::id().to_string()).status().unwrap();
+    }}
+    assert!(!positive(-1));
+    assert!(positive(1));
+    assert!(!positive(0));
+}}
+"#)).unwrap();
+    for _ in 0..2 {
+        let run = tmt(
+            &dir,
+            &[
+                "--json",
+                "--quiet",
+                "-j",
+                "2",
+                "--timeout-recheck",
+                "none",
+                "--checkpoint",
+                "--work-dir",
+                work.to_str().unwrap(),
+            ],
+        );
+        let report: Value =
+            serde_json::from_str(&run.stdout).unwrap_or_else(|_| panic!("{}", run.stderr));
+        assert_eq!(run.code, 3, "{report:#}");
+        assert!(marker.exists(), "SIGKILL was reused: {report:#}");
+        fs::remove_file(&marker).unwrap();
+        assert!(
+            report["external_sigkills"].as_u64().unwrap_or(0) > 0,
+            "{report:#}"
+        );
+        assert_eq!(report["mutants_not_evaluated"], report["external_sigkills"]);
+    }
+    // The return-value probe has no source replacement. The comparison probes do.
+    for (jobs, comparisons_only) in [("1", false), ("1", true), ("2", true)] {
+        let mut args = vec!["--json", "--quiet", "-j", jobs, "--rebuild"];
+        if comparisons_only {
+            args.extend([
+                "--rule",
+                "comparison-negation",
+                "--rule",
+                "comparison-operator",
+            ]);
+        }
+        let run = tmt(&dir, &args);
+        let report: Value =
+            serde_json::from_str(&run.stdout).unwrap_or_else(|_| panic!("{}", run.stderr));
+        assert!(marker.exists(), "{report:#}");
+        fs::remove_file(&marker).unwrap();
+        if comparisons_only {
+            assert_eq!(report["mutants_not_evaluated"], 0, "{report:#}");
+            assert!(report.get("external_sigkills").is_none(), "{report:#}");
+            assert_eq!(run.code, 0, "{report:#}");
+        } else {
+            assert_eq!(report["mutants_not_evaluated"], 1, "{report:#}");
+            assert_eq!(report["external_sigkills"], 1, "{report:#}");
+            assert_eq!(report["gate"]["reason"], "incomplete_evaluation");
+            assert_eq!(run.code, 3);
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn external_sigkill_in_witness_trials_is_retried_without_counting_existing_mutants_twice() {
+    for case in ["encoder", "decoder", "existing"] {
+        let dir = fixture("shapes", &format!("witness-kill-{case}"));
+        let gate = dir.with_extension("retry");
+        let _ = fs::remove_file(&gate);
+        let work = dir.with_extension("work");
+        let _ = fs::remove_dir_all(&work);
+        let (rule, source, condition) = match case {
+            "existing" => (
+                "arithmetic-operator",
+                "pub fn f(n: i32) -> i32 { n + 2 }\n#[test] fn weak() { stop(); assert!(f(3) > 0); }",
+                "f(3) != 5 && std::env::var_os(\"TMT_MUTANT\").is_none()",
+            ),
+            _ => (
+                "byte-order",
+                "pub fn encode(value: u16) -> [u8; 2] { value.to_le_bytes() }\npub fn decode(bytes: [u8; 2]) -> u16 { u16::from_le_bytes(bytes) }\n#[test] fn round_trip() { stop(); assert_eq!(decode(encode(0x0102)), 0x0102); }",
+                if case == "encoder" {
+                    "encode(0x0102) == [1, 2]"
+                } else {
+                    "decode([2, 1]) != 0x0102"
+                },
+            ),
+        };
+        fs::write(dir.join("src/lib.rs"), format!(r#"{source}
+#[cfg(test)]
+fn stop() {{
+    if !std::path::Path::new({gate:?}).exists() && {condition} {{
+        std::process::Command::new("kill").arg("-9").arg(std::process::id().to_string()).status().unwrap();
+    }}
+}}
+"#)).unwrap();
+        let run = || {
+            // Scope the pair to the decoder so the independent encoder mutant is excluded.
+            let lines = if case == "existing" {
+                "src/lib.rs:1"
+            } else {
+                "src/lib.rs:2"
+            };
+            let run = tmt(
+                &dir,
+                &[
+                    "--rebuild",
+                    "--json",
+                    "--quiet",
+                    "--lines",
+                    lines,
+                    "--rule",
+                    rule,
+                    "--checkpoint",
+                    "--work-dir",
+                    work.to_str().unwrap(),
+                ],
+            );
+            let report: Value =
+                serde_json::from_str(&run.stdout).unwrap_or_else(|_| panic!("{}", run.stderr));
+            (run.code, report)
+        };
+        let (code, partial) = run();
+        assert_eq!(code, 3, "{case}: {partial:#}");
+        // Both n - 2 and n * 2 survive the weak assertion. Each has a
+        // separate witness trial, while the pair stops at its first kill.
+        let stopped = if case == "existing" { 2 } else { 1 };
+        assert_eq!(partial["external_sigkills"], stopped, "{case}: {partial:#}");
+        assert_eq!(partial["gate"]["reason"], "incomplete_evaluation");
+        assert_eq!(
+            partial["mutants_not_evaluated"],
+            usize::from(case != "existing"),
+            "{case}: {partial:#}"
+        );
+        fs::write(&gate, "retry").unwrap();
+        let (code, resumed) = run();
+        assert_eq!(code, 2, "{case}: {resumed:#}");
+        assert!(resumed.get("external_sigkills").is_none());
+        assert!(
+            resumed["findings"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|f| f.get("witness").is_some()),
+            "{case}: {resumed:#}"
+        );
+        if case == "existing" {
+            assert_eq!(partial["mutants_run"], 2);
+            assert_eq!(partial["mutants_run"], resumed["mutants_run"]);
+            assert_eq!(partial["mutants_survived"], resumed["mutants_survived"]);
+        }
+    }
+}

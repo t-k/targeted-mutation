@@ -1672,6 +1672,8 @@ fn incomplete_source_run(result: &report::Report) -> bool {
     // A build of a mutant, a change undone or a witness that ended without a verdict,
     // in every mode: the other mutants being run as probes does not make up for it.
     result.failed_builds > 0
+        // Only unresolved kills remain after rechecks and source replacements.
+        || result.external_sigkills > 0
         || result.timeout_rechecks.unconfirmed > 0
         || result.weakened_checks.as_ref().is_some_and(|wc| {
             wc.skipped_reason

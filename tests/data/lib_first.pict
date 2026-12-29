@@ -1,0 +1,3 @@
+Selection: default, integration, bin, example
+Broken: bin, example
+Mode: normal, test

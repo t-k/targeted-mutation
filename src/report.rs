@@ -1116,6 +1116,9 @@ pub struct Report {
     /// mutants are among `mutants_not_evaluated`, and the run cannot pass.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub failed_builds: usize,
+    /// Unresolved external SIGKILLs after retries or source replacements, including witness checks.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub external_sigkills: usize,
     pub mutants_run: usize,
     pub mutants_killed: usize,
     /// Killed mutants that were stopped by the timeout (typically an endless loop).
@@ -1191,6 +1194,7 @@ impl Default for Report {
             mutants_not_evaluated: 0,
             mutants_not_compiled: 0,
             failed_builds: 0,
+            external_sigkills: 0,
             mutants_run: 0,
             mutants_killed: 0,
             mutants_timed_out: 0,
@@ -1247,7 +1251,8 @@ impl Report {
                 && self.skipped.is_empty()
                 && self.mutants_not_built == 0
                 && self.mutants_not_evaluated == 0
-                && self.failed_builds == 0;
+                && self.failed_builds == 0
+                && self.external_sigkills == 0;
             // The probes judged all there is, and every gap they found is accepted: this
             // is a whole run, unlike one whose tests reached nothing.
             if nothing_left
@@ -1275,6 +1280,7 @@ impl Report {
             // Not always among those: an audit twin or an existing witness whose build
             // failed has no mutant of its own there.
             || self.failed_builds > 0
+            || self.external_sigkills > 0
             || self.skipped_sites > 0
             || self.timeout_rechecks.unconfirmed > 0
             || self.survivor_breakdown.unchanged_not_compared > 0
@@ -1438,11 +1444,10 @@ impl Report {
             .any(|f| !(ignore_likely_equivalent && self.is_likely_equivalent_ignorable(f)))
     }
 
-    /// Whether the run contradicted itself: a mutant that came out differently the second
-    /// time, or an audit that disagrees. Neither verdict can be relied on then, so this is
-    /// an unfinished evaluation and not a gap.
+    /// Conflicting verdicts and unresolved external kills prevent a settled evaluation.
     pub fn has_unsettled_results(&self) -> bool {
-        !self.unstable.is_empty()
+        self.external_sigkills > 0
+            || !self.unstable.is_empty()
             || self.audit.as_ref().is_some_and(|audit| {
                 !audit.disagreements.is_empty()
                     || !audit.source_disagreements.is_empty()
@@ -3901,6 +3906,9 @@ fn sarif_run(report: &Report) -> serde_json::Value {
     if report.interrupted {
         properties["interrupted"] = serde_json::json!(true);
     }
+    if report.external_sigkills > 0 {
+        properties["external_sigkills"] = serde_json::json!(report.external_sigkills);
+    }
     if report.failed_builds > 0 {
         properties["failed_builds"] = serde_json::json!(report.failed_builds);
     }
@@ -4691,6 +4699,12 @@ pub fn render_text(report: &Report, show_unreached: bool) -> String {
     } else if report.interrupted {
         out.push_str("(interrupted before completion: results above are partial)\n");
     }
+    if report.external_sigkills > 0 {
+        out.push_str(&format!(
+            "(Mutant or witness runs left unevaluated by external SIGKILL: {})\n",
+            report.external_sigkills
+        ));
+    }
     if report.failed_builds > 0 {
         out.push_str(&format!(
             "({}: stopped at its time limit, killed, failed in cargo, or answered with an earlier compilation after the retry; what it was to evaluate is not evaluated, and the run cannot pass)\n",
@@ -5114,6 +5128,7 @@ fn partial_evaluation_reason(report: &Report) -> &'static str {
         || report.mutants_not_built > 0
         || report.mutants_not_evaluated > 0
         || report.failed_builds > 0
+        || report.external_sigkills > 0
         || report.skipped_sites > 0
         || report.timeout_rechecks.unconfirmed > 0
         || report.survivor_breakdown.unchanged_not_compared > 0
@@ -5514,6 +5529,12 @@ fn render_markdown_impl(report: &Report, show_unreached: bool, compact: bool) ->
             format!("{not_evaluated} mutants not evaluated")
         });
     }
+    if report.external_sigkills > 0 {
+        notes.push(format!(
+            "Mutant or witness runs left unevaluated by external SIGKILL: {}",
+            report.external_sigkills
+        ));
+    }
     if report.failed_builds > 0 {
         notes.push(format!(
             "{} (the run cannot pass)",
@@ -5724,6 +5745,30 @@ mod tests {
                 proptest::prop_assert_eq!(&spans[0], &code);
             }
         }
+    }
+
+    #[test]
+    fn external_sigkill_is_reported_as_incomplete() {
+        let mut report = Report {
+            sites: 2,
+            mutants_run: 1,
+            mutants_killed: 1,
+            mutants_not_evaluated: 1,
+            external_sigkills: 1,
+            ..Report::default()
+        };
+        assert!(report.has_unsettled_results());
+        report.record_evaluation();
+        assert_eq!(report.evaluation, Some(Evaluation::Partial));
+        for rendered in [
+            render_text(&report, false),
+            render_markdown(&report, false),
+            render_markdown_summary(&report, false),
+        ] {
+            assert!(rendered.contains("external SIGKILL"), "{rendered}");
+        }
+        let sarif: serde_json::Value = serde_json::from_str(&render_sarif(&report)).unwrap();
+        assert_eq!(sarif["runs"][0]["properties"]["external_sigkills"], 1);
     }
 
     /// A build that ended without a verdict where no mutant is counted as not evaluated
@@ -8503,6 +8548,7 @@ fn g(s: &str) -> Option<&str> {
             mutants_not_evaluated: 0,
             mutants_not_compiled: 0,
             failed_builds: 0,
+            external_sigkills: 0,
             mutants_run: 3,
             mutants_killed: 2,
             mutants_timed_out: 0,

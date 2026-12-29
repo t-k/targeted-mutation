@@ -1,0 +1,5 @@
+Exit: pass, fail, kill, timeout
+Attempt: first, confirm
+Sharing: 1, 2, 4
+Recheck: yes, no
+IF [Recheck] = "no" THEN [Attempt] = "first";

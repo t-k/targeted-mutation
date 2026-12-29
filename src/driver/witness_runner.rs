@@ -239,7 +239,7 @@ pub(super) enum Component {
     /// found out does everywhere else.
     FoundOut,
     /// The run says nothing: the compound mutant is not evaluated.
-    Unable,
+    Unable(Outcome),
     /// It passes alone, or does not build: the compound mutant is no candidate.
     SurvivesAlone,
 }
@@ -248,7 +248,7 @@ pub(super) enum Component {
 pub(super) fn compound_component(outcome: Option<Outcome>) -> Component {
     match outcome {
         Some(Outcome::Fail | Outcome::Timeout) => Component::FoundOut,
-        Some(Outcome::Unable) => Component::Unable,
+        Some(reason @ (Outcome::Unable | Outcome::ExternalKill)) => Component::Unable(reason),
         Some(Outcome::Pass) | None => Component::SurvivesAlone,
     }
 }

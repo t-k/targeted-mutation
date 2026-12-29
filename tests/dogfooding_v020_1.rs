@@ -504,3 +504,174 @@ fn slow_test() {{
     assert_eq!(packages[1]["package"], "pkg_b");
     assert_eq!(packages[1]["interrupted"], Value::Bool(true));
 }
+
+#[cfg(unix)]
+#[test]
+fn parallel_source_checkpoint_resumes_past_a_stalled_first_candidate() {
+    let root = temp_dir("parallel-resume");
+    let dir = root.join("crate");
+    let gate = root.join("resume");
+    let work = root.join("work");
+    let mut lib = String::new();
+    for i in 0..16 {
+        lib.push_str(&format!("pub fn check_{i}(x: i32) -> bool {{ x >= 1 }}\n"));
+    }
+    lib.push_str("#[test] fn check() {\n");
+    for i in 0..16 {
+        lib.push_str(&format!(
+            r#"
+if check_{i}(-1) || check_{i}(0) || !check_{i}(1) {{
+    if {i} == 0 && !std::path::Path::new({gate:?}).exists() {{
+        std::thread::sleep(std::time::Duration::from_secs(90));
+    }}
+    panic!("mutant");
+}}
+"#
+        ));
+    }
+    lib.push_str("}\n");
+    write_crate(&dir, "parallel_resume", &lib);
+    let mut command = fixture_command(env!("CARGO_BIN_EXE_cargo-tmt"));
+    command
+        .arg(&dir)
+        .args([
+            "--source-only",
+            "--checkpoint",
+            "--rule",
+            "comparison-negation",
+            "-j",
+            "2",
+            "--timeout",
+            "120",
+            "--json",
+            "--work-dir",
+        ])
+        .arg(&work);
+    let mut child = command
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let path = work.join("checkpoint.jsonl");
+    let outcomes = || {
+        fs::read_to_string(&path)
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|s| serde_json::from_str::<Value>(s).ok())
+            .filter(|e| e["event"] == "outcome" && e["phase"] == "source")
+            .collect::<Vec<_>>()
+    };
+    let start = Instant::now();
+    while outcomes().is_empty() && start.elapsed() < Duration::from_secs(60) {
+        if child.try_wait().unwrap().is_some() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let before = outcomes();
+    if child.try_wait().unwrap().is_none() {
+        assert_eq!(send_signal(child.id(), 15), 0);
+    }
+    let output = common::wait_within_limit(child).unwrap();
+    assert!(
+        !before.is_empty(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(before.iter().all(|e| e["candidate"] != 0));
+    assert_eq!(output.status.code(), Some(143));
+    let saved = outcomes().len();
+    let partial: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(partial["interrupted"], true);
+    assert_eq!(partial["mutants_run"], saved);
+    fs::write(gate, "resume").unwrap();
+    let resumed = command.output_within_limit().unwrap();
+    let report: Value = serde_json::from_slice(&resumed.stdout)
+        .unwrap_or_else(|_| panic!("{}", String::from_utf8_lossy(&resumed.stderr)));
+    assert_eq!(report["checkpoint_reused"], saved);
+    assert_eq!(report["mutants_not_evaluated"], 0);
+    assert_eq!(report["mutants_run"], report["mutants_killed"]);
+    assert_eq!(report["mutants_run"], outcomes().len());
+}
+
+#[cfg(unix)]
+#[test]
+fn serial_recheck_sigterm_accounts_for_all_pending_timeouts() {
+    let root = temp_dir("serial-recheck");
+    let dir = root.join("crate");
+    let started = root.join("serial");
+    let resume = root.join("resume");
+    let work = root.join("work");
+    let mut lib = String::new();
+    for i in 0..16 {
+        lib.push_str(&format!("pub fn check_{i}(x: i32) -> bool {{ x >= 1 }}\n"));
+    }
+    lib.push_str(&format!(r#"
+#[test]
+fn check() {{
+    if !std::path::Path::new({resume:?}).exists() && (check_0(0) || check_1(0) || check_2(0)) {{
+        let worker = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).components().any(|c| c.as_os_str() == "source-workers");
+        if worker || !check_0(0) {{
+            if !worker {{ std::fs::write({started:?}, "started").unwrap(); }}
+            std::thread::sleep(std::time::Duration::from_secs(60));
+        }}
+    }}
+"#));
+    for i in 0..16 {
+        lib.push_str(&format!("assert!(!check_{i}(0));\n"));
+    }
+    lib.push_str("}\n");
+    write_crate(&dir, "serial_recheck", &lib);
+    let mut command = fixture_command(env!("CARGO_BIN_EXE_cargo-tmt"));
+    command
+        .arg(&dir)
+        .args([
+            "--source-only",
+            "--checkpoint",
+            "--rule",
+            "comparison-negation",
+            "-j",
+            "2",
+            "--timeout",
+            "2",
+            "--json",
+            "--work-dir",
+        ])
+        .arg(&work);
+    let mut child = command
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let start = Instant::now();
+    while !started.exists() && start.elapsed() < Duration::from_secs(90) {
+        if child.try_wait().unwrap().is_some() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    if child.try_wait().unwrap().is_none() {
+        assert_eq!(send_signal(child.id(), 15), 0);
+    }
+    let output = common::wait_within_limit(child).unwrap();
+    assert!(
+        started.exists(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(output.status.code(), Some(143));
+    let partial: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(
+        partial["timeout_rechecks"],
+        serde_json::json!({"first_pass":3,"confirmed":0,"recovered":1,"unconfirmed":2}),
+        "{partial:#}"
+    );
+    assert_eq!(partial["mutants_run"], 14);
+    assert_eq!(partial["mutants_not_evaluated"], 2);
+    fs::write(resume, "resume").unwrap();
+    let output = command.output_within_limit().unwrap();
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["checkpoint_reused"], 14, "{report:#}");
+    assert_eq!(report["mutants_killed"], 16);
+    assert_eq!(report["mutants_not_evaluated"], 0);
+}

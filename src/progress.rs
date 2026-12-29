@@ -181,6 +181,10 @@ fn format_eta(completed: usize, cached: usize, total: usize, elapsed: Duration) 
         return String::new();
     }
     let remaining = (total - completed) as f64 * (elapsed_secs / executed as f64);
+    format_remaining(remaining)
+}
+
+fn format_remaining(remaining: f64) -> String {
     let secs = remaining.round() as u64;
     if secs < 60 {
         format!(", ~{secs}s remaining")
@@ -212,6 +216,44 @@ struct Counts {
 impl Counts {
     fn completed(self) -> usize {
         self.failed + self.timed_out + self.survived + self.unable + self.unviable
+    }
+}
+
+#[derive(Default)]
+struct CompletionRate {
+    last_elapsed: Duration,
+    last_executed: usize,
+    per_second: f64,
+}
+
+impl CompletionRate {
+    fn eta(&mut self, counts: Counts, total: usize, workers: usize, elapsed: Duration) -> String {
+        let completed = counts.completed();
+        if workers <= 1 {
+            return format_eta(completed, counts.cached, total, elapsed);
+        }
+        let executed = completed.saturating_sub(counts.cached);
+        if executed < workers || completed >= total || elapsed < Duration::from_millis(10) {
+            return String::new();
+        }
+        // Wall-clock throughput already includes parallelism. Wait for one
+        // wave of real completions, then smooth the deltas between reports.
+        let interval = elapsed.saturating_sub(self.last_elapsed).as_secs_f64();
+        if interval >= 0.01 {
+            let sample = (executed - self.last_executed) as f64 / interval;
+            self.per_second = if self.last_executed == 0 {
+                sample
+            } else {
+                // Limit bursts and avoid exponential ETA growth during a long stall.
+                let average = executed as f64 / elapsed.as_secs_f64();
+                (0.75 * self.per_second + 0.25 * sample)
+                    .min(2.0 * self.per_second)
+                    .max(average / 2.0)
+            };
+            self.last_elapsed = elapsed;
+            self.last_executed = executed;
+        }
+        format_remaining((total - completed) as f64 / self.per_second)
     }
 }
 
@@ -261,27 +303,15 @@ pub(crate) fn track_workers<T>(
     run: impl FnOnce(&Progress) -> T,
 ) -> T {
     let started = Instant::now();
+    let mut rate = CompletionRate::default();
     track_with_reporter(enabled, total, UPDATE_INTERVAL, run, |counts| {
-        eprintln!(
-            "{}",
-            mutant_line(label, counts, total, workers, started.elapsed())
-        );
+        let eta = rate.eta(counts, total, workers, started.elapsed());
+        eprintln!("{}", mutant_line(label, counts, total, &eta));
     })
 }
 
-fn mutant_line(
-    label: &str,
-    counts: Counts,
-    total: usize,
-    workers: usize,
-    elapsed: Duration,
-) -> String {
+fn mutant_line(label: &str, counts: Counts, total: usize, eta: &str) -> String {
     let completed = counts.completed();
-    let eta = if completed.saturating_sub(counts.cached) >= workers {
-        format_eta(completed, counts.cached, total, elapsed)
-    } else {
-        String::new()
-    };
     let unviable = if counts.unviable == 0 {
         String::new()
     } else {
@@ -390,19 +420,37 @@ mod tests {
         progress.complete_cached(Outcome::Unviable);
         progress.complete(Outcome::Unable);
         let line = || {
-            mutant_line(
-                "source mutants",
-                *progress.0.as_ref().unwrap().lock().unwrap(),
-                5,
-                2,
-                Duration::from_secs(4),
-            )
+            let counts = *progress.0.as_ref().unwrap().lock().unwrap();
+            let eta = CompletionRate::default().eta(counts, 5, 2, Duration::from_secs(4));
+            mutant_line("source mutants", counts, 5, &eta)
         };
         assert!(line().contains("2/5 completed"));
         assert!(line().contains("1 unevaluated, 1 unviable"));
         assert!(!line().contains("remaining"));
         progress.complete(Outcome::Failed);
         assert!(line().contains("~4s remaining"));
+    }
+
+    #[test]
+    fn parallel_eta_smooths_bursts_and_ignores_replays() {
+        let mut rate = CompletionRate::default();
+        let mut estimate = |live, cached, seconds| {
+            let counts = Counts {
+                failed: live,
+                cached,
+                survived: cached,
+                ..Counts::default()
+            };
+            rate.eta(counts, 100, 4, Duration::from_secs(seconds))
+        };
+        assert_eq!(estimate(0, 50, 5), "");
+        assert_eq!(estimate(3, 50, 8), "");
+        assert_eq!(estimate(4, 50, 10), ", ~1m55s remaining");
+        // The next interval contains only replays. Throughput decays by 25%.
+        assert_eq!(estimate(4, 60, 15), ", ~2m0s remaining");
+        // A burst cannot more than double the previous rate in one update.
+        assert_eq!(estimate(24, 60, 20), ", ~27s remaining");
+        assert_eq!(estimate(40, 60, 25), "");
     }
 
     #[test]

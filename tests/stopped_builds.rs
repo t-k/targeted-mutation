@@ -45,18 +45,21 @@ const LIB: &str = "pub const LIMIT: u32 = 2 + 1;\n\
 /// each `cargo test`: cargo then answers every build after the first with the binary it
 /// has, as on a filesystem that keeps whole seconds or after the clock was set back.
 fn stale_cargo(path: &Path) -> std::ffi::OsString {
-    use std::os::unix::fs::PermissionsExt;
-
-    let shim = path.join("shim");
-    write(
-        &shim,
-        "cargo",
+    cargo_shim(
+        path,
         "#!/bin/sh\n\
          if [ \"$1\" = test ]; then\n\
            find . -name '*.rs' -exec touch -t 200001010000 {} +\n\
          fi\n\
          exec \"$TMT_TEST_REAL_CARGO\" \"$@\"\n",
-    );
+    )
+}
+
+fn cargo_shim(path: &Path, script: &str) -> std::ffi::OsString {
+    use std::os::unix::fs::PermissionsExt;
+
+    let shim = path.join("shim");
+    write(&shim, "cargo", script);
     fs::set_permissions(shim.join("cargo"), fs::Permissions::from_mode(0o755)).unwrap();
     std::env::join_paths(
         std::iter::once(shim).chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())),
@@ -180,4 +183,43 @@ fn a_mutant_the_compiler_refuses_does_not_keep_a_run_from_passing() {
     );
     assert_eq!(report["gate"]["reason"], "ok", "{report:#}\n{stderr}");
     assert_eq!(run.status.code(), Some(0), "{report:#}\n{stderr}");
+}
+
+#[test]
+fn lib_first_confirms_uncoded_refusals_in_both_builds() {
+    for stage in ["lib", "check"] {
+        let path = package(&format!("lib-first-outage-{stage}"));
+        write(&path, "tests/integration.rs", "#[test] fn integration() {}");
+        // A proc macro loses its database during the fast path. It stays down
+        // even for a full build of the original source.
+        let search = cargo_shim(
+            &path,
+            r#"#!/bin/sh
+case "$TMT_STAGE:$1 $* " in
+    lib:test*" --lib "*|check:check*) touch "$TMT_OUTAGE" ;;
+esac
+if [ -f "$TMT_OUTAGE" ] && { [ "$1" = test ] || [ "$1" = check ]; }; then
+    echo '{"reason":"compiler-message","message":{"level":"error","code":null,"message":"offline","rendered":"error: offline","spans":[{"file_name":"src/lib.rs","byte_start":4,"line_start":1,"is_primary":true,"expansion":null}],"children":[]}}'
+    exit 101
+fi
+exec "$TMT_TEST_REAL_CARGO" "$@"
+"#,
+        );
+        let output = fixture_command(env!("CARGO_BIN_EXE_cargo-tmt"))
+            .arg(&path)
+            .args(["--source-only", "--json", "--lines", "src/lib.rs:2"])
+            .env("PATH", search)
+            .env("TMT_TEST_REAL_CARGO", env!("CARGO"))
+            .env("TMT_STAGE", stage)
+            .env("TMT_OUTAGE", path.join("outage"))
+            .output_within_limit()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let report: Value =
+            serde_json::from_slice(&output.stdout).unwrap_or_else(|_| panic!("{stage}: {stderr}"));
+        assert!(path.join("outage").exists(), "{stage}: {stderr}");
+        assert_eq!(report["unviable_mutants"], 0, "{stage}: {report:#}");
+        assert_eq!(output.status.code(), Some(3), "{stage}: {stderr}");
+        assert!(report["failed_builds"].as_u64().unwrap() > 0);
+    }
 }

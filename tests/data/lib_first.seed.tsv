@@ -1,0 +1,9 @@
+Selection	Broken	Mode
+default	bin	normal
+default	example	normal
+integration	bin	test
+integration	bin	normal
+bin	bin	test
+bin	bin	normal
+example	example	test
+example	example	normal

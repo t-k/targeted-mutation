@@ -22,7 +22,8 @@ pub(super) fn audit_source_comparison(probe: &JobResult, built: Option<Outcome>)
     if probe.unable || probe.unconfirmed_timeout {
         return None;
     }
-    let built = built.filter(|outcome| *outcome != Outcome::Unable)?;
+    let built =
+        built.filter(|outcome| !matches!(outcome, Outcome::Unable | Outcome::ExternalKill))?;
     let as_probe = probe.survived.is_some();
     Some((built == Outcome::Pass) != as_probe)
 }
